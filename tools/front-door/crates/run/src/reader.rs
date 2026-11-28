@@ -1106,28 +1106,28 @@ impl RunStore {
                 limit.wrap_up_refused = Some(refusal);
             }
         }
-        if let Ok(attempt) = self.attempt_dir(id, false)
-            && let Some(raw) = crate::artifacts::read_sealed_observed(
-                &attempt,
-                "stall-warning.json",
-                RECORD_LIMIT,
-            )?
-        {
-            let warning: String = crate::db::decode(&raw)?;
-            if !record.warnings.contains(&warning) {
-                record.warnings.push(warning);
-            }
-        }
-        if let Ok(attempt) = self.attempt_dir(id, false)
-            && let Some(raw) = crate::artifacts::read_sealed_observed(
-                &attempt,
-                "orphan-warning.json",
-                RECORD_LIMIT,
-            )?
-        {
-            let warning: String = crate::db::decode(&raw)?;
-            if !record.warnings.contains(&warning) {
-                record.warnings.push(warning);
+        // Warning artifacts hold one bare message string, not a versioned
+        // record, so they decode without the strict v1 header.
+        for name in ["stall-warning.json", "orphan-warning.json"] {
+            if let Ok(attempt) = self.attempt_dir(id, false)
+                && let Some(raw) =
+                    crate::artifacts::read_sealed_observed(&attempt, name, RECORD_LIMIT)?
+            {
+                let warning: String = provenant_records::decode_stored_record(
+                    raw.as_slice(),
+                    provenant_records::Limits {
+                        max_bytes: RECORD_LIMIT,
+                        ..Default::default()
+                    },
+                    self.context
+                        .state_root
+                        .as_path()
+                        .join(format!("attempts/{id}/{name}")),
+                    "attempt warning",
+                )?;
+                if !record.warnings.contains(&warning) {
+                    record.warnings.push(warning);
+                }
             }
         }
         let (checkpoint, checkpoint_readable) = match self.attempt_dir(id, false) {
