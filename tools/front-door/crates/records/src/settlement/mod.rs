@@ -132,6 +132,12 @@ pub struct GitEvidence {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pushed_head: Option<GitOid>,
     pub primary: PrimaryCheckout,
+    /// The lane's Git bypassed its private view, or the host cannot show it
+    /// did not: the bound branch moved in the host repository while the
+    /// view's head stayed at base or went unrecorded. A mandatory integrity
+    /// fact, held for review under every settlement policy (#4170).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private_view: Option<String>,
 }
 impl GitEvidence {
     pub fn head_progress(&self) -> HeadProgress {

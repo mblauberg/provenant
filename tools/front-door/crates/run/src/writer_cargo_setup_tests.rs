@@ -384,6 +384,38 @@ fn a_bound_branch_commit_turns_a_primary_move_into_a_warning() {
     );
 }
 
+// Spec: docs/specs/run-settlement.md#private-view-integrity
+#[test]
+fn a_bound_branch_that_moved_only_in_the_host_is_a_private_view_finding() {
+    const BRANCH: &str = "refs/heads/chore/writer";
+    let (base, host, private) = (oid('a'), oid('b'), oid('c'));
+    assert_eq!(
+        private_view_finding(BRANCH, Some(base), Some(base), Some(base), base),
+        None,
+        "an idle lane is no finding"
+    );
+    assert_eq!(
+        private_view_finding(BRANCH, Some(base), Some(private), Some(private), base),
+        None,
+        "a head imported through the view is no finding"
+    );
+    assert!(matches!(
+        private_view_finding(BRANCH, Some(base), Some(host), Some(base), base),
+        Some(PrivateViewFinding::Bypassed { note })
+            if note.contains("bypassed its private view") && note.contains("chore/writer")
+    ));
+    // Missing private-view evidence fails closed whenever the branch moved.
+    assert!(matches!(
+        private_view_finding(BRANCH, Some(base), Some(host), None, base),
+        Some(PrivateViewFinding::Unverified { note }) if note.contains("not recorded")
+    ));
+    assert_eq!(
+        private_view_finding(BRANCH, Some(base), Some(base), None, base),
+        None,
+        "an unmoved branch needs no private-view evidence"
+    );
+}
+
 // Spec: docs/specs/run-settlement.md#stray-lane-work
 #[test]
 fn git_separates_a_pull_and_lane_commits_from_work_left_in_the_primary_checkout()
@@ -480,9 +512,22 @@ fn git_separates_a_pull_and_lane_commits_from_work_left_in_the_primary_checkout(
     };
     assert_eq!(assess()?, None, "nothing has happened yet");
 
+    let writer_branch = "refs/heads/chore/writer";
+    let writer_at_launch = launch_refs.get(writer_branch).copied();
+    assert_eq!(launch.bound_branch_tip(&git)?, writer_at_launch);
+
     // A commit in the bound worktree is the lane doing its job.
     run_git(&writer, &["commit", "--allow-empty", "-qm", "lane work"])?;
     assert_eq!(assess()?, None, "the bound branch is accounted for");
+    // Made with the host's Git while the private view stayed at base, the
+    // same commit is a bypass the integrity check holds (#4170).
+    let base = writer_at_launch.ok_or("writer branch at launch")?;
+    let moved = launch.bound_branch_tip(&git)?;
+    assert_ne!(moved, writer_at_launch, "the host bound branch moved");
+    assert!(matches!(
+        private_view_finding(writer_branch, writer_at_launch, moved, Some(base), base),
+        Some(PrivateViewFinding::Bypassed { .. })
+    ));
 
     // The chair pulls: origin/main and main both move, and nothing is stray.
     run_git(

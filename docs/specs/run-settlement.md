@@ -356,6 +356,22 @@ commits.
   ordinary moves. The check asks for review or warns; it never refuses a lane.
 - Owner: `crates/run/src/writer.rs`, `crates/run/src/holder.rs`
 
+## Private-view integrity
+
+A writer's commits reach the host only by import from its private Git view. At settlement, once the
+terminal check passes, the host compares the bound branch's tip with its launch tip (the primary
+pin's entry, else the launch base). If the branch moved while the private view's sealed head is
+still the launch base, the lane's Git bypassed its view: the host warns
+`LANE_GIT_BYPASSED_PRIVATE_VIEW`. If the branch moved and the private head is unrecorded, or the
+check cannot run, it fails closed with `LANE_PRIVATE_VIEW_UNVERIFIED`. Either note is sealed as
+`GitEvidence.private_view`, and `settle` turns a `succeeded` lane into `review_required` with the
+`private_view_bypassed` signal and the `stray_work` class, so dependants stay held. No settlement
+policy value releases it; `lanes.settlement.stray_work = off` skips only the primary-checkout scan.
+- Why: those commits are not the harvested head, so a clean success would discard the lane's work
+  silently. Missing evidence must not read as proof that nothing bypassed the view (#4170).
+- Owner: `crates/run/src/writer.rs`, `crates/run/src/holder.rs`,
+  `crates/records/src/settlement/classify.rs`
+
 ## Declared settlement policy
 
 Settlement behaviour is data, sealed with the evidence. Resolution uses `SETTLEMENT_PRECEDENCE`,

@@ -197,6 +197,14 @@ pub const PRIVATE_GIT_RETAINED: WarningCode = WarningCode("PRIVATE_GIT_RETAINED"
 pub const STRAY_WORK_CHECK_FAILED: WarningCode = WarningCode("STRAY_WORK_CHECK_FAILED");
 /// Stray lane work was observed in the primary checkout.
 pub const STRAY_LANE_WORK: WarningCode = WarningCode("STRAY_LANE_WORK");
+/// The bound branch moved in the host repository while the lane's private Git
+/// view stayed at base: the lane's Git bypassed the private view (#4170).
+pub const LANE_GIT_BYPASSED_PRIVATE_VIEW: WarningCode =
+    WarningCode("LANE_GIT_BYPASSED_PRIVATE_VIEW");
+/// The lane shell startup files could not be written; shells keep the PATH
+/// order their own startup files give.
+pub const LANE_PRIVATE_VIEW_UNVERIFIED: WarningCode = WarningCode("LANE_PRIVATE_VIEW_UNVERIFIED");
+pub const LANE_SHELL_STARTUP_OMITTED: WarningCode = WarningCode("LANE_SHELL_STARTUP_OMITTED");
 /// The primary checkout moved while the bound branch advanced; the move is not
 /// attributed to the lane and is left intact.
 pub const PRIMARY_MOVED_UNATTRIBUTED: WarningCode = WarningCode("PRIMARY_MOVED_UNATTRIBUTED");

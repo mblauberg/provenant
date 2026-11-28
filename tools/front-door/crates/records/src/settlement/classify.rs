@@ -118,7 +118,9 @@ fn derived_reason(
         ) => return SettlementClass::ProviderStop,
         _ => {}
     }
-    if partial.contains(&SettlementSignal::StrayWork) {
+    if partial.contains(&SettlementSignal::StrayWork)
+        || partial.contains(&SettlementSignal::PrivateViewBypassed)
+    {
         return SettlementClass::StrayWork;
     }
     if handoff
@@ -259,6 +261,20 @@ pub fn settle(evidence: &SettlementEvidence) -> OutcomeFact {
             }
             PrimaryCheckout::NotChecked | PrimaryCheckout::Clean => {}
         }
+    }
+
+    // 2a. Commits that bypassed the lane's private Git view are not on the
+    // harvested head. This is an integrity fact, not a diagnostic: no policy
+    // value releases it (#4170).
+    if writer
+        && let Some(git) = &evidence.git
+        && let Some(note) = &git.private_view
+    {
+        if outcome == Outcome::Succeeded {
+            outcome = Outcome::ReviewRequired;
+        }
+        signals.push(SettlementSignal::PrivateViewBypassed);
+        append(&mut reason, note.clone());
     }
 
     // 3. An empty final result: a writer's work is its commit, a reader's
@@ -438,6 +454,7 @@ pub fn settle(evidence: &SettlementEvidence) -> OutcomeFact {
             .as_ref()
             .is_some_and(|git| git.head_progress() == HeadProgress::Unchanged)
         && !signals.contains(&SettlementSignal::StrayWork)
+        && !signals.contains(&SettlementSignal::PrivateViewBypassed)
         && !signals.contains(&SettlementSignal::UncommittedWork)
         && !signals.contains(&SettlementSignal::HandoffMalformed);
     if no_work_applies && policy.no_work.value == NoWork::Detect {

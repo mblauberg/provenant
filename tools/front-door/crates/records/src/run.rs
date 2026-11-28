@@ -3093,6 +3093,9 @@ pub enum SettlementSignal {
     /// stayed at base with unaccounted work: the work was made outside the
     /// bound worktree.
     StrayWork,
+    /// The bound branch moved in the host repository while the lane's private
+    /// Git view stayed at base or went unrecorded (#4170).
+    PrivateViewBypassed,
 }
 impl SettlementSignal {
     pub const fn as_str(self) -> &'static str {
@@ -3104,6 +3107,7 @@ impl SettlementSignal {
             Self::ProviderStop => "provider_stop",
             Self::UncommittedWork => "uncommitted_work",
             Self::StrayWork => "stray_work",
+            Self::PrivateViewBypassed => "private_view_bypassed",
         }
     }
 }

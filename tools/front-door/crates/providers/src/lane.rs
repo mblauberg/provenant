@@ -2,6 +2,7 @@
 mod pr_policy;
 #[cfg(test)]
 mod pr_policy_tests;
+mod shell_startup;
 
 use self::pr_policy::pr_policy_guard;
 use crate::launch::{exact, subtree};
@@ -77,6 +78,7 @@ impl crate::LaunchSpec {
     /// Restore selected environment before the provider starts a shell command.
     pub fn configure_shell(&mut self, scratch: &Path, adapter: &provenant_records::AdapterSpec) {
         let Some((relative, selector)) = adapter.launch.shell_prefix else {
+            self.configure_shell_startup(scratch);
             return;
         };
         let path = scratch.join(relative);

@@ -4068,6 +4068,42 @@ impl WriterLaunch {
         )
     }
 
+    /// The mandatory private-view integrity check, independent of the
+    /// optional stray-work scan and its policy. The bound branch's launch tip
+    /// is the sealed primary pin's entry when one was recorded, else the
+    /// launch base.
+    pub(crate) fn private_view(
+        &self,
+        attempt: &Directory,
+        state: &Path,
+    ) -> Result<Option<PrivateViewFinding>> {
+        let bases = launch_bases(attempt, self.base)?;
+        let branch = self.branch.as_str();
+        let at_launch =
+            match crate::artifacts::read_sealed(attempt, PRIMARY_PIN, crate::RECORD_LIMIT)? {
+                Some(raw) => {
+                    let pin: PrimaryPin = crate::db::decode(&raw)?;
+                    pin.refs.get(branch).copied()
+                }
+                None => Some(bases.host),
+            };
+        let utility = runtime(state)?;
+        let now = self.bound_branch_tip(utility.git_program_path())?;
+        Ok(private_view_finding(
+            branch,
+            at_launch,
+            now,
+            terminal_head(attempt)?,
+            bases.work,
+        ))
+    }
+
+    /// The bound branch's tip in the host repository now.
+    fn bound_branch_tip(&self, git: &Path) -> Result<Option<GitOid>> {
+        let refs = crate::objects::primary_refs(git, self.worktree.repo())?;
+        Ok(refs.refs.get(self.branch.as_str()).copied())
+    }
+
     fn assess_primary(
         &self,
         git: &Path,
@@ -4164,6 +4200,9 @@ fn uncommitted_reason(paths: &[Vec<u8>]) -> Option<UncommittedWork> {
         paths: listed,
     })
 }
+#[path = "writer_private_view.rs"]
+mod private_view;
+pub(crate) use private_view::{PrivateViewFinding, private_view_finding};
 #[path = "writer_terminal.rs"]
 mod terminal;
 #[cfg(test)]

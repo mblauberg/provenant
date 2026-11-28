@@ -181,6 +181,7 @@ fn host_stops_preserve_complete_handoffs_and_completed_budgets_succeed() {
     let mut dirty = evidence_for(Outcome::Succeeded, Some(CauseKind::TokenBudget));
     dirty.handoff = accepted(handoff);
     dirty.git = Some(GitEvidence {
+        private_view: None,
         input_head: None,
         writer_head: None,
         uncommitted: Some("M src/main.rs".into()),
@@ -630,6 +631,7 @@ fn stray_work_holds_dependants_instead_of_completing() {
     let mut evidence = evidence_for(Outcome::ReviewRequired, None);
     evidence.lane = LaneRole::Reader;
     evidence.git = Some(GitEvidence {
+        private_view: None,
         input_head: None,
         writer_head: None,
         uncommitted: None,

@@ -99,6 +99,7 @@ fn base(lane: LaneRole, outcome: Outcome, cause: Option<CauseKind>) -> Settlemen
 
 fn git_at(pinned: Option<GitOid>, head: Option<GitOid>) -> Option<GitEvidence> {
     Some(GitEvidence {
+        private_view: None,
         input_head: pinned,
         writer_head: head,
         uncommitted: None,
@@ -169,6 +170,7 @@ fn rows() -> Vec<Row> {
 
     let mut stray = base(LaneRole::ModelWriter, Outcome::Succeeded, None);
     stray.git = Some(GitEvidence {
+        private_view: None,
         input_head: Some(BASE),
         writer_head: Some(HEAD),
         uncommitted: None,
@@ -194,6 +196,7 @@ fn rows() -> Vec<Row> {
 
     let mut uncommitted = base(LaneRole::ModelWriter, Outcome::Succeeded, None);
     uncommitted.git = Some(GitEvidence {
+        private_view: None,
         input_head: Some(BASE),
         writer_head: Some(HEAD),
         uncommitted: Some("M src/lib.rs".into()),
@@ -714,6 +717,44 @@ fn no_work_off_keeps_a_declared_stop_on_an_unchanged_head() {
     assert_eq!(fact.applied[0].source.layer, Layer::Route);
     assert_eq!(fact.applied[0].key, SettlementKey::NoWork);
     assert_eq!(fact.applied[0].action, "off");
+}
+
+// Spec: docs/specs/run-settlement.md#private-view-integrity
+#[test]
+fn a_private_view_bypass_is_held_under_every_stray_work_policy() {
+    for action in [StrayAction::Review, StrayAction::Warn, StrayAction::Off] {
+        let mut evidence = base(LaneRole::ModelWriter, Outcome::Succeeded, None);
+        evidence.handoff = accepted(handoff(HandoffStatus::Done, "Delivered"));
+        evidence.git = git_at(Some(BASE), Some(BASE));
+        evidence.git.as_mut().unwrap().private_view =
+            Some("the lane's Git bypassed its private view".into());
+        evidence.policy.stray_work = Sourced {
+            value: action,
+            source: Source {
+                layer: Layer::Route,
+                origin: Some("model_policy.defaults.lanes.settlement".into()),
+            },
+        };
+        let fact = settle(&evidence);
+        assert_eq!(fact.outcome, Outcome::ReviewRequired, "{action:?}");
+        assert_eq!(
+            fact.settlement_class,
+            SettlementClass::StrayWork,
+            "{action:?}"
+        );
+        assert!(
+            fact.signals
+                .contains(&SettlementSignal::PrivateViewBypassed),
+            "{action:?}"
+        );
+        assert!(
+            fact.reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("bypassed its private view")),
+            "{action:?}: {:?}",
+            fact.reason
+        );
+    }
 }
 
 #[test]

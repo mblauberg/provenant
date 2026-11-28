@@ -36,6 +36,7 @@ fn evidence(pinned: Option<GitOid>, head: Option<GitOid>) -> SettlementEvidence 
         handoff: DeclarationEvidence::Missing,
         declarations: Default::default(),
         git: Some(GitEvidence {
+            private_view: None,
             input_head: pinned,
             writer_head: head,
             uncommitted: None,
