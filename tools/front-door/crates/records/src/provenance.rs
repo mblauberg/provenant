@@ -138,13 +138,54 @@ impl Layer {
 /// `~/.config/provenant/config.toml#lanes.writer_dirty`,
 /// `.provenant/ports.json#verify.remote` or `--max-turns`. The default is the
 /// compiled default with no named place.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize)]
 pub struct Source {
     /// The layer that set the value.
     pub layer: Layer,
     /// The exact file, key or flag, when the layer has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<String>,
+}
+
+/// Records written before 2.12 carried a write-scope report's source as the
+/// retired policy-source string; those records live in released stores and
+/// attempt artifacts, so the decoder reads that spelling as the layer it
+/// named. Every write uses the object form.
+impl<'de> Deserialize<'de> for Source {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Object {
+            layer: Layer,
+            #[serde(default)]
+            origin: Option<String>,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        enum RetiredPolicySource {
+            CompiledDefault,
+            Host,
+            Project,
+            Dispatch,
+        }
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Wire {
+            Object(Object),
+            Retired(RetiredPolicySource),
+        }
+        Ok(match Wire::deserialize(deserializer)? {
+            Wire::Object(Object { layer, origin }) => Self { layer, origin },
+            Wire::Retired(source) => Self {
+                layer: match source {
+                    RetiredPolicySource::CompiledDefault => Layer::Default,
+                    RetiredPolicySource::Host => Layer::Host,
+                    RetiredPolicySource::Project => Layer::Project,
+                    RetiredPolicySource::Dispatch => Layer::Route,
+                },
+                origin: None,
+            },
+        })
+    }
 }
 
 impl Source {
@@ -427,5 +468,37 @@ mod tests {
         })
         .expect("serialise");
         assert_eq!(wire, serde_json::json!({"value": 1, "layer": "launch"}));
+    }
+
+    /// A released store holds write-scope reports whose source is the retired
+    /// policy string; they read as the layer it named, flattened or not, and
+    /// any other string still refuses.
+    #[test]
+    fn a_retired_policy_source_string_reads_as_its_layer() {
+        for (wire, layer) in [
+            ("compiled_default", Layer::Default),
+            ("host", Layer::Host),
+            ("project", Layer::Project),
+            ("dispatch", Layer::Route),
+        ] {
+            let source: Source = serde_json::from_value(serde_json::json!(wire)).expect(wire);
+            assert_eq!(
+                source,
+                Source {
+                    layer,
+                    origin: None
+                }
+            );
+        }
+        let object: Source =
+            serde_json::from_value(serde_json::json!({"layer": "host", "origin": "x"}))
+                .expect("object");
+        assert_eq!(object, Source::at(Layer::Host, "x"));
+        let flattened: Sourced<u8> =
+            serde_json::from_value(serde_json::json!({"value": 1, "layer": "tier"}))
+                .expect("flattened");
+        assert_eq!(flattened.source.layer, Layer::Tier);
+        assert!(serde_json::from_value::<Source>(serde_json::json!("shipped_default")).is_err());
+        assert!(serde_json::from_value::<Source>(serde_json::json!({"layer": "nowhere"})).is_err());
     }
 }

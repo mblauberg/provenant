@@ -3181,7 +3181,14 @@ fn v3_checkpoint_cut_over_types_warnings_and_renames_sealed_settings() {
     let corrupt = CanonicalV1::bytes(&value).unwrap().as_bytes().to_vec();
     std::fs::write(&path, &corrupt).unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-    assert!(migrate_store(root.as_path()).is_err());
+    // A checkpoint whose digest does not verify keeps its bytes and is named,
+    // rather than blocking every other graph's cut-over.
+    let skipped = migrate_store(root.as_path()).unwrap();
+    assert!(skipped.changed.is_empty(), "{skipped:?}");
+    assert_eq!(
+        skipped.unverified,
+        vec![format!("{project}/graph-g-test.json")]
+    );
     assert_eq!(std::fs::read(&path).unwrap(), corrupt);
     assert!(
         !root
@@ -3194,7 +3201,8 @@ fn v3_checkpoint_cut_over_types_warnings_and_renames_sealed_settings() {
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
 
     let changed = migrate_store(root.as_path()).unwrap();
-    assert_eq!(changed.len(), 1, "{changed:?}");
+    assert_eq!(changed.changed.len(), 1, "{changed:?}");
+    assert!(changed.unverified.is_empty(), "{changed:?}");
     assert!(
         !root
             .as_path()
@@ -3230,7 +3238,34 @@ fn v3_checkpoint_cut_over_types_warnings_and_renames_sealed_settings() {
     assert_eq!(off["execution"]["accept_below"], "off");
 
     let again = migrate_store(root.as_path()).unwrap();
-    assert!(again.is_empty(), "resumed pass is idempotent: {again:?}");
+    assert!(
+        again.changed.is_empty() && again.unverified.is_empty(),
+        "resumed pass is idempotent: {again:?}"
+    );
+}
+
+/// Records a 2.10 host wrote: an attempt refused with the retired
+/// `handoff_refused` cause, and a handoff whose write-scope source is the
+/// retired policy string. Both shapes come from a real 2.10 store.
+#[test]
+fn v3_checkpoint_cut_over_reads_2_10_causes_and_write_scope_sources() {
+    let mut value = serde_json::to_value(stored_fixture()).unwrap();
+    value["schema_version"] = 3.into();
+    let node = &mut value["checkpoint"]["nodes"][0];
+    node["attempts"] = serde_json::json!([{"attempt_ref":"11111111111111111111111111111111/22222222222222222222222222222222","input_cap":262144,"input_cap_source":"default","input_manifest":{"applied_route":null,"dependencies":[],"dependencies_omitted":0,"graph_review_base":null,"inputs":[],"integration_base":null,"integration_source":null,"omitted":0,"review_base":null,"schema_version":1,"source_commit":null,"source_producer":null,"writer_head":null},"key":{"attempt":1,"graph_id":"smoke-verify-52567-1","node_id":"task--read","route_index":0},"launch_actor":"33333333333333333333333333333333","launched":false,"outcome":{"preparation_refused":"handoff_refused"},"route":{"alias":"junior"},"settled":1,"state":"terminal","stop":"launch_handoff_refused","usage":{"cost_micro_usd":null,"cost_partial":true,"outcome":"rejected","template":"task","tier":"junior","tokens":null,"tokens_partial":true,"wall_time_seconds":null}}]);
+    node["attempts"][0]["key"]["graph_id"] = "g-test".into();
+    node["attempts"][0]["key"]["node_id"] = node["id"].clone();
+    node["outputs"] = serde_json::json!({"commit":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","findings":[],"findings_available":false,"handoff":{"decisions":[],"note":"done","remaining":[],"schema_version":2,"spec_concerns":[],"status":"done","verify":[],"write_scope":{"base":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","code":"WRITE_SCOPE","head":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","kind":"full","out_of_scope_paths":[],"schema_version":1,"source":"compiled_default","strength":"warn"}},"schema_version":2,"spec_concern_count":0,"spec_concerns":[],"warnings":[]});
+    let migrated = migrate(3, CHECKPOINT_SCHEMA_VERSION, value).unwrap();
+    let node = &migrated["checkpoint"]["nodes"][0];
+    assert_eq!(
+        node["attempts"][0]["outcome"]["preparation_refused"],
+        "launch_handoff_refused"
+    );
+    assert_eq!(
+        node["outputs"]["handoff"]["write_scope"]["source"],
+        serde_json::json!({"layer": "default"})
+    );
 }
 
 /// The strict reader is what makes a mixed-version deployment transient: an

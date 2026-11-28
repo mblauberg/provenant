@@ -169,6 +169,14 @@ pub fn migrate(
                     }
                 }
                 for (key, value) in object.iter_mut() {
+                    // The run and fabric stores renamed this cause in their
+                    // own SQL steps; a graph outcome or cause carries it too.
+                    if (key == "preparation_refused" || key == "cause" || key.ends_with("_cause"))
+                        && value.as_str() == Some("handoff_refused")
+                    {
+                        *value = serde_json::Value::String("launch_handoff_refused".into());
+                        continue;
+                    }
                     if (key == "source" || key.ends_with("_source"))
                         && let Some(source) = value.as_str()
                     {
@@ -199,12 +207,24 @@ pub fn migrate(
     serde_json::to_value(stored).map_err(|_| JournalError::BadEnvelope)
 }
 
+/// What a graph-store cut-over did: the checkpoints it rewrote, and the ones it
+/// left in place because their digests do not verify.
+#[derive(Debug, Default)]
+pub struct StoreMigration {
+    pub changed: Vec<String>,
+    pub unverified: Vec<String>,
+}
+
 /// One cut-over for the graph store. Each checkpoint is transformed under its
 /// own journal lock. The marker makes an interrupted pass resumable, and a
-/// record already at `to` is skipped without a write.
-pub fn migrate_store(state_root: &std::path::Path) -> Result<Vec<String>, JournalError> {
+/// record already at `to` is skipped without a write. A checkpoint whose
+/// digest does not verify cannot be migrated faithfully, and the reader already
+/// reports it unreadable, so it keeps its bytes and is named in `unverified`
+/// instead of failing every other graph's cut-over. Any other failure refuses
+/// the whole pass before anything is written.
+pub fn migrate_store(state_root: &std::path::Path) -> Result<StoreMigration, JournalError> {
     let graphs = state_root.join("fabric").join("graphs");
-    let mut changed = Vec::new();
+    let mut changed = StoreMigration::default();
     let entries = match std::fs::read_dir(&graphs) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(changed),
@@ -238,7 +258,13 @@ pub fn migrate_store(state_root: &std::path::Path) -> Result<Vec<String>, Journa
                 continue;
             };
             let inline = prompt_store::rehydrate(&directory, id, &bytes)?;
-            let migrated = migrate_checkpoint_bytes(&inline)?;
+            let migrated = match migrate_checkpoint_bytes(&inline) {
+                Err(JournalError::BadDigest) => {
+                    changed.unverified.push(format!("{project_name}/{text}"));
+                    continue;
+                }
+                migrated => migrated?,
+            };
             if migrated.as_slice() != &*inline {
                 prepared.push((
                     project.path(),
@@ -271,7 +297,7 @@ pub fn migrate_store(state_root: &std::path::Path) -> Result<Vec<String>, Journa
                 )?
                 .require_durable()
                 .map_err(JournalError::DurabilityUnconfirmed)?;
-            changed.push(format!("{project_name}/{text}"));
+            changed.changed.push(format!("{project_name}/{text}"));
         }
         Ok(())
     })();

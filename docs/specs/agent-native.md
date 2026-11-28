@@ -443,12 +443,14 @@ One cut-over per store per batch.
 3. Migrate graph, then queue, then config, recording each step ID in the install receipt (`install/migrations.rs`).
 4. Re-enable tick.
 
+**Retired source spelling.** Before 2.12 a write-scope report's `source` was the policy-source string (`compiled_default`, `host`, `project`, `dispatch`). Those reports live in run records and attempt artifacts as well as graph checkpoints, so `provenance::Source` reads the string as the layer it named (`default`, `host`, `project`, `route`) in every store, and every write uses the object form.
+
 **Old binaries.** An old binary that opens a newer store refuses (the existing strict-schema read). Peers exchange their binary version, and a mismatch is `Transient` with `PEER_UPGRADE_PENDING`. No mixed-version reader exists.
 
 | Batch | Store | Transform |
 |---|---|---|
 | 1 | config | `lanes.isolation=shared` becomes `lanes.read_source=live`; `private` is dropped, because the destination rules replace it. `lanes.pr=never` set by the user is kept. Persisted source tags (`shipped_default`, `bundled` and `builtin` become `default`; `dispatch` becomes `launch`). |
-| 1 | graph | `NodeProgress.warnings`: each string becomes `Warning{code: LEGACY_WARNING, message}`. Sealed `accept_inconclusive_without_blocking = true` becomes sealed `accept_below = blocking`, and `false` becomes `off`. Sealed `lanes.isolation` becomes `read_source` as in the config row. Source tags as in the config row. |
+| 1 | graph | `NodeProgress.warnings`: each string becomes `Warning{code: LEGACY_WARNING, message}`. Sealed `accept_inconclusive_without_blocking = true` becomes sealed `accept_below = blocking`, and `false` becomes `off`. Sealed `lanes.isolation` becomes `read_source` as in the config row. Source tags as in the config row. The retired `handoff_refused` cause becomes `launch_handoff_refused`, as the run and fabric stores' own steps already rename it. A checkpoint whose digest does not verify keeps its bytes and is reported as a cut-over warning, because the reader already treats it as unreadable; any other failure refuses the whole store before anything is written. |
 | 1 | run store | Each sealed `writer-owned.json` (`WriterOwnership{lane_owned, owner}`, `crates/run/src/writer.rs:4216`) is rewritten to `lease.json` (`WorktreeLease{holder, since, sharing: Inherit}`). An unowned record has no lease. The lease state is derived from the holder's attempt state, not stored, so a terminal holder is already a lapsed lease. |
 | 2 | queue | Header 2 becomes 3. `baseline_head` is the item's current recorded head, with `baseline_source = migrated`. `generation` is 0, there is no hold, and the items' `FindingLedger` starts empty, with existing findings imported as open. |
 
