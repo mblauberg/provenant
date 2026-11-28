@@ -1362,6 +1362,7 @@ fn review_required_identity_mismatch_keeps_the_writers_head() -> TestResult {
     evidence.custody.identity.route =
         crate::holder::route_identity_fact(Some(&route()), Some(&route()), Some(&observed));
     evidence.git = Some(provenant_records::settlement::GitEvidence {
+        private_view: None,
         input_head: Some(base),
         writer_head: Some(head),
         uncommitted: None,

@@ -441,7 +441,13 @@ shim in its scratch directory: `ZDOTDIR` and `BASH_ENV` point at files that
 source the user's own startup files (`ZDOTDIR` or `HOME`, and any existing
 `BASH_ENV`) and then put the lane `bin` directory back at the front of
 `PATH`, so a dotfile `PATH` edit cannot put the host's Git ahead of the
-wrapper (#4170). A path the shell cannot quote warns
+wrapper (#4170). Interactive and login bash ignore `BASH_ENV`, so the lane
+also exports a bash function `git` (`BASH_FUNC_git%%`) that runs the wrapper;
+a function outranks `PATH` in every bash startup mode. The selectors stay in
+the wrapper rather than the lane environment because an exported `GIT_DIR`
+would retarget every repository and transport the lane touches. Settlement's
+[private-view integrity check](run-settlement.md#private-view-integrity) is the
+backstop for any path that still reaches the host's Git. A path the shell cannot quote warns
 `LANE_SHELL_STARTUP_OMITTED` and launches without the shim.
 - Why: ordinary Git and repository checkout guards work in the lane while
   hooks cannot be skipped and other lanes' refs and the host's Git behaviour

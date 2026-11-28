@@ -1451,10 +1451,6 @@ pub(crate) struct StrayWork {
     /// the branch it was bound to. A primary move it cannot attribute to the
     /// lane is then a warning rather than a failed settlement.
     pub bound_branch_advanced: bool,
-    /// The host bound branch moved while the lane's private Git view stayed
-    /// at its base: the lane's Git wrote the host repository instead, so its
-    /// commits are not on the harvested head (#4170).
-    pub bypassed_private_view: bool,
     /// The primary checkout's HEAD at settlement, named in the warning.
     pub primary_head: String,
 }
@@ -1463,20 +1459,15 @@ pub(crate) struct StrayWork {
 /// other worktree accounts for. Work on the bound branch is the lane doing its
 /// job: the move is someone else's and is left intact with a warning. Without
 /// it the work may be in the primary checkout, so the lane is held for review.
-/// A bound branch that advanced only in the host repository, with the private
-/// view still at base, is the lane's Git bypassing its view: held for review.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum StrayDisposition {
     Warn { note: String },
     Review { note: String },
-    Bypassed { note: String },
 }
 
 impl StrayWork {
     pub(crate) fn disposition(self) -> StrayDisposition {
-        if self.bypassed_private_view {
-            StrayDisposition::Bypassed { note: self.note }
-        } else if self.bound_branch_advanced {
+        if self.bound_branch_advanced {
             StrayDisposition::Warn {
                 note: format!(
                     "the primary checkout moved to {} during the attempt; the bound branch advanced, so the move cannot be attributed to this lane and is left intact",
@@ -1611,9 +1602,51 @@ impl StrayPlan {
                 worktree.display()
             ),
             bound_branch_advanced: self.bound_branch_advanced,
-            bypassed_private_view: false,
             primary_head: self.primary_head.clone(),
         })
+    }
+}
+
+/// The lane's private Git view against the host's bound branch: a typed
+/// integrity finding settlement holds for review under every policy (#4170).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum PrivateViewFinding {
+    /// The bound branch moved in the host repository while the private view's
+    /// sealed head is still the launch base: the lane's Git wrote the host.
+    Bypassed { note: String },
+    /// The bound branch moved and the private view's head is not recorded, so
+    /// the host cannot show the commits came through the view. Fails closed.
+    Unverified { note: String },
+}
+
+/// Decide the private-view finding from the bound branch's tip at launch and
+/// now, the private view's sealed head and the launch base. An unmoved bound
+/// branch, or a private head that moved from base, is no finding: settlement
+/// imports that head through the view.
+pub(crate) fn private_view_finding(
+    branch: &str,
+    at_launch: Option<GitOid>,
+    now: Option<GitOid>,
+    private_head: Option<GitOid>,
+    base: GitOid,
+) -> Option<PrivateViewFinding> {
+    if now == at_launch {
+        return None;
+    }
+    let branch = short_branch(branch);
+    let tip = now.map_or_else(|| "a deleted ref".to_owned(), |tip| tip.to_string());
+    match private_head {
+        Some(head) if head != base => None,
+        Some(_) => Some(PrivateViewFinding::Bypassed {
+            note: format!(
+                "the lane's Git bypassed its private view: bound branch {branch} moved to {tip} in the host repository while the private view stayed at its launch base {base}, so those commits are not the lane's harvested head"
+            ),
+        }),
+        None => Some(PrivateViewFinding::Unverified {
+            note: format!(
+                "bound branch {branch} moved to {tip} in the host repository and the lane's private-view head is not recorded, so the host cannot show the lane's Git used its private view"
+            ),
+        }),
     }
 }
 
@@ -4058,9 +4091,7 @@ impl WriterLaunch {
 
     /// Whether the lane left work in the primary checkout: it sits on a branch
     /// that did not exist at launch, or holds commits no launch ref, fetched
-    /// remote-tracking ref or other worktree reaches. It also finds the lane's
-    /// Git bypassing its private view: the host bound branch moved while the
-    /// view's sealed head is still the launch base. No recorded launch
+    /// remote-tracking ref or other worktree reaches. No recorded launch
     /// position means no finding.
     pub(crate) fn stray_work(
         &self,
@@ -4072,17 +4103,48 @@ impl WriterLaunch {
             return Ok(None);
         };
         let pin: PrimaryPin = crate::db::decode(&raw)?;
-        let private_unmoved = match terminal_head(attempt)? {
-            Some(head) => head == launch_bases(attempt, self.base)?.work,
-            None => false,
-        };
         let utility = runtime(state)?;
         self.assess_primary(
             utility.git_program_path(),
             pin.head_ref.as_deref(),
             &pin.refs,
-            private_unmoved,
         )
+    }
+
+    /// The mandatory private-view integrity check, independent of the
+    /// optional stray-work scan and its policy. The bound branch's launch tip
+    /// is the sealed primary pin's entry when one was recorded, else the
+    /// launch base.
+    pub(crate) fn private_view(
+        &self,
+        attempt: &Directory,
+        state: &Path,
+    ) -> Result<Option<PrivateViewFinding>> {
+        let bases = launch_bases(attempt, self.base)?;
+        let branch = self.branch.as_str();
+        let at_launch =
+            match crate::artifacts::read_sealed(attempt, PRIMARY_PIN, crate::RECORD_LIMIT)? {
+                Some(raw) => {
+                    let pin: PrimaryPin = crate::db::decode(&raw)?;
+                    pin.refs.get(branch).copied()
+                }
+                None => Some(bases.host),
+            };
+        let utility = runtime(state)?;
+        let now = self.bound_branch_tip(utility.git_program_path())?;
+        Ok(private_view_finding(
+            branch,
+            at_launch,
+            now,
+            terminal_head(attempt)?,
+            bases.work,
+        ))
+    }
+
+    /// The bound branch's tip in the host repository now.
+    fn bound_branch_tip(&self, git: &Path) -> Result<Option<GitOid>> {
+        let refs = crate::objects::primary_refs(git, self.worktree.repo())?;
+        Ok(refs.refs.get(self.branch.as_str()).copied())
     }
 
     fn assess_primary(
@@ -4090,7 +4152,6 @@ impl WriterLaunch {
         git: &Path,
         launch_head: Option<&str>,
         launch_refs: &std::collections::BTreeMap<String, GitOid>,
-        private_unmoved: bool,
     ) -> Result<Option<StrayWork>> {
         let Some((checkout, now)) = self.primary_state(git)? else {
             return Ok(None);
@@ -4108,24 +4169,7 @@ impl WriterLaunch {
             &excluded,
             STRAY_COMMITS_COUNTED + 1,
         )?;
-        let report = plan.report(&checkout, self.worktree.path(), &commits);
-        if !(private_unmoved && plan.bound_branch_advanced) {
-            return Ok(report);
-        }
-        let tip = now
-            .refs
-            .get(self.branch.as_str())
-            .map_or_else(String::new, ToString::to_string);
-        let bypass = format!(
-            "the lane's Git bypassed its private view: bound branch {} moved to {tip} in the host repository while the private view stayed at its launch base, so those commits are not the lane's harvested head",
-            short_branch(self.branch.as_str())
-        );
-        Ok(Some(StrayWork {
-            note: report.map_or(bypass.clone(), |stray| format!("{bypass}; {}", stray.note)),
-            bound_branch_advanced: true,
-            bypassed_private_view: true,
-            primary_head: plan.primary_head.clone(),
-        }))
+        Ok(plan.report(&checkout, self.worktree.path(), &commits))
     }
 
     /// A diagnostic naming the edits a writer left uncommitted, or `None` when

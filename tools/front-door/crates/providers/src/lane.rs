@@ -148,10 +148,12 @@ impl crate::LaunchSpec {
             bytes: files.bash,
         });
         self.env
-            .retain(|(key, _)| key != "ZDOTDIR" && key != "BASH_ENV");
+            .retain(|(key, _)| key != "ZDOTDIR" && key != "BASH_ENV" && key != BASH_GIT_FUNCTION);
         self.env.push(("ZDOTDIR".into(), zdotdir.into_os_string()));
         self.env
             .push(("BASH_ENV".into(), bash_env.into_os_string()));
+        self.env
+            .push((BASH_GIT_FUNCTION.into(), files.git_function.into()));
     }
 
     /// Configure shell Git after adapter preparation, including shells that
@@ -1199,9 +1201,16 @@ const SHELL_STARTUP_BASH_ENV: &str = "shell-startup/bash-env";
 /// Every file zsh reads from `ZDOTDIR`, in startup order.
 const ZSH_STARTUP_FILES: [&str; 5] = [".zshenv", ".zprofile", ".zshrc", ".zlogin", ".zlogout"];
 
+/// The environment entry bash imports as an exported function named `git`.
+/// Interactive and login bash ignore `BASH_ENV` and read the user's
+/// `.bashrc` or profile, which may reorder PATH; a function outranks every
+/// PATH entry in each startup mode, so it keeps the lane wrapper selected.
+const BASH_GIT_FUNCTION: &str = "BASH_FUNC_git%%";
+
 struct ShellStartupFiles {
     zsh: Vec<(&'static str, Vec<u8>)>,
     bash: Vec<u8>,
+    git_function: String,
 }
 
 /// Startup files that run the user's own startup files unchanged, then put
@@ -1217,6 +1226,7 @@ fn shell_startup_files(
     user_zdotdir: Option<&std::ffi::OsStr>,
     user_bash_env: Option<&std::ffi::OsStr>,
 ) -> Result<ShellStartupFiles, provenant_os::shell::ShellError> {
+    let unquoted_bin = bin;
     let bin = quote_os(bin.as_os_str())?;
     let own = quote_os(zdotdir.as_os_str())?;
     let user = match user_zdotdir {
@@ -1268,9 +1278,11 @@ fn shell_startup_files(
         bash.push_str(&format!("if [ -r {value} ]; then\n  . {value}\nfi\n"));
     }
     bash.push_str(&lane_first);
+    let git = quote_os(Path::new(&unquoted_bin).join("git").as_os_str())?;
     Ok(ShellStartupFiles {
         zsh,
         bash: bash.into_bytes(),
+        git_function: format!("() {{ {git} \"$@\"\n}}"),
     })
 }
 
@@ -2644,6 +2656,8 @@ mod tests {
             (&zdotdir, ".zprofile"),
             (&zdotdir, ".zshrc"),
             (&home, ".zshenv"),
+            (&home, ".bashrc"),
+            (&home, ".bash_profile"),
         ] {
             fs::write(directory.join(name), reorder.replace("{}", name))?;
         }
@@ -2699,7 +2713,9 @@ mod tests {
             env.extend(
                 spec.env
                     .iter()
-                    .filter(|(key, _)| key == "ZDOTDIR" || key == "BASH_ENV")
+                    .filter(|(key, _)| {
+                        key == "ZDOTDIR" || key == "BASH_ENV" || key == BASH_GIT_FUNCTION
+                    })
                     .cloned(),
             );
             Ok(env)
@@ -2711,6 +2727,8 @@ mod tests {
             ("/bin/zsh", vec!["-ic", probe]),
             ("/bin/bash", vec!["-c", probe]),
             ("/bin/bash", vec!["-lc", probe]),
+            ("/bin/bash", vec!["-ic", probe]),
+            ("/bin/bash", vec!["-lic", probe]),
         ];
         let mut ran = 0;
         for (user_zdotdir, zsh_files) in [(Some(zdotdir.as_path()), ":.zshenv"), (None, ":.zshenv")]
@@ -2736,10 +2754,12 @@ mod tests {
                     "{shell} {args:?} with ZDOTDIR {user_zdotdir:?} ran the host's Git"
                 );
                 // The user's own startup files still ran.
-                let expected = if shell.ends_with("bash") {
-                    ":bash"
-                } else {
-                    zsh_files
+                let expected = match (shell.ends_with("bash"), args[0]) {
+                    (true, "-ic") => ":.bashrc",
+                    (true, "-lic") => ":.bash_profile",
+                    (true, "-lc") => ":.bash_profile:bash",
+                    (true, _) => ":bash",
+                    (false, _) => zsh_files,
                 };
                 assert!(
                     startup.starts_with(expected),

@@ -203,6 +203,7 @@ pub const LANE_GIT_BYPASSED_PRIVATE_VIEW: WarningCode =
     WarningCode("LANE_GIT_BYPASSED_PRIVATE_VIEW");
 /// The lane shell startup files could not be written; shells keep the PATH
 /// order their own startup files give.
+pub const LANE_PRIVATE_VIEW_UNVERIFIED: WarningCode = WarningCode("LANE_PRIVATE_VIEW_UNVERIFIED");
 pub const LANE_SHELL_STARTUP_OMITTED: WarningCode = WarningCode("LANE_SHELL_STARTUP_OMITTED");
 /// The primary checkout moved while the bound branch advanced; the move is not
 /// attributed to the lane and is left intact.

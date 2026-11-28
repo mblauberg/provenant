@@ -338,6 +338,7 @@ mod identity_policy_tests {
             evidence.custody.identity.route = route.clone();
             if writer_head.is_some() {
                 evidence.git = Some(GitEvidence {
+                    private_view: None,
                     input_head: Some(base),
                     writer_head,
                     uncommitted: None,
@@ -2392,6 +2393,27 @@ impl RunStore {
         })
     }
 
+    /// Whether the lane's Git bypassed its private view. Observation only;
+    /// settle holds the finding under every policy.
+    fn writer_private_view(
+        &self,
+        record: &AttemptRecord,
+        writer: &crate::WriterRequest,
+        attempt: &Directory,
+        scope: provenant_records::custody::Scope,
+        cancel: CancelToken,
+    ) -> Result<Option<crate::writer::PrivateViewFinding>> {
+        let launch = crate::prepare_writer_with_facts(
+            writer,
+            &self.writer_registry,
+            record.project_id,
+            &self.repo_facts,
+        )?;
+        crate::settlement::with_cancellation(attempt, scope, &cancel, || {
+            launch.private_view(attempt, self.context.state_root.as_path())
+        })
+    }
+
     /// Whether the lane left work in the primary checkout. Observation only.
     fn writer_stray(
         &self,
@@ -2843,6 +2865,7 @@ impl RunStore {
         let mut uncommitted: Option<String> = None;
         let mut uncommitted_paths: Vec<String> = Vec::new();
         let mut primary = provenant_records::settlement::PrimaryCheckout::NotChecked;
+        let mut private_view: Option<String> = None;
         let mut host_handoff: Option<provenant_records::handoff::Handoff> = None;
         // A late request alone cannot invalidate a verified clean exit. If the
         // current guardian could not establish ordering, its receipt stays unknown.
@@ -3522,6 +3545,48 @@ impl RunStore {
                             ));
                         }
                     }
+                    // Commits that reached the host's bound branch without
+                    // passing through the private view are not the harvested
+                    // head. This integrity check is mandatory and independent
+                    // of the stray-work policy; missing evidence or a failed
+                    // check fails closed to a review hold (#4170).
+                    if decoded.outcome == Outcome::Succeeded {
+                        use provenant_records::warning::{
+                            LANE_GIT_BYPASSED_PRIVATE_VIEW, LANE_PRIVATE_VIEW_UNVERIFIED, Warning,
+                            warn,
+                        };
+                        let checked = self.writer_private_view(
+                            &record,
+                            writer,
+                            attempt,
+                            exit.scope,
+                            settlement
+                                .as_ref()
+                                .map_or_else(CancelToken::new, |driver| driver.cancellation()),
+                        );
+                        let finding = match checked {
+                            Ok(None) => None,
+                            Ok(Some(crate::writer::PrivateViewFinding::Bypassed { note })) => {
+                                Some((LANE_GIT_BYPASSED_PRIVATE_VIEW, note))
+                            }
+                            Ok(Some(crate::writer::PrivateViewFinding::Unverified { note })) => {
+                                Some((LANE_PRIVATE_VIEW_UNVERIFIED, note))
+                            }
+                            Err(error) => Some((
+                                LANE_PRIVATE_VIEW_UNVERIFIED,
+                                format!("could not verify the lane's private Git view: {error}"),
+                            )),
+                        };
+                        if let Some((code, note)) = finding {
+                            // Spec: docs/specs/cli.md#warnings-are-typed-values
+                            warn(Warning::new(
+                                code,
+                                note.clone(),
+                                provenant_records::warning::detected_source(code),
+                            ));
+                            private_view = Some(note);
+                        }
+                    }
                     // An unaccounted move in the primary checkout warns when
                     // the lane committed on its bound branch: that is work in
                     // the right place, and Git cannot attribute the move to the
@@ -3548,8 +3613,7 @@ impl RunStore {
                             }
                             Ok(Some(stray)) => {
                                 use provenant_records::warning::{
-                                    LANE_GIT_BYPASSED_PRIVATE_VIEW, PRIMARY_MOVED_UNATTRIBUTED,
-                                    STRAY_LANE_WORK, Warning, warn,
+                                    PRIMARY_MOVED_UNATTRIBUTED, STRAY_LANE_WORK, Warning, warn,
                                 };
                                 // Spec: docs/specs/cli.md#warnings-are-typed-values
                                 match stray.disposition() {
@@ -3572,21 +3636,6 @@ impl RunStore {
                                             note.clone(),
                                             provenant_records::warning::detected_source(
                                                 STRAY_LANE_WORK,
-                                            ),
-                                        ));
-                                        primary = provenant_records::settlement::PrimaryCheckout::Review {
-                                            note,
-                                        };
-                                    }
-                                    // The lane's commits went to the host
-                                    // repository, not its private view: the
-                                    // harvested head lacks them (#4170).
-                                    crate::writer::StrayDisposition::Bypassed { note } => {
-                                        warn(Warning::new(
-                                            LANE_GIT_BYPASSED_PRIVATE_VIEW,
-                                            note.clone(),
-                                            provenant_records::warning::detected_source(
-                                                LANE_GIT_BYPASSED_PRIVATE_VIEW,
                                             ),
                                         ));
                                         primary = provenant_records::settlement::PrimaryCheckout::Review {
@@ -3823,6 +3872,7 @@ impl RunStore {
         // pin must refuse assembly, never silently drop the writer's evidence.
         let git = if task.writer.is_some() {
             Some(provenant_records::settlement::GitEvidence {
+                private_view,
                 input_head: crate::evidence::launch_pin(attempt)?,
                 writer_head: crate::evidence::terminal_head(attempt)?,
                 uncommitted: uncommitted.clone(),
