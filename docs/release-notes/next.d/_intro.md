@@ -1,1 +1,1 @@
-Provenant 2.12.2 finishes the 2.12 cut-over on hosts with an interrupted landing recorded before 2.9, where `provenant upgrade` left the config step failed. Upgrade with `provenant upgrade`; no record formats change.
+Provenant 2.12.3 makes lanes whose provider stalled or was orphaned readable again, so they can be reconciled and settled. Upgrade with `provenant upgrade`; no record formats change.
