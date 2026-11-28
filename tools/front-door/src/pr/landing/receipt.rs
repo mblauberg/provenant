@@ -362,7 +362,12 @@ fn nested_layers(value: &serde_json::Value) -> Vec<&str> {
 /// the shared one. That vocabulary called the repository's files `repository`
 /// and host state for one project `project`, so `project` is ambiguous on its
 /// own: a record is read as legacy when any of its layers is a legacy-only
-/// name. Every other spelling is kept for validation to judge.
+/// name. The old resolver wrote `bundled` for every landing setting the host
+/// did not set, so only a record with every setting configured lacks a marker;
+/// it is then read in the shared vocabulary, and the only cost is that a
+/// `project` label reads as the repository layer, since landing decisions
+/// test only for `host` and `default`. Every other spelling is kept for
+/// validation to judge.
 fn retired_layer(layer: serde_json::Value, legacy: bool) -> serde_json::Value {
     if !legacy {
         return layer;
