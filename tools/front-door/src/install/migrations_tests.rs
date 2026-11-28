@@ -865,6 +865,34 @@ leaf_source = "dispatch"
 
     /// Spec: docs/specs/agent-native.md#310-store-migrations
     #[test]
+    fn store_cutover_warns_about_an_unverified_checkpoint_and_records_the_step() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let path = root.path();
+        write_receipt(path, Vec::new());
+        std::fs::write(
+            path.join("config.toml"),
+            "[domains.install]\nquiesce_seconds = 0\n",
+        )
+        .expect("write config");
+        let project = path.join("fabric/graphs/01010101010101010101010101010101");
+        std::fs::create_dir_all(&project).expect("graph dir");
+        let checkpoint = project.join("graph-g-old.json");
+        let bytes = br#"{"checkpoint":{},"digest":"sha256:stale","execution":{},"schema_version":3}"#;
+        std::fs::write(&checkpoint, bytes).expect("write checkpoint");
+
+        let (applied, warnings) = provenant_records::warning::capture(|| run(path).expect("cutover"));
+        assert!(applied.contains(&"batch1-graph-store-cutover".to_owned()));
+        assert!(
+            warnings.iter().any(|warning| warning.message.contains("graph-g-old.json")),
+            "{warnings:?}"
+        );
+        assert_eq!(std::fs::read(&checkpoint).expect("read checkpoint"), bytes);
+        let receipt = read_receipt(path).expect("read").expect("receipt");
+        assert!(receipt.migrations.contains(&"batch1-graph-store-cutover".to_owned()));
+    }
+
+    /// Spec: docs/specs/agent-native.md#310-store-migrations
+    #[test]
     fn not_quiescent_migrates_nothing() {
         let root = tempfile::tempdir().expect("tempdir");
         let path = root.path();
