@@ -788,3 +788,39 @@ fn typed_run_facade_errors_map_back_to_their_run_kind() {
         (Outcome::Refused, provenant_run::ErrorKind::WriterLeaseHeld)
     );
 }
+
+/// A peer is named by its configured label or its host ID; the smoke verify
+/// and every other `--host` caller resolve through this one lookup.
+#[test]
+fn peer_host_resolves_a_label_or_a_configured_host_id_only()
+-> Result<(), Box<dyn std::error::Error>> {
+    use provenant_core::RootInputs;
+    use provenant_fabric_runtime::config::Peer;
+
+    let root = tempfile::tempdir()?;
+    let home = root.path().join("home");
+    let project = home.join("project");
+    std::fs::create_dir_all(&project)?;
+    let mut inputs = RootInputs::new(home.clone(), project.clone());
+    inputs.state_dir = Some(root.path().join("state"));
+    let mut context = super::Context::open(
+        inputs.resolve(&provenant_os::fs::SystemPathResolver)?,
+        &home,
+        &project,
+    )?;
+    let host = provenant_core::HostId::parse(&"b".repeat(32))?;
+    context.config.peers.insert(
+        "workshop".into(),
+        Peer {
+            host,
+            destination: "workshop".into(),
+            remote_executable: None,
+            connect_timeout_seconds: 10,
+        },
+    );
+    assert_eq!(context.peer_host("workshop"), Some(host));
+    assert_eq!(context.peer_host(&host.to_string()), Some(host));
+    assert_eq!(context.peer_host("elsewhere"), None);
+    assert_eq!(context.peer_host(&"c".repeat(32)), None);
+    Ok(())
+}
