@@ -3184,3 +3184,46 @@ fn stall_age_uses_output_or_start_and_requires_live_presence() -> TestResult {
     assert!(!stalled_at(&record, now, true));
     Ok(())
 }
+
+/// The stall and orphan warnings are sealed as bare message strings; the
+/// attempt record must still read and surface both.
+#[test]
+fn sealed_warning_messages_read_into_the_attempt_record()
+-> std::result::Result<(), Box<dyn std::error::Error>> {
+    let temp = tempfile::tempdir()?;
+    let clock = crate::tests::clock();
+    let cancel = provenant_core::CancelToken::new();
+    let call = crate::tests::call(&clock, &cancel);
+    let store = RunStore::open(&crate::tests::context(temp.path())?, &call)?;
+    let run = crate::tests::input();
+    let id = run.attempt_id;
+    store.create(&run, &call)?;
+    store.mark_starting(
+        &store.record(id, &call)?,
+        &crate::tests::route(),
+        &[],
+        &Default::default(),
+        None,
+        &call,
+    )?;
+    let attempt = store.attempt_dir(id, false)?;
+    for (name, message) in [
+        ("stall-warning.json", "PROVIDER_STALLED: provider silent"),
+        ("orphan-warning.json", "orphaned provider"),
+    ] {
+        crate::artifacts::seal(
+            &attempt,
+            name,
+            &crate::db::bytes(&message.to_owned())?,
+            RECORD_LIMIT,
+        )?;
+    }
+    let warnings = store.record(id, &call)?.warnings;
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w == "PROVIDER_STALLED: provider silent")
+    );
+    assert!(warnings.iter().any(|w| w == "orphaned provider"));
+    Ok(())
+}
