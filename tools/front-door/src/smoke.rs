@@ -15,7 +15,7 @@ use provenant_cli::{
     },
 };
 use provenant_core::{
-    CancelToken, Clock, Deadline, DurationMicros, GitOid, HostId, MonoTime, WaitBudget, WallTime,
+    CancelToken, Clock, Deadline, DurationMicros, GitOid, MonoTime, WaitBudget, WallTime,
 };
 use provenant_fabric_runtime::{
     coordination::facade::FacadeError,
@@ -474,7 +474,9 @@ fn peer_fixture(
     let clock = provenant_os::clock::SystemClock::new();
     let cancel = CancelToken::new();
     let budget = WaitBudget::cli(clock.mono_now(), 120).map_err(|error| error.to_string())?;
-    let host = HostId::parse(host).map_err(|_| "smoke peer host is invalid".to_owned())?;
+    let host = context.peer_host(host).ok_or_else(|| {
+        format!("smoke peer host {host} is not a configured peer label or host ID")
+    })?;
     let op = if create {
         SmokeFixtureOp::Create {
             nonce: nonce.to_owned(),
