@@ -1,1 +1,1 @@
-Provenant 2.12.1 fixes the 2.12 store cut-over on hosts upgrading from 2.10, which refused with `UPGRADE_MIGRATION_FAILED` and left the host half-upgraded. Upgrade with `provenant upgrade`; no record formats change.
+Provenant 2.12.2 finishes the 2.12 cut-over on hosts with an interrupted landing recorded before 2.9, where `provenant upgrade` left the config step failed. Upgrade with `provenant upgrade`; no record formats change.
