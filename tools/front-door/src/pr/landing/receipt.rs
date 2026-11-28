@@ -336,6 +336,18 @@ pub fn pending(
     Ok(found)
 }
 
+/// Records written before the shared layer vocabulary named the built-in
+/// layer `bundled` (or `builtin`, `shipped_default`) and a flag or request
+/// `invocation` (or `dispatch`). Map them as the config cut-over maps
+/// persisted source tags; every other spelling is kept for validation to judge.
+fn retired_layer(layer: serde_json::Value) -> serde_json::Value {
+    match layer.as_str() {
+        Some("bundled" | "builtin" | "shipped_default") => "default".into(),
+        Some("invocation" | "dispatch") => "launch".into(),
+        _ => layer,
+    }
+}
+
 /// Convert the old nested policy provenance while holding the publication lock.
 /// Validate the complete record before publishing it so interrupted landings
 /// are never replaced by a record the production reader cannot resume.
@@ -400,7 +412,7 @@ pub(crate) fn migrate_pending(state: &Path) -> Result<Vec<String>, LandingError>
                         ),
                         None => key.to_owned(),
                     };
-                    object.insert("layer".into(), layer);
+                    object.insert("layer".into(), retired_layer(layer));
                     object.insert("origin".into(), origin.into());
                     rewritten = true;
                 }
@@ -540,6 +552,36 @@ pub(crate) mod tests {
             Some("/host/config.toml#domains.pr.land.legacy")
         );
         assert!(migrate_pending(dir.path())?.is_empty());
+        Ok(())
+    }
+
+    /// A pending record from before the shared layer vocabulary names the
+    /// built-in layer `bundled` and a flag `invocation`.
+    #[test]
+    fn retired_pending_policy_layers_map_to_the_shared_vocabulary() -> Result<(), LandingError> {
+        let dir = tempfile::tempdir().map_err(|e| failed("tmp", e))?;
+        let attempt = attempt("main", "c1");
+        let path = pending_path(dir.path(), &attempt.repository, &attempt.candidate)?;
+        let mut value = serde_json::to_value(&attempt).map_err(|e| failed("encode", e))?;
+        for (field, layer) in [("built_in", "bundled"), ("flag", "invocation")] {
+            value["policy"]["fields"][field] = serde_json::json!({
+                "value": 1, "source": {"layer": layer, "path": null, "key": format!("domains.pr.land.{field}"), "rule": null}
+            });
+        }
+        std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| failed("mkdir", e))?;
+        std::fs::write(&path, serde_json::to_vec(&value).unwrap())
+            .map_err(|e| failed("write", e))?;
+        assert_eq!(migrate_pending(dir.path())?.len(), 1);
+        let loaded = pending(dir.path(), "fake-repository", "main")?;
+        let fields = &loaded[0].policy.fields;
+        assert_eq!(
+            fields["built_in"].source.layer,
+            provenant_records::Layer::Default
+        );
+        assert_eq!(
+            fields["flag"].source.layer,
+            provenant_records::Layer::Launch
+        );
         Ok(())
     }
 
