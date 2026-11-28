@@ -336,6 +336,52 @@ pub fn pending(
     Ok(found)
 }
 
+/// Layer names only the landing policy before the shared vocabulary wrote.
+const LEGACY_ONLY_LAYERS: [&str; 4] = ["bundled", "repository", "target_rule", "invocation"];
+
+/// The nested-source layers a pending record carries, in both policy copies.
+fn nested_layers(value: &serde_json::Value) -> Vec<&str> {
+    ["/policy", "/settled/record/policy"]
+        .into_iter()
+        .filter_map(|pointer| value.pointer(pointer))
+        .flat_map(|policy| {
+            ["fields", "budget_rate_micros_per_minute"]
+                .into_iter()
+                .filter_map(|map| policy.get(map).and_then(serde_json::Value::as_object))
+                .flat_map(|fields| fields.values())
+        })
+        .filter_map(|field| {
+            field
+                .pointer("/source/layer")
+                .and_then(serde_json::Value::as_str)
+        })
+        .collect()
+}
+
+/// Map a layer name from the landing policy's own vocabulary (before 2.9) onto
+/// the shared one. That vocabulary called the repository's files `repository`
+/// and host state for one project `project`, so `project` is ambiguous on its
+/// own: a record is read as legacy when any of its layers is a legacy-only
+/// name. The old resolver wrote `bundled` for every landing setting the host
+/// did not set, so only a record with every setting configured lacks a marker;
+/// it is then read in the shared vocabulary, and the only cost is that a
+/// `project` label reads as the repository layer, since landing decisions
+/// test only for `host` and `default`. Every other spelling is kept for
+/// validation to judge.
+fn retired_layer(layer: serde_json::Value, legacy: bool) -> serde_json::Value {
+    if !legacy {
+        return layer;
+    }
+    match layer.as_str() {
+        Some("bundled") => "default".into(),
+        Some("repository") => "project".into(),
+        Some("project") => "host_project".into(),
+        Some("target_rule") => "route".into(),
+        Some("invocation") => "launch".into(),
+        _ => layer,
+    }
+}
+
 /// Convert the old nested policy provenance while holding the publication lock.
 /// Validate the complete record before publishing it so interrupted landings
 /// are never replaced by a record the production reader cannot resume.
@@ -359,6 +405,9 @@ pub(crate) fn migrate_pending(state: &Path) -> Result<Vec<String>, LandingError>
         let mut value: serde_json::Value =
             provenant_records::decode(bytes.as_slice(), provenant_records::Limits::default())
                 .map_err(|error| failed("decode pending record", error))?;
+        let legacy = nested_layers(&value)
+            .iter()
+            .any(|layer| LEGACY_ONLY_LAYERS.contains(layer));
         let mut rewritten = false;
         for pointer in ["/policy", "/settled/record/policy"] {
             let Some(policy) = value.pointer_mut(pointer) else {
@@ -400,7 +449,7 @@ pub(crate) fn migrate_pending(state: &Path) -> Result<Vec<String>, LandingError>
                         ),
                         None => key.to_owned(),
                     };
-                    object.insert("layer".into(), layer);
+                    object.insert("layer".into(), retired_layer(layer, legacy));
                     object.insert("origin".into(), origin.into());
                     rewritten = true;
                 }
@@ -540,6 +589,69 @@ pub(crate) mod tests {
             Some("/host/config.toml#domains.pr.land.legacy")
         );
         assert!(migrate_pending(dir.path())?.is_empty());
+        Ok(())
+    }
+
+    /// Write one pending record whose policy fields carry the nested source
+    /// shape with the given layer names, migrate it and return the result.
+    fn migrate_layers(
+        dir: &Path,
+        layers: &[(&str, &str)],
+    ) -> Result<Vec<PendingAttempt>, LandingError> {
+        let attempt = attempt("main", "c1");
+        let path = pending_path(dir, &attempt.repository, &attempt.candidate)?;
+        let mut value = serde_json::to_value(&attempt).map_err(|e| failed("encode", e))?;
+        for (field, layer) in layers {
+            value["policy"]["fields"][field] = serde_json::json!({
+                "value": 1, "source": {"layer": layer, "path": null, "key": format!("domains.pr.land.{field}"), "rule": null}
+            });
+        }
+        std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| failed("mkdir", e))?;
+        std::fs::write(&path, serde_json::to_vec(&value).unwrap())
+            .map_err(|e| failed("write", e))?;
+        migrate_pending(dir)?;
+        pending(dir, "fake-repository", "main")
+    }
+
+    /// Before 2.9 the landing policy had its own layer names, and `project`
+    /// then meant host state for one project. A record using that vocabulary
+    /// maps every name onto the shared layer of the same meaning.
+    #[test]
+    fn legacy_pending_policy_layers_keep_their_meaning() -> Result<(), LandingError> {
+        use provenant_records::Layer;
+        let dir = tempfile::tempdir().map_err(|e| failed("tmp", e))?;
+        let cases = [
+            ("bundled", Layer::Default),
+            ("host", Layer::Host),
+            ("repository", Layer::Project),
+            ("project", Layer::HostProject),
+            ("tier", Layer::Tier),
+            ("target_rule", Layer::Route),
+            ("invocation", Layer::Launch),
+        ];
+        let layers: Vec<_> = cases.iter().map(|(name, _)| (*name, *name)).collect();
+        let loaded = migrate_layers(dir.path(), &layers)?;
+        for (name, layer) in cases {
+            assert_eq!(loaded[0].policy.fields[name].source.layer, layer, "{name}");
+        }
+        Ok(())
+    }
+
+    /// A nested record already in the shared vocabulary keeps `project` as
+    /// the repository layer, and an unknown name still fails validation.
+    #[test]
+    fn shared_vocabulary_pending_layers_pass_through_and_unknown_refuse() -> Result<(), LandingError>
+    {
+        use provenant_records::Layer;
+        let dir = tempfile::tempdir().map_err(|e| failed("tmp", e))?;
+        let loaded = migrate_layers(dir.path(), &[("a", "project"), ("b", "host_project")])?;
+        assert_eq!(loaded[0].policy.fields["a"].source.layer, Layer::Project);
+        assert_eq!(
+            loaded[0].policy.fields["b"].source.layer,
+            Layer::HostProject
+        );
+        let dir = tempfile::tempdir().map_err(|e| failed("tmp", e))?;
+        assert!(migrate_layers(dir.path(), &[("a", "bundled"), ("b", "galaxy")]).is_err());
         Ok(())
     }
 
