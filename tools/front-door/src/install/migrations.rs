@@ -1177,8 +1177,15 @@ pub(super) fn run(state_root: &Path) -> Result<Vec<String>, (&'static str, Strin
             if applied.iter().any(|id| id == step.id()) {
                 continue;
             }
-            step.apply(state_root)
+            let report = step
+                .apply(state_root)
                 .map_err(|error| ("UPGRADE_MIGRATION_FAILED", error.to_string()))?;
+            // A cut-over warning names a record it deliberately left as it
+            // was (an unverified graph checkpoint), so the step is still
+            // recorded: rerunning it would leave the same record again.
+            for message in report.warnings {
+                warning::warn(message);
+            }
             applied.push(step.id().to_owned());
             persist(state_root, &applied).map_err(|error| ("UPGRADE_MIGRATION_FAILED", error))?;
         }
