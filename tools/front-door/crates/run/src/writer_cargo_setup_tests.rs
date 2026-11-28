@@ -356,7 +356,7 @@ fn a_bound_branch_commit_turns_a_primary_move_into_a_warning() {
     // only Review holds the lane and its dependants for the chair.
     let note = match found.disposition() {
         StrayDisposition::Warn { note } => note,
-        StrayDisposition::Review { note } => {
+        StrayDisposition::Review { note } | StrayDisposition::Bypassed { note } => {
             panic!("the lane committed on its bound branch: {note}")
         }
     };
@@ -476,13 +476,33 @@ fn git_separates_a_pull_and_lane_commits_from_work_left_in_the_primary_checkout(
     let origin_main = format!("refs/remotes/origin/{main}");
     assert!(launch_refs.contains_key(&origin_main), "{launch_refs:?}");
     let assess = || -> FixtureResult<Option<StrayWork>> {
-        Ok(launch.assess_primary(&git, launch_head.as_deref(), &launch_refs)?)
+        Ok(launch.assess_primary(&git, launch_head.as_deref(), &launch_refs, false)?)
+    };
+    let assess_unmoved_view = || -> FixtureResult<Option<StrayWork>> {
+        Ok(launch.assess_primary(&git, launch_head.as_deref(), &launch_refs, true)?)
     };
     assert_eq!(assess()?, None, "nothing has happened yet");
+    assert_eq!(
+        assess_unmoved_view()?,
+        None,
+        "an idle lane whose view stayed at base is not a bypass"
+    );
 
     // A commit in the bound worktree is the lane doing its job.
     run_git(&writer, &["commit", "--allow-empty", "-qm", "lane work"])?;
     assert_eq!(assess()?, None, "the bound branch is accounted for");
+    // The same host commit while the lane's private view stayed at its base
+    // is the lane's Git bypassing that view: held, never a clean success (#4170).
+    let bypass = assess_unmoved_view()?
+        .ok_or("a host bound-branch move with an unmoved private view is a finding")?;
+    assert!(bypass.bypassed_private_view, "{bypass:?}");
+    assert!(
+        matches!(
+            bypass.disposition(),
+            StrayDisposition::Bypassed { note } if note.contains("bypassed its private view")
+        ),
+        "the lane is held for review with the bypass finding"
+    );
 
     // The chair pulls: origin/main and main both move, and nothing is stray.
     run_git(

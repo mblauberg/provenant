@@ -3548,7 +3548,8 @@ impl RunStore {
                             }
                             Ok(Some(stray)) => {
                                 use provenant_records::warning::{
-                                    PRIMARY_MOVED_UNATTRIBUTED, STRAY_LANE_WORK, Warning, warn,
+                                    LANE_GIT_BYPASSED_PRIVATE_VIEW, PRIMARY_MOVED_UNATTRIBUTED,
+                                    STRAY_LANE_WORK, Warning, warn,
                                 };
                                 // Spec: docs/specs/cli.md#warnings-are-typed-values
                                 match stray.disposition() {
@@ -3571,6 +3572,21 @@ impl RunStore {
                                             note.clone(),
                                             provenant_records::warning::detected_source(
                                                 STRAY_LANE_WORK,
+                                            ),
+                                        ));
+                                        primary = provenant_records::settlement::PrimaryCheckout::Review {
+                                            note,
+                                        };
+                                    }
+                                    // The lane's commits went to the host
+                                    // repository, not its private view: the
+                                    // harvested head lacks them (#4170).
+                                    crate::writer::StrayDisposition::Bypassed { note } => {
+                                        warn(Warning::new(
+                                            LANE_GIT_BYPASSED_PRIVATE_VIEW,
+                                            note.clone(),
+                                            provenant_records::warning::detected_source(
+                                                LANE_GIT_BYPASSED_PRIVATE_VIEW,
                                             ),
                                         ));
                                         primary = provenant_records::settlement::PrimaryCheckout::Review {

@@ -342,6 +342,11 @@ outcome and signals from those facts. How the lane settles depends on where its 
 - The bound branch stayed at base: the work may be in the primary checkout, so the attempt settles
   `review_required` with the `stray_work` signal, failed as a graph outcome so dependants stay
   held. The reason names the branch or commits, the primary checkout and the bound worktree.
+- The bound branch tip moved in the host repository while the lane's sealed private-view head is
+  still its launch base: the lane's Git bypassed its private view, so the harvested head lacks
+  those commits. Settlement warns `LANE_GIT_BYPASSED_PRIVATE_VIEW` and records the disposition as
+  a primary-checkout review, so the attempt settles `review_required` with the `stray_work`
+  signal as above (#4170).
 
 Nothing else is reported: a primary that merely moved is no finding, and a missing position record
 or a comparison that cannot run warns while the lane still settles. Only host Git facts decide
