@@ -77,6 +77,7 @@ impl crate::LaunchSpec {
     /// Restore selected environment before the provider starts a shell command.
     pub fn configure_shell(&mut self, scratch: &Path, adapter: &provenant_records::AdapterSpec) {
         let Some((relative, selector)) = adapter.launch.shell_prefix else {
+            self.configure_shell_startup(scratch);
             return;
         };
         let path = scratch.join(relative);
@@ -86,6 +87,71 @@ impl crate::LaunchSpec {
             bytes: claude_shell(&self.env),
         });
         self.env.push((selector.into(), path.into_os_string()));
+    }
+
+    /// Keep the lane bin directory first on PATH in every zsh and bash the
+    /// provider starts (#4170). An adapter without a per-command shell prefix
+    /// runs commands through the user's shell, whose startup files may reorder
+    /// PATH and so run an unwrapped `git` that bypasses the private Git view.
+    /// `ZDOTDIR` points at a scratch directory whose startup files run the
+    /// user's own files (from the user's `ZDOTDIR`, or `HOME`) and then put the
+    /// lane bin directory back in front; `BASH_ENV` does the same for bash after
+    /// running any `BASH_ENV` the lane already had. Nothing else the user's
+    /// files set is changed.
+    fn configure_shell_startup(&mut self, scratch: &Path) {
+        let bin = scratch.join("bin");
+        let zdotdir = scratch.join(SHELL_STARTUP_ZDOTDIR);
+        let bash_env = scratch.join(SHELL_STARTUP_BASH_ENV);
+        let value = |name: &str| {
+            self.env
+                .iter()
+                .rev()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| value.clone())
+                .filter(|value| !value.is_empty())
+        };
+        // A re-run over the same scratch directory never chains to itself.
+        let user_zdotdir = value("ZDOTDIR").filter(|value| Path::new(value) != zdotdir);
+        let user_bash_env = value("BASH_ENV").filter(|value| Path::new(value) != bash_env);
+        let files = match shell_startup_files(
+            &bin,
+            &zdotdir,
+            user_zdotdir.as_deref(),
+            user_bash_env.as_deref(),
+        ) {
+            Ok(files) => files,
+            Err(_) => {
+                use provenant_records::warning::{LANE_SHELL_STARTUP_OMITTED, Warning, warn};
+                // Spec: docs/specs/cli.md#warnings-are-typed-values
+                warn(Warning::new(
+                    LANE_SHELL_STARTUP_OMITTED,
+                    "the lane shell startup files cannot quote a path; shells keep the PATH order their own startup files give",
+                    provenant_records::warning::detected_source(LANE_SHELL_STARTUP_OMITTED),
+                ));
+                return;
+            }
+        };
+        for directory in [bin, zdotdir.clone()] {
+            let step = SetupStep::CreateDir(directory);
+            if !self.setup.contains(&step) {
+                self.setup.push(step);
+            }
+        }
+        for (name, bytes) in files.zsh {
+            self.setup.push(SetupStep::WriteFile {
+                path: zdotdir.join(name),
+                bytes,
+            });
+        }
+        self.setup.push(SetupStep::WriteFile {
+            path: bash_env.clone(),
+            bytes: files.bash,
+        });
+        self.env
+            .retain(|(key, _)| key != "ZDOTDIR" && key != "BASH_ENV");
+        self.env.push(("ZDOTDIR".into(), zdotdir.into_os_string()));
+        self.env
+            .push(("BASH_ENV".into(), bash_env.into_os_string()));
     }
 
     /// Configure shell Git after adapter preparation, including shells that
@@ -1125,6 +1191,98 @@ impl LaneRuntime<'_> {
             profile.state_writes.push(subtree(path));
         }
     }
+}
+
+/// The scratch directory a lane's `ZDOTDIR` names, and its `BASH_ENV` file.
+const SHELL_STARTUP_ZDOTDIR: &str = "shell-startup/zsh";
+const SHELL_STARTUP_BASH_ENV: &str = "shell-startup/bash-env";
+/// Every file zsh reads from `ZDOTDIR`, in startup order.
+const ZSH_STARTUP_FILES: [&str; 5] = [".zshenv", ".zprofile", ".zshrc", ".zlogin", ".zlogout"];
+
+struct ShellStartupFiles {
+    zsh: Vec<(&'static str, Vec<u8>)>,
+    bash: Vec<u8>,
+}
+
+/// Startup files that run the user's own startup files unchanged, then put
+/// `bin` back at the front of PATH. Each zsh file sources the user's file of
+/// the same name from the user's `ZDOTDIR` (falling back to `HOME`, as zsh
+/// does), tracking a `ZDOTDIR` the user's `.zshenv` itself changes, and
+/// restores `ZDOTDIR` to the scratch directory so zsh reads the next file
+/// there. The tracking variable is named per scratch directory so a lane
+/// started from another lane chains to its parent's files without recursion.
+fn shell_startup_files(
+    bin: &Path,
+    zdotdir: &Path,
+    user_zdotdir: Option<&std::ffi::OsStr>,
+    user_bash_env: Option<&std::ffi::OsStr>,
+) -> Result<ShellStartupFiles, provenant_os::shell::ShellError> {
+    let bin = quote_os(bin.as_os_str())?;
+    let own = quote_os(zdotdir.as_os_str())?;
+    let user = match user_zdotdir {
+        Some(value) => quote_os(value)?,
+        None => "\"$HOME\"".to_owned(),
+    };
+    let tracked = format!(
+        "_provenant_user_zdotdir_{:016x}",
+        fnv1a(zdotdir.as_os_str())
+    );
+    let lane_first = format!(
+        "case \"$PATH\" in\n  {bin}|{bin}:*) ;;\n  *) PATH={bin}${{PATH:+:$PATH}} ;;\nesac\nexport PATH\n"
+    );
+    let zsh = ZSH_STARTUP_FILES
+        .into_iter()
+        .map(|name| {
+            let start = if name == ".zshenv" {
+                format!("{tracked}={user}\n")
+            } else {
+                format!("{tracked}=${{{tracked}:-{user}}}\n")
+            };
+            let script = format!(
+                concat!(
+                    "# Provenant lane shell startup: run the user's own {name}, then keep\n",
+                    "# the lane bin directory first on PATH.\n",
+                    "{start}",
+                    "ZDOTDIR=${tracked}\n",
+                    "if [[ -r \"$ZDOTDIR/{name}\" ]]; then\n",
+                    "  source \"$ZDOTDIR/{name}\"\n",
+                    "fi\n",
+                    "{tracked}=$ZDOTDIR\n",
+                    "ZDOTDIR={own}\n",
+                    "{lane_first}",
+                ),
+                name = name,
+                start = start,
+                tracked = tracked,
+                own = own,
+                lane_first = lane_first,
+            );
+            (name, script.into_bytes())
+        })
+        .collect();
+    let mut bash = String::from(
+        "# Provenant lane shell startup: run the lane's own BASH_ENV, then keep\n# the lane bin directory first on PATH.\n",
+    );
+    if let Some(value) = user_bash_env {
+        let value = quote_os(value)?;
+        bash.push_str(&format!("if [ -r {value} ]; then\n  . {value}\nfi\n"));
+    }
+    bash.push_str(&lane_first);
+    Ok(ShellStartupFiles {
+        zsh,
+        bash: bash.into_bytes(),
+    })
+}
+
+/// A stable 64-bit FNV-1a digest, only to name a shell variable.
+fn fnv1a(value: &std::ffi::OsStr) -> u64 {
+    use std::os::unix::ffi::OsStrExt;
+    value
+        .as_bytes()
+        .iter()
+        .fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+            (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3)
+        })
 }
 
 fn claude_shell(env: &[(OsString, OsString)]) -> Vec<u8> {
@@ -2438,6 +2596,158 @@ mod tests {
         let outcome = SystemExecutor::new(1)?.execute(options)?;
         assert_eq!(outcome.termination, Termination::Exit(0));
         assert_eq!(outcome.stdout.bytes, b"authenticated\n");
+        Ok(())
+    }
+
+    // Spec: docs/specs/supervisor.md#shared-git-metadata-is-read-only
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn user_shell_startup_cannot_put_host_git_before_the_lane_view()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::{Access, Adapter, Prompt, opencode::OpenCode};
+        use std::{fs, os::unix::fs::PermissionsExt};
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let git = provenant_os::git::git_executable().ok_or("git unavailable")?;
+        let run_git = |args: &[&str]| -> Result<(), Box<dyn std::error::Error>> {
+            let status = std::process::Command::new(&git)
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .args(args)
+                .status()?;
+            if !status.success() {
+                return Err(format!("git {args:?}").into());
+            }
+            Ok(())
+        };
+        let host = root.join("host");
+        let private = root.join("private.git");
+        run_git(&["init", "-q", host.to_str().ok_or("host")?])?;
+        run_git(&["init", "-q", "--bare", private.to_str().ok_or("private")?])?;
+        let private = private.canonicalize()?;
+        // The host's own Git, which a user's startup file puts first on PATH.
+        let host_bin = root.join("host-bin");
+        fs::create_dir(&host_bin)?;
+        std::os::unix::fs::symlink(&git, host_bin.join("git"))?;
+        let home = root.join("home");
+        let zdotdir = root.join("zdotdir");
+        fs::create_dir(&home)?;
+        fs::create_dir(&zdotdir)?;
+        let reorder = format!(
+            "export USER_STARTUP=\"$USER_STARTUP:{{}}\"\nexport PATH={}:\"$PATH\"\n",
+            host_bin.display()
+        );
+        for (directory, name) in [
+            (&zdotdir, ".zshenv"),
+            (&zdotdir, ".zprofile"),
+            (&zdotdir, ".zshrc"),
+            (&home, ".zshenv"),
+        ] {
+            fs::write(directory.join(name), reorder.replace("{}", name))?;
+        }
+        let user_bash_env = root.join("bash-env");
+        fs::write(&user_bash_env, reorder.replace("{}", "bash"))?;
+
+        let scratch = root.join("scratch");
+        let plan = crate::tests::fixture_access_plan(Access::WorktreeWrite, Some("login"), false);
+        let route = crate::tests::route("opencode", "fixture-model");
+        let prompt = Prompt::new("fixture".into());
+        let adapter = provenant_records::AdapterSpec::get("opencode").ok_or("opencode")?;
+        assert!(
+            adapter.launch.shell_prefix.is_none(),
+            "the fixture needs a prefix-free adapter"
+        );
+        let launch = |user_zdotdir: Option<&Path>| -> Result<Vec<(OsString, OsString)>, Box<dyn std::error::Error>> {
+            let mut spec = OpenCode.prepare(crate::tests::fixture_input(
+                &route, &plan, &prompt, &root, None,
+            ))?;
+            spec.setup.clear();
+            spec.env.retain(|(key, _)| key != "ZDOTDIR" && key != "BASH_ENV");
+            if let Some(user) = user_zdotdir {
+                spec.env.push(("ZDOTDIR".into(), user.into()));
+            }
+            spec.env.push(("BASH_ENV".into(), user_bash_env.clone().into()));
+            spec.configure_shell(&scratch, adapter);
+            if scratch.exists() {
+                fs::remove_dir_all(&scratch)?;
+            }
+            for step in &spec.setup {
+                match step {
+                    SetupStep::CreateDir(path) => fs::create_dir_all(path)?,
+                    SetupStep::WriteFile { path, bytes } => fs::write(path, bytes)?,
+                    _ => {}
+                }
+            }
+            // The lane's private Git view, as the bound wrapper selects it.
+            fs::create_dir_all(scratch.join("bin"))?;
+            let lane_git = scratch.join("bin/git");
+            fs::write(
+                &lane_git,
+                format!(
+                    "#!/bin/sh\nGIT_DIR={} exec {} \"$@\"\n",
+                    provenant_os::shell::quote(private.to_str().ok_or("private")?),
+                    provenant_os::shell::quote(git.to_str().ok_or("git")?),
+                ),
+            )?;
+            fs::set_permissions(&lane_git, fs::Permissions::from_mode(0o755))?;
+            let path = std::env::join_paths(
+                std::iter::once(scratch.join("bin")).chain(std::env::split_paths("/usr/bin:/bin")),
+            )?;
+            let mut env = vec![("PATH".into(), path), ("HOME".into(), home.clone().into())];
+            env.extend(
+                spec.env
+                    .iter()
+                    .filter(|(key, _)| key == "ZDOTDIR" || key == "BASH_ENV")
+                    .cloned(),
+            );
+            Ok(env)
+        };
+        let probe = "printf '%s|%s\\n' \"$(git rev-parse --git-common-dir)\" \"$USER_STARTUP\"";
+        let shells: Vec<(&str, Vec<&str>)> = vec![
+            ("/bin/zsh", vec!["-c", probe]),
+            ("/bin/zsh", vec!["-lc", probe]),
+            ("/bin/zsh", vec!["-ic", probe]),
+            ("/bin/bash", vec!["-c", probe]),
+            ("/bin/bash", vec!["-lc", probe]),
+        ];
+        let mut ran = 0;
+        for (user_zdotdir, zsh_files) in [(Some(zdotdir.as_path()), ":.zshenv"), (None, ":.zshenv")]
+        {
+            let env = launch(user_zdotdir)?;
+            for (shell, args) in &shells {
+                if !Path::new(shell).exists() {
+                    continue;
+                }
+                ran += 1;
+                let output = std::process::Command::new(shell)
+                    .env_clear()
+                    .envs(env.iter().map(|(key, value)| (key, value)))
+                    .current_dir(&host)
+                    .args(args)
+                    .output()?;
+                assert!(output.status.success(), "{shell} {args:?}: {output:?}");
+                let stdout = String::from_utf8(output.stdout)?;
+                let (common, startup) = stdout.trim_end().split_once('|').ok_or("probe")?;
+                assert_eq!(
+                    Path::new(common),
+                    private,
+                    "{shell} {args:?} with ZDOTDIR {user_zdotdir:?} ran the host's Git"
+                );
+                // The user's own startup files still ran.
+                let expected = if shell.ends_with("bash") {
+                    ":bash"
+                } else {
+                    zsh_files
+                };
+                assert!(
+                    startup.starts_with(expected),
+                    "{shell} {args:?} skipped the user's startup: {startup}"
+                );
+            }
+        }
+        assert!(ran > 0, "no zsh or bash to exercise");
         Ok(())
     }
 

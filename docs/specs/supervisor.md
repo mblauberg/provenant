@@ -436,7 +436,13 @@ shim still sees an ordinary registered linked worktree; refs, objects and the
 index stay in the attempt's private store. The wrapper unsets `LEFTHOOK` and
 warns then refuses `--no-verify` and `core.hooksPath` overrides before
 forwarding; a trailing value-taking option still reaches Git instead of
-aborting the wrapper.
+aborting the wrapper. An adapter without a shell prefix gets a shell-startup
+shim in its scratch directory: `ZDOTDIR` and `BASH_ENV` point at files that
+source the user's own startup files (`ZDOTDIR` or `HOME`, and any existing
+`BASH_ENV`) and then put the lane `bin` directory back at the front of
+`PATH`, so a dotfile `PATH` edit cannot put the host's Git ahead of the
+wrapper (#4170). A path the shell cannot quote warns
+`LANE_SHELL_STARTUP_OMITTED` and launches without the shim.
 - Why: ordinary Git and repository checkout guards work in the lane while
   hooks cannot be skipped and other lanes' refs and the host's Git behaviour
   stay protected.
