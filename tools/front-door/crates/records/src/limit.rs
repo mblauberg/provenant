@@ -302,6 +302,13 @@ impl Limit {
 /// never stops a provider and is never a reason to signal one.
 pub const DEFAULT_STALL_AFTER_SECONDS: u64 = 30 * 60;
 
+/// The `lanes.done_exit_grace_seconds` registry default: how long a provider
+/// may stay alive and quiet after its lane declared done.
+pub const DEFAULT_DONE_EXIT_GRACE_SECONDS: u64 = 45;
+/// The grace after an adapter's turn-finished hint, when shorter than the
+/// configured one: the provider has said it only waits on background work.
+pub const DONE_EXIT_HINTED_GRACE_SECONDS: u64 = 5;
+
 /// What an owner opts into when an attempt goes silent past its threshold.
 /// The default only warns; no action happens without an explicit choice.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -369,6 +376,10 @@ pub struct LaneLimits {
     /// Opt-in response to a stall. The compiled `report` default never acts.
     #[serde(default, skip_serializing_if = "StallPolicy::is_report")]
     pub stall_policy: StallPolicy,
+    /// Seconds a provider may stay alive and quiet after its lane declared
+    /// done before the host stops it and settles from the declaration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub done_exit_grace_seconds: Option<Limit>,
     #[serde(flatten)]
     pub extra: crate::ExtraFields,
 }
@@ -443,6 +454,7 @@ impl LaneLimits {
             ("repair_cycles", &self.repair_cycles),
             ("gh_invocations", &self.gh_invocations),
             ("stall_after_seconds", &self.stall_after_seconds),
+            ("done_exit_grace_seconds", &self.done_exit_grace_seconds),
         ]
         .into_iter()
         .filter_map(|(name, limit)| limit.as_ref().map(|limit| (name, limit)))
@@ -458,6 +470,7 @@ impl LaneLimits {
             "repair_cycles" => &mut self.repair_cycles,
             "gh_invocations" => &mut self.gh_invocations,
             "stall_after_seconds" => &mut self.stall_after_seconds,
+            "done_exit_grace_seconds" => &mut self.done_exit_grace_seconds,
             _ => return None,
         };
         let current = limit.as_ref()?;

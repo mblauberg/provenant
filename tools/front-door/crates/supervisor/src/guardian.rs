@@ -559,9 +559,9 @@ pub trait Holder {
     fn budget_warning(&self, _context: &[u8], _tokens: u64, _budget: u64) -> Result<()> {
         Ok(())
     }
-    /// Let Run apply its configured silence policy while the provider is live.
-    /// A failure is advisory and is retried on the next tick.
-    fn provider_activity(&self, _context: &[u8], _last_output: Option<WallTime>) -> Result<()> {
+    /// Let Run apply its configured silence and done-exit policies while the
+    /// provider is live. A failure is advisory and is retried on the next tick.
+    fn provider_activity(&self, _context: &[u8], _activity: ProviderActivity) -> Result<()> {
         Ok(())
     }
     /// Read-only clean-point evidence. Unknown state is not a clean point.
@@ -592,6 +592,15 @@ pub trait Holder {
         exit: &ExitObservation,
         custody: &crate::custody::Recovery,
     ) -> Result<()>;
+}
+/// Live output facts the guardian hands Run's holder about once a second.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ProviderActivity {
+    /// When the capture last grew; `None` before any output.
+    pub last_output: Option<WallTime>,
+    /// The adapter's decoder saw the provider finish its turn and wait only
+    /// on its own background work, with no frame since.
+    pub turn_finished: bool,
 }
 /// Final reservation and immutable exit publication share one storage seam.
 pub trait ExitPublisher {
@@ -1004,6 +1013,8 @@ const USAGE_KEYS: usize = 65_536;
 #[derive(Default)]
 struct Events {
     terminal: std::sync::atomic::AtomicBool,
+    /// The latest frame was the adapter's turn-finished hint.
+    turn_finished: std::sync::atomic::AtomicBool,
     rejected: std::sync::atomic::AtomicBool,
     identity_conflict: std::sync::atomic::AtomicBool,
     usage: std::sync::Mutex<Usage>,
@@ -1053,10 +1064,15 @@ impl provenant_os::capture::DecodedEventSink for Events {
         event: provenant_os::capture::FrameEvent,
     ) -> std::result::Result<(), provenant_os::exec::QueueLoss> {
         use std::sync::atomic::Ordering;
+        self.turn_finished.store(
+            event == provenant_os::capture::FrameEvent::TurnFinished,
+            Ordering::Relaxed,
+        );
         match event {
             provenant_os::capture::FrameEvent::Terminal => {
                 self.terminal.store(true, Ordering::Relaxed)
             }
+            provenant_os::capture::FrameEvent::TurnFinished => {}
             provenant_os::capture::FrameEvent::ProtocolRejected => {
                 self.rejected.store(true, Ordering::Relaxed)
             }
@@ -1478,9 +1494,18 @@ impl Driver<'_> {
             if exit.is_none()
                 && last_activity_policy_ms.is_none_or(|last| now.saturating_sub(last) >= 1_000)
             {
+                let activity = ProviderActivity {
+                    last_output: last_output_at,
+                    turn_finished: out_events
+                        .turn_finished
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                        || err_events
+                            .turn_finished
+                            .load(std::sync::atomic::Ordering::Relaxed),
+                };
                 if let Some(holder) = self.holder
                     && holder
-                        .provider_activity(&self.holder_context, last_output_at)
+                        .provider_activity(&self.holder_context, activity)
                         .is_err()
                 {
                     warn(
@@ -1649,6 +1674,7 @@ impl Driver<'_> {
                     machine::StopReason::SupervisorSignal => Event::SupervisorSignal,
                     machine::StopReason::TokenBudget => Event::TokenBudget,
                     machine::StopReason::ContextHandoff => Event::ContextHandoff,
+                    machine::StopReason::DeclaredDone => Event::DeclaredDone,
                     machine::StopReason::WallDeadline
                     | machine::StopReason::PostTerminalCleanup
                         if state.stop_attempts().iter().any(|attempt| {

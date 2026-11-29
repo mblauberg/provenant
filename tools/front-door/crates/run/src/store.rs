@@ -52,7 +52,12 @@ pub(crate) fn cancel_requested(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum StopMarker {
     Absent,
-    Steered { requester: provenant_core::ActorId },
+    Steered {
+        requester: provenant_core::ActorId,
+    },
+    /// Run ended a quiet provider after the lane declared done. It is a
+    /// natural completion, not a cancellation.
+    DeclaredDone,
     Stop,
 }
 impl StopMarker {
@@ -72,6 +77,12 @@ impl StopMarker {
                     Self::Steered {
                         requester: request.requester,
                     }
+                }
+                StopIntentState::Requested(request)
+                    if request.reason
+                        == provenant_supervisor::machine::StopReason::DeclaredDone =>
+                {
+                    Self::DeclaredDone
                 }
                 _ => Self::Stop,
             },

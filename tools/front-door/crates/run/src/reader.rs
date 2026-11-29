@@ -1108,7 +1108,11 @@ impl RunStore {
         }
         // Warning artifacts hold one bare message string, not a versioned
         // record, so they decode without the strict v1 header.
-        for name in ["stall-warning.json", "orphan-warning.json"] {
+        for name in [
+            "stall-warning.json",
+            "orphan-warning.json",
+            crate::done_exit::WARNING_FILE,
+        ] {
             if let Ok(attempt) = self.attempt_dir(id, false)
                 && let Some(raw) =
                     crate::artifacts::read_sealed_observed(&attempt, name, RECORD_LIMIT)?

@@ -81,8 +81,11 @@ impl PreservationStop {
         else {
             return Ok(None);
         };
+        // The done-exit stop preserves the lane's work whether or not the
+        // provider exited on its own first; it is never a cancellation.
         if request.requester != requester
             || !(request.reason == StopReason::ExplicitCancellation
+                || request.reason == StopReason::DeclaredDone
                 || Some(request.reason) == expected)
         {
             return Ok(None);

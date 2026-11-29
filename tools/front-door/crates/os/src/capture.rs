@@ -15,6 +15,11 @@ const INPUT_CHUNK_LIMIT: usize = 16 * 1024;
 pub enum FrameEvent {
     Progress,
     Terminal,
+    /// The provider finished its turn and now waits only on work it started
+    /// in the background, an adapter-declared hint that it is about to stay
+    /// quiet. Any later frame withdraws it. The supervisor passes it to Run,
+    /// which may shorten the grace before stopping a lane that declared done.
+    TurnFinished,
     ProtocolRejected,
     /// The live provider stream contradicted its admitted identity. This is
     /// separate from the frame's ordinary event so it can be sealed by

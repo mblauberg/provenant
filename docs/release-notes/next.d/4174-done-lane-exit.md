@@ -1,0 +1,3 @@
+## Fixes
+### Lanes and settlement
+- A lane that has declared done now settles as succeeded when its provider stays alive and quiet, for example while OpenCode waits on a background shell job. After `lanes.done_exit_grace_seconds` (default 45) Provenant stops the provider, warns `LANE_EXIT_AFTER_DONE_FORCED` and completes the attempt from its declaration (#4174).

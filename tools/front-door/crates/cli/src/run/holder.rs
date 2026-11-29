@@ -550,9 +550,9 @@ impl Holder for HostHolder<'_> {
     fn provider_activity(
         &self,
         context: &[u8],
-        last_output: Option<provenant_core::WallTime>,
+        activity: provenant_supervisor::ProviderActivity,
     ) -> custody::Result<()> {
-        self.inner.provider_activity(context, last_output)
+        self.inner.provider_activity(context, activity)
     }
     fn budget_warning(&self, context: &[u8], tokens: u64, budget: u64) -> custody::Result<()> {
         self.inner.budget_warning(context, tokens, budget)

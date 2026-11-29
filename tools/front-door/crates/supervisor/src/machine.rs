@@ -34,6 +34,10 @@ pub enum StopReason {
     /// A writer's context reached the context handoff threshold, from the
     /// context size its provider reported for one call.
     ContextHandoff,
+    /// The lane declared done and its provider stayed alive and quiet past
+    /// `lanes.done_exit_grace_seconds`. Settlement reads the stop as a
+    /// natural completion from the declaration, never a failure.
+    DeclaredDone,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -230,6 +234,8 @@ pub enum Event {
     TokenBudget,
     /// One call's context reached the context handoff threshold.
     ContextHandoff,
+    /// Run asked to end a lane that declared done and then stayed quiet.
+    DeclaredDone,
     RetryStop(StopReason),
     Silence,
     CaptureFailure,
@@ -352,6 +358,7 @@ pub fn step(mut state: State, event: Event, tick: Tick) -> (State, Vec<Effect>) 
             | Event::ProtocolRejected
             | Event::TokenBudget
             | Event::ContextHandoff
+            | Event::DeclaredDone
             | Event::RetryStop(_)
             | Event::Silence
             | Event::CaptureFailure
@@ -380,6 +387,7 @@ pub fn step(mut state: State, event: Event, tick: Tick) -> (State, Vec<Effect>) 
             Event::ContextHandoff => {
                 request_stop(&mut state, StopReason::ContextHandoff, &mut effects)
             }
+            Event::DeclaredDone => request_stop(&mut state, StopReason::DeclaredDone, &mut effects),
             Event::Silence
             | Event::CaptureFailure
             | Event::ObservationFailure
@@ -402,6 +410,9 @@ pub fn step(mut state: State, event: Event, tick: Tick) -> (State, Vec<Effect>) 
                     }
                     Event::SupervisorSignal => {
                         request_stop(&mut state, StopReason::SupervisorSignal, &mut effects)
+                    }
+                    Event::DeclaredDone => {
+                        request_stop(&mut state, StopReason::DeclaredDone, &mut effects)
                     }
                     Event::RetryStop(reason) => retry_stop(&mut state, reason, &mut effects),
                     Event::Terminal
@@ -511,6 +522,17 @@ mod tests {
             );
             assert_eq!(effects, vec![Effect::DeliverStop(reason)]);
         }
+    }
+
+    #[test]
+    fn a_declared_done_stop_is_typed_from_running_and_terminal_grace() {
+        let (state, effects) = step(running(), Event::DeclaredDone, Tick::at(1));
+        assert_eq!(state.phase(), Phase::Stopping);
+        assert_eq!(effects, vec![Effect::DeliverStop(StopReason::DeclaredDone)]);
+        let (grace, _) = step(running(), Event::Terminal, Tick::at(1));
+        let (state, effects) = step(grace, Event::DeclaredDone, Tick::at(2));
+        assert_eq!(state.phase(), Phase::Stopping);
+        assert_eq!(effects, vec![Effect::DeliverStop(StopReason::DeclaredDone)]);
     }
 
     #[test]

@@ -1657,3 +1657,18 @@ fn variant_unavailable_gets_route_guidance_and_invalid_reference_still_does() {
         "{note}"
     );
 }
+
+/// `background_wait` after the last step is the adapter's turn-finished hint;
+/// every other frame, including the step that precedes it, is not.
+#[test]
+fn background_wait_is_the_live_turn_finished_hint() {
+    use provenant_os::capture::{FrameDecoder, FrameEvent};
+    let wait = br#"{"type":"background_wait","jobs":[{"kind":"shell","title":"find ."}]}"#;
+    assert_eq!(OpenCode.decode(wait).unwrap(), FrameEvent::TurnFinished);
+    let finish = br#"{"type":"step_finish","sessionID":"ses_x","part":{"reason":"stop"}}"#;
+    assert_ne!(OpenCode.decode(finish).unwrap(), FrameEvent::TurnFinished);
+    assert_eq!(
+        OpenCode.decode(br#"{"type":"step_start"}"#).unwrap(),
+        FrameEvent::Progress
+    );
+}
