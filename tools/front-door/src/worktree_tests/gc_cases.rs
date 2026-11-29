@@ -1472,6 +1472,76 @@ pub(super) fn gc_output_requires_terminal_lanes_and_respects_keep_recent_dirty_a
     Ok(())
 }
 
+/// Spec: docs/specs/disk.md#bounded-sweeps
+/// A preview's `gc.preview_budget` bounds only the class it stopped: the pass
+/// still runs every later scheduled class, and a preview removes nothing.
+pub(super) fn gc_preview_budget_ends_only_its_class() -> Result {
+    use std::os::unix::fs::DirBuilderExt;
+
+    let rig = repository()?;
+    fs::write(
+        rig.state.join("config.toml"),
+        "schema_version=1\n[gc]\npreview_budget='0s'\n",
+    )?;
+    // A preview creates nothing, so an applied pass first leaves the state a
+    // host has: the utility home a read-only context opens for a later class.
+    ok(&rig, &["gc", "--apply", "--json"])?;
+    let (_, context) = writer_context(&rig)?;
+    let store = open_writer_store(&context)?;
+    let clock = provenant_os::clock::SystemClock::new();
+    let cancel = provenant_core::CancelToken::new();
+    let call = writer_call(&clock, &cancel)?;
+    let mut input = writer_run(
+        provenant_run::WriterRequest {
+            extra: Default::default(),
+            custody_project: Some(context.project_id),
+            project: rig.project.clone(),
+            worktree: rig.project.join("unused"),
+        },
+        "gc-preview-budget",
+        7,
+        "fixture",
+    )?;
+    input.request.task.writer = None;
+    input.created_at = provenant_core::WallTime::from_micros(1)?;
+    store.create(&input, &call)?;
+    let tmp = provenant_run::scratch_root(&rig.state, input.attempt_id).join("tmp");
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&tmp)?;
+    fs::write(tmp.join("payload"), [1_u8; 8192])?;
+    store.withdraw(
+        input.attempt_id,
+        provenant_run::AttemptState::Queued {
+            extra: Default::default(),
+        },
+        provenant_run::Outcome::Cancelled,
+        "fixture",
+        provenant_core::WallTime::from_micros(2)?,
+        &call,
+    )?;
+    drop(store);
+    let db = rusqlite::Connection::open(rig.state.join("run.sqlite3"))?;
+    db.execute("UPDATE attempts SET tmp_retained=1", [])?;
+    drop(db);
+
+    let preview = ok(&rig, &["gc", "--dry-run", "--idle", "0", "--json"])?;
+    let data = &preview["data"];
+    assert_eq!(data["preview_budget_stopped"], true, "{preview}");
+    assert_eq!(data["partial"], true, "{preview}");
+    assert_eq!(data["sweep_stopped"], false, "{preview}");
+    assert!(
+        data["classes_not_run"].as_array().is_none_or(Vec::is_empty),
+        "a class preview budget must not end the pass: {preview}"
+    );
+    assert!(
+        tmp.join("payload").exists(),
+        "a preview must not remove scratch"
+    );
+    Ok(())
+}
+
 // Spec: docs/specs/disk.md#bounded-sweeps
 pub(super) fn gc_bounded_passes_collect_settled_scratch_and_keep_busy_custody() -> Result {
     use provenant_os::fs::{Directory, LockMode};

@@ -804,6 +804,45 @@ fn gc_budget_stop_exits_zero_partial_with_actionable_output()
     }
     Ok(())
 }
+/// Only an applied pass holds the sweep lease that saves a cursor, so only an
+/// applied pass may promise that the next one resumes from it. The sweep
+/// deadline ends the pass and is named even when a class preview also stopped.
+/// Spec: docs/specs/disk.md#bounded-sweeps
+#[test]
+fn a_budget_stop_claims_a_saved_cursor_only_when_applied() {
+    for dry_run in [true, false] {
+        for (preview, sweep, setting) in [
+            (true, false, "gc.preview_budget"),
+            (false, true, "gc.sweep_budget"),
+            (true, true, "gc.sweep_budget"),
+        ] {
+            let mut data = GcData {
+                preview_budget_stopped: preview,
+                sweep_stopped: sweep,
+                ..GcData::default()
+            };
+            data.report.dry_run = dry_run;
+            let result = gc_result(&data, false);
+            let warning = result
+                .warnings
+                .iter()
+                .find(|warning| warning.code.as_ref() == "GC_BUDGET_STOP")
+                .expect("a budget stop names its budget");
+            assert_eq!(
+                warning.setting.as_ref().map(|setting| setting.key.as_str()),
+                Some(setting),
+                "{warning:?}"
+            );
+            let promises = warning.message.contains("was saved")
+                || warning
+                    .next
+                    .iter()
+                    .chain(&result.next)
+                    .any(|step| step.why.contains("saved cursor"));
+            assert_eq!(promises, !dry_run, "{warning:?}");
+        }
+    }
+}
 #[test]
 fn gc_failure_human_output_names_failed_paths_and_next_step()
 -> Result<(), Box<dyn std::error::Error>> {

@@ -1132,8 +1132,8 @@ fn gc_uncollected(data: &GcData) -> Vec<crate::gc_support::UncollectedItem> {
 const GC_REPAIR: &str =
     "Run `provenant gc --apply --json` to inspect failed paths and retry incomplete collection.";
 
-/// A bound stopped the pass after its cursor was saved. This is progress, not
-/// a failure: the exit table reserves `Error` for an operation that failed.
+/// A bound stopped a pass or one class of a preview. This is progress, not a
+/// failure: the exit table reserves `Error` for an operation that failed.
 const GC_BUDGET_STOP: WarningCode = WarningCode("GC_BUDGET_STOP");
 
 fn gc_failure<'a>(data: &'a GcData, message: &str, detailed: bool) -> CommandResult<GcOutput<'a>> {
@@ -1147,10 +1147,11 @@ fn gc_failure<'a>(data: &'a GcData, message: &str, detailed: bool) -> CommandRes
     result
 }
 
-/// The budget that stopped a pass, with its configured value and source. A
-/// preview and an applied sweep have distinct, separately configured bounds.
+/// The budget that stopped a pass, with its configured value and source. The
+/// sweep deadline ends the whole pass, so it is named first; the preview budget
+/// alone stopped only the classes it bounds.
 fn gc_budget_stop_key(data: &GcData) -> (&'static str, u64, &str) {
-    if data.preview_budget_stopped {
+    if data.preview_budget_stopped && !data.sweep_stopped {
         (
             "gc.preview_budget",
             data.preview_budget_seconds,
@@ -1168,21 +1169,36 @@ fn gc_budget_stop_key(data: &GcData) -> (&'static str, u64, &str) {
 fn gc_budget_stop<'a>(data: &'a GcData, detailed: bool) -> CommandResult<GcOutput<'a>> {
     let (key, seconds, source) = gc_budget_stop_key(data);
     let mut result = CommandResult::new("gc", Outcome::Ok, gc_result_data(data, detailed));
-    let step = NextStep::from_args(
-        &["provenant", "gc", "--apply"],
-        "resume the saved cursor on the next sweep",
-    );
-    let mut warning = Warning::new(
-        GC_BUDGET_STOP,
-        format!("{key}={seconds}s stopped the sweep; the cursor was saved and the next pass resumes from it"),
-        detected_source(GC_BUDGET_STOP),
-    )
-    .setting(SettingRef {
-        key: key.to_owned(),
-        value: seconds.to_string(),
-        layer: Layer::Host,
-        origin: source.to_owned(),
-    });
+    // Only an applied pass holds the sweep lease that saves a cursor; every
+    // preview starts again from the beginning.
+    let (message, step) = if data.report.dry_run {
+        (
+            format!(
+                "{key}={seconds}s stopped part of the preview; a preview saves no cursor, so raise {key} or apply to collect"
+            ),
+            NextStep::from_args(
+                &["provenant", "gc", "--apply"],
+                "collect, saving a cursor the next sweep resumes from",
+            ),
+        )
+    } else {
+        (
+            format!(
+                "{key}={seconds}s stopped the sweep; the cursor was saved and the next pass resumes from it"
+            ),
+            NextStep::from_args(
+                &["provenant", "gc", "--apply"],
+                "resume the saved cursor on the next sweep",
+            ),
+        )
+    };
+    let mut warning = Warning::new(GC_BUDGET_STOP, message, detected_source(GC_BUDGET_STOP))
+        .setting(SettingRef {
+            key: key.to_owned(),
+            value: seconds.to_string(),
+            layer: Layer::Host,
+            origin: source.to_owned(),
+        });
     warning.next.push(step.clone());
     // The binary edge drains the sink into the envelope, so raise it there as
     // well as carrying it on the result for library callers.
@@ -1718,7 +1734,7 @@ fn gc_compact_summary(data: &GcData, full: bool) -> String {
     summary.push_str(&candidate_progress_line(data));
     if data.preview_budget_stopped {
         summary.push_str(&format!(
-            "preview stopped at gc.preview_budget={}s (source: {}); raise it or rerun with --apply\n",
+            "a class preview stopped at gc.preview_budget={}s (source: {}) and the preview moved on; raise it or rerun with --apply\n",
             data.preview_budget_seconds, data.preview_budget_source
         ));
     }
@@ -2194,7 +2210,7 @@ enum GcOutput<'a> {
     Detailed {
         #[serde(flatten)]
         data: &'a GcData,
-        /// The sweep stopped at a budget and saved a cursor; exit stays zero.
+        /// A budget stopped the pass or a class preview; exit stays zero.
         partial: bool,
         #[serde(skip_serializing_if = "<[_]>::is_empty")]
         uncollected: Vec<crate::gc_support::UncollectedItem>,
@@ -2203,7 +2219,7 @@ enum GcOutput<'a> {
     },
     Summary {
         dry_run: bool,
-        /// The sweep stopped at a budget and saved a cursor; exit stays zero.
+        /// A budget stopped the pass or a class preview; exit stays zero.
         partial: bool,
         candidate_progress: &'a Option<GcCandidateProgress>,
         retention_bytes: Vec<provenant_config::RetentionBytes>,
@@ -3716,6 +3732,10 @@ fn gc(
         candidate_start: None,
         stopped_cursor: None,
         data: GcData {
+            report: provenant_confinement::cache::CacheGcReport {
+                dry_run: command.dry_run,
+                ..Default::default()
+            },
             idle_seconds,
             import_pins,
             sweep_budget_seconds,
@@ -3894,6 +3914,20 @@ fn gc(
         }
     }
     adapters.data.sweep_stopped = stopped;
+    // Advisory scans after the classes share the sweep deadline, so neither
+    // outlives `--timeout`. Stale graphs go first: apply acts on them, while
+    // the dweller census only reports.
+    let stale_age_seconds = config.gc.stale_graph_age_seconds().unwrap_or(86_400);
+    let now_micros = i64::try_from(now_ns / 1_000).unwrap_or(i64::MAX);
+    let clock = SystemClock::new();
+    let (stale, scan_warnings) = crate::gc_support::stale_graphs(
+        &roots,
+        &project_ids,
+        stale_age_seconds,
+        now_micros,
+        &clock,
+        deadline.cancel(),
+    );
     // Advisory dweller census, deliberately after the collection classes: a
     // large settled store can no longer spend the sweep budget before any
     // candidate is decided. One bounded observation covers every root in the
@@ -3932,7 +3966,6 @@ fn gc(
     // the caller explicitly asked to apply changes.
     use provenant_fabric_runtime::graph::{CancellationTarget, FileJournal};
     use provenant_records::diagnostic::Layer;
-    let stale_age_seconds = config.gc.stale_graph_age_seconds().unwrap_or(86_400);
     let stale_source = if matches!(
         config.origins.get("gc.stale_graph_age"),
         Some(provenant_config::Origin::User { .. })
@@ -3941,17 +3974,8 @@ fn gc(
     } else {
         Layer::Default
     };
-    let now_micros = i64::try_from(now_ns / 1_000).unwrap_or(i64::MAX);
-    let clock = SystemClock::new();
+    // Stopping a stale graph is an explicit apply action with its own budget.
     let cancel = CancelToken::new();
-    let (stale, scan_warnings) = crate::gc_support::stale_graphs(
-        &roots,
-        &project_ids,
-        stale_age_seconds,
-        now_micros,
-        &clock,
-        &cancel,
-    );
     data.alerts.extend(scan_warnings);
     for graph in &stale {
         data.alerts.push(format!(
@@ -3990,7 +4014,12 @@ fn gc(
     }
     data.stale_graphs = stale;
 
-    let notice = if data.sweep_stopped {
+    let notice = if data.sweep_stopped && command.dry_run {
+        Some(
+            "preview reached gc.sweep_budget before every class ran; a preview saves no cursor, so raise gc.sweep_budget or --timeout to preview further"
+                .into(),
+        )
+    } else if data.sweep_stopped {
         Some(
             "sweep reached gc.sweep_budget; the saved retention cursor resumes on the next pass"
                 .into(),
@@ -4090,6 +4119,21 @@ impl GcAdapters<'_> {
         }
         self.stopped_cursor = Some(cursor);
         Ok(())
+    }
+
+    /// Stop the pass where a retention class was interrupted. A preview that
+    /// reached `gc.preview_budget` bounds only its own class: a preview saves
+    /// no cursor, so ending the pass there would stop every preview at the
+    /// same row and never reach a later class. The sweep deadline still ends
+    /// the pass, preview included.
+    /// Spec: docs/specs/disk.md#bounded-sweeps
+    fn stop_retention_at(&mut self, report: &provenant_run::ProviderStateGc) -> Result<(), Error> {
+        match &report.interrupted_at {
+            Some(candidate) if !report.preview_budget_stopped => {
+                self.stop_at(None, Some(candidate.clone()), report.continuation.clone())
+            }
+            _ => Ok(()),
+        }
     }
 
     fn stop_requested(&self) -> bool {
@@ -4906,9 +4950,7 @@ impl provenant_config::RetentionCollector for GcAdapters<'_> {
                 &scan,
             )
         };
-        if let Some(candidate) = report.interrupted_at.clone() {
-            self.stop_at(None, Some(candidate), report.continuation.clone())?;
-        }
+        self.stop_retention_at(&report)?;
         // Scratch runs first and shares this report with provider-state GC.
         // Preserve its outcomes and diagnostics when the later pass completes.
         let scratch = &mut self.data.provider_state;
@@ -4953,9 +4995,7 @@ impl provenant_config::RetentionCollector for GcAdapters<'_> {
                 &scan,
             )
         };
-        if let Some(candidate) = report.interrupted_at.clone() {
-            self.stop_at(None, Some(candidate), report.continuation.clone())?;
-        }
+        self.stop_retention_at(&report)?;
         self.data.candidate_progress = Some(candidate_progress(&report));
         self.data
             .provider_state
@@ -5003,11 +5043,10 @@ impl provenant_config::RetentionCollector for GcAdapters<'_> {
                 &scan,
             )
         };
-        if let Some(candidate) = report.interrupted_at.clone() {
-            self.stop_at(None, Some(candidate), report.continuation.clone())?;
-        }
+        self.stop_retention_at(&report)?;
         self.data.provider_state.payload = report.payload;
         self.data.provider_state.errors.append(&mut report.errors);
+        self.data.preview_budget_stopped |= report.preview_budget_stopped;
         Ok(())
     }
     fn graph_checkpoints(&mut self) -> Result<(), Error> {

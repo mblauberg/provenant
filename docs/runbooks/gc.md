@@ -34,13 +34,17 @@ provenant --project /absolute/path/to/repo gc --apply --json
   only for `gc.scratch_grace` (default `1d`, source shown by `provenant gc`),
   measured from the scratch tree's newest write. Fresh locks and no live
   continuation still gate collection; settlement releases the same scratch.
-- A read-only preview stops at `gc.preview_budget` (default `1s`); applied passes
-  stop at `gc.sweep_budget`. Exit 3 names which bound stopped the pass, its
-  value and source, and whether to raise the setting or use `--apply`. Attempt
+- A read-only preview spends at most `gc.preview_budget` (default `1s`) on each
+  run-store class (attempt scratch, provider state, payload cap), then moves on;
+  `gc.sweep_budget`, capped by `--timeout`, bounds the whole pass. A budget
+  stop exits 0 with `partial` set and a `GC_BUDGET_STOP` warning that names
+  the bound, its value and source, and whether to raise it or use `--apply`.
+  A preview saves no cursor, so a rerun starts from the beginning. Attempt
   scratch is collected largest first within each resume page, and the report
   lists reclaimed bytes per retention class.
-- The advisory dweller census runs after collection with one cached observation
-  per pass, so a large settled store cannot spend `gc.sweep_budget` before
+- The advisory stale-graph scan and dweller census run after collection under
+  the same deadline, and the census caches one observation per pass, so a large
+  settled store cannot outlive `--timeout` or spend `gc.sweep_budget` before
   anything is collected. The report names how many settled candidates were
   decided, collected and deferred with their bytes when measured; retained
   bytes are unknown when not measured. Previews say what would be collected,
