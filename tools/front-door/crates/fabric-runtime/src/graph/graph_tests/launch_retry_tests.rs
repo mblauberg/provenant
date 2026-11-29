@@ -1273,3 +1273,28 @@ fn a_definite_peer_refusal_still_counts_as_a_failed_launch() {
     let retry = waiting.checkpoint.nodes[0].launch_retry.as_ref().unwrap();
     assert_eq!((retry.failures, retry.unresolved), (1, 0));
 }
+
+#[test]
+fn a_peer_pre_acceptance_refusal_fails_the_launch_at_once_with_the_peer_code() {
+    use crate::coordination::facade::FacadeError;
+    let document = graph(vec![node("one", route("first"))]);
+    let mut owner = AcceptedOwner {
+        launches: vec![FacadeError::RecordedRefusal {
+            refusal_code: "WRITER_SCOPE".into(),
+            diagnostic: Box::new(
+                provenant_records::diagnostic::Diagnostic::new("WRITER_SCOPE")
+                    .category("refused")
+                    .detail("the writer base is unresolvable"),
+            ),
+        }],
+        peer: true,
+        now: Some(at(0)),
+        ..Default::default()
+    };
+    let mut journal = MemoryJournal::default();
+    let settled = advance(&document, &mut owner, &mut journal).unwrap();
+    let node = &settled.checkpoint.nodes[0];
+    assert!(node.state.settled(), "{:?}", node.state);
+    assert!(node.launch_retry.is_none());
+    assert_eq!(node.advance_owner_code.as_deref(), Some("WRITER_SCOPE"));
+}

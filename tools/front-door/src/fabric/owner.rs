@@ -590,7 +590,7 @@ impl super::graph_execution::HygieneTransaction for DeliveryHygieneTransaction {
     }
 }
 
-fn stored_graph_refusal(
+pub(crate) fn stored_graph_refusal(
     record: &provenant_run::OperationRecord,
 ) -> Result<FacadeError, FacadeError> {
     let diagnostic = record.refusal.clone().ok_or(FacadeError::StateCorrupt)?;

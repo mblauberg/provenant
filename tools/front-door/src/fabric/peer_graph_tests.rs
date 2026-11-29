@@ -1479,6 +1479,81 @@ mod cancellation_tests {
     include!("peer_cancellation_tests.rs");
 }
 
+// A peer root settled before acceptance is a definite refusal carrying the
+// peer's code; the origin must fail its launch at once, not replay it.
+#[test]
+fn peer_pre_acceptance_refusal_is_definite_and_carries_the_peer_code() -> TestResult {
+    if host_test(
+        "fabric::peer_tests::peer_graph_tests::peer_pre_acceptance_refusal_is_definite_and_carries_the_peer_code",
+    )? {
+        return Ok(());
+    }
+    use graph::GraphJournal;
+    let (_rig, factory) = receiver()?;
+    let cancel = CancelToken::new();
+    let operation: provenant_core::OperationId = "peer-refused-parent".parse()?;
+    let receipt = submit_parent(&factory, operation.as_str(), &cancel)?;
+    let graph = receipt
+        .peer_graph
+        .as_ref()
+        .ok_or("graph pointer")?
+        .graph_id
+        .clone();
+    let budget = WaitBudget::cli(factory.clock.mono_now(), 30)?;
+    let mut journal = FileJournal::open(
+        &factory.context.roots.state,
+        factory.context.identity.project,
+        &graph,
+        budget,
+        &cancel,
+        &factory.clock,
+    )?;
+    let mut checkpoint = journal.load(&graph)?.ok_or("receiver graph")?;
+    // Still unsettled without an attempt: the submission is unknown.
+    let mut pending = checkpoint.clone();
+    pending.nodes[0].attempts.clear();
+    pending.nodes[0].state = graph::NodeState::Pending;
+    let unknown =
+        super::super::peer::peer_graph_receipt(&factory, operation.clone(), &graph, &pending)
+            .unwrap_err();
+    assert!(matches!(unknown, FacadeError::LaunchUnknown { .. }), "{unknown:?}");
+    // Settled by a pre-acceptance refusal: definite, with the peer's cause.
+    checkpoint.nodes[0].attempts.clear();
+    checkpoint.nodes[0].state = graph::NodeState::Blocked;
+    checkpoint.nodes[0].advance_code = Some("launch_refused".into());
+    checkpoint.nodes[0].advance_owner_code = Some("WRITER_SCOPE".into());
+    checkpoint.nodes[0].advance_note = Some("the writer base is unresolvable".into());
+    journal.prepare_fixture_checkpoint(&mut checkpoint)?;
+    journal.save(&checkpoint)?;
+    drop(journal);
+    let current =
+        super::super::peer::peer_graph_receipt(&factory, operation.clone(), &graph, &checkpoint)
+            .unwrap_err();
+    let replay = super::super::peer::peer_retained_receipt(
+        &factory,
+        &operation,
+        factory.context.identity.inbox.actor,
+    )
+    .unwrap_err();
+    for error in [current, replay] {
+        let decoded: FacadeError = serde_json::from_str(&serde_json::to_string(&error)?)?;
+        let FacadeError::RecordedRefusal {
+            refusal_code,
+            diagnostic,
+        } = &decoded
+        else {
+            panic!("expected a definite refusal, got {decoded:?}");
+        };
+        assert_eq!(refusal_code, "WRITER_SCOPE");
+        assert_eq!(decoded.code(), "WRITER_SCOPE");
+        assert_eq!(
+            diagnostic.detail.as_deref(),
+            Some("the writer base is unresolvable")
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn retry_output_names_the_recorded_refusal_route_and_reason() -> TestResult {
     if host_test(
