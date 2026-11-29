@@ -381,6 +381,56 @@ pub(crate) fn apply_launch_disposition(
     Ok(())
 }
 
+/// Whether an accepted attempt's host definitely cannot show it: the
+/// reference is missing there, or names something other than this attempt.
+pub(crate) fn observation_refused(error: &(dyn Error + 'static)) -> bool {
+    use crate::coordination::facade::FacadeError;
+    matches!(
+        error.downcast_ref::<FacadeError>(),
+        Some(
+            FacadeError::NotFound
+                | FacadeError::StateCorrupt
+                | FacadeError::InvalidInput { .. }
+                | FacadeError::ConfinementRefused { .. }
+        )
+    )
+}
+
+/// Pure transition: block a node whose accepted attempt cannot be observed.
+/// The attempt row and its reference stay, so status names the attempt and
+/// cancellation can still reach it; the launch is never replayed.
+pub(crate) fn block_unobservable(
+    checkpoint: &mut GraphCheckpoint,
+    index: usize,
+    error: &(dyn Error + 'static),
+) {
+    let progress = &mut checkpoint.nodes[index];
+    let projected = launch_diagnostic(error);
+    let reference = progress
+        .attempts
+        .last()
+        .and_then(|attempt| attempt.attempt_ref.as_deref())
+        .unwrap_or("unknown");
+    progress.advance_code = Some("observation_refused".into());
+    progress.advance_owner_code = Some(projected.code.clone());
+    progress.advance_note = Some(bounded(
+        &format!(
+            "node {}: accepted attempt {} cannot be observed [{}]: inspect it on its host; it is not relaunched; {}",
+            provenant_records::diagnostic::safe_text(&progress.id),
+            provenant_records::diagnostic::safe_text(reference),
+            projected.code,
+            projected.detail.as_deref().unwrap_or(&projected.code)
+        ),
+        MAX_ADVANCE_NOTE_BYTES,
+    ));
+    progress.state = NodeState::Blocked;
+    if let Some(mut retry) = progress.launch_retry.take() {
+        retry.wake_at = None;
+        progress.last_launch_retry = Some(retry);
+    }
+    asks::refresh_wake(checkpoint);
+}
+
 /// Apply a persisted disposition to a node whose launch errored while its
 /// attempt was still starting: a bounded retry with backoff for a transient
 /// kind, a blocked node with reason and remedy otherwise and after the

@@ -974,6 +974,11 @@ pub(in crate::graph) fn validate_checkpoint<R: Error + 'static, J: Error + 'stat
                     ) && last.is_some_and(|attempt| {
                         attempt.state != AttemptState::Terminal && attempt.attempt_ref.is_none()
                     }))
+                    || (progress.advance_code.as_deref() == Some("observation_refused")
+                        && progress.advance_note.is_some()
+                        && last.is_some_and(|attempt| {
+                            attempt.state != AttemptState::Terminal && attempt.attempt_ref.is_some()
+                        }))
                     || (progress.advance_code.as_deref() == Some("steer_continuation_refused")
                         && progress.advance_note.is_some()
                         && last.is_some_and(|attempt| {

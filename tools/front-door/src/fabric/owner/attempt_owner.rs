@@ -357,6 +357,14 @@ impl provenant_fabric_runtime::graph::AttemptOwner for BoundGraphOwner<'_> {
         policy
     }
 
+    fn defer_launch(
+        &self,
+        access: provenant_fabric_runtime::graph::AccessMode,
+        attempt: &provenant_fabric_runtime::graph::AttemptSpec,
+    ) -> bool {
+        self.peer_launch_deferred(access, attempt)
+    }
+
     fn begin_launch(
         &mut self,
         access: provenant_fabric_runtime::graph::AccessMode,

@@ -633,32 +633,56 @@ fn writer_dirty_diagnostic(
 }
 
 impl BoundGraphOwner<'_> {
-    /// The budget of one launch try. A writer's is its sealed provisioning
-    /// budget. A peer launch gets at least one full peer exchange
-    /// (`limits.peer_seconds`) however little of the driver's slice (a
-    /// reader wake or one tick subject) is left; otherwise a reader queued
-    /// behind a slow sibling launch spends its tries before reaching the peer.
-    fn launch_budget(&self, remote: bool) -> WaitBudget {
-        if let Some(budget) = self.writer_launch_budget {
-            return budget;
+    /// Whether a peer reader launch waits for a later pass rather than start
+    /// in what this pass has left: less than `domains.fabric.peer_launch_floor_ms`
+    /// remains, so the exchange would end before the peer could answer and
+    /// spend a launch retry on a launch it may have accepted. The caller's
+    /// deadline is never extended. The floor is capped at one tick subject's
+    /// budget, so a fresh tick pass always admits the launch. A writer keeps
+    /// its own sealed provisioning budget and never defers here.
+    pub(super) fn peer_launch_deferred(
+        &self,
+        access: provenant_fabric_runtime::graph::AccessMode,
+        attempt: &provenant_fabric_runtime::graph::AttemptSpec,
+    ) -> bool {
+        if access != provenant_fabric_runtime::graph::AccessMode::ReadOnly
+            || self.writer_launch_budget.is_some()
+        {
+            return false;
         }
-        if !remote {
-            return self.budget;
-        }
-        let now = self.factory.clock.mono_now();
-        let floor = provenant_core::DurationMicros::from_micros(
-            self.factory
+        let Some(name) = attempt.host.as_deref() else {
+            return false;
+        };
+        let local = self.factory.context.identity.host;
+        if matches!(name, "local" | "localhost")
+            || name
+                .parse::<provenant_core::HostId>()
+                .is_ok_and(|host| host == local)
+            || self
+                .factory
                 .context
-                .config
-                .limits
-                .peer_seconds
-                .saturating_mul(1_000_000),
-        );
-        if self.budget.remaining(now).as_micros() >= floor.as_micros() {
-            self.budget
-        } else {
-            WaitBudget::up_to(now, floor)
+                .peer_host(name)
+                .is_none_or(|host| host == local)
+        {
+            return false;
         }
+        let knob = |config: &provenant_config::ResolvedConfig, key: &str, default: u64| {
+            config
+                .knobs
+                .get(key)
+                .and_then(|knob| knob.value.as_u64())
+                .unwrap_or(default)
+        };
+        let floor_ms = match provenant_config::read_knobs(&self.factory.context.roots) {
+            Ok(config) => knob(&config, "domains.fabric.peer_launch_floor_ms", 5_000).min(
+                knob(&config, "domains.tick.subject_budget_seconds", 10).saturating_mul(1_000),
+            ),
+            Err(_) => 5_000,
+        };
+        self.budget
+            .remaining(self.factory.clock.mono_now())
+            .as_micros()
+            < floor_ms.saturating_mul(1_000)
     }
 
     fn fast_forward_writer(
@@ -2358,14 +2382,14 @@ impl BoundGraphOwner<'_> {
         };
         let attempt = match owner.snapshot(target.clone(), self.budget, self.cancel) {
             Ok(attempt) => attempt,
-            // The receipt is the launch's acknowledgement. Record its
-            // reference even when the first observation fails (a driver slice
-            // spent on a slow peer launch, say): the next wake observes it by
-            // reference and reports that failure there. Failing here instead
-            // reads an accepted launch as a failed one and spends launch
-            // retries replaying it.
+            // The receipt is the launch's acknowledgement. When the first
+            // read of the new attempt fails (a driver slice spent on a slow
+            // peer launch, say), record it accepted but unobserved under its
+            // reference: the next pass reads it by reference, and a missing or
+            // rejected reference blocks it there. Failing here instead reads an
+            // accepted launch as a failed one and spends retries replaying it.
             Err(_) if fresh_launch && reference.is_some() => {
-                return Ok(AttemptObservation::Pending {
+                return Ok(AttemptObservation::Unknown {
                     attempt_ref: reference,
                 });
             }
@@ -3634,10 +3658,9 @@ impl BoundGraphOwner<'_> {
             warn(warning.clone());
             self.launch_warnings.push(warning);
         }
-        let remote = host.is_some_and(|host| host != self.factory.context.identity.host);
         let receipt = owner.submit_with_access(
             input,
-            self.launch_budget(remote),
+            self.writer_launch_budget.unwrap_or(self.budget),
             self.cancel,
             grants,
             retry_limit,

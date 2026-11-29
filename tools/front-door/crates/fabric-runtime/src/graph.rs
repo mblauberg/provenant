@@ -583,6 +583,13 @@ pub trait AttemptOwner {
         provenant_records::OnStop::default()
     }
 
+    /// Whether to leave a launch that has not reached its host for a later
+    /// pass with a fresh budget, instead of trying it in what this pass has
+    /// left. A deferral sends nothing and spends no launch retry.
+    fn defer_launch(&self, _access: AccessMode, _attempt: &AttemptSpec) -> bool {
+        false
+    }
+
     /// Restore a writer's sealed deadline, or start its launch allowance before binding.
     fn begin_launch(
         &mut self,
@@ -2763,6 +2770,9 @@ fn observe_attempt<R: AttemptOwner, J: GraphJournal>(
     if !node.write_scope.is_empty() {
         launch_attempt.write_scope = node.write_scope.clone();
     }
+    if stored_ref.is_none() && owner.defer_launch(node.access, &launch_attempt) {
+        return Ok(None);
+    }
     let observation = match owner.observe_or_start(
         key,
         NodeInput {
@@ -2851,6 +2861,23 @@ fn observe_attempt<R: AttemptOwner, J: GraphJournal>(
                 },
                 journal,
             )?;
+            return Ok(None);
+        }
+        // An accepted attempt that its host definitely cannot show (a missing
+        // or rejected reference) blocks visibly with its reference kept. It is
+        // never relaunched; a transient read failure is retried by the next pass.
+        Err(error)
+            if next_attempt::observation_refused(&error)
+                && checkpoint.nodes[node_index]
+                    .attempts
+                    .last()
+                    .is_some_and(|last| {
+                        last.state != AttemptState::Terminal && last.attempt_ref.is_some()
+                    }) =>
+        {
+            owner.take_launch_warnings();
+            next_attempt::block_unobservable(&mut *checkpoint, node_index, &error);
+            journal.save(&*checkpoint).map_err(GraphError::Journal)?;
             return Ok(None);
         }
         Err(error) => {

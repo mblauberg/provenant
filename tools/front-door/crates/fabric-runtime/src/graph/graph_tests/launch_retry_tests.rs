@@ -1098,3 +1098,117 @@ fn a_contention_deferred_launch_keeps_its_own_warnings() {
         nodes[0].warnings
     );
 }
+
+/// Owner for accepted-attempt observation: a fresh launch is acknowledged as
+/// accepted but unobserved, then each later pass answers with `reads`.
+#[derive(Default)]
+struct AcceptedOwner {
+    reads: Vec<Result<AttemptObservation, crate::coordination::facade::FacadeError>>,
+    stored: Vec<Option<String>>,
+    defer: bool,
+    now: Option<provenant_core::WallTime>,
+}
+impl AttemptOwner for AcceptedOwner {
+    type Error = crate::coordination::facade::FacadeError;
+    fn worktree_layout(&self) -> provenant_config::WorktreeLayoutPort {
+        provenant_config::PortTable::builtin().worktree_layout
+    }
+    fn actor(&self) -> String {
+        "actor".into()
+    }
+    fn wall_now(&self) -> Option<provenant_core::WallTime> {
+        self.now
+    }
+    fn defer_launch(&self, _: AccessMode, _: &AttemptSpec) -> bool {
+        self.defer
+    }
+    fn observe_or_start(
+        &mut self,
+        _: &AttemptKey,
+        _: NodeInput<'_>,
+        _: &GraphRoute,
+        _: AccessMode,
+        _: Option<&str>,
+        replay: Replay<'_>,
+    ) -> Result<AttemptObservation, Self::Error> {
+        self.stored.push(replay.stored_ref.map(str::to_owned));
+        if replay.stored_ref.is_none() {
+            return Ok(AttemptObservation::Unknown {
+                attempt_ref: Some("peer/accepted".into()),
+            });
+        }
+        self.reads.remove(0)
+    }
+}
+
+#[test]
+fn a_rejected_reference_blocks_the_accepted_attempt_without_relaunching_it() {
+    use crate::coordination::facade::FacadeError;
+    let document = graph(vec![node("one", route("first"))]);
+    let mut owner = AcceptedOwner {
+        reads: vec![Err(FacadeError::Timeout), Err(FacadeError::NotFound)],
+        now: Some(at(0)),
+        ..Default::default()
+    };
+    let mut journal = MemoryJournal::default();
+    // The receipt is the acknowledgement: no launch failure is recorded.
+    let accepted = advance(&document, &mut owner, &mut journal).unwrap();
+    let progress = &accepted.checkpoint.nodes[0];
+    assert_eq!(progress.state, NodeState::Running);
+    assert_eq!(progress.attempts[0].attempt_ref.as_deref(), Some("peer/accepted"));
+    assert!(progress.advance_owner_code.is_none());
+    assert!(progress.launch_retry.as_ref().is_none_or(|retry| retry.failures == 0));
+    // A transient read is retried by the next pass; it never relaunches.
+    assert!(advance(&document, &mut owner, &mut journal).is_err());
+    let saved = journal.load("g-test").unwrap().unwrap();
+    assert_eq!(saved.nodes[0].state, NodeState::Running);
+    // A missing reference blocks visibly, keeping the attempt and its reference.
+    let blocked = advance(&document, &mut owner, &mut journal).unwrap();
+    let progress = &blocked.checkpoint.nodes[0];
+    assert_eq!(progress.state, NodeState::Blocked);
+    assert_eq!(progress.advance_code.as_deref(), Some("observation_refused"));
+    assert!(
+        progress
+            .advance_note
+            .as_deref()
+            .is_some_and(|note| note.contains("peer/accepted"))
+    );
+    assert_eq!(progress.attempts.len(), 1);
+    assert_eq!(progress.attempts[0].attempt_ref.as_deref(), Some("peer/accepted"));
+    assert_eq!(
+        owner.stored,
+        vec![
+            None,
+            Some("peer/accepted".into()),
+            Some("peer/accepted".into())
+        ]
+    );
+    // A blocked node is not observed or launched again.
+    advance(&document, &mut owner, &mut journal).unwrap();
+    assert_eq!(owner.stored.len(), 3);
+}
+
+#[test]
+fn a_deferred_launch_sends_nothing_and_spends_no_retry() {
+    let document = graph(vec![node("one", route("first"))]);
+    let mut owner = AcceptedOwner {
+        reads: vec![Ok(terminal(GraphAttemptOutcome::Succeeded))],
+        defer: true,
+        now: Some(at(0)),
+        ..Default::default()
+    };
+    let mut journal = MemoryJournal::default();
+    let deferred = advance(&document, &mut owner, &mut journal).unwrap();
+    let progress = &deferred.checkpoint.nodes[0];
+    assert!(owner.stored.is_empty());
+    assert_eq!(progress.state, NodeState::Running);
+    assert!(progress.advance_owner_code.is_none());
+    assert!(progress.launch_retry.as_ref().is_none_or(|retry| retry.failures == 0));
+    assert!(progress.attempts.iter().all(|attempt| attempt.attempt_ref.is_none()));
+    // A later pass with room launches the same attempt key.
+    owner.defer = false;
+    let done = advance(&document, &mut owner, &mut journal).unwrap();
+    assert_eq!(done.checkpoint.nodes[0].state, NodeState::Succeeded);
+    assert_eq!(done.checkpoint.nodes[0].attempts.len(), 1);
+    assert_eq!(owner.stored.len(), 2);
+}
