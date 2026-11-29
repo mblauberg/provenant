@@ -1411,6 +1411,82 @@ fn peer_dispatch_recovers_receipt_when_the_submit_reply_is_lost() -> Result {
     Ok(())
 }
 
+/// A peer submit whose reply is lost is unresolved, not a failed launch. The
+/// origin replays it on later passes past the launch retry limit; the peer,
+/// which finished the attempt meanwhile, acknowledges the replay by its origin
+/// key. One peer attempt exists and no launch retry is spent.
+#[test]
+fn unresolved_peer_submits_are_replayed_until_the_peer_acknowledges_them() -> Result {
+    let mut rig = TestRig::new()?;
+    let cleanup = rig.process_cleanup();
+    let peer = loopback_peer(&mut rig)?;
+    let config = rig.state.join("config.toml");
+    let mut settings: toml_edit::DocumentMut = std::fs::read_to_string(&config)?.parse()?;
+    settings["knobs"]["lanes.launch_retry_first_seconds"] = toml_edit::value(1);
+    std::fs::write(config, settings.to_string())?;
+    let ssh = rig.root.join("ssh");
+    let real = rig.root.join("ssh-real");
+    std::fs::rename(&ssh, &real)?;
+    // The peer receives every submit, but the first four replies are lost:
+    // more than the default launch retry limit of three.
+    let lost = rig.root.join("lost-replies");
+    std::fs::write(&lost, "4")?;
+    std::fs::write(
+        &ssh,
+        format!(
+            "#!/bin/sh\nrequest=$(cat)\ncase \"$request\" in\n  *'\"action\":\"submit\"'*) left=$(cat '{lost}'); if [ \"$left\" -gt 0 ]; then printf '%s\\n' \"$request\" | '{real}' >/dev/null; echo $((left - 1)) >'{lost}'; exit 1; fi;;\nesac\nprintf '%s\\n' \"$request\" | '{real}'\n",
+            lost = lost.display(),
+            real = real.display(),
+        ),
+    )?;
+    std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o700))?;
+    let (_, unknown) = json_command(
+        &rig,
+        &[
+            "run",
+            "task",
+            "fixture",
+            "--host",
+            "workshop",
+            "--model",
+            "codex/gpt-6-luna",
+            "--name",
+            "unresolved-submit",
+            "--json",
+        ],
+    )?;
+    let node = &unknown["data"]["checkpoint"]["nodes"][0];
+    assert_eq!(node["state"], "running", "{unknown}");
+    assert!(node["launch_retry"]["failures"].is_null(), "{unknown}");
+    let settled = tick_until(
+        &rig,
+        "unresolved-submit",
+        std::time::Duration::from_secs(40),
+        |checkpoint| checkpoint["nodes"][0]["state"] == "succeeded",
+    )?;
+    let node = &settled["data"]["checkpoint"]["nodes"][0];
+    let reference = node["attempts"][0]["attempt_ref"]
+        .as_str()
+        .ok_or_else(|| format!("missing peer attempt: {settled}"))?;
+    assert!(reference.starts_with(&format!("{peer}/")), "{settled}");
+    assert_eq!(
+        node["attempts"].as_array().map(Vec::len),
+        Some(1),
+        "{settled}"
+    );
+    assert!(node["advance_code"].is_null(), "{settled}");
+    assert!(node["launch_retry"]["failures"].is_null(), "{settled}");
+    assert_eq!(std::fs::read_to_string(&lost)?.trim(), "0");
+    assert_eq!(
+        std::fs::read_dir(rig.root.join("peer-state/attempts"))?.count(),
+        1,
+        "one peer attempt for every replay"
+    );
+    rig.assert_v1_root_untouched()?;
+    cleanup.disarm();
+    Ok(())
+}
+
 /// A launch the peer accepted is acknowledged by its receipt. When the first
 /// observation after that receipt fails, the origin records the reference and
 /// observes it later; it never reads the accepted launch as a failed one and

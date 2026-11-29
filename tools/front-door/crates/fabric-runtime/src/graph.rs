@@ -220,6 +220,7 @@ pub fn defer_launch_contention(
         clock,
         admission_seconds,
         policy,
+        false,
     )?;
     Ok(true)
 }
@@ -583,10 +584,11 @@ pub trait AttemptOwner {
         provenant_records::OnStop::default()
     }
 
-    /// Whether to leave a launch that has not reached its host for a later
-    /// pass with a fresh budget, instead of trying it in what this pass has
-    /// left. A deferral sends nothing and spends no launch retry.
-    fn defer_launch(&self, _access: AccessMode, _attempt: &AttemptSpec) -> bool {
+    /// Whether this failed launch left its submission unresolved: it may have
+    /// reached a peer that replays the same origin key idempotently and
+    /// acknowledges an accepted one. Such a launch is replayed on a later pass
+    /// and spends no launch retry. Owners without that replay keep the default.
+    fn submission_unresolved(&self, _attempt: &GraphAttempt, _error: &Self::Error) -> bool {
         false
     }
 
@@ -2769,9 +2771,6 @@ fn observe_attempt<R: AttemptOwner, J: GraphJournal>(
     let mut launch_attempt = node.attempt.clone().unwrap_or_default();
     if !node.write_scope.is_empty() {
         launch_attempt.write_scope = node.write_scope.clone();
-    }
-    if stored_ref.is_none() && owner.defer_launch(node.access, &launch_attempt) {
-        return Ok(None);
     }
     let observation = match owner.observe_or_start(
         key,

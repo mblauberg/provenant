@@ -83,7 +83,6 @@
       "domains.wait.advance_budget_ms",
       "domains.wait.max_timeout_seconds",
       "domains.fabric.project_projection",
-      "domains.fabric.peer_launch_floor_ms",
       "policy.default",
       "domains.review.later_rounds",
       "domains.review.adjudicator_route",
@@ -1529,12 +1528,6 @@
       "default": "auto",
       "status": "declared",
       "effect": "How a peer resolves a project for reads: locate it, mirror a snapshot, or try both."
-    },
-    "domains.fabric.peer_launch_floor_ms": {
-      "type": "int",
-      "default": 5000,
-      "status": "declared",
-      "effect": "Least budget a peer reader launch needs; with less left a pass defers it to a later pass instead of spending a launch retry. Capped at one tick subject's budget."
     },
     "policy.default": {
       "type": "enum",

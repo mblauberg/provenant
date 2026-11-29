@@ -839,6 +839,7 @@ fn next_attempt_transition_requests_only_the_facts_its_disposition_needs() {
         extra: Default::default(),
         policy: Default::default(),
         failures: 1,
+        unresolved: 0,
         deadline: Some(at(10)),
         wake_at: Some(at(5)),
         reason: Some("busy".into()),

@@ -1415,6 +1415,7 @@ fn recover_provisioning(
                 extra: Default::default(),
                 policy: Default::default(),
                 failures: 0,
+                unresolved: 0,
                 deadline: Some(
                     wall.checked_add(launch.remaining(now))
                         .map_err(|_| ServiceError::Facade(FacadeError::StateCorrupt))?,

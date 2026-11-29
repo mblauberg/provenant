@@ -633,58 +633,6 @@ fn writer_dirty_diagnostic(
 }
 
 impl BoundGraphOwner<'_> {
-    /// Whether a peer reader launch waits for a later pass rather than start
-    /// in what this pass has left: less than `domains.fabric.peer_launch_floor_ms`
-    /// remains, so the exchange would end before the peer could answer and
-    /// spend a launch retry on a launch it may have accepted. The caller's
-    /// deadline is never extended. The floor is capped at one tick subject's
-    /// budget, so a fresh tick pass always admits the launch. A writer keeps
-    /// its own sealed provisioning budget and never defers here.
-    pub(super) fn peer_launch_deferred(
-        &self,
-        access: provenant_fabric_runtime::graph::AccessMode,
-        attempt: &provenant_fabric_runtime::graph::AttemptSpec,
-    ) -> bool {
-        if access != provenant_fabric_runtime::graph::AccessMode::ReadOnly
-            || self.writer_launch_budget.is_some()
-        {
-            return false;
-        }
-        let Some(name) = attempt.host.as_deref() else {
-            return false;
-        };
-        let local = self.factory.context.identity.host;
-        if matches!(name, "local" | "localhost")
-            || name
-                .parse::<provenant_core::HostId>()
-                .is_ok_and(|host| host == local)
-            || self
-                .factory
-                .context
-                .peer_host(name)
-                .is_none_or(|host| host == local)
-        {
-            return false;
-        }
-        let knob = |config: &provenant_config::ResolvedConfig, key: &str, default: u64| {
-            config
-                .knobs
-                .get(key)
-                .and_then(|knob| knob.value.as_u64())
-                .unwrap_or(default)
-        };
-        let floor_ms = match provenant_config::read_knobs(&self.factory.context.roots) {
-            Ok(config) => knob(&config, "domains.fabric.peer_launch_floor_ms", 5_000).min(
-                knob(&config, "domains.tick.subject_budget_seconds", 10).saturating_mul(1_000),
-            ),
-            Err(_) => 5_000,
-        };
-        self.budget
-            .remaining(self.factory.clock.mono_now())
-            .as_micros()
-            < floor_ms.saturating_mul(1_000)
-    }
-
     fn fast_forward_writer(
         &self,
         directory: &Path,

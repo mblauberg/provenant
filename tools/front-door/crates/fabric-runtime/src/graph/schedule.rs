@@ -2151,6 +2151,7 @@ pub(super) fn advance_schedule<R: AttemptOwner, J: GraphJournal>(
                             extra: Default::default(),
                             policy: owner.launch_retry_policy(),
                             failures: 0,
+                            unresolved: 0,
                             deadline: Some(deadline),
                             wake_at: None,
                             reason: None,

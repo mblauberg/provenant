@@ -1105,7 +1105,10 @@ fn a_contention_deferred_launch_keeps_its_own_warnings() {
 struct AcceptedOwner {
     reads: Vec<Result<AttemptObservation, crate::coordination::facade::FacadeError>>,
     stored: Vec<Option<String>>,
-    defer: bool,
+    /// Scripted fresh launches, oldest first; once spent, a launch is accepted.
+    launches: Vec<crate::coordination::facade::FacadeError>,
+    /// Whether a timed-out or uncertain launch is a peer submission.
+    peer: bool,
     now: Option<provenant_core::WallTime>,
 }
 impl AttemptOwner for AcceptedOwner {
@@ -1119,8 +1122,9 @@ impl AttemptOwner for AcceptedOwner {
     fn wall_now(&self) -> Option<provenant_core::WallTime> {
         self.now
     }
-    fn defer_launch(&self, _: AccessMode, _: &AttemptSpec) -> bool {
-        self.defer
+    fn submission_unresolved(&self, _: &GraphAttempt, error: &Self::Error) -> bool {
+        use crate::coordination::facade::FacadeError;
+        self.peer && matches!(error, FacadeError::Timeout | FacadeError::LaunchUnknown { .. })
     }
     fn observe_or_start(
         &mut self,
@@ -1133,6 +1137,9 @@ impl AttemptOwner for AcceptedOwner {
     ) -> Result<AttemptObservation, Self::Error> {
         self.stored.push(replay.stored_ref.map(str::to_owned));
         if replay.stored_ref.is_none() {
+            if !self.launches.is_empty() {
+                return Err(self.launches.remove(0));
+            }
             return Ok(AttemptObservation::Unknown {
                 attempt_ref: Some("peer/accepted".into()),
             });
@@ -1189,26 +1196,80 @@ fn a_rejected_reference_blocks_the_accepted_attempt_without_relaunching_it() {
 }
 
 #[test]
-fn a_deferred_launch_sends_nothing_and_spends_no_retry() {
+fn an_unresolved_peer_submit_is_replayed_without_spending_a_launch_retry() {
+    use crate::coordination::facade::FacadeError;
     let document = graph(vec![node("one", route("first"))]);
+    let unknown = || FacadeError::LaunchUnknown {
+        detail: Some("ssh timed out after 10s".into()),
+        operation_id: provenant_core::OperationId::parse("peer-submit").unwrap(),
+    };
+    // More unresolved submits than the launch retry limit (3) allows failures.
     let mut owner = AcceptedOwner {
+        launches: vec![unknown(), FacadeError::Timeout, unknown(), unknown(), unknown()],
         reads: vec![Ok(terminal(GraphAttemptOutcome::Succeeded))],
-        defer: true,
+        peer: true,
         now: Some(at(0)),
         ..Default::default()
     };
     let mut journal = MemoryJournal::default();
-    let deferred = advance(&document, &mut owner, &mut journal).unwrap();
-    let progress = &deferred.checkpoint.nodes[0];
-    assert!(owner.stored.is_empty());
-    assert_eq!(progress.state, NodeState::Running);
-    assert!(progress.advance_owner_code.is_none());
-    assert!(progress.launch_retry.as_ref().is_none_or(|retry| retry.failures == 0));
-    assert!(progress.attempts.iter().all(|attempt| attempt.attempt_ref.is_none()));
-    // A later pass with room launches the same attempt key.
-    owner.defer = false;
+    for pass in 0..5 {
+        owner.now = Some(at(pass * 5));
+        let waiting = advance(&document, &mut owner, &mut journal).unwrap();
+        let progress = &waiting.checkpoint.nodes[0];
+        assert_eq!(progress.state, NodeState::Running, "pass {pass}");
+        assert!(progress.advance_code.is_none(), "pass {pass}");
+        assert_eq!(progress.attempts.len(), 1, "pass {pass}: one attempt row");
+        let retry = progress.launch_retry.as_ref().unwrap();
+        assert_eq!(retry.failures, 0, "pass {pass}: no launch failure");
+        assert_eq!(usize::from(retry.unresolved), pass as usize + 1);
+        // A replay repeats the same submission after the first step.
+        assert_eq!(retry.wake_at, Some(at(pass * 5 + 5)));
+    }
+    // The receipt arrives on a later pass: the peer acknowledges the replay.
+    owner.now = Some(at(25));
     let done = advance(&document, &mut owner, &mut journal).unwrap();
-    assert_eq!(done.checkpoint.nodes[0].state, NodeState::Succeeded);
-    assert_eq!(done.checkpoint.nodes[0].attempts.len(), 1);
-    assert_eq!(owner.stored.len(), 2);
+    let progress = &done.checkpoint.nodes[0];
+    assert_eq!(progress.attempts.len(), 1);
+    assert_eq!(progress.attempts[0].attempt_ref.as_deref(), Some("peer/accepted"));
+    assert!(progress.launch_retry.as_ref().is_none_or(|retry| retry.failures == 0));
+    assert_eq!(owner.stored.iter().filter(|stored| stored.is_none()).count(), 6);
+    let settled = advance(&document, &mut owner, &mut journal).unwrap();
+    assert_eq!(settled.checkpoint.nodes[0].state, NodeState::Succeeded);
+}
+
+#[test]
+fn an_unresolved_peer_submit_ends_only_at_its_admission_deadline() {
+    use crate::coordination::facade::FacadeError;
+    let document = graph(vec![node("one", route("first"))]);
+    let mut owner = AcceptedOwner {
+        launches: vec![FacadeError::Timeout, FacadeError::Timeout],
+        peer: true,
+        now: Some(at(0)),
+        ..Default::default()
+    };
+    let mut journal = MemoryJournal::default();
+    advance(&document, &mut owner, &mut journal).unwrap();
+    // The wall-clock admission deadline (3600 s), not a pass slice, ends it.
+    owner.now = Some(at(3600));
+    let blocked = advance(&document, &mut owner, &mut journal).unwrap();
+    let progress = &blocked.checkpoint.nodes[0];
+    assert_eq!(progress.state, NodeState::Blocked);
+    assert_eq!(progress.advance_code.as_deref(), Some("launch_retry_exhausted"));
+    assert_eq!(progress.last_launch_retry.as_ref().map(|retry| retry.failures), Some(0));
+}
+
+#[test]
+fn a_definite_peer_refusal_still_counts_as_a_failed_launch() {
+    use crate::coordination::facade::FacadeError;
+    let document = graph(vec![node("one", route("first"))]);
+    let mut owner = AcceptedOwner {
+        launches: vec![FacadeError::HomeUnavailable],
+        peer: true,
+        now: Some(at(0)),
+        ..Default::default()
+    };
+    let mut journal = MemoryJournal::default();
+    let waiting = advance(&document, &mut owner, &mut journal).unwrap();
+    let retry = waiting.checkpoint.nodes[0].launch_retry.as_ref().unwrap();
+    assert_eq!((retry.failures, retry.unresolved), (1, 0));
 }
