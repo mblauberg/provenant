@@ -78,6 +78,7 @@ fn derived_reason(
     cause: Option<CauseKind>,
     handoff: &HandoffResult,
     launched: bool,
+    done_exit: bool,
 ) -> SettlementClass {
     if outcome == Outcome::Lost {
         return SettlementClass::Lost;
@@ -157,6 +158,18 @@ fn derived_reason(
             .is_some_and(|accepted| !accepted.unfinished() && accepted.validate().is_ok())
     {
         return SettlementClass::CompletedBeforeBudget;
+    }
+    // The done-exit stop leaves a signal exit; the class is what proves the
+    // success, as the budget class does for a budget stop.
+    if done_exit
+        && outcome == Outcome::Succeeded
+        && handoff
+            .as_ref()
+            .ok()
+            .and_then(Option::as_ref)
+            .is_some_and(|accepted| !accepted.unfinished() && accepted.validate().is_ok())
+    {
+        return SettlementClass::CompletedAfterDone;
     }
     if matches!(outcome, Outcome::Succeeded | Outcome::ReviewRequired) {
         return SettlementClass::Completed;
@@ -672,6 +685,7 @@ pub fn settle(evidence: &SettlementEvidence) -> OutcomeFact {
         class_cause,
         &class_declaration,
         custody.launched,
+        custody.done_exit,
     );
     let outcome = settlement_class.rule().terminal_outcome.apply(outcome);
     let stop =

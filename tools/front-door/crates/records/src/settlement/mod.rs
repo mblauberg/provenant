@@ -77,6 +77,10 @@ pub struct CustodyFacts {
     pub process_exit: bool,
     pub stall: Option<CauseKind>,
     pub identity: IdentityEvidence,
+    /// Run ended the provider with its done-exit stop (`declared_done`) after
+    /// the lane declared done.
+    #[serde(default)]
+    pub done_exit: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -250,6 +254,7 @@ impl CustodyFacts {
                 eof_fragment_unsettles: false,
                 route: RouteIdentityFact::Observed,
             },
+            done_exit: false,
         }
     }
 }

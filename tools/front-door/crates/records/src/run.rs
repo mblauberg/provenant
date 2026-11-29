@@ -2447,6 +2447,9 @@ settlement_classes! {
     Completed { code: "completed", source: Provider, release: Release, outcome: Preserve, stop: None },
     /// A complete handoff preceded the host token-budget stop.
     CompletedBeforeBudget { code: "completed_before_budget", source: Host, release: Release, outcome: Succeeded, stop: Some(crate::stop::StopCause::TokenBudget) },
+    /// A valid `done` declaration preceded the host's done-exit stop of a
+    /// provider that stayed running; the stop's signal exit is not a failure.
+    CompletedAfterDone { code: "completed_after_done", source: Host, release: Release, outcome: Succeeded, stop: None },
     /// The provider finished without a final handoff, so nothing was reported.
     HandoffMissing { code: "handoff_missing", source: Provider, release: Hold, outcome: ReviewRequired, stop: Some(crate::stop::StopCause::HandoffMissing) },
     /// A final handoff was present but malformed; retain its field diagnostics.

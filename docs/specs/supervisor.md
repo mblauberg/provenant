@@ -125,7 +125,9 @@ lengthens it. The hint is shared across the provider's streams: any later
 output on any stream withdraws it.
 
 Settlement reads a `declared_done` stop with a valid `done` declaration as a
-natural completion: the TERM's signal exit is neither failed nor cancelled, the
+natural completion, class `completed_after_done`, which is what lets a success
+with a signal exit pass the store and reader gates, as `completed_before_budget`
+does for a budget stop: the TERM's signal exit is neither failed nor cancelled, the
 declaration supplies a missing or cut-off answer, and writer harvest, import
 and delivery run as for a provider that exited on its own. Writer validation can
 still veto the success. The stop never upgrades a declaration other than `done`.

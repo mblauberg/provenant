@@ -329,6 +329,7 @@ fn attempt_record_enum_names_are_a_deliberate_contract() -> TestResult {
         &[
             "completed",
             "completed_before_budget",
+            "completed_after_done",
             "handoff_missing",
             "handoff_malformed",
             "empty_result",

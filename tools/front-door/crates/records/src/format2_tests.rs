@@ -445,6 +445,7 @@ fn evidence_for(
                 eof_fragment_unsettles: false,
                 route: crate::settlement::RouteIdentityFact::Observed,
             },
+            done_exit: false,
         },
         policy: crate::settlement::policy::SettlementPolicy::shipped(),
     }

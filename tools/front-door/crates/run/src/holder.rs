@@ -3973,6 +3973,7 @@ impl RunStore {
                         provenant_records::settlement::RouteIdentityFact::Observed
                     },
                 ),
+                done_exit: completed_done_exit,
             },
             policy: settlement_policy,
         };

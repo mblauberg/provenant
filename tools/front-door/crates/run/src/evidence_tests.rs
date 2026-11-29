@@ -58,6 +58,7 @@ fn evidence(pinned: Option<GitOid>, head: Option<GitOid>) -> SettlementEvidence 
                 eof_fragment_unsettles: false,
                 route: provenant_records::settlement::RouteIdentityFact::Observed,
             },
+            done_exit: false,
         },
         policy: provenant_records::settlement::policy::SettlementPolicy::shipped(),
     }

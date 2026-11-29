@@ -1097,7 +1097,8 @@ impl RunStore {
             Outcome::Succeeded | Outcome::ReviewRequired
         ) && (exit.never_spawned
             || (outcome_exit != Some(0)
-                && publication.fact.settlement_class != SettlementClass::CompletedBeforeBudget))
+                && publication.fact.settlement_class.rule().terminal_outcome
+                    != provenant_records::run::SettlementTerminalOutcome::Succeeded))
         {
             return Err(RunError::Validation("success lacks verified provider exit"));
         }

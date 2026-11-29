@@ -92,6 +92,7 @@ fn base(lane: LaneRole, outcome: Outcome, cause: Option<CauseKind>) -> Settlemen
                 eof_fragment_unsettles: false,
                 route: provenant_records::settlement::RouteIdentityFact::Observed,
             },
+            done_exit: false,
         },
         policy: SettlementPolicy::shipped(),
     }
@@ -227,6 +228,11 @@ fn rows() -> Vec<Row> {
         Some(CauseKind::TokenBudget),
     );
     budget.handoff = accepted(handoff(HandoffStatus::Done, "Delivered and pushed"));
+
+    // Run's done-exit stop leaves a signal exit; the class proves the success.
+    let mut done_exit = base(LaneRole::Reader, Outcome::Succeeded, None);
+    done_exit.custody.done_exit = true;
+    done_exit.handoff = accepted(handoff(HandoffStatus::Done, "Finished"));
 
     let mut prelaunch = base(LaneRole::ModelWriter, Outcome::Failed, None);
     prelaunch.custody.launched = false;
@@ -434,6 +440,16 @@ fn rows() -> Vec<Row> {
             progress: None,
         },
         Row {
+            name: "done-exit completion",
+            evidence: done_exit,
+            outcome: Outcome::Succeeded,
+            cause: None,
+            reason: SettlementClass::CompletedAfterDone,
+            stop: None,
+            signals: vec![],
+            progress: None,
+        },
+        Row {
             name: "pre-launch refusal",
             evidence: prelaunch,
             outcome: Outcome::Failed,
@@ -444,6 +460,18 @@ fn rows() -> Vec<Row> {
             progress: None,
         },
     ]
+}
+
+/// The done-exit class proves only a `done` declaration: an unfinished one
+/// keeps its declared stop and never reads as success.
+#[test]
+fn done_exit_never_upgrades_an_unfinished_declaration() {
+    let mut evidence = base(LaneRole::Reader, Outcome::Succeeded, None);
+    evidence.custody.done_exit = true;
+    evidence.handoff = accepted(handoff(HandoffStatus::StoppedEarly, "More work remains."));
+    let fact = settle(&evidence);
+    assert_eq!(fact.settlement_class, SettlementClass::DeclaredStop);
+    assert_ne!(fact.outcome, Outcome::Succeeded);
 }
 
 #[test]
