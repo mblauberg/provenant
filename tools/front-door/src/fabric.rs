@@ -25,7 +25,6 @@ mod graph_auto_settle;
 mod graph_document;
 pub(crate) mod owner;
 pub(crate) mod peer;
-mod peer_root;
 mod peer_source_binding;
 pub(crate) mod progress;
 mod queue_adoption;
