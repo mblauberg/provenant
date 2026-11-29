@@ -1483,6 +1483,9 @@ pub(super) fn gc_preview_budget_ends_only_its_class() -> Result {
         rig.state.join("config.toml"),
         "schema_version=1\n[gc]\npreview_budget='0s'\n",
     )?;
+    // A preview creates nothing, so an applied pass first leaves the state a
+    // host has: the utility home a read-only context opens for a later class.
+    ok(&rig, &["gc", "--apply", "--json"])?;
     let (_, context) = writer_context(&rig)?;
     let store = open_writer_store(&context)?;
     let clock = provenant_os::clock::SystemClock::new();
