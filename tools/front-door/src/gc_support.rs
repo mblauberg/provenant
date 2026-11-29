@@ -971,9 +971,15 @@ pub(crate) struct StaleGraph {
     pub evidence: &'static str,
 }
 
+/// Names a stale-graph scan the sweep deadline cut short, so an unchecked
+/// graph is never reported as clean.
+pub(crate) const STALE_GRAPH_SCAN_CUT: &str = "stale graph scan stopped at the sweep deadline";
+
 /// List old paused/pending graphs with local landed evidence. Every read is
 /// best effort: an unreadable checkpoint or store yields a warning, never a
-/// refusal to collect the rest of the machine.
+/// refusal to collect the rest of the machine. The scan observes `cancel`,
+/// the sweep deadline, between graphs so it cannot outlive `--timeout`.
+/// Spec: docs/specs/disk.md#bounded-sweeps
 pub(crate) fn stale_graphs(
     roots: &Roots,
     projects: &[provenant_core::ProjectId],
@@ -1000,8 +1006,15 @@ pub(crate) fn stale_graphs(
     )
     .unwrap_or(None);
     let contributions = Contributions::open_read_only(state.as_path(), &request).unwrap_or(None);
+    let cut = |project: &provenant_core::ProjectId| {
+        format!("{project}: {STALE_GRAPH_SCAN_CUT}; graphs from here on were not checked")
+    };
 
-    for project in projects {
+    'projects: for project in projects {
+        if cancel.is_cancelled() {
+            warnings.push(cut(project));
+            break;
+        }
         let ids = match FileJournal::graph_ids(state, *project) {
             Ok(ids) => ids,
             Err(error) => {
@@ -1010,6 +1023,10 @@ pub(crate) fn stale_graphs(
             }
         };
         for name in ids {
+            if cancel.is_cancelled() {
+                warnings.push(cut(project));
+                break 'projects;
+            }
             let Some(checkpoint) = FileJournal::read_status_checkpoint(state, *project, &name)
                 .unwrap_or_else(|error| {
                     warnings.push(format!(
@@ -1488,5 +1505,36 @@ mod tests {
         assert!(snapshot.borrow().is_none());
         assert!(failed.get());
         assert_eq!(rescans.get(), 1);
+    }
+
+    /// The stale-graph advisory shares the sweep deadline: a scan the deadline
+    /// cut says so, and an uncut scan never claims a cut.
+    /// Spec: docs/specs/disk.md#bounded-sweeps
+    #[test]
+    fn a_stale_graph_scan_names_a_deadline_cut_only_when_cut()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let base = temp.path().canonicalize()?;
+        let mut inputs = provenant_core::RootInputs::new(base.join("home"), base.join("checkout"));
+        inputs.state_dir = Some(base.join("state"));
+        let roots = inputs.resolve(&provenant_os::fs::SystemPathResolver)?;
+        provenant_os::fixture::private_state_dir(roots.state.as_path())?;
+        let projects = [provenant_core::ProjectId::from_bytes([41; 16])];
+        for cut in [false, true] {
+            let cancel = CancelToken::new();
+            if cut {
+                cancel.cancel();
+            }
+            let (stale, warnings) = stale_graphs(&roots, &projects, 0, 0, &SystemClock, &cancel);
+            assert!(stale.is_empty());
+            assert_eq!(
+                warnings
+                    .iter()
+                    .any(|warning| warning.contains(STALE_GRAPH_SCAN_CUT)),
+                cut,
+                "{warnings:?}"
+            );
+        }
+        Ok(())
     }
 }

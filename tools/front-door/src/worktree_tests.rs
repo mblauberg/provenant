@@ -294,6 +294,7 @@ fn suite(args: &[std::ffi::OsString]) -> std::io::Result<()> {
             "graph_run_refuses_unavailable_reader_route",
             "gc_reports_terminal_tmp_details_and_compact_text_count",
             "gc_bounded_passes_collect_settled_scratch_and_keep_busy_custody",
+            "gc_preview_budget_ends_only_its_class",
             "lane_prepare_isolates_nested_state",
             "lane_prepare_isolates_nested_claude_state",
             "lane_prepare_isolates_nested_writer_state",
@@ -393,6 +394,7 @@ fn suite(args: &[std::ffi::OsString]) -> std::io::Result<()> {
                 }
                 "gc_reports_terminal_tmp_details_and_compact_text_count" => gc_reports_terminal_tmp_details_and_compact_text_count(),
                 "gc_bounded_passes_collect_settled_scratch_and_keep_busy_custody" => gc_bounded_passes_collect_settled_scratch_and_keep_busy_custody(),
+                "gc_preview_budget_ends_only_its_class" => gc_preview_budget_ends_only_its_class(),
                 "lane_prepare_isolates_nested_state" => lane_prepare_isolates_nested_state(),
                 "lane_prepare_isolates_nested_claude_state" => lane_prepare_isolates_nested_claude_state(),
                 "lane_prepare_isolates_nested_writer_state" => {

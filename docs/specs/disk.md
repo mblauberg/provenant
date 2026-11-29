@@ -174,18 +174,21 @@ scratch collection precedes the broader provider-state and payload-cap scans so
 they cannot consume its first pass budget. Within each resume page, scratch
 candidates are ranked largest first by a bounded best-effort census; the
 sequence cursor still advances past the whole page, so a stop resumes without
-repeating work. A preview observes the overridable `gc.preview_budget` (default
-`1s`, with its source reported), distinct from `gc.sweep_budget` which bounds
-applied collection. When either budget stops a pass, exit 3 names the budget,
-its value and source and how to raise it. The report carries reclaimed bytes
+repeating work. Each run-store class preview (attempt scratch, provider state,
+payload cap) stops at the overridable `gc.preview_budget` (default `1s`,
+source reported) and the pass moves on; `gc.sweep_budget`, capped by
+`--timeout`, bounds every pass. A budget stop exits 0 with a `GC_BUDGET_STOP`
+warning naming the budget, value and source; only an applied pass saves a
+cursor. The report carries reclaimed bytes
 for every retention class it measured, naming unmeasured classes rather than
 reporting them as zero. `check` warns with `ATTEMPT_SCRATCH_HIGH` when measured
 attempt scratch exceeds the configured `gc.scratch_warning_share` of free space;
 zero disables the warning and positive shares retain their configured precision.
-The advisory dweller census runs
-after the collection classes: one bounded observation is cached for the whole
-pass and reused for every settled attempt
-and terminal worktree instead of re-walking the process table per candidate.
+The advisory stale-graph scan, then the dweller census, run after the
+collection classes within the sweep deadline; a cut scan says so. The census
+caches one bounded observation for the whole pass and reuses it for every
+settled attempt and terminal worktree instead of re-walking the process table
+per candidate.
 A census cut short by its bound or the sweep deadline is reported incomplete;
 an undecided candidate is kept, never treated as free. The report names how
 many settled candidates the pass decided, collected and deferred, with the
@@ -195,8 +198,9 @@ bytes were not measured. Deferred paths and byte observations refer to
 A preview labels reclaimable bytes and candidates it
 would collect; a class not reached is reported as unmeasured. Partially removed
 bytes count as reclaimed, never as retained.
-- Why: a large or abandoned sweep must not prevent later collection, and a
-  slow census must never spend the budget that collection needs.
+- Why: a large or abandoned sweep must not prevent later collection, a slow
+  census must never spend the budget that collection needs, and a preview,
+  which cannot resume, must still reach later classes.
 
 Collection belongs to [worktrees](supervisor.md#worktrees) and
 [state retention](state.md#retention-keeps-evidence).
