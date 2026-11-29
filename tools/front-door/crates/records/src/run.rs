@@ -149,6 +149,12 @@ pub struct WorkContext {
     /// Stamped by trusted graph launch admission, never inferred from labels.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub graph_template_launch: bool,
+    /// Stamped by graph launch admission: the attempt's node is a review, by
+    /// role, template behaviour or delivery review alike. A receiver that runs
+    /// a placed node keeps this one identity and derives the review range in
+    /// its own checkout, as the origin would have.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub review_launch: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preset: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

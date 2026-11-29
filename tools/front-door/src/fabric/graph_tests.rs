@@ -1846,6 +1846,29 @@ mod graph_review_tests {
         Ok(())
     }
 
+    /// A template review drops its role for its behaviour, and neither crosses
+    /// a peer submit; the receiver's node keeps only the work context. The
+    /// stamped review identity there makes it a review, so it derives the
+    /// range in its own checkout (#4186).
+    #[test]
+    fn a_placed_node_keeps_the_stamped_review_identity_of_its_context()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use provenant_fabric_runtime::graph::{GraphNode, is_review_node};
+        for (stamped, access, expected) in [
+            (true, "read_only", true),
+            (false, "read_only", false),
+            (true, "worktree_write", false),
+        ] {
+            let node: GraphNode = serde_json::from_value(serde_json::json!({
+                "id":"read", "access":access, "prompt":"Review",
+                "route":{"alias":"senior"},
+                "context":{"graph_id":"g", "node_id":"review", "review_launch":stamped}
+            }))?;
+            assert_eq!(is_review_node(&node), expected, "{stamped} {access}");
+        }
+        Ok(())
+    }
+
     #[test]
     fn expanded_review_roles_include_lenses_verification_and_synthesis()
     -> Result<(), Box<dyn std::error::Error>> {

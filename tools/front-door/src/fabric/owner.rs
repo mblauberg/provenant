@@ -2362,49 +2362,50 @@ impl BoundGraphOwner<'_> {
         }
         // A remote parent is one origin node until its receiver-owned graph
         // has drained, including children that outlive the provider process.
-        if remote_target
-            && attempt.peer.peer_subtree.as_ref().is_some_and(|subtree| {
-                matches!(
-                    subtree.status,
-                    provenant_records::graph::GraphStatus::Pending
-                        | provenant_records::graph::GraphStatus::Paused
-                )
-            })
-        {
-            return Ok(AttemptObservation::Pending {
-                attempt_ref: reference,
-            });
-        }
         // The receiver's graph owns its root's stop retries and quota redraws
         // (it carries the route's peer retry limit). Once that graph has
-        // drained, its root's final attempt settles this node, not the first
-        // attempt the receipt named: settling on a redrawn attempt's stop
-        // would restart work the receiver already finished.
-        let (attempt, target, reference) = if remote_target
-            && let Some(settled) = super::peer::peer_root_settled_ref(&attempt.peer, &key.node_id)
-            && reference.as_deref() != Some(settled)
-        {
-            let settled = settled.to_owned();
-            let (host, id) = settled.split_once('/').ok_or(FacadeError::StateCorrupt)?;
-            let host = host.parse().map_err(|_| FacadeError::StateCorrupt)?;
-            if target.host != Some(host) {
-                return Err(FacadeError::StateCorrupt);
+        // drained, or paused with no chair of its own, its root's final
+        // attempt settles this node, not the first attempt the receipt named:
+        // settling on a redrawn attempt's stop would restart work the receiver
+        // already finished, and a refused redraw is the root's real outcome.
+        let settlement = remote_target
+            .then(|| super::peer_root::peer_root_settlement(&attempt.peer, &key.node_id))
+            .flatten();
+        match settlement {
+            Some(super::peer_root::PeerRootSettlement::Running) => {
+                return Ok(AttemptObservation::Pending {
+                    attempt_ref: reference,
+                });
             }
-            let target = AttemptTarget {
-                extra: Default::default(),
-                host: Some(host),
-                attempt: id.parse().map_err(|_| FacadeError::StateCorrupt)?,
-            };
-            let record = owner.snapshot(target.clone(), self.budget, self.cancel)?;
-            if record.key.node() != key.node_id
-                || !super::peer::peer_origin_matches(&record.peer, &expected_origin)
+            Some(super::peer_root::PeerRootSettlement::Refused { outcome }) => {
+                return Ok(super::peer_root::refused_peer_root(reference, outcome));
+            }
+            _ => {}
+        }
+        let (attempt, target, reference) =
+            if let Some(super::peer_root::PeerRootSettlement::Settled(settled)) = settlement
+                && reference.as_deref() != Some(settled.as_str())
             {
-                return Err(FacadeError::StateCorrupt);
-            }
-            (record, target, Some(settled))
-        } else {
-            (attempt, target, reference)
-        };
+                let (host, id) = settled.split_once('/').ok_or(FacadeError::StateCorrupt)?;
+                let host = host.parse().map_err(|_| FacadeError::StateCorrupt)?;
+                if target.host != Some(host) {
+                    return Err(FacadeError::StateCorrupt);
+                }
+                let target = AttemptTarget {
+                    extra: Default::default(),
+                    host: Some(host),
+                    attempt: id.parse().map_err(|_| FacadeError::StateCorrupt)?,
+                };
+                let record = owner.snapshot(target.clone(), self.budget, self.cancel)?;
+                if record.key.node() != key.node_id
+                    || !super::peer::peer_origin_matches(&record.peer, &expected_origin)
+                {
+                    return Err(FacadeError::StateCorrupt);
+                }
+                (record, target, Some(settled))
+            } else {
+                (attempt, target, reference)
+            };
         self.observe_terminal(
             &mut owner,
             attempt,
@@ -3381,6 +3382,9 @@ impl BoundGraphOwner<'_> {
                 return Err(FacadeError::StateCorrupt);
             }
             context.graph_template_launch = true;
+            // The one review identity a receiver keeps for a placed node; the
+            // role alone loses a template review's behaviour (#4186).
+            context.review_launch = review_launch;
         }
         if peer_root && !accepted {
             // The receiver's graph provenance was authenticated at peer

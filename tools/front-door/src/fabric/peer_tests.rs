@@ -4,65 +4,6 @@
 mod output_projection_tests;
 
 #[cfg(test)]
-mod peer_root_settled_tests {
-    use super::*;
-    use serde_json::json;
-
-    fn row(state: &str, reference: Option<&str>) -> serde_json::Value {
-        json!({
-            "launched": true,
-            "key": {"graph_id": "peer-g", "node_id": "read", "route_index": 0, "attempt": 1},
-            "route": {},
-            "state": state,
-            "attempt_ref": reference,
-            "outcome": null,
-            "launch_actor": "actor",
-        })
-    }
-
-    fn fields(nodes: serde_json::Value) -> provenant_records::run::PeerGraphFields {
-        serde_json::from_value(json!({
-            "peer_subtree": {
-                "status": "complete",
-                "outcome": null,
-                "next_node": null,
-                "checkpoint": {
-                    "schema_version": 1,
-                    "graph_id": "peer-g",
-                    "plan_digest": "sha256:0",
-                    "cancelled": false,
-                    "nodes": nodes,
-                },
-            },
-        }))
-        .unwrap()
-    }
-
-    #[test]
-    fn a_drained_peer_root_settles_on_its_final_attempt_not_the_first_receipt() {
-        // The receiver redrew its root after a quota stop: the latest settled
-        // attempt, listed first, is the one that settles the origin node.
-        let redrawn = fields(json!([{
-            "id": "read", "state": "succeeded", "worktree": null,
-            "attempts": [row("terminal", Some("peer/final"))],
-        }]));
-        assert_eq!(peer_root_settled_ref(&redrawn, "read"), Some("peer/final"));
-        // An unlaunched latest row falls back to the latest settled one.
-        let refused = fields(json!([{
-            "id": "read", "state": "blocked", "worktree": null,
-            "attempts": [row("terminal", None), row("terminal", Some("peer/stopped"))],
-        }]));
-        assert_eq!(peer_root_settled_ref(&refused, "read"), Some("peer/stopped"));
-        // Another node's rows never stand in for the root.
-        assert_eq!(peer_root_settled_ref(&redrawn, "write"), None);
-        assert_eq!(
-            peer_root_settled_ref(&provenant_records::run::PeerGraphFields::default(), "read"),
-            None
-        );
-    }
-}
-
-#[cfg(test)]
 mod host_aggregate_tests {
     use super::*;
     use provenant_records::Outcome;

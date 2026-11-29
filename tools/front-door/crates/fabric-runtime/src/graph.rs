@@ -142,6 +142,8 @@ pub const CONFLICT_GUIDANCE: &str =
 pub fn is_review_node(node: &GraphNode) -> bool {
     node.access == AccessMode::ReadOnly
         && (node.delivery_review.is_some()
+            // A placed node carries the origin's stamped review identity.
+            || node.context.as_ref().is_some_and(|context| context.review_launch)
             || node.role.as_deref().is_some_and(|role| {
                 role == "lens" || role.starts_with("lens.") || role.starts_with("review.")
             })
@@ -1309,6 +1311,8 @@ fn node_context(plan: &PlannedGraph, node: &PlannedNode) -> provenant_records::r
     provenant_records::run::WorkContext {
         budget_sources: context.budget_sources.clone(),
         graph_template_launch: false,
+        // Launch admission stamps the node's own review identity.
+        review_launch: false,
         writer_predecessor: None,
         delivery_queue_writer_adoption: false,
         extra: Default::default(),

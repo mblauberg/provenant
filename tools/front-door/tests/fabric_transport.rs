@@ -1720,7 +1720,7 @@ fn a_placed_review_of_a_commit_only_the_peer_holds_is_sent_with_its_declared_bas
             "schema_version": support::GRAPH_DOCUMENT_SCHEMA_VERSION,
             "graph_id": "placed-review",
             "nodes": [{
-                "id": "review", "role": "lens.correctness-spec", "prompt": "Review subject",
+                "id": "review", "review_behaviour": "lens", "prompt": "Review subject",
                 "access": "read_only", "attempt": {"host": "workshop"},
                 "route": {"adapter": "codex", "model": "gpt-6-luna", "effort": "low"},
                 "source": {"type": "commit", "commit": subject},
@@ -1728,7 +1728,8 @@ fn a_placed_review_of_a_commit_only_the_peer_holds_is_sent_with_its_declared_bas
             }]
         }))?,
     )?;
-    let (status, launched) = json_command(
+    // The run exits non-zero once the peer's route refusal settles the node.
+    let (_, launched) = json_command(
         &rig,
         &[
             "run",
@@ -1737,7 +1738,7 @@ fn a_placed_review_of_a_commit_only_the_peer_holds_is_sent_with_its_declared_bas
             "--json",
         ],
     )?;
-    assert_eq!(status, 0, "{launched}");
+    assert!(launched["data"]["checkpoint"].is_object(), "{launched}");
     // The fixture peer has no verified codex readiness, so its attempt ends
     // in its own route refusal; what matters is that the peer accepted it.
     let placed = tick_until(

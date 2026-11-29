@@ -1750,8 +1750,9 @@ pub(crate) fn peer_submit_graph(
           "settlement_retries":retry}],
     }))
     .map_err(|_| FacadeError::StateCorrupt)?;
-    // Preserve the origin's semantic role so review launches use the same
-    // comparison-base path as local graph nodes, including exact model routes.
+    // Preserve the origin's semantic role for exact model routes. Review
+    // identity travels as the context's stamped `review_launch`, which the
+    // node keeps through `context`, so every review shape derives its range.
     document.nodes[0].role = origin.role.clone();
     // Carry the sender-staged fixture bytes, not a sender path, so the peer
     // places exactly the same fixture in its own candidate scratch.
@@ -2307,30 +2308,6 @@ pub(crate) fn peer_graph_fields_page(
         peer_subtree: Some(subtree),
         ..Default::default()
     })
-}
-
-/// The reference of the receiver root's latest settled attempt, when its
-/// drained subtree names one. The projection lists each node's latest attempt
-/// first, then its latest settled one.
-pub(super) fn peer_root_settled_ref<'a>(
-    fields: &'a provenant_records::run::PeerGraphFields,
-    node: &str,
-) -> Option<&'a str> {
-    fields
-        .peer_subtree
-        .as_ref()?
-        .checkpoint
-        .nodes
-        .iter()
-        .find(|row| row.id == node)?
-        .attempts
-        .iter()
-        .find(|attempt| {
-            attempt.state == provenant_records::graph::AttemptState::Terminal
-                && attempt.attempt_ref.is_some()
-        })?
-        .attempt_ref
-        .as_deref()
 }
 
 pub(super) fn peer_origin_matches(
