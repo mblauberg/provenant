@@ -1461,11 +1461,14 @@ fn unresolved_peer_submits_are_replayed_until_the_peer_acknowledges_them() -> Re
     let node = &unknown["data"]["checkpoint"]["nodes"][0];
     assert_eq!(node["state"], "running", "{unknown}");
     assert!(node["launch_retry"]["failures"].is_null(), "{unknown}");
+    // The fixture peer has no verified codex readiness, so its attempt ends
+    // in its own route refusal; what matters here is that the origin
+    // acknowledged that one attempt instead of failing the launch.
     let settled = tick_until(
         &rig,
         "unresolved-submit",
         std::time::Duration::from_secs(20),
-        |checkpoint| checkpoint["nodes"][0]["state"] == "succeeded",
+        |checkpoint| checkpoint["nodes"][0]["attempts"][0]["state"] == "terminal",
     )?;
     let node = &settled["data"]["checkpoint"]["nodes"][0];
     let reference = node["attempts"][0]["attempt_ref"]
@@ -1477,8 +1480,9 @@ fn unresolved_peer_submits_are_replayed_until_the_peer_acknowledges_them() -> Re
         Some(1),
         "{settled}"
     );
-    assert!(node["advance_code"].is_null(), "{settled}");
-    assert!(node["launch_retry"]["failures"].is_null(), "{settled}");
+    assert_ne!(node["advance_code"], "launch_retry_exhausted", "{settled}");
+    assert!(node["launch_retry"].is_null(), "{settled}");
+    assert!(node["last_launch_retry"].is_null(), "{settled}");
     assert_eq!(std::fs::read_to_string(&lost)?.trim(), "0");
     assert_eq!(
         std::fs::read_dir(rig.root.join("peer-state/attempts"))?.count(),
