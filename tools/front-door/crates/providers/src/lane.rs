@@ -1072,17 +1072,21 @@ impl LaneRuntime<'_> {
             .map(|(_, value)| value.clone())
             .unwrap_or_else(|| "/usr/bin:/bin".into());
         if std::env::split_paths(&search_path).next().as_deref() != Some(bin.as_path()) {
-            let next = std::env::join_paths(
+            match std::env::join_paths(
                 std::iter::once(bin.clone()).chain(std::env::split_paths(&search_path)),
-            )
-            .map_err(|_| {
-                authority(
-                    "the Provenant launcher cannot be placed first in PATH",
-                    ProviderError::InvalidPath,
-                )
-            })?;
-            env.retain(|(key, _)| key != "PATH");
-            env.push(("PATH".into(), next));
+            ) {
+                Ok(next) => {
+                    env.retain(|(key, _)| key != "PATH");
+                    env.push(("PATH".into(), next));
+                }
+                // The search path stays as it was; the pinned variables below
+                // still name the lane for a `provenant` found elsewhere.
+                Err(_) => crate::launch::policy_warning(
+                    policy,
+                    "LANE_LAUNCHER_PATH_NONE",
+                    "the Provenant launcher directory cannot be encoded in PATH and was left off it",
+                )?,
+            }
         }
         if !setup.contains(&SetupStep::CreateDir(bin.clone())) {
             setup.push(SetupStep::CreateDir(bin.clone()));
