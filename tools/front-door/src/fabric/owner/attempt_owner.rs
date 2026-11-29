@@ -357,6 +357,21 @@ impl provenant_fabric_runtime::graph::AttemptOwner for BoundGraphOwner<'_> {
         policy
     }
 
+    /// A peer submit that timed out or lost its reply may have been accepted.
+    /// The peer replays the same origin key and acknowledges an accepted,
+    /// finished or blocked one, so a later pass replays it, whatever budget
+    /// that pass has. A definite refusal still counts as a failed launch.
+    fn submission_unresolved(
+        &self,
+        attempt: &provenant_fabric_runtime::graph::GraphAttempt,
+        error: &FacadeError,
+    ) -> bool {
+        matches!(
+            error,
+            FacadeError::Timeout | FacadeError::LaunchUnknown { .. }
+        ) && self.uncertain_peer_placement(attempt)
+    }
+
     fn begin_launch(
         &mut self,
         access: provenant_fabric_runtime::graph::AccessMode,

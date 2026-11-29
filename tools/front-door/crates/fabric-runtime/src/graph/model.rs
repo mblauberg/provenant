@@ -290,6 +290,10 @@ pub struct LaunchRetry {
     /// Failed launches so far, counting the initial launch.
     #[serde(default, skip_serializing_if = "is_zero_u8")]
     pub failures: u8,
+    /// Replays of a submission whose outcome the peer has not yet answered.
+    /// They spend no launch retry; only the admission deadline bounds them.
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub unresolved: u8,
     /// Absolute end of this attempt's launch admission window.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deadline: Option<provenant_core::WallTime>,

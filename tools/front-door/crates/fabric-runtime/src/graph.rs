@@ -220,6 +220,7 @@ pub fn defer_launch_contention(
         clock,
         admission_seconds,
         policy,
+        false,
     )?;
     Ok(true)
 }
@@ -581,6 +582,14 @@ pub trait AttemptOwner {
     /// sealed in the checkpoint. A node's own `on_stop` entry wins over them.
     fn graph_on_stop_defaults(&self) -> provenant_records::OnStop {
         provenant_records::OnStop::default()
+    }
+
+    /// Whether this failed launch left its submission unresolved: it may have
+    /// reached a peer that replays the same origin key idempotently and
+    /// acknowledges an accepted one. Such a launch is replayed on a later pass
+    /// and spends no launch retry. Owners without that replay keep the default.
+    fn submission_unresolved(&self, _attempt: &GraphAttempt, _error: &Self::Error) -> bool {
+        false
     }
 
     /// Restore a writer's sealed deadline, or start its launch allowance before binding.
@@ -2851,6 +2860,23 @@ fn observe_attempt<R: AttemptOwner, J: GraphJournal>(
                 },
                 journal,
             )?;
+            return Ok(None);
+        }
+        // An accepted attempt that its host definitely cannot show (a missing
+        // or rejected reference) blocks visibly with its reference kept. It is
+        // never relaunched; a transient read failure is retried by the next pass.
+        Err(error)
+            if next_attempt::observation_refused(&error)
+                && checkpoint.nodes[node_index]
+                    .attempts
+                    .last()
+                    .is_some_and(|last| {
+                        last.state != AttemptState::Terminal && last.attempt_ref.is_some()
+                    }) =>
+        {
+            owner.take_launch_warnings();
+            next_attempt::block_unobservable(&mut *checkpoint, node_index, &error);
+            journal.save(&*checkpoint).map_err(GraphError::Journal)?;
             return Ok(None);
         }
         Err(error) => {

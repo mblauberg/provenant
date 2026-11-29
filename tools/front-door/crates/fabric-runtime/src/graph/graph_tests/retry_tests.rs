@@ -836,6 +836,7 @@ fn subtree_stop_clears_a_launch_retry_wake_when_no_process_was_accepted() {
         Some(now),
         60,
         LaunchRetryPolicy::default(),
+        false,
     )
     .unwrap();
     asks::refresh_wake(&mut checkpoint);

@@ -1882,6 +1882,39 @@ pub(crate) fn peer_graph_name(
     ))
 }
 
+/// The refusal a peer root node settled with before its launch was accepted,
+/// carrying the peer's own cause so the origin fails at once with it.
+fn peer_settled_refusal(
+    node: &provenant_fabric_runtime::graph::NodeProgress,
+) -> Option<FacadeError> {
+    use provenant_records::graph::NodeState;
+    if !matches!(
+        node.state,
+        NodeState::Blocked | NodeState::Failed | NodeState::Skipped
+    ) {
+        return None;
+    }
+    let code = node
+        .advance_owner_code
+        .as_deref()
+        .or(node.advance_code.as_deref())
+        .unwrap_or("PEER_LAUNCH_REFUSED");
+    let detail = node
+        .advance_note
+        .as_deref()
+        .or(node.skip_reason.as_deref())
+        .unwrap_or("the peer settled the submission without launching it");
+    Some(FacadeError::RecordedRefusal {
+        refusal_code: code.to_owned(),
+        diagnostic: Box::new(
+            provenant_records::diagnostic::Diagnostic::new(code)
+                .category("refused")
+                .detail(detail)
+                .next("inspect the peer graph's refusal before submitting again"),
+        ),
+    })
+}
+
 pub(super) fn peer_graph_receipt(
     factory: &Factory,
     operation_id: provenant_core::OperationId,
@@ -1891,14 +1924,19 @@ pub(super) fn peer_graph_receipt(
     if checkpoint.graph_id != graph {
         return Err(FacadeError::StateCorrupt);
     }
-    let root = checkpoint
-        .nodes
-        .first()
+    let node = checkpoint.nodes.first();
+    // A root the peer settled without an accepted launch is a definite
+    // refusal; only an unsettled one is unknown to the origin.
+    let unknown = || {
+        node.and_then(peer_settled_refusal)
+            .unwrap_or_else(|| FacadeError::LaunchUnknown {
+                detail: None,
+                operation_id: operation_id.clone(),
+            })
+    };
+    let root = node
         .and_then(|node| node.attempts.last())
-        .ok_or_else(|| FacadeError::LaunchUnknown {
-            detail: None,
-            operation_id: operation_id.clone(),
-        })?;
+        .ok_or_else(unknown)?;
     if root.key.graph_id != graph {
         return Err(FacadeError::StateCorrupt);
     }
@@ -1914,10 +1952,7 @@ pub(super) fn peer_graph_receipt(
         chair: None,
     };
     let session = owner.read_session(&cancel).map_err(|error| match error {
-        FacadeError::NotFound => FacadeError::LaunchUnknown {
-            detail: None,
-            operation_id: operation_id.clone(),
-        },
+        FacadeError::NotFound => unknown(),
         error => error,
     })?;
     let call = owner.call(&cancel);
@@ -1926,10 +1961,12 @@ pub(super) fn peer_graph_receipt(
         .store
         .operation(&launch_operation, &call)
         .map_err(run_error)?
-        .ok_or_else(|| FacadeError::LaunchUnknown {
-            detail: None,
-            operation_id: operation_id.clone(),
-        })?;
+        .ok_or_else(unknown)?;
+    if operation.operation_id == launch_operation
+        && operation.state == provenant_run::OperationState::Refused
+    {
+        return Err(super::owner::stored_graph_refusal(&operation)?);
+    }
     if operation.operation_id != launch_operation
         || !matches!(
             operation.state,
@@ -1938,10 +1975,7 @@ pub(super) fn peer_graph_receipt(
                 | provenant_run::OperationState::Blocked
         )
     {
-        return Err(FacadeError::LaunchUnknown {
-            detail: None,
-            operation_id: operation_id.clone(),
-        });
+        return Err(unknown());
     }
     let admitted = session
         .store

@@ -1374,6 +1374,7 @@ pub(super) fn begin_attempt(
             extra: Default::default(),
             policy: bounded_launch_retry_policy(timing.policy),
             failures: 0,
+            unresolved: 0,
             deadline,
             wake_at: None,
             reason: deadline

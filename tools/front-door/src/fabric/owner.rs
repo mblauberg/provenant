@@ -590,7 +590,7 @@ impl super::graph_execution::HygieneTransaction for DeliveryHygieneTransaction {
     }
 }
 
-fn stored_graph_refusal(
+pub(crate) fn stored_graph_refusal(
     record: &provenant_run::OperationRecord,
 ) -> Result<FacadeError, FacadeError> {
     let diagnostic = record.refusal.clone().ok_or(FacadeError::StateCorrupt)?;
@@ -2309,6 +2309,7 @@ impl BoundGraphOwner<'_> {
             node.deadline_seconds,
             node.source_commit,
         );
+        let fresh_launch = replay.stored_ref.is_none();
         let (target, reference) = if let Some(reference) = replay.stored_ref {
             // An accepted attempt is observed by reference: operation replay is
             // actor-scoped, so resubmitting under another actor would launch again.
@@ -2327,7 +2328,21 @@ impl BoundGraphOwner<'_> {
                 StartedAttempt::Refused(observation) => return Ok(observation),
             }
         };
-        let attempt = owner.snapshot(target.clone(), self.budget, self.cancel)?;
+        let attempt = match owner.snapshot(target.clone(), self.budget, self.cancel) {
+            Ok(attempt) => attempt,
+            // The receipt is the launch's acknowledgement. When the first
+            // read of the new attempt fails (a driver slice spent on a slow
+            // peer launch, say), record it accepted but unobserved under its
+            // reference: the next pass reads it by reference, and a missing or
+            // rejected reference blocks it there. Failing here instead reads an
+            // accepted launch as a failed one and spends retries replaying it.
+            Err(_) if fresh_launch && reference.is_some() => {
+                return Ok(AttemptObservation::Unknown {
+                    attempt_ref: reference,
+                });
+            }
+            Err(error) => return Err(error),
+        };
         // A local attempt carries this node's exact work key. A remote attempt
         // lives in the receiver's own graph and carries its immutable origin.
         let remote_target = target

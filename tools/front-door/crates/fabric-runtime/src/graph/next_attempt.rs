@@ -245,6 +245,10 @@ pub(crate) fn writer_binding_reason(id: &str, error: &(dyn Error + 'static)) -> 
 }
 
 /// Pure transition: callers persist the resulting checkpoint before reporting it.
+///
+/// An `unresolved` launch may have reached its peer, whose replay of the same
+/// origin key is idempotent. It is replayed on a later pass with that pass's
+/// budget and spends no launch retry; only the admission deadline ends it.
 pub(crate) fn apply_launch_disposition(
     checkpoint: &mut GraphCheckpoint,
     index: usize,
@@ -252,8 +256,9 @@ pub(crate) fn apply_launch_disposition(
     clock: Option<provenant_core::WallTime>,
     admission_seconds: u64,
     policy: LaunchRetryPolicy,
+    unresolved: bool,
 ) -> Result<(), String> {
-    let retrying = launch_retry_kind(error);
+    let retrying = unresolved || launch_retry_kind(error);
     let contention = launch_contention(error);
     if retrying {
         let Some(now) = clock else {
@@ -267,11 +272,16 @@ pub(crate) fn apply_launch_disposition(
                 extra: Default::default(),
                 policy: bounded_launch_retry_policy(policy),
                 failures: 0,
+                unresolved: 0,
                 deadline: None,
                 wake_at: None,
                 reason: None,
             });
-        retry.failures = retry.failures.saturating_add(1);
+        if unresolved {
+            retry.unresolved = retry.unresolved.saturating_add(1);
+        } else {
+            retry.failures = retry.failures.saturating_add(1);
+        }
         let deadline = match retry.deadline {
             Some(deadline) => deadline,
             None => {
@@ -288,18 +298,33 @@ pub(crate) fn apply_launch_disposition(
             }
         };
         retry.reason = Some(bounded(
-            &format!(
-                "[{}] {}; {}",
-                projected.code,
-                projected
-                    .next
-                    .as_deref()
-                    .unwrap_or("inspect the current state before taking further action"),
-                projected.detail.as_deref().unwrap_or(&projected.code)
-            ),
+            &if unresolved {
+                format!(
+                    "[{}] the submission is unresolved; it is replayed on a later pass and the peer acknowledges it if it was accepted; {}",
+                    projected.code,
+                    projected.detail.as_deref().unwrap_or(&projected.code)
+                )
+            } else {
+                format!(
+                    "[{}] {}; {}",
+                    projected.code,
+                    projected
+                        .next
+                        .as_deref()
+                        .unwrap_or("inspect the current state before taking further action"),
+                    projected.detail.as_deref().unwrap_or(&projected.code)
+                )
+            },
             MAX_ADVANCE_NOTE_BYTES,
         ));
-        if now < deadline && (contention || retry.failures <= retry.policy.limit) {
+        if now < deadline && (contention || unresolved || retry.failures <= retry.policy.limit) {
+            // A replay waits the first step: it repeats the same submission,
+            // so it does not back off as a failing launch does.
+            let step = if unresolved {
+                0
+            } else {
+                u64::from(retry.failures).saturating_sub(1)
+            };
             let delay = provenant_core::retry::Backoff::new(
                 std::time::Duration::from_secs(retry.policy.first_seconds),
                 2,
@@ -307,7 +332,7 @@ pub(crate) fn apply_launch_disposition(
                     retry.policy.max_seconds.max(retry.policy.first_seconds),
                 ),
             )
-            .delay(u64::from(retry.failures) - 1);
+            .delay(step);
             retry.wake_at = Some(
                 DurationMicros::from_seconds(delay.as_secs())
                     .ok()
@@ -381,6 +406,56 @@ pub(crate) fn apply_launch_disposition(
     Ok(())
 }
 
+/// Whether an accepted attempt's host definitely cannot show it: the
+/// reference is missing there, or names something other than this attempt.
+pub(crate) fn observation_refused(error: &(dyn Error + 'static)) -> bool {
+    use crate::coordination::facade::FacadeError;
+    matches!(
+        error.downcast_ref::<FacadeError>(),
+        Some(
+            FacadeError::NotFound
+                | FacadeError::StateCorrupt
+                | FacadeError::InvalidInput { .. }
+                | FacadeError::ConfinementRefused { .. }
+        )
+    )
+}
+
+/// Pure transition: block a node whose accepted attempt cannot be observed.
+/// The attempt row and its reference stay, so status names the attempt and
+/// cancellation can still reach it; the launch is never replayed.
+pub(crate) fn block_unobservable(
+    checkpoint: &mut GraphCheckpoint,
+    index: usize,
+    error: &(dyn Error + 'static),
+) {
+    let progress = &mut checkpoint.nodes[index];
+    let projected = launch_diagnostic(error);
+    let reference = progress
+        .attempts
+        .last()
+        .and_then(|attempt| attempt.attempt_ref.as_deref())
+        .unwrap_or("unknown");
+    progress.advance_code = Some("observation_refused".into());
+    progress.advance_owner_code = Some(projected.code.clone());
+    progress.advance_note = Some(bounded(
+        &format!(
+            "node {}: accepted attempt {} cannot be observed [{}]: inspect it on its host; it is not relaunched; {}",
+            provenant_records::diagnostic::safe_text(&progress.id),
+            provenant_records::diagnostic::safe_text(reference),
+            projected.code,
+            projected.detail.as_deref().unwrap_or(&projected.code)
+        ),
+        MAX_ADVANCE_NOTE_BYTES,
+    ));
+    progress.state = NodeState::Blocked;
+    if let Some(mut retry) = progress.launch_retry.take() {
+        retry.wake_at = None;
+        progress.last_launch_retry = Some(retry);
+    }
+    asks::refresh_wake(checkpoint);
+}
+
 /// Apply a persisted disposition to a node whose launch errored while its
 /// attempt was still starting: a bounded retry with backoff for a transient
 /// kind, a blocked node with reason and remedy otherwise and after the
@@ -411,6 +486,10 @@ pub(crate) fn launch_disposition<R: AttemptOwner, J: GraphJournal>(
                 matches!(owner.launch_refused_before_acceptance(attempt), Ok(true))
             });
     let proof = launch_pre_host(error) || proved_by_owner;
+    let unresolved = checkpoint.nodes[index]
+        .attempts
+        .last()
+        .is_some_and(|attempt| owner.submission_unresolved(attempt, error));
     if let Some(attempt) = checkpoint.nodes[index].attempts.last_mut() {
         attempt.host_refused_before_acceptance = proof;
     }
@@ -421,6 +500,7 @@ pub(crate) fn launch_disposition<R: AttemptOwner, J: GraphJournal>(
         timing.clock,
         timing.admission_seconds,
         timing.policy,
+        unresolved,
     )
     .map_err(GraphError::Refused)?;
     // Warnings the failed launch raised (a custody change, a carry setting)
@@ -1444,7 +1524,8 @@ mod tests {
                 &busy,
                 None,
                 60,
-                LaunchRetryPolicy::default()
+                LaunchRetryPolicy::default(),
+                false,
             )
             .is_err()
         );
@@ -1453,12 +1534,21 @@ mod tests {
             limit: 1,
             ..Default::default()
         };
-        apply_launch_disposition(&mut checkpoint, 0, &busy, Some(at(0)), 60, policy.clone())
-            .unwrap();
+        apply_launch_disposition(
+            &mut checkpoint,
+            0,
+            &busy,
+            Some(at(0)),
+            60,
+            policy.clone(),
+            false,
+        )
+        .unwrap();
         assert_eq!(checkpoint.nodes[0].state, NodeState::Running);
         assert_eq!(retry_of(&checkpoint).failures, 1);
         assert_eq!(retry_of(&checkpoint).wake_at, Some(at(5)));
-        apply_launch_disposition(&mut checkpoint, 0, &busy, Some(at(5)), 60, policy).unwrap();
+        apply_launch_disposition(&mut checkpoint, 0, &busy, Some(at(5)), 60, policy, false)
+            .unwrap();
         assert_eq!(checkpoint.nodes[0].state, NodeState::Running);
         assert_eq!(retry_of(&checkpoint).failures, 2);
         assert_eq!(retry_of(&checkpoint).deadline, Some(at(60)));
@@ -1469,6 +1559,7 @@ mod tests {
             Some(at(60)),
             60,
             LaunchRetryPolicy::default(),
+            false,
         )
         .unwrap();
         assert_eq!(checkpoint.nodes[0].state, NodeState::Blocked);
