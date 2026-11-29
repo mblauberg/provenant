@@ -12,7 +12,7 @@ use provenant_core::WallTime;
 use provenant_records::{
     Layer, Limit,
     declaration::DeclarationEvidence,
-    run::{AttemptRecord, Outcome},
+    run::{AttemptRecord, CauseKind, Outcome},
     warning::{self, Warning},
 };
 use provenant_supervisor::{
@@ -86,14 +86,18 @@ pub(crate) fn natural_end(stop: Option<StopReason>) -> bool {
 
 /// The done-exit success gate. The stop's TERM leaves a signal exit, which the
 /// provider decoder reads as a failure; an accepted, valid `done` declaration
-/// is what the lane finished on, so it settles as succeeded. Writer validation
-/// can still veto it afterwards, as for any success.
+/// is what the lane finished on, so it settles as succeeded. Only a failure
+/// with no detected cause is the stop's own: a cause the decoder found, such
+/// as an identity mismatch, is kept. Writer validation can still veto it
+/// afterwards, as for any success.
 pub(crate) fn completes(
     stop: Option<StopReason>,
     outcome: Outcome,
+    cause: Option<CauseKind>,
     declared: &DeclarationEvidence,
 ) -> bool {
     stop == Some(StopReason::DeclaredDone)
+        && cause.is_none()
         && provenant_records::settlement::classify::budget_completed(outcome, declared)
 }
 
@@ -381,25 +385,53 @@ mod tests {
             ))
         };
         let done = declaration(HandoffStatus::Done);
+        let unfinished = declaration(HandoffStatus::StoppedEarly);
+        let missing = DeclarationEvidence::Missing;
         let stop = Some(StopReason::DeclaredDone);
-        assert!(completes(stop, Outcome::Failed, &done));
-        assert!(completes(stop, Outcome::Succeeded, &done));
-        assert!(!completes(
-            stop,
-            Outcome::Failed,
-            &declaration(HandoffStatus::StoppedEarly)
-        ));
-        assert!(!completes(
-            stop,
-            Outcome::Failed,
-            &DeclarationEvidence::Missing
-        ));
-        assert!(!completes(
-            Some(StopReason::SupervisorSignal),
-            Outcome::Failed,
-            &done
-        ));
-        assert!(!completes(None, Outcome::Failed, &done));
+        // (stop, decoded outcome, decoded cause, declaration, completes)
+        let rows: [(_, _, Option<CauseKind>, &DeclarationEvidence, bool); 9] = [
+            (stop, Outcome::Failed, None, &done, true),
+            (stop, Outcome::Succeeded, None, &done, true),
+            (stop, Outcome::Failed, None, &unfinished, false),
+            (stop, Outcome::Failed, None, &missing, false),
+            // A cause the decoder found is not the stop's doing (#4174 F2).
+            (
+                stop,
+                Outcome::Failed,
+                Some(CauseKind::IdentityMismatch),
+                &done,
+                false,
+            ),
+            (
+                stop,
+                Outcome::Failed,
+                Some(CauseKind::ProviderCaptureDefect { line: 1 }),
+                &done,
+                false,
+            ),
+            (
+                stop,
+                Outcome::Succeeded,
+                Some(CauseKind::ProviderEarlyStop),
+                &done,
+                false,
+            ),
+            (
+                Some(StopReason::SupervisorSignal),
+                Outcome::Failed,
+                None,
+                &done,
+                false,
+            ),
+            (None, Outcome::Failed, None, &done, false),
+        ];
+        for (stop, outcome, cause, declared, expected) in rows {
+            assert_eq!(
+                completes(stop, outcome, cause, declared),
+                expected,
+                "{stop:?} {outcome:?} {cause:?}"
+            );
+        }
         assert!(natural_end(None) && natural_end(stop));
         assert!(!natural_end(Some(StopReason::PostTerminalCleanup)));
     }

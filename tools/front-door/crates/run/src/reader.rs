@@ -1775,13 +1775,6 @@ pub(crate) fn validate_attempt(r: &AttemptRecord) -> Result<()> {
                 .result
                 .as_ref()
                 .is_none_or(|result| !result.complete || result.bytes == 0)
-                || (exit_code != Some(0)
-                    && !r.settlement_class.is_some_and(|reason| {
-                        matches!(
-                            reason.rule().terminal_outcome,
-                            provenant_records::run::SettlementTerminalOutcome::Succeeded
-                        )
-                    }))
                 || !route_identity(
                     r.resolved_route.as_ref(),
                     r.applied_route.as_ref(),
@@ -1790,6 +1783,17 @@ pub(crate) fn validate_attempt(r: &AttemptRecord) -> Result<()> {
                 .permits_success(&r.signals))
         {
             return Err(RunError::Validation("invalid stored success"));
+        }
+        // Publication applies the same rule, so every stored decision reads back.
+        if !provenant_records::settlement::exit_supports(
+            outcome,
+            exit_code == Some(0),
+            r.settlement_class,
+            r.completed_stop,
+        ) {
+            return Err(RunError::Validation(
+                "stored outcome lacks a verified provider exit",
+            ));
         }
     }
     Ok(())

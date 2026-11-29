@@ -2880,6 +2880,10 @@ pub struct AttemptRecord {
     /// Whether the settled handoff was declared by the lane or made by the host.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub declaration_source: Option<crate::settlement::DeclarationSource>,
+    /// The host stop that ended this completed lane's provider, if any; it
+    /// excuses the stop's signal or non-zero exit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_stop: Option<crate::settlement::CompletedStop>,
     /// Non-default settlement policy actions that changed the decision.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub settlement_policy_applied: Vec<crate::settlement::policy::AppliedPolicy>,

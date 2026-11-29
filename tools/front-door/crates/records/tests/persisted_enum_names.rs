@@ -279,6 +279,10 @@ fn attempt_record_enum_names_are_a_deliberate_contract() -> TestResult {
             "stray_work",
         ],
     )?;
+    assert_unit_names::<provenant_records::settlement::CompletedStop>(
+        "CompletedStop",
+        &["declared_done", "token_budget"],
+    )?;
     assert_unit_names::<PreparationFailure>(
         "PreparationFailure",
         &[

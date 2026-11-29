@@ -125,9 +125,13 @@ lengthens it. The hint is shared across the provider's streams: any later
 output on any stream withdraws it.
 
 Settlement reads a `declared_done` stop with a valid `done` declaration as a
-natural completion, class `completed_after_done`, which is what lets a success
-with a signal exit pass the store and reader gates, as `completed_before_budget`
-does for a budget stop: the TERM's signal exit is neither failed nor cancelled, the
+natural completion, class `completed_after_done`, and records the completed
+stop on the decision. One exit rule, applied at publication and on every read,
+accepts a success or review whose provider exit was a signal or non-zero only
+through such a completed stop (`declared_done` or a token-budget stop after a
+valid `done`) or a class that settles as succeeded, so a writer-validation veto
+still publishes as review. A failure cause the decoder found, such as an
+identity mismatch, is never cleared by the stop. The TERM's signal exit is neither failed nor cancelled, the
 declaration supplies a missing or cut-off answer, and writer harvest, import
 and delivery run as for a provider that exited on its own. Writer validation can
 still veto the success. The stop never upgrades a declaration other than `done`.

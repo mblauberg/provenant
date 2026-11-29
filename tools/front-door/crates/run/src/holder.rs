@@ -3016,9 +3016,15 @@ impl RunStore {
         };
         // The done-exit success gate: Run stopped a provider that outlived the
         // lane's accepted done declaration, so the TERM's signal exit is not a
-        // failure. Writer validation below can still veto it.
-        let completed_done_exit =
-            crate::done_exit::completes(exit.stop_reason, decoded.outcome, &declared);
+        // failure. A failure cause the decoder found (an identity mismatch, a
+        // capture defect) is not the stop's doing and is kept. Writer
+        // validation below can still veto it.
+        let completed_done_exit = crate::done_exit::completes(
+            exit.stop_reason,
+            decoded.outcome,
+            decoded.cause,
+            &declared,
+        );
         if completed_done_exit {
             decoded.outcome = Outcome::Succeeded;
             decoded.cause = None;

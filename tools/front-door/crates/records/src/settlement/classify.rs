@@ -18,8 +18,8 @@ use crate::settlement::policy::{
     SettlementPolicy, StrayAction, UncommittedAction,
 };
 use crate::settlement::{
-    DeclarationSource, HeadProgress, IdentityPolicyEffect, LaneRole, OutcomeFact, PrimaryCheckout,
-    RouteIdentityFact, SettlementEvidence,
+    CompletedStop, DeclarationSource, HeadProgress, IdentityPolicyEffect, LaneRole, OutcomeFact,
+    PrimaryCheckout, RouteIdentityFact, SettlementEvidence,
 };
 use crate::stop::{Stop, StopCause};
 
@@ -78,7 +78,7 @@ fn derived_reason(
     cause: Option<CauseKind>,
     handoff: &HandoffResult,
     launched: bool,
-    done_exit: bool,
+    completed_stop: Option<CompletedStop>,
 ) -> SettlementClass {
     if outcome == Outcome::Lost {
         return SettlementClass::Lost;
@@ -161,14 +161,7 @@ fn derived_reason(
     }
     // The done-exit stop leaves a signal exit; the class is what proves the
     // success, as the budget class does for a budget stop.
-    if done_exit
-        && outcome == Outcome::Succeeded
-        && handoff
-            .as_ref()
-            .ok()
-            .and_then(Option::as_ref)
-            .is_some_and(|accepted| !accepted.unfinished() && accepted.validate().is_ok())
-    {
+    if completed_stop == Some(CompletedStop::DeclaredDone) && outcome == Outcome::Succeeded {
         return SettlementClass::CompletedAfterDone;
     }
     if matches!(outcome, Outcome::Succeeded | Outcome::ReviewRequired) {
@@ -182,6 +175,7 @@ fn derived_reason(
 pub fn settle(evidence: &SettlementEvidence) -> OutcomeFact {
     let host = &evidence.host;
     let custody = &evidence.custody;
+    let completed_stop = completed_stop(evidence);
     let writer = !matches!(evidence.lane, LaneRole::Reader);
 
     let policy = &evidence.policy;
@@ -685,7 +679,7 @@ pub fn settle(evidence: &SettlementEvidence) -> OutcomeFact {
         class_cause,
         &class_declaration,
         custody.launched,
-        custody.done_exit,
+        completed_stop,
     );
     let outcome = settlement_class.rule().terminal_outcome.apply(outcome);
     let stop =
@@ -723,12 +717,29 @@ pub fn settle(evidence: &SettlementEvidence) -> OutcomeFact {
         head_progress,
         handoff: declaration,
         declaration_source,
+        completed_stop,
         declarations,
         applied,
         reason,
         terminal_note,
         complete,
         delivery_eligible,
+    }
+}
+
+/// The host stop that ended a lane which had already declared a valid `done`.
+/// Only such a stop excuses the provider's signal or non-zero exit.
+fn completed_stop(evidence: &SettlementEvidence) -> Option<CompletedStop> {
+    let done = matches!(&evidence.handoff, DeclarationEvidence::Accepted(sealed)
+        if sealed.handoff.status == HandoffStatus::Done && sealed.handoff.validate().is_ok());
+    if !done {
+        None
+    } else if evidence.custody.done_exit {
+        Some(CompletedStop::DeclaredDone)
+    } else if evidence.host.cause == Some(CauseKind::TokenBudget) {
+        Some(CompletedStop::TokenBudget)
+    } else {
+        None
     }
 }
 
