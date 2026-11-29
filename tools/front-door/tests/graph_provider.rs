@@ -5765,18 +5765,41 @@ fn opencode_done_then_background_wait_settles_succeeded() -> Result {
             "id":"provider", "prompt":"done then background wait", "access":"read_only",
             "route":{"adapter":"opencode","model":"opencode/opencode/glm-5.3-flash-free"}
         }),
-        "60s",
+        // Inside the runner's per-test limit, so a missed stop reports its
+        // evidence instead of timing out.
+        "20s",
     )?;
-    assert_eq!(lane["state"], "succeeded", "{lane}");
-    // The hinted grace, not the fixture's 120s park, ended the provider.
-    assert!(
-        started.elapsed() < std::time::Duration::from_secs(60),
-        "{lane}"
-    );
     let attempt = rig
         .state
         .join("attempts")
         .join(lane["attempt_id"].as_str().ok_or("attempt")?);
+    let evidence = || {
+        let mut names: Vec<_> = fs::read_dir(&attempt)
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        names.sort();
+        let read = |name: &str| fs::read_to_string(attempt.join(name)).unwrap_or_default();
+        format!(
+            "{lane}\nfiles: {names:?}\nstop-intent: {}\ndeclarations: {}\nprocess-exit: {}\nstderr: {}",
+            read("stop-intent.json"),
+            read("declarations.jsonl"),
+            read("process-exit.json"),
+            read("stderr.log"),
+        )
+    };
+    assert_eq!(lane["state"], "succeeded", "{}", evidence());
+    // The hinted grace, not the configured 45s or the fixture's 120s park,
+    // ended the provider.
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(25),
+        "{}",
+        evidence()
+    );
     let exit: Value = serde_json::from_slice(&fs::read(attempt.join("process-exit.json"))?)?;
     assert_eq!(exit["stop_reason"], "declared_done", "{exit}");
     let warning = fs::read_to_string(attempt.join("done-exit-warning.json"))?;

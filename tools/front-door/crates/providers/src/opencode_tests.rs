@@ -1502,20 +1502,30 @@ fn homebrew_discovery_fixture(access: Access) {
                 .unwrap(),
         )
         .unwrap();
+        let launcher = project_parent.join("scratch/bin/provenant");
+        let mut launchers = 0;
         for step in &spec.setup {
             match step {
                 SetupStep::CreateDir(path) => fs::create_dir_all(path).unwrap(),
                 SetupStep::Symlink { link, target } => {
                     std::os::unix::fs::symlink(target, link).unwrap();
                 }
+                // The lane's own `provenant` launcher is the one executable
+                // the builder writes.
+                SetupStep::WriteExecutable { path, .. } if path == &launcher => launchers += 1,
                 _ => panic!("unexpected setup step: {step:?}"),
             }
         }
+        assert_eq!(launchers, 1, "{access:?}");
         // OpenCode's provider builder leaves Git wrapper setup to the
         // shared finaliser; it does not create the removed private prefix.
         assert!(!project_parent.join("scratch/bin/git").exists());
+        // Only the launcher's directory precedes the tool search path.
+        let path = &spec.env.iter().find(|(key, _)| key == "PATH").unwrap().1;
+        let mut entries = std::env::split_paths(path);
+        assert_eq!(entries.next(), Some(project_parent.join("scratch/bin")));
         assert_eq!(
-            spec.env.iter().find(|(key, _)| key == "PATH").unwrap().1,
+            std::env::join_paths(entries).unwrap(),
             crate::launch::tool_search_path(&home, true, input.policy).unwrap()
         );
         assert!(spec.profile.spec.runtime_reads.contains(&subtree(&package)));
