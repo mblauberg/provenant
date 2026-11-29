@@ -112,15 +112,17 @@ Silence remains distinct from the guardian's existing supervisor-signal stop rea
 Some provider CLIs stay alive after their final turn, for example while they
 wait on a background shell job. Once a lane's accepted declaration is `done`
 and its live provider has been quiet for `lanes.done_exit_grace_seconds`
-(compiled default 45, `0` disables), Run's holder warns
-`LANE_EXIT_AFTER_DONE_FORCED`, naming the grace and its source, and requests a
-custody stop with the typed `declared_done` reason. The guardian ends the
+(compiled default 45, `0` disables), Run's holder requests a custody stop with
+the typed `declared_done` reason. Only when that request owns the attempt's
+stop does it warn `LANE_EXIT_AFTER_DONE_FORCED`, naming the grace and its
+source; a stop that already won keeps its reason and nothing is announced. The guardian ends the
 provider tree through its ordinary TERM, descendant cleanup and KILL path.
 Quiet counts from the later of the declaration and the last output, so a
 provider still writing after done is never cut off. The only adapter part is a
 turn-finished hint from the provider's frame decoder (OpenCode's
 `background_wait` frame), which shortens the grace to 5 seconds and never
-lengthens it.
+lengthens it. The hint is shared across the provider's streams: any later
+output on any stream withdraws it.
 
 Settlement reads a `declared_done` stop with a valid `done` declaration as a
 natural completion: the TERM's signal exit is neither failed nor cancelled, the

@@ -115,10 +115,51 @@ fn message(exit: &DoneExit) -> String {
     )
 }
 
+/// Request the done-exit stop, then announce it. The warning is sealed and
+/// emitted only once `declared_done` owns the attempt's stop request: when
+/// another stop already won, that reason keeps its own cause and nothing is
+/// announced. The guardian calls the holder synchronously from the loop that
+/// reads the request, so the warning is sealed before the guardian acts on it,
+/// and a crash between the two repeats here as an already-requested stop.
+fn stop_then_announce(
+    attempt: &provenant_os::fs::Directory,
+    subject: String,
+    exit: &DoneExit,
+    request: impl FnOnce() -> custody::Result<custody::StopReceipt>,
+) -> Result<bool> {
+    match request() {
+        Ok(custody::StopReceipt::Requested | custody::StopReceipt::AlreadyRequested) => {}
+        Err(CustodyError::StopConflict) => return Ok(false),
+        Err(error) => return Err(RunError::Io(std::io::Error::other(error.to_string()))),
+    }
+    let message = message(exit);
+    if read_sealed(attempt, WARNING_FILE, RECORD_LIMIT)?.is_none() {
+        crate::artifacts::seal(
+            attempt,
+            WARNING_FILE,
+            &crate::db::bytes(&message)?,
+            RECORD_LIMIT,
+        )?;
+    }
+    warning::warn(
+        Warning::new(
+            warning::LANE_EXIT_AFTER_DONE_FORCED,
+            message,
+            warning::detected_source(warning::LANE_EXIT_AFTER_DONE_FORCED),
+        )
+        .subject(subject)
+        .source(provenant_records::provenance::Source {
+            layer: exit.source,
+            origin: Some(SETTING.into()),
+        })
+        .once_per_change(),
+    );
+    Ok(true)
+}
+
 impl RunStore {
-    /// Stop a live provider whose lane declared done and then went quiet. The
-    /// warning is sealed on the attempt before the stop is requested, so status
-    /// shows it after the detached guardian has acted.
+    /// Stop a live provider whose lane declared done and then went quiet, and
+    /// announce it once the stop is the attempt's own (see [`stop_then_announce`]).
     pub(crate) fn apply_done_exit_policy(
         &self,
         record: &AttemptRecord,
@@ -140,33 +181,9 @@ impl RunStore {
         let Some(exit) = due(grace, declared_at, activity, now) else {
             return Ok(false);
         };
-        let message = message(&exit);
-        if read_sealed(&attempt, WARNING_FILE, RECORD_LIMIT)?.is_none() {
-            crate::artifacts::seal(
-                &attempt,
-                WARNING_FILE,
-                &crate::db::bytes(&message)?,
-                RECORD_LIMIT,
-            )?;
-        }
-        warning::warn(
-            Warning::new(
-                warning::LANE_EXIT_AFTER_DONE_FORCED,
-                message,
-                warning::detected_source(warning::LANE_EXIT_AFTER_DONE_FORCED),
-            )
-            .subject(record.attempt_id.to_string())
-            .source(provenant_records::provenance::Source {
-                layer: exit.source,
-                origin: Some(SETTING.into()),
-            })
-            .once_per_change(),
-        );
-        match custody::stop_if_unrequested(handle, StopReason::DeclaredDone) {
-            // Another stop already owns the attempt; it keeps its own cause.
-            Ok(_) | Err(CustodyError::StopConflict) => Ok(true),
-            Err(error) => Err(RunError::Io(std::io::Error::other(error.to_string()))),
-        }
+        stop_then_announce(&attempt, record.attempt_id.to_string(), &exit, || {
+            custody::stop_if_unrequested(handle, StopReason::DeclaredDone)
+        })
     }
 }
 
@@ -261,6 +278,43 @@ mod tests {
             due(&grace(0), declared, activity(None, true), at(10_000)),
             None
         );
+    }
+
+    /// The forced-exit warning is announced only when the done-exit stop owns
+    /// the request: a stop that already won keeps its reason, and the attempt
+    /// carries no warning. An own repeated request announces once on disk.
+    #[test]
+    fn the_warning_is_announced_only_when_the_done_exit_stop_owns_the_request()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let attempt = provenant_os::fs::Directory::open_anchor(temp.path())?;
+        let exit = due(&grace(45), at(0), activity(None, false), at(45)).ok_or("due")?;
+        let (owned, warnings) = warning::capture(|| {
+            stop_then_announce(&attempt, "attempt".into(), &exit, || {
+                Err(CustodyError::StopConflict)
+            })
+        });
+        assert!(!owned?);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(read_sealed(&attempt, WARNING_FILE, RECORD_LIMIT)?.is_none());
+
+        for receipt in [
+            custody::StopReceipt::Requested,
+            custody::StopReceipt::AlreadyRequested,
+        ] {
+            let (owned, warnings) = warning::capture(|| {
+                stop_then_announce(&attempt, "attempt".into(), &exit, || Ok(receipt))
+            });
+            assert!(owned?);
+            assert_eq!(warnings.len(), 1, "{warnings:?}");
+            assert_eq!(
+                warnings[0].code,
+                warning::LANE_EXIT_AFTER_DONE_FORCED.as_str()
+            );
+        }
+        let sealed = read_sealed(&attempt, WARNING_FILE, RECORD_LIMIT)?.ok_or("sealed")?;
+        assert!(String::from_utf8(sealed)?.contains("LANE_EXIT_AFTER_DONE_FORCED"));
+        Ok(())
     }
 
     /// Only the done-exit stop with an accepted done declaration completes;
