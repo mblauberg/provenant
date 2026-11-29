@@ -698,6 +698,59 @@ fn every_lane_launch_archives_its_session() -> Result<(), ProviderError> {
     Ok(())
 }
 
+/// A lane's shell runs its own `provenant declare`: the pinned launcher leads
+/// PATH and the environment names the lane's store and attempt, in either
+/// access mode.
+#[test]
+fn every_lane_launch_pins_the_provenant_launcher() -> Result<(), ProviderError> {
+    let route = crate::tests::route("opencode", "fixture-model");
+    let prompt = crate::Prompt::new("fixture".into());
+    for access in [Access::ReadOnly, Access::WorktreeWrite] {
+        let plan = crate::tests::fixture_access_plan(access, Some("login"), true);
+        let input = crate::tests::fixture_input(
+            &route,
+            &plan,
+            &prompt,
+            std::path::Path::new("/fixture/repo"),
+            None,
+        );
+        let spec = prepare(
+            &input,
+            access,
+            Session::Fresh,
+            OpenCode.stream(None, &provenant_records::policy::Policy::default())?,
+        )?;
+        let bin = plan.permissions().scratch.path.join("bin");
+        assert!(
+            spec.setup.iter().any(|step| matches!(
+                step,
+                SetupStep::WriteExecutable { path, .. } if path == &bin.join("provenant")
+            )),
+            "{access:?}"
+        );
+        let value = |name: &str| {
+            spec.env
+                .iter()
+                .rev()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| value.clone())
+        };
+        let path = value("PATH").expect("lane PATH");
+        assert_eq!(
+            std::env::split_paths(&path).next().as_deref(),
+            Some(bin.as_path()),
+            "{access:?}"
+        );
+        for name in [
+            provenant_core::STATE_DIRECTORY_ENV,
+            provenant_core::consumer_env::PARENT_ATTEMPT_ID,
+        ] {
+            assert!(value(name).is_some(), "{access:?} {name}");
+        }
+    }
+    Ok(())
+}
+
 #[cfg(unix)]
 #[test]
 fn cached_search_library_grants_follow_content_and_exclude_lane_paths()
