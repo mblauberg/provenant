@@ -1134,6 +1134,23 @@ impl RunStore {
                 }
             }
         }
+        // The done-exit stop request is durable before its warning is sealed;
+        // an owned request alone still carries the warning after a crash.
+        if !record.warnings.iter().any(|warning| {
+            warning.starts_with(provenant_records::warning::LANE_EXIT_AFTER_DONE_FORCED.as_str())
+        }) && let Ok(attempt) = self.attempt_dir(id, false)
+            && let Ok(provenant_supervisor::custody::StopIntentState::Requested(request)) =
+                provenant_supervisor::custody::read_stop_intent(&attempt, Self::scope(&record))
+            && let Some(warning) = crate::done_exit::recovered_warning(
+                request.reason,
+                record
+                    .limits
+                    .as_ref()
+                    .and_then(|limits| limits.done_exit_grace_seconds.as_ref()),
+            )
+        {
+            record.warnings.push(warning);
+        }
         let (checkpoint, checkpoint_readable) = match self.attempt_dir(id, false) {
             Ok(directory) => {
                 let read_checkpoint = match read {

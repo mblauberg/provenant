@@ -115,6 +115,20 @@ fn message(exit: &DoneExit) -> String {
     )
 }
 
+/// The forced-exit warning rebuilt from a durable stop request, for an attempt
+/// whose holder stopped before it sealed [`WARNING_FILE`]. Only a request that
+/// `declared_done` owns yields it, so a competing stop never does; the grace
+/// and its source come from the lane's recorded limits.
+pub(crate) fn recovered_warning(reason: StopReason, grace: Option<&Limit>) -> Option<String> {
+    let grace = grace.filter(|_| reason == StopReason::DeclaredDone)?;
+    Some(format!(
+        "{}: provider still running after the lane declared done and went quiet; stopped after {SETTING} = {}s (source: {}); recovered from the stop request",
+        warning::LANE_EXIT_AFTER_DONE_FORCED.as_str(),
+        grace.value,
+        grace.source.as_str(),
+    ))
+}
+
 /// Request the done-exit stop, then announce it. The warning is sealed and
 /// emitted only once `declared_done` owns the attempt's stop request: when
 /// another stop already won, that reason keeps its own cause and nothing is
@@ -315,6 +329,28 @@ mod tests {
         let sealed = read_sealed(&attempt, WARNING_FILE, RECORD_LIMIT)?.ok_or("sealed")?;
         assert!(String::from_utf8(sealed)?.contains("LANE_EXIT_AFTER_DONE_FORCED"));
         Ok(())
+    }
+
+    /// A crash between the stop request and the sealed warning still leaves
+    /// the warning derivable from the owned request; a competing stop never
+    /// yields it.
+    #[test]
+    fn the_warning_is_recovered_only_from_an_owned_done_exit_stop() {
+        let limit = grace(45);
+        let text = recovered_warning(StopReason::DeclaredDone, Some(&limit)).unwrap();
+        assert!(text.starts_with("LANE_EXIT_AFTER_DONE_FORCED: "), "{text}");
+        assert!(
+            text.contains("lanes.done_exit_grace_seconds = 45s (source: host)"),
+            "{text}"
+        );
+        for other in [
+            StopReason::SupervisorSignal,
+            StopReason::ExplicitCancellation,
+            StopReason::WallDeadline,
+        ] {
+            assert_eq!(recovered_warning(other, Some(&limit)), None);
+        }
+        assert_eq!(recovered_warning(StopReason::DeclaredDone, None), None);
     }
 
     /// Only the done-exit stop with an accepted done declaration completes;
