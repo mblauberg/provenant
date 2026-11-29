@@ -458,6 +458,7 @@ impl<'a> CoordinationService<'a> {
                 cwd,
                 executable,
                 seconds: config.limits.peer_seconds,
+                probes: None,
             };
             let store_request = Request { clock, cancel };
             let journal = Store::open(root, &store_request)?;

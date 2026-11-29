@@ -80,6 +80,7 @@ The steps run in this fixed order and are shared by tick:
   - `result` and inline `run` also call it.
   - `wait --pr N` wakes the queue item bound to that PR.
   - A named `status` or `output` wakes once with `domains.wait.advance_budget_ms`. List `status` stays a snapshot.
+  - A subject with an accepted attempt on a peer wakes with `domains.wait.remote_advance_budget_ms` instead, enough for one remote observation (a status read and each result page). The caller's own deadline still bounds it.
 - **Lanes.** A lane caller sends `GraphRelay::Wake{subject}` (`crates/cli/src/fabric/graph_relay.rs`). The host runs `wake` as the subject's custody owner. The relay authorises `Wake` like a sibling-session read (line 619): same chair session, no mutation authority granted.
 
 **Deadline contract.** There is one `Deadline` type in `provenant_core` (`remaining()`, `child(cap)`), passed down through the call chain:
@@ -120,6 +121,7 @@ The steps run in this fixed order and are shared by tick:
 | `domains.tick.concurrency` | H | 4 |
 | `domains.wait.advance` | H/P/L | `on` (`off` makes every reader a pure snapshot) |
 | `domains.wait.advance_budget_ms` | H/P/L | 2000 |
+| `domains.wait.remote_advance_budget_ms` | H/P/L | 10000 |
 
 ### 3.2 Checks warn by default
 

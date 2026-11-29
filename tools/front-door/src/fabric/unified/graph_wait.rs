@@ -363,7 +363,14 @@ pub(crate) fn read_status_rows_with_recovery(
             ),
         ))
     })?;
-    if reader_wake_budget(&context.roots, &SystemClock::new(), budget).is_none() {
+    if reader_wake_budget(
+        &context.roots,
+        &SystemClock::new(),
+        budget,
+        WakeScope::Local,
+    )
+    .is_none()
+    {
         let mut rows = status_rows(&run, &resolved);
         enrich_status_rows_within(&mut rows, context, &SystemClock::new(), cancel, budget)?;
         return Ok(rows);
@@ -424,7 +431,7 @@ pub(crate) fn wake_pr_item(
     let clock = SystemClock::new();
     let now = clock.mono_now();
     let budget = WaitBudget::up_to(now, deadline.remaining(now));
-    let Some(budget) = reader_wake_budget(edge.roots, &clock, budget) else {
+    let Some(budget) = reader_wake_budget(edge.roots, &clock, budget, WakeScope::Local) else {
         return crate::fabric::progress::WakeOutcome::Idle;
     };
     let registry = match QueueRegistry::open(edge.roots.state.as_path()) {
@@ -502,48 +509,106 @@ pub(crate) fn wake_pr_item(
     )
 }
 
+/// What a reader's wake will advance, which sizes its budget.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::fabric) enum WakeScope {
+    /// Only local work: the short read cap applies.
+    Local,
+    /// An accepted attempt runs on a peer. Observing it takes a status read
+    /// and one read per result page, each a peer exchange.
+    Peer,
+}
+
+/// A wake's budget in microseconds: the read cap, raised for a subject on a
+/// peer to the remote cap, and never more than the caller has left.
+pub(in crate::fabric) fn wake_budget_micros(
+    remaining_micros: u64,
+    advance_ms: u64,
+    remote_advance_ms: u64,
+    scope: WakeScope,
+) -> u64 {
+    let millis = match scope {
+        WakeScope::Local => advance_ms,
+        WakeScope::Peer => advance_ms.max(remote_advance_ms),
+    };
+    remaining_micros.min(millis.saturating_mul(1_000))
+}
+
+/// Whether `graph_id` has an accepted attempt on another host that is not
+/// yet terminal, so its wake must afford a remote observation.
+fn graph_wake_scope(
+    roots: &provenant_core::Roots,
+    project: provenant_core::ProjectId,
+    local: provenant_core::HostId,
+    graph_id: &str,
+) -> WakeScope {
+    use provenant_fabric_runtime::graph::{AttemptState, FileJournal};
+    let Ok(Some(checkpoint)) = FileJournal::read_checkpoint(&roots.state, project, graph_id) else {
+        return WakeScope::Local;
+    };
+    let on_peer = checkpoint.nodes.iter().any(|node| {
+        node.attempts.last().is_some_and(|attempt| {
+            attempt.state != AttemptState::Terminal
+                && attempt
+                    .attempt_ref
+                    .as_deref()
+                    .and_then(|reference| reference.split_once('/'))
+                    .and_then(|(host, _)| host.parse::<provenant_core::HostId>().ok())
+                    .is_some_and(|host| host != local)
+        })
+    });
+    if on_peer {
+        WakeScope::Peer
+    } else {
+        WakeScope::Local
+    }
+}
+
 /// Resolve the reader's progress policy and bound a wake by its configured cap.
 fn reader_wake_budget(
     roots: &provenant_core::Roots,
     clock: &SystemClock,
     budget: WaitBudget,
+    scope: WakeScope,
 ) -> Option<WaitBudget> {
-    let config = match provenant_config::read_knobs(roots) {
-        Ok(config) => config,
+    let (advance_ms, remote_advance_ms) = match provenant_config::read_knobs(roots) {
+        Ok(config) => {
+            if config
+                .knobs
+                .get("domains.wait.advance")
+                .and_then(|knob| knob.value.as_str())
+                == Some("off")
+            {
+                return None;
+            }
+            let millis = |key: &str, fallback: u64| {
+                config
+                    .knobs
+                    .get(key)
+                    .and_then(|knob| knob.value.as_u64())
+                    .unwrap_or(fallback)
+            };
+            (
+                millis("domains.wait.advance_budget_ms", 2_000),
+                millis("domains.wait.remote_advance_budget_ms", 10_000),
+            )
+        }
         Err(error) => {
             super::super::interface::warn_operator(format!(
                 "wake settings unavailable: {error}; using defaults"
             ));
-            let now = clock.mono_now();
-            return Some(WaitBudget::up_to(
-                now,
-                budget
-                    .remaining(now)
-                    .min(provenant_core::DurationMicros::from_micros(2_000_000)),
-            ));
+            (2_000, 10_000)
         }
     };
-    if config
-        .knobs
-        .get("domains.wait.advance")
-        .and_then(|knob| knob.value.as_str())
-        == Some("off")
-    {
-        return None;
-    }
-    let millis = config
-        .knobs
-        .get("domains.wait.advance_budget_ms")
-        .and_then(|knob| knob.value.as_u64())
-        .unwrap_or(2_000);
     let now = clock.mono_now();
     Some(WaitBudget::up_to(
         now,
-        budget
-            .remaining(now)
-            .min(provenant_core::DurationMicros::from_micros(
-                millis.saturating_mul(1_000),
-            )),
+        provenant_core::DurationMicros::from_micros(wake_budget_micros(
+            budget.remaining(now).as_micros(),
+            advance_ms,
+            remote_advance_ms,
+            scope,
+        )),
     ))
 }
 
@@ -556,10 +621,17 @@ pub(in crate::fabric) fn wake_graph_for_reader(
     cancel: &CancelToken,
 ) -> crate::fabric::progress::WakeOutcome {
     use crate::fabric::progress::{WakeOutcome, WakeSubjectRef};
-    let Some(budget) = reader_wake_budget(&factory.context.roots, &factory.clock, budget) else {
+    let project = factory.context.identity.project;
+    let scope = graph_wake_scope(
+        &factory.context.roots,
+        project,
+        factory.context.identity.host,
+        graph_id,
+    );
+    let Some(budget) = reader_wake_budget(&factory.context.roots, &factory.clock, budget, scope)
+    else {
         return WakeOutcome::Idle;
     };
-    let project = factory.context.identity.project;
     let execution =
         match FileJournal::pending_execution(&factory.context.roots.state, project, graph_id) {
             Ok(Some(execution)) => execution,
@@ -1032,7 +1104,17 @@ pub(crate) fn read_lane_graph(
         if input["op"] == "wake" {
             let subject: provenant_records::progress::WakeSubjectRef =
                 serde_json::from_value(input["subject"].clone())?;
-            let Some(budget) = reader_wake_budget(&factory.context.roots, &factory.clock, budget)
+            let scope = match &subject {
+                provenant_records::progress::WakeSubjectRef::Graph { id, .. } => graph_wake_scope(
+                    &factory.context.roots,
+                    factory.context.identity.project,
+                    factory.context.identity.host,
+                    id,
+                ),
+                _ => WakeScope::Local,
+            };
+            let Some(budget) =
+                reader_wake_budget(&factory.context.roots, &factory.clock, budget, scope)
             else {
                 return Ok(crate::fabric::progress::WakeOutcome::Idle.to_value());
             };
@@ -1123,4 +1205,34 @@ pub(crate) fn read_lane_graph(
             Ok(_) | Err(_) => ServiceError::Facade(FacadeError::io("read calling lane graph")),
         },
     })
+}
+
+#[cfg(test)]
+mod wake_budget_tests {
+    use super::{WakeScope, wake_budget_micros};
+
+    #[test]
+    fn a_subject_on_a_peer_gets_a_remote_observation_budget_within_the_callers_deadline() {
+        // Local work keeps the short read cap.
+        assert_eq!(
+            wake_budget_micros(60_000_000, 2_000, 10_000, WakeScope::Local),
+            2_000_000
+        );
+        // A peer subject affords one remote observation.
+        assert_eq!(
+            wake_budget_micros(60_000_000, 2_000, 10_000, WakeScope::Peer),
+            10_000_000
+        );
+        // The remote cap never lowers a larger read cap.
+        assert_eq!(
+            wake_budget_micros(60_000_000, 20_000, 10_000, WakeScope::Peer),
+            20_000_000
+        );
+        // The caller's deadline bounds both.
+        assert_eq!(
+            wake_budget_micros(3_000_000, 2_000, 10_000, WakeScope::Peer),
+            3_000_000
+        );
+        assert_eq!(wake_budget_micros(0, 2_000, 10_000, WakeScope::Peer), 0);
+    }
 }

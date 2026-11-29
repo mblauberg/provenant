@@ -1570,6 +1570,68 @@ fn peer_launch_is_acknowledged_when_its_first_observation_fails() -> Result {
     Ok(())
 }
 
+/// A remote success whose result read fails in transit is observed again,
+/// never settled as a failure for a missing result.
+#[test]
+fn a_lost_remote_result_read_is_retried_not_settled_as_a_failure() -> Result {
+    let mut rig = TestRig::new()?;
+    let cleanup = rig.process_cleanup();
+    let peer = loopback_peer(&mut rig)?;
+    let ssh = rig.root.join("ssh");
+    let real = rig.root.join("ssh-real");
+    std::fs::rename(&ssh, &real)?;
+    let drop_read = rig.root.join("drop-result-read");
+    std::fs::write(&drop_read, "")?;
+    // Fail the first output read, as a spent wake budget or a dropped link would.
+    std::fs::write(
+        &ssh,
+        format!(
+            "#!/bin/sh\nrequest=$(cat)\ncase \"$request\" in\n  *'\"action\":\"output\"'*) if [ -f '{drop}' ]; then rm '{drop}'; exit 1; fi;;\nesac\nprintf '%s\\n' \"$request\" | '{real}'\n",
+            drop = drop_read.display(),
+            real = real.display(),
+        ),
+    )?;
+    std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o700))?;
+    let (_, observed) = launch_named_and_wait(
+        &rig,
+        &[
+            "task",
+            "fixture",
+            "--host",
+            "workshop",
+            "--model",
+            "codex/gpt-6-luna",
+        ],
+        "lost-result-read",
+        "20s",
+    )?;
+    assert!(
+        !drop_read.exists(),
+        "the result read never failed: {observed}"
+    );
+    let node = &observed["data"]["checkpoint"]["nodes"][0];
+    let reference = node["attempts"][0]["attempt_ref"]
+        .as_str()
+        .ok_or_else(|| format!("missing peer attempt: {observed}"))?;
+    assert!(reference.starts_with(&format!("{peer}/")), "{observed}");
+    // The fixture peer has no verified codex readiness, so its attempt ends in
+    // its own route refusal. The retried read must still bring that result
+    // back: a read settled as missing would be other_failure with no result.
+    let attempt = &node["attempts"][0];
+    assert_eq!(attempt["state"], "terminal", "{observed}");
+    assert!(!attempt["outcome"].is_null(), "{observed}");
+    assert_ne!(attempt["outcome"], "other_failure", "{observed}");
+    assert!(
+        node["outputs"]["result"]["digest"].is_string(),
+        "{observed}"
+    );
+    assert!(node["launch_retry"].is_null(), "{observed}");
+    assert!(node["last_launch_retry"].is_null(), "{observed}");
+    rig.assert_v1_root_untouched()?;
+    cleanup.disarm();
+    Ok(())
+}
+
 #[test]
 fn peer_dispatch_set_host_reaches_the_peer_attempt() -> Result {
     let mut rig = TestRig::new()?;

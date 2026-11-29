@@ -241,3 +241,40 @@ fn peer_bound_writer_refuses_a_caller_path_but_carries_branch_intent()
     }
     Ok(())
 }
+
+// Only a read that never reached the peer is retried; an error the peer
+// answered, such as a missing or oversized result, settles the attempt.
+#[test]
+fn only_an_unreached_remote_result_read_is_retried() {
+    for unreached in [
+        FacadeError::Timeout,
+        FacadeError::Cancelled,
+        FacadeError::Busy,
+        FacadeError::HomeUnavailable,
+    ] {
+        assert!(
+            matches!(
+                RemoteResultRead::from(unreached.clone()),
+                RemoteResultRead::Unreachable
+            ),
+            "{unreached}"
+        );
+    }
+    for answered in [
+        FacadeError::io("read result artifact"),
+        FacadeError::LaunchUnknown {
+            detail: None,
+            operation_id: "op".parse().unwrap(),
+        },
+        FacadeError::NotFound,
+        FacadeError::StateCorrupt,
+    ] {
+        assert!(
+            matches!(
+                RemoteResultRead::from(answered.clone()),
+                RemoteResultRead::Refused
+            ),
+            "{answered}"
+        );
+    }
+}
