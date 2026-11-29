@@ -3293,7 +3293,15 @@ impl BoundGraphOwner<'_> {
                         .and_then(|bases| bases.integration)
                         .map(|base| base.to_string())
                 });
-            if review_launch {
+            let placed = host.is_some_and(|host| host != self.factory.context.identity.host);
+            if review_launch && placed {
+                // A receiver derives a placed review's range in its own
+                // checkout, which holds the subject a peer writer committed
+                // there; this host may never have fetched it. The receiver
+                // keeps the review role, so it runs the same derivation (and
+                // its refusals) before it launches.
+                base
+            } else if review_launch {
                 let directory = worktree.map_or_else(
                     || self.factory.cwd.clone(),
                     |path| self.factory.cwd.join(path),
@@ -3343,6 +3351,9 @@ impl BoundGraphOwner<'_> {
                 return Err(FacadeError::StateCorrupt);
             }
             context.graph_template_launch = true;
+            // The one review identity a receiver keeps for a placed node; the
+            // role alone loses a template review's behaviour (#4186).
+            context.review_launch = review_launch;
         }
         if peer_root && !accepted {
             // The receiver's graph provenance was authenticated at peer

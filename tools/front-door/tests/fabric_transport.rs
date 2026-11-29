@@ -1663,6 +1663,113 @@ fn peer_dispatch_set_host_reaches_the_peer_attempt() -> Result {
     Ok(())
 }
 
+/// A review placed on a peer reads a subject a peer writer committed in the
+/// peer's own checkout, which this host never fetched. The origin sends the
+/// declared base and the receiver derives the range there (#4186); deriving it
+/// in the origin checkout refused the launch before the peer saw it.
+#[test]
+fn a_placed_review_of_a_commit_only_the_peer_holds_is_sent_with_its_declared_base() -> Result {
+    use provenant_os::fixture::run_git;
+    let mut rig = TestRig::new()?;
+    let cleanup = rig.process_cleanup();
+    let peer = loopback_peer(&mut rig)?;
+    run_git(&rig.project, &["commit", "--allow-empty", "-qm", "base"])?;
+    let base = String::from_utf8(run_git(&rig.project, &["rev-parse", "HEAD"])?)?
+        .trim()
+        .to_owned();
+    // The peer's checkout sits at the same home-relative path under its own
+    // home, so the project locator resolves there, not in the origin's.
+    let peer_home = rig.root.join("peer-home");
+    std::fs::create_dir_all(&peer_home)?;
+    let peer_project = peer_home.join("repo");
+    run_git(
+        &rig.root,
+        &[
+            "clone",
+            "-q",
+            rig.project.to_str().ok_or("project path")?,
+            peer_project.to_str().ok_or("peer project path")?,
+        ],
+    )?;
+    std::fs::write(peer_project.join("subject.txt"), "peer writer subject\n")?;
+    run_git(&peer_project, &["add", "subject.txt"])?;
+    run_git(&peer_project, &["commit", "-qm", "peer writer subject"])?;
+    let subject = String::from_utf8(run_git(&peer_project, &["rev-parse", "HEAD"])?)?
+        .trim()
+        .to_owned();
+    assert!(
+        run_git(
+            &rig.project,
+            &["cat-file", "-e", &format!("{subject}^{{commit}}")]
+        )
+        .is_err(),
+        "the origin checkout must not hold the peer's subject"
+    );
+    let ssh = rig.root.join("ssh");
+    let script = std::fs::read_to_string(&ssh)?;
+    let home = format!("export HOME='{}'\n", rig.home.display());
+    assert!(script.contains(&home), "{script}");
+    std::fs::write(
+        &ssh,
+        script.replace(&home, &format!("export HOME='{}'\n", peer_home.display())),
+    )?;
+    let document = rig.root.join("placed-review.json");
+    std::fs::write(
+        &document,
+        serde_json::to_vec(&json!({
+            "schema_version": support::GRAPH_DOCUMENT_SCHEMA_VERSION,
+            "graph_id": "placed-review",
+            "nodes": [{
+                "id": "review", "review_behaviour": "lens", "prompt": "Review subject",
+                "access": "read_only", "attempt": {"host": "workshop"},
+                "route": {"adapter": "codex", "model": "gpt-6-luna", "effort": "low"},
+                "source": {"type": "commit", "commit": subject},
+                "review_base": base
+            }]
+        }))?,
+    )?;
+    // The run exits non-zero once the peer's route refusal settles the node.
+    let (_, launched) = json_command(
+        &rig,
+        &[
+            "run",
+            "--file",
+            document.to_str().ok_or("document path")?,
+            "--json",
+        ],
+    )?;
+    assert!(launched["data"]["checkpoint"].is_object(), "{launched}");
+    // The fixture peer has no verified codex readiness, so its attempt ends
+    // in its own route refusal; what matters is that the peer accepted it.
+    let placed = tick_until(
+        &rig,
+        "placed-review",
+        std::time::Duration::from_secs(10),
+        |checkpoint| {
+            let node = &checkpoint["nodes"][0];
+            node["attempts"][0]["attempt_ref"].is_string() || node["state"] != "running"
+        },
+    )?;
+    let node = &placed["data"]["checkpoint"]["nodes"][0];
+    let attempt = &node["attempts"][0];
+    assert_ne!(attempt["host_refused_before_acceptance"], true, "{placed}");
+    assert_ne!(node["advance_code"], "launch_refused", "{placed}");
+    let reference = attempt["attempt_ref"]
+        .as_str()
+        .ok_or_else(|| format!("missing peer attempt: {placed}"))?;
+    assert!(reference.starts_with(&format!("{peer}/")), "{placed}");
+    // The receiver refuses a review with no base before it launches, so its
+    // one attempt shows the declared base reached it.
+    assert_eq!(
+        std::fs::read_dir(rig.root.join("peer-state/attempts"))?.count(),
+        1,
+        "{placed}"
+    );
+    rig.assert_v1_root_untouched()?;
+    cleanup.disarm();
+    Ok(())
+}
+
 #[test]
 fn peer_dispatch_refuses_an_oversized_frame_before_contact() -> Result {
     let mut rig = TestRig::new()?;

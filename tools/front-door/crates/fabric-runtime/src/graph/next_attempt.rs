@@ -486,10 +486,21 @@ pub(crate) fn launch_disposition<R: AttemptOwner, J: GraphJournal>(
                 matches!(owner.launch_refused_before_acceptance(attempt), Ok(true))
             });
     let proof = launch_pre_host(error) || proved_by_owner;
+    // A submission already left unresolved stays so until the peer answers
+    // it: a later transient failure (a probe that timed out, a home that did
+    // not answer) never reached the peer, so it cannot prove the earlier send
+    // was refused. Counting it as a failed launch blocks the node while the
+    // peer runs the work. Only a definite answer ends the replay.
+    let replaying = checkpoint.nodes[index]
+        .launch_retry
+        .as_ref()
+        .is_some_and(|retry| retry.unresolved > 0);
     let unresolved = checkpoint.nodes[index]
         .attempts
         .last()
-        .is_some_and(|attempt| owner.submission_unresolved(attempt, error));
+        .is_some_and(|attempt| {
+            owner.submission_unresolved(attempt, error) || (replaying && launch_retry_kind(error))
+        });
     if let Some(attempt) = checkpoint.nodes[index].attempts.last_mut() {
         attempt.host_refused_before_acceptance = proof;
     }
