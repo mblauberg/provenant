@@ -932,6 +932,14 @@ knob = "policy.LANE_INSTALL_GIT_NONE_2"
 justification = "An unbound Git launcher whose directory cannot be encoded in PATH is omitted with a warning."
 
 [[rule]]
+code = "LANE_LAUNCHER_PATH_NONE"
+site = "providers/src/lane.rs#launcher"
+boundary = "none"
+strength = "warn"
+knob = "policy.LANE_LAUNCHER_PATH_NONE"
+justification = "A Provenant launcher whose directory cannot be encoded in PATH is left off it with a warning."
+
+[[rule]]
 code = "LANE_INSTALL_GIT_GIT_ISOLATION"
 site = "providers/src/lane.rs#install_git"
 boundary = "other_work"

@@ -2238,3 +2238,50 @@ fn strict_port_policy() -> provenant_records::policy::Policy {
     );
     policy
 }
+
+/// The adapter's turn-finished hint lives in one cross-stream cell: output on
+/// stderr after a stdout `background_wait` withdraws it, whether stderr is
+/// decoded or only counted, so the shortened done-exit grace cannot stop a
+/// provider that is still writing (#4174).
+#[test]
+fn a_stdout_turn_finished_hint_is_withdrawn_by_later_stderr_output() {
+    use provenant_os::capture::{DecodedEventSink, FrameEvent};
+    let at = |seconds: i64| WallTime::from_micros(1_000_000_000_000 + seconds * 1_000_000).ok();
+    // A decoded stderr frame withdraws a stdout hint.
+    let out = Events::default();
+    let err = out.sibling();
+    let mut activity = LiveActivity::new(&out);
+    out.try_send(FrameEvent::TurnFinished).unwrap();
+    assert!(activity.observe(100, 0, || at(1)));
+    assert!(activity.snapshot().turn_finished);
+    err.try_send(FrameEvent::Progress).unwrap();
+    assert!(activity.observe(120, 0, || at(2)));
+    assert_eq!(
+        activity.snapshot(),
+        ProviderActivity {
+            last_output: at(2),
+            turn_finished: false
+        }
+    );
+
+    // An undecoded stderr stream withdraws it by its bytes alone.
+    let out = Events::default();
+    let mut activity = LiveActivity::new(&out);
+    assert!(activity.observe(40, 40, || at(1)));
+    out.try_send(FrameEvent::TurnFinished).unwrap();
+    assert!(activity.observe(100, 40, || at(2)));
+    assert!(
+        activity.snapshot().turn_finished,
+        "stdout bytes keep the hint"
+    );
+    assert!(!activity.observe(100, 40, || at(3)));
+    assert_eq!(activity.snapshot().last_output, at(2));
+    assert!(activity.observe(110, 50, || at(4)));
+    assert_eq!(
+        activity.snapshot(),
+        ProviderActivity {
+            last_output: at(4),
+            turn_finished: false
+        }
+    );
+}

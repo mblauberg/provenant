@@ -2447,6 +2447,9 @@ settlement_classes! {
     Completed { code: "completed", source: Provider, release: Release, outcome: Preserve, stop: None },
     /// A complete handoff preceded the host token-budget stop.
     CompletedBeforeBudget { code: "completed_before_budget", source: Host, release: Release, outcome: Succeeded, stop: Some(crate::stop::StopCause::TokenBudget) },
+    /// A valid `done` declaration preceded the host's done-exit stop of a
+    /// provider that stayed running; the stop's signal exit is not a failure.
+    CompletedAfterDone { code: "completed_after_done", source: Host, release: Release, outcome: Succeeded, stop: None },
     /// The provider finished without a final handoff, so nothing was reported.
     HandoffMissing { code: "handoff_missing", source: Provider, release: Hold, outcome: ReviewRequired, stop: Some(crate::stop::StopCause::HandoffMissing) },
     /// A final handoff was present but malformed; retain its field diagnostics.
@@ -2877,6 +2880,10 @@ pub struct AttemptRecord {
     /// Whether the settled handoff was declared by the lane or made by the host.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub declaration_source: Option<crate::settlement::DeclarationSource>,
+    /// The host stop that ended this completed lane's provider, if any; it
+    /// excuses the stop's signal or non-zero exit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_stop: Option<crate::settlement::CompletedStop>,
     /// Non-default settlement policy actions that changed the decision.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub settlement_policy_applied: Vec<crate::settlement::policy::AppliedPolicy>,

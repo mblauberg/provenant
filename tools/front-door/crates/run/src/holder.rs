@@ -5,9 +5,7 @@ use crate::{
     launch::Providers,
     *,
 };
-use provenant_core::{
-    ActorId, AttemptId, CancelToken, Clock, OperationId, ProjectId, RootInputs, WallTime,
-};
+use provenant_core::{ActorId, AttemptId, CancelToken, Clock, OperationId, ProjectId, RootInputs};
 use provenant_os::{clock::SystemClock, exec::Termination, fs::Directory};
 #[cfg(test)]
 use provenant_records::Tokens;
@@ -1132,7 +1130,12 @@ impl provenant_supervisor::Holder for RunHolder<'_> {
             })
             .map_err(custody_error)
     }
-    fn provider_activity(&self, raw: &[u8], last_output: Option<WallTime>) -> custody::Result<()> {
+    fn provider_activity(
+        &self,
+        raw: &[u8],
+        activity: provenant_supervisor::ProviderActivity,
+    ) -> custody::Result<()> {
+        let last_output = activity.last_output;
         let (context, store) = HolderContext::open_once(raw, self.clock).map_err(custody_error)?;
         let cancel = CancelToken::new();
         let call = call(self.clock, &cancel).map_err(custody_error)?;
@@ -1148,6 +1151,13 @@ impl provenant_supervisor::Holder for RunHolder<'_> {
         let handle = custody::reattach(attempt, RunStore::scope(&record))?;
         store
             .apply_stall_policy(&record, &handle, &call)
+            .map_err(custody_error)?;
+        let now = self
+            .clock
+            .wall_now()
+            .map_err(|_| custody_error(RunError::Validation("wall clock")))?;
+        store
+            .apply_done_exit_policy(&record, &handle, activity, now)
             .map(drop)
             .map_err(custody_error)
     }
@@ -3004,6 +3014,30 @@ impl RunStore {
             }
             _ => None,
         };
+        // The done-exit success gate: Run stopped a provider that outlived the
+        // lane's accepted done declaration, so the TERM's signal exit is not a
+        // failure. A failure cause the decoder found (an identity mismatch, a
+        // capture defect) is not the stop's doing and is kept. Writer
+        // validation below can still veto it.
+        let completed_done_exit = crate::done_exit::completes(
+            exit.stop_reason,
+            decoded.outcome,
+            decoded.cause,
+            &declared,
+        );
+        if completed_done_exit {
+            decoded.outcome = Outcome::Succeeded;
+            decoded.cause = None;
+            decoded.reason = None;
+            // The declaration is the lane's handoff; an answer cut off by the
+            // stop is replaced by it, as for a completed budget handoff.
+            if (decoded.result.trim().is_empty() || !decoded.complete)
+                && let Some(handoff) = &handoff
+            {
+                decoded.result = handoff.fenced();
+                decoded.complete = true;
+            }
+        }
         // Failed headless tools can leave only stderr. Keep the recognised
         // provider diagnostic alongside any partial answer before sealing it.
         if decoded.outcome == Outcome::Failed
@@ -3672,7 +3706,9 @@ impl RunStore {
                     ));
                 }
             }
-            if completed_budget_handoff && decoded.outcome == Outcome::Failed {
+            if (completed_budget_handoff || completed_done_exit)
+                && decoded.outcome == Outcome::Failed
+            {
                 decoded.cause = Some(CauseKind::SettlementFailure);
             }
         } else if task.writer.is_none() {
@@ -3797,7 +3833,9 @@ impl RunStore {
             decoded.complete = false;
         }
         if matches!(decoded.outcome, Outcome::Succeeded | Outcome::Uncommitted) {
-            if exit.termination != Some(Termination::Exit(0)) && !completed_budget_handoff {
+            if exit.termination != Some(Termination::Exit(0))
+                && !(completed_budget_handoff || completed_done_exit)
+            {
                 decoded.outcome = Outcome::Failed;
                 decoded.reason = Some("provider exited unsuccessfully".into());
             } else if !decoded.complete {
@@ -3941,6 +3979,7 @@ impl RunStore {
                         provenant_records::settlement::RouteIdentityFact::Observed
                     },
                 ),
+                done_exit: completed_done_exit,
             },
             policy: settlement_policy,
         };
@@ -3966,7 +4005,7 @@ impl RunStore {
         .is_some();
         let delivery_applicable = fact.delivery_eligible
             && !cancelled
-            && exit.stop_reason.is_none()
+            && crate::done_exit::natural_end(exit.stop_reason)
             && (outcome_only || !exit.unresolved_cleanup)
             && exit.publication == custody::PublicationState::Durable
             && task.writer.is_some()
@@ -4170,7 +4209,8 @@ fn stop_work_trigger(reason: StopReason) -> Option<provenant_records::run::StopW
         StopReason::ContextHandoff => Trigger::ContextHandoff,
         StopReason::ProtocolRejected
         | StopReason::SupervisorSignal
-        | StopReason::PostTerminalCleanup => return None,
+        | StopReason::PostTerminalCleanup
+        | StopReason::DeclaredDone => return None,
     })
 }
 fn stop_work_trigger_from_record(

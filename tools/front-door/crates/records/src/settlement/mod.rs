@@ -77,6 +77,10 @@ pub struct CustodyFacts {
     pub process_exit: bool,
     pub stall: Option<CauseKind>,
     pub identity: IdentityEvidence,
+    /// Run ended the provider with its done-exit stop (`declared_done`) after
+    /// the lane declared done.
+    #[serde(default)]
+    pub done_exit: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -167,6 +171,36 @@ pub enum HeadProgress {
     Unknown,
 }
 
+/// A host stop that ended a provider after its lane completed: the stop's
+/// signal or non-zero exit is not a failure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompletedStop {
+    /// Run's done-exit stop (`declared_done`) after a valid `done` declaration.
+    DeclaredDone,
+    /// The token-budget stop after a valid `done` declaration.
+    TokenBudget,
+}
+
+/// The one exit rule for an outcome that stands, applied when Run publishes a
+/// decision and whenever it reads one back: a success or a review needs a
+/// clean provider exit, a host stop that ended a completed lane, or a class
+/// whose rule settles as succeeded. A writer-validation veto of a completed
+/// stop therefore still publishes as review; an unexcused crash never does.
+pub fn exit_supports(
+    outcome: Outcome,
+    clean_exit: bool,
+    class: Option<SettlementClass>,
+    completed_stop: Option<CompletedStop>,
+) -> bool {
+    !matches!(outcome, Outcome::Succeeded | Outcome::ReviewRequired)
+        || clean_exit
+        || completed_stop.is_some()
+        || class.is_some_and(|class| {
+            class.rule().terminal_outcome == crate::run::SettlementTerminalOutcome::Succeeded
+        })
+}
+
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct OutcomeFact {
@@ -181,6 +215,8 @@ pub struct OutcomeFact {
     pub head_progress: Option<HeadProgress>,
     pub handoff: crate::handoff::HandoffResult,
     pub declaration_source: Option<DeclarationSource>,
+    /// The host stop that ended this completed lane's provider, if any.
+    pub completed_stop: Option<CompletedStop>,
     /// Declaration counts, absent for lanes that owe no handoff.
     pub declarations: Option<DeclarationCounts>,
     /// Non-default policy actions that changed the decision.
@@ -250,6 +286,7 @@ impl CustodyFacts {
                 eof_fragment_unsettles: false,
                 route: RouteIdentityFact::Observed,
             },
+            done_exit: false,
         }
     }
 }

@@ -263,6 +263,27 @@ impl RunStore {
     }
 }
 
+/// When the lane's latest accepted declaration is a valid `done`: the
+/// journal's modification time, which is no earlier than that declaration.
+/// Read without the append lock; a torn last line reads as not yet declared.
+pub(crate) fn done_declared_at(attempt: &Directory) -> Option<provenant_core::WallTime> {
+    use provenant_records::handoff::HandoffStatus;
+    let lines = read_lines(attempt).ok()?;
+    let done = JournalState::from_lines(&lines)
+        .accepted
+        .is_some_and(|sealed| {
+            sealed.handoff.status == HandoffStatus::Done && sealed.handoff.validate().is_ok()
+        });
+    if !done {
+        return None;
+    }
+    let modified = attempt
+        .metadata_at(OsStr::new(JOURNAL), false)
+        .ok()?
+        .modified_ns;
+    provenant_core::WallTime::from_micros(i64::try_from(modified / 1_000).ok()?).ok()
+}
+
 fn lines_bytes(attempt: &Directory) -> u64 {
     match attempt.metadata_at(OsStr::new(JOURNAL), false) {
         Ok(metadata) => metadata.size,

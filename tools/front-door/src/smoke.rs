@@ -654,6 +654,57 @@ fn summary_has(row: &Value, nonce: &str) -> bool {
         .is_some_and(|summary| summary.contains(nonce))
 }
 
+/// The first line of a wait or status failure: the graph's advance error and
+/// the nodes that had not settled, read from the newest typed envelope that
+/// carries a graph checkpoint. Empty when no envelope names either, so the
+/// child's own text still follows.
+fn stuck_summary(reports: &[&str]) -> String {
+    let checkpoints = reports.iter().flat_map(|report| {
+        report.lines().rev().filter_map(|line| {
+            let (start, end) = (line.find('{')?, line.rfind('}')?);
+            let value = serde_json::from_str::<Value>(line.get(start..=end)?).ok()?;
+            value.get("command")?;
+            let data = value.get("data")?;
+            data.get("checkpoint")
+                .filter(|checkpoint| checkpoint.is_object())
+                .map(|checkpoint| (data.clone(), checkpoint.clone()))
+        })
+    });
+    for (data, checkpoint) in checkpoints {
+        let advance = data["advance_note"]
+            .as_str()
+            .or_else(|| checkpoint["advance_note"].as_str());
+        let stuck: Vec<String> = checkpoint["nodes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|node| matches!(node["state"].as_str(), Some("pending" | "running")))
+            .map(|node| {
+                let id = node["id"].as_str().unwrap_or("?");
+                let state = node["state"].as_str().unwrap_or("?");
+                match node["advance_code"].as_str() {
+                    Some(code) => format!("{id} ({state}, {code})"),
+                    None => format!("{id} ({state})"),
+                }
+            })
+            .collect();
+        if advance.is_none() && stuck.is_empty() {
+            continue;
+        }
+        let graph = checkpoint["graph_id"].as_str().unwrap_or("graph");
+        let mut summary = format!("smoke {graph} did not settle");
+        if let Some(advance) = advance {
+            summary.push_str(&format!("; advance error: {advance}"));
+        }
+        if !stuck.is_empty() {
+            summary.push_str(&format!("; unsettled: {}", stuck.join(", ")));
+        }
+        summary.push('\n');
+        return summary;
+    }
+    String::new()
+}
+
 /// A failure always carries the row that caused it and the reason, so the
 /// verdict text names exactly which node lost its fixture.
 fn failed(row: &str, reason: String) -> SmokeVerdict {
@@ -1010,25 +1061,20 @@ pub(crate) fn run_lifecycle_with_timeout(
                         verdict = failure;
                     }
                 }
-                (Err(error), status) => {
+                (Err(error), _) => {
                     verdict = failed(
                         "wait",
                         format!(
-                            "{}\nsmoke node report: {}",
-                            error,
-                            status
-                                .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
-                                .unwrap_or_else(|err| err)
+                            "{}{error}\nsmoke node report: {status_text}",
+                            stuck_summary(&[&status_text, &error])
                         ),
                     );
                 }
-                (Ok(_), Err(error)) => {
+                (Ok(waited), Err(error)) => {
+                    let waited = String::from_utf8_lossy(&waited);
                     verdict = failed(
                         "status",
-                        format!(
-                            "{error}\nsmoke launch: {}",
-                            String::from_utf8_lossy(&launched)
-                        ),
+                        format!("{}{error}\nsmoke wait: {waited}", stuck_summary(&[&waited])),
                     );
                 }
             }
@@ -1094,6 +1140,19 @@ pub(crate) fn run_lifecycle_with_timeout(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A wait that gives up on a stuck graph names the graph's advance error
+    /// and the node that never settled, not only the launch envelope.
+    #[test]
+    fn a_stuck_graph_failure_names_its_advance_error_and_node() {
+        let status = r#"{"schema_version":1,"command":"status","data":{"advance_note":"WAKE_OVER_BUDGET","checkpoint":{"graph_id":"smoke-1-1","nodes":[{"id":"read","state":"succeeded"},{"id":"write","state":"running"}]}}}"#;
+        let wait = r#"Command failed (Exit(1)): {"schema_version":1,"command":"wait","error":{"code":"WAIT_TIMEOUT","message":"timed out"}}"#;
+        assert_eq!(
+            stuck_summary(&[status, wait]),
+            "smoke smoke-1-1 did not settle; advance error: WAKE_OVER_BUDGET; unsettled: write (running)\n"
+        );
+        assert_eq!(stuck_summary(&[wait]), "");
+    }
 
     #[test]
     fn fixture_root_is_home_relative() {

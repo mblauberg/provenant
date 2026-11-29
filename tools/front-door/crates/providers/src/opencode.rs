@@ -12,27 +12,40 @@ use std::path::PathBuf;
 pub struct OpenCode;
 
 /// Only a typed quota refusal ends a live attempt; ordinary text and malformed
-/// frames retain the existing exit-time decoding policy.
+/// frames retain the existing exit-time decoding policy. `background_wait` is
+/// the adapter's turn-finished hint: `opencode run` emits it after the
+/// model's last step and then blocks on shell jobs the model started, so a lane
+/// that declared done can be ended after the shorter hinted grace.
 impl provenant_os::capture::FrameDecoder for OpenCode {
     fn decode(
         &self,
         frame: &[u8],
     ) -> Result<provenant_os::capture::FrameEvent, provenant_os::capture::DecodeFailure> {
         use provenant_os::capture::FrameEvent;
-        Ok(
-            if decode(frame).is_ok_and(|events| {
-                // A retry past the adapter's bound emits one of these, so a
-                // provider loop cannot hold the lane to its wall timeout.
-                events.iter().any(|event| {
-                    matches!(event, E::QuotaLimited { .. } | E::ModelOverloaded { .. })
-                })
-            }) {
-                FrameEvent::Terminal
-            } else {
-                FrameEvent::Progress
-            },
-        )
+        Ok(if background_wait(frame) {
+            FrameEvent::TurnFinished
+        } else if decode(frame).is_ok_and(|events| {
+            // A retry past the adapter's bound emits one of these, so a
+            // provider loop cannot hold the lane to its wall timeout.
+            events
+                .iter()
+                .any(|event| matches!(event, E::QuotaLimited { .. } | E::ModelOverloaded { .. }))
+        }) {
+            FrameEvent::Terminal
+        } else {
+            FrameEvent::Progress
+        })
     }
+}
+
+/// Whether one stdout frame is OpenCode's `background_wait` notice.
+fn background_wait(frame: &[u8]) -> bool {
+    #[derive(Deserialize)]
+    struct Kind {
+        #[serde(rename = "type")]
+        kind: String,
+    }
+    wire::<Kind>(frame).is_ok_and(|frame| frame.kind == "background_wait")
 }
 
 /// Recognise provider quota errors and its rate-limit retry notice live.
@@ -577,6 +590,12 @@ fn prepare(
             .into_os_string(),
         ),
     ]);
+    // Shell tools reach the lane's own `provenant` (declare, progress) through
+    // the pinned launcher, as Codex and Claude lanes do: an isolated
+    // environment carries no state directory or attempt of its own.
+    input
+        .provenant
+        .launcher(&plan.scratch.path, &mut env, &mut setup, input.policy)?;
     if !host_access {
         env.push(("OPENCODE_CONFIG_CONTENT".into(), config.into()));
     }

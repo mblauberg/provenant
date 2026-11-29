@@ -96,6 +96,7 @@ pub fn lane_limits(
             LimitStrength::Default,
         )),
         stall_policy: caps.stall_policy,
+        done_exit_grace_seconds: done_exit_grace(&task.profile),
     };
     // Raises the owner asked for with `retry --extend`; the command refused a
     // ceiling already, and one that arrives here anyway stays as it is.
@@ -184,6 +185,21 @@ pub fn gh_budget(profile: &HarnessProfile) -> Option<Limit> {
             value,
             provenant_config::knob_source(profile, "lanes.gh_budget"),
             LimitStrength::Advisory,
+        )
+    })
+}
+
+/// The quiet time after a done declaration before the host ends a provider
+/// that is still alive, from `lanes.done_exit_grace_seconds`. 0 is off.
+pub fn done_exit_grace(profile: &HarnessProfile) -> Option<Limit> {
+    let value = profile
+        .knob_u64("lanes.done_exit_grace_seconds")
+        .unwrap_or(provenant_records::DEFAULT_DONE_EXIT_GRACE_SECONDS);
+    (value > 0).then(|| {
+        Limit::new(
+            value,
+            provenant_config::knob_source(profile, "lanes.done_exit_grace_seconds"),
+            LimitStrength::Default,
         )
     })
 }

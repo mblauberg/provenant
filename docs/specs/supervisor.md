@@ -107,6 +107,39 @@ Silence remains distinct from the guardian's existing supervisor-signal stop rea
 - Owner: `crates/run/src/controls.rs`, `crates/run/src/limits.rs`,
   `crates/cli/src/run/status.rs`, `src/status_wait.rs`
 
+### A quiet provider after done is ended
+
+Some provider CLIs stay alive after their final turn, for example while they
+wait on a background shell job. Once a lane's accepted declaration is `done`
+and its live provider has been quiet for `lanes.done_exit_grace_seconds`
+(compiled default 45, `0` disables), Run's holder requests a custody stop with
+the typed `declared_done` reason. Only when that request owns the attempt's
+stop does it warn `LANE_EXIT_AFTER_DONE_FORCED`, naming the grace and its
+source; a stop that already won keeps its reason and nothing is announced. The guardian ends the
+provider tree through its ordinary TERM, descendant cleanup and KILL path.
+Quiet counts from the later of the declaration and the last output, so a
+provider still writing after done is never cut off. The only adapter part is a
+turn-finished hint from the provider's frame decoder (OpenCode's
+`background_wait` frame), which shortens the grace to 5 seconds and never
+lengthens it. The hint is shared across the provider's streams: any later
+output on any stream withdraws it.
+
+Settlement reads a `declared_done` stop with a valid `done` declaration as a
+natural completion, class `completed_after_done`, and records the completed
+stop on the decision. One exit rule, applied at publication and on every read,
+accepts a success or review whose provider exit was a signal or non-zero only
+through such a completed stop (`declared_done` or a token-budget stop after a
+valid `done`) or a class that settles as succeeded, so a writer-validation veto
+still publishes as review. A failure cause the decoder found, such as an
+identity mismatch, is never cleared by the stop. The TERM's signal exit is neither failed nor cancelled, the
+declaration supplies a missing or cut-off answer, and writer harvest, import
+and delivery run as for a provider that exited on its own. Writer validation can
+still veto the success. The stop never upgrades a declaration other than `done`.
+- Why: a lane that has finished must not hold its graph open on a provider that
+  never exits, and the fix must not depend on each adapter's exit quirks.
+- Owner: `crates/run/src/done_exit.rs`, `crates/run/src/holder.rs`,
+  `crates/supervisor/src/guardian.rs`
+
 ### Tick-driven settlement
 
 `provenant tick` queues recovery for settling and unattended attempts in every

@@ -995,51 +995,6 @@ impl LaneRuntime<'_> {
         scrubbed_git_config: bool,
         policy: &Policy,
     ) -> Result<(), ProviderError> {
-        // Pin the CLI's context in its launcher too: providers may replace
-        // HOME or scrub the shell environment. Children still use the host's
-        // configuration; writer Git identity is installed into a lane-private config
-        // after adapter preparation, with custody in the private Run store.
-        let pinned = self.pinned_environment().map_err(|error| {
-            policy.boundary_error(
-                "LANE_LANERUNTIME_ENVIRONMENT_AUTHORITY",
-                Facts::violation(
-                    "the required Provenant command environment cannot represent its selected paths",
-                ),
-                error,
-            )
-        })?;
-        let mut script = String::from("#!/bin/sh\n");
-        for (key, value) in pinned {
-            if value.chars().any(char::is_control) {
-                return Err(policy.boundary_error(
-                    "LANE_LANERUNTIME_ENVIRONMENT_AUTHORITY",
-                    Facts::violation(
-                        "the required Provenant command environment contains control characters",
-                    ),
-                    ProviderError::InvalidPath,
-                ));
-            }
-            script.push_str(&format!("export {key}={}\n", quote(&value)));
-        }
-        let executable = self.executable.to_str().ok_or_else(|| {
-            policy.boundary_error(
-                "LANE_LANERUNTIME_ENVIRONMENT_AUTHORITY",
-                Facts::violation(
-                    "the Provenant executable cannot be represented in the command environment",
-                ),
-                ProviderError::InvalidPath,
-            )
-        })?;
-        if executable.chars().any(char::is_control) {
-            return Err(policy.boundary_error(
-                "LANE_LANERUNTIME_ENVIRONMENT_AUTHORITY",
-                Facts::violation(
-                    "the Provenant executable contains control characters in the command environment",
-                ),
-                ProviderError::InvalidPath,
-            ));
-        }
-        script.push_str(&format!("exec {} \"$@\"\n", quote(executable)));
         // A private name also pins ordinary shell `git`, independently of
         // PATH's system shim and of the override executable's basename.
         install_git(
@@ -1055,8 +1010,89 @@ impl LaneRuntime<'_> {
             scrubbed_git_config,
             policy,
         )?;
+        self.launcher(scratch, env, setup, policy)
+    }
+
+    /// The lane's own `provenant`: `scratch/bin/provenant` leads PATH and
+    /// pins the lane's store, attempt and depth, with the same variables in
+    /// the provider environment. An adapter that leaves Git to the shared
+    /// finaliser installs only this.
+    pub(crate) fn launcher(
+        &self,
+        scratch: &Path,
+        env: &mut Vec<(OsString, OsString)>,
+        setup: &mut Vec<SetupStep>,
+        policy: &Policy,
+    ) -> Result<(), ProviderError> {
+        let authority = |detail: &'static str, error: ProviderError| {
+            policy.boundary_error(
+                "LANE_LANERUNTIME_ENVIRONMENT_AUTHORITY",
+                Facts::violation(detail),
+                error,
+            )
+        };
+        // Pin the CLI's context in its launcher too: providers may replace
+        // HOME or scrub the shell environment. Children still use the host's
+        // configuration; writer Git identity is installed into a lane-private config
+        // after adapter preparation, with custody in the private Run store.
+        let pinned = self.pinned_environment().map_err(|error| {
+            authority(
+                "the required Provenant command environment cannot represent its selected paths",
+                error,
+            )
+        })?;
+        let mut script = String::from("#!/bin/sh\n");
+        for (key, value) in pinned {
+            if value.chars().any(char::is_control) {
+                return Err(authority(
+                    "the required Provenant command environment contains control characters",
+                    ProviderError::InvalidPath,
+                ));
+            }
+            script.push_str(&format!("export {key}={}\n", quote(&value)));
+        }
+        let executable = self.executable.to_str().ok_or_else(|| {
+            authority(
+                "the Provenant executable cannot be represented in the command environment",
+                ProviderError::InvalidPath,
+            )
+        })?;
+        if executable.chars().any(char::is_control) {
+            return Err(authority(
+                "the Provenant executable contains control characters in the command environment",
+                ProviderError::InvalidPath,
+            ));
+        }
+        script.push_str(&format!("exec {} \"$@\"\n", quote(executable)));
+        let bin = scratch.join("bin");
+        let search_path = env
+            .iter()
+            .rev()
+            .find(|(key, _)| key == "PATH")
+            .map(|(_, value)| value.clone())
+            .unwrap_or_else(|| "/usr/bin:/bin".into());
+        if std::env::split_paths(&search_path).next().as_deref() != Some(bin.as_path()) {
+            match std::env::join_paths(
+                std::iter::once(bin.clone()).chain(std::env::split_paths(&search_path)),
+            ) {
+                Ok(next) => {
+                    env.retain(|(key, _)| key != "PATH");
+                    env.push(("PATH".into(), next));
+                }
+                // The search path stays as it was; the pinned variables below
+                // still name the lane for a `provenant` found elsewhere.
+                Err(_) => crate::launch::policy_warning(
+                    policy,
+                    "LANE_LAUNCHER_PATH_NONE",
+                    "the Provenant launcher directory cannot be encoded in PATH and was left off it",
+                )?,
+            }
+        }
+        if !setup.contains(&SetupStep::CreateDir(bin.clone())) {
+            setup.push(SetupStep::CreateDir(bin.clone()));
+        }
         setup.push(SetupStep::WriteExecutable {
-            path: scratch.join("bin/provenant"),
+            path: bin.join("provenant"),
             bytes: script.into_bytes(),
         });
         env.extend([

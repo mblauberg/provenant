@@ -92,6 +92,7 @@ fn base(lane: LaneRole, outcome: Outcome, cause: Option<CauseKind>) -> Settlemen
                 eof_fragment_unsettles: false,
                 route: provenant_records::settlement::RouteIdentityFact::Observed,
             },
+            done_exit: false,
         },
         policy: SettlementPolicy::shipped(),
     }
@@ -227,6 +228,11 @@ fn rows() -> Vec<Row> {
         Some(CauseKind::TokenBudget),
     );
     budget.handoff = accepted(handoff(HandoffStatus::Done, "Delivered and pushed"));
+
+    // Run's done-exit stop leaves a signal exit; the class proves the success.
+    let mut done_exit = base(LaneRole::Reader, Outcome::Succeeded, None);
+    done_exit.custody.done_exit = true;
+    done_exit.handoff = accepted(handoff(HandoffStatus::Done, "Finished"));
 
     let mut prelaunch = base(LaneRole::ModelWriter, Outcome::Failed, None);
     prelaunch.custody.launched = false;
@@ -434,6 +440,16 @@ fn rows() -> Vec<Row> {
             progress: None,
         },
         Row {
+            name: "done-exit completion",
+            evidence: done_exit,
+            outcome: Outcome::Succeeded,
+            cause: None,
+            reason: SettlementClass::CompletedAfterDone,
+            stop: None,
+            signals: vec![],
+            progress: None,
+        },
+        Row {
             name: "pre-launch refusal",
             evidence: prelaunch,
             outcome: Outcome::Failed,
@@ -444,6 +460,143 @@ fn rows() -> Vec<Row> {
             progress: None,
         },
     ]
+}
+
+/// One exit rule for publication and reads: a success or review needs a clean
+/// exit, a host stop that ended a completed lane, or a class that settles as
+/// succeeded. A veto of a completed stop still stands as review (#4174 F1).
+#[test]
+fn one_exit_rule_supports_standing_outcomes() {
+    use provenant_records::settlement::{CompletedStop, exit_supports};
+    let done = Some(CompletedStop::DeclaredDone);
+    let budget = Some(CompletedStop::TokenBudget);
+    // (outcome, clean exit, class, completed stop, supported)
+    let rows = [
+        (
+            Outcome::Succeeded,
+            true,
+            SettlementClass::Completed,
+            None,
+            true,
+        ),
+        (
+            Outcome::Succeeded,
+            false,
+            SettlementClass::Completed,
+            None,
+            false,
+        ),
+        (
+            Outcome::Succeeded,
+            false,
+            SettlementClass::CompletedBeforeBudget,
+            None,
+            true,
+        ),
+        (
+            Outcome::Succeeded,
+            false,
+            SettlementClass::CompletedAfterDone,
+            done,
+            true,
+        ),
+        (
+            Outcome::ReviewRequired,
+            false,
+            SettlementClass::StrayWork,
+            done,
+            true,
+        ),
+        (
+            Outcome::ReviewRequired,
+            false,
+            SettlementClass::StrayWork,
+            budget,
+            true,
+        ),
+        (
+            Outcome::ReviewRequired,
+            false,
+            SettlementClass::Completed,
+            done,
+            true,
+        ),
+        (
+            Outcome::ReviewRequired,
+            false,
+            SettlementClass::StrayWork,
+            None,
+            false,
+        ),
+        (
+            Outcome::ReviewRequired,
+            true,
+            SettlementClass::StrayWork,
+            None,
+            true,
+        ),
+        (Outcome::Failed, false, SettlementClass::Failed, None, true),
+    ];
+    for (outcome, clean, class, stop, expected) in rows {
+        assert_eq!(
+            exit_supports(outcome, clean, Some(class), stop),
+            expected,
+            "{outcome:?} clean={clean} {class:?} {stop:?}"
+        );
+    }
+}
+
+/// The completed stop is a settled fact: the done-exit stop and the budget
+/// stop after a valid `done` carry it, so a later review veto still publishes;
+/// no stop without a `done` declaration does.
+#[test]
+fn a_completed_stop_is_settled_only_after_a_done_declaration() {
+    use provenant_records::settlement::CompletedStop;
+    let mut done_exit = base(LaneRole::Reader, Outcome::Succeeded, None);
+    done_exit.custody.done_exit = true;
+    done_exit.handoff = accepted(handoff(HandoffStatus::Done, "Finished"));
+    assert_eq!(
+        settle(&done_exit).completed_stop,
+        Some(CompletedStop::DeclaredDone)
+    );
+
+    let mut vetoed = done_exit.clone();
+    vetoed.host.outcome = Outcome::ReviewRequired;
+    assert_eq!(
+        settle(&vetoed).completed_stop,
+        Some(CompletedStop::DeclaredDone)
+    );
+
+    let mut budget = base(
+        LaneRole::ModelWriter,
+        Outcome::Failed,
+        Some(CauseKind::TokenBudget),
+    );
+    budget.handoff = accepted(handoff(HandoffStatus::Done, "Delivered"));
+    assert_eq!(
+        settle(&budget).completed_stop,
+        Some(CompletedStop::TokenBudget)
+    );
+
+    let mut unfinished = done_exit.clone();
+    unfinished.handoff = accepted(handoff(HandoffStatus::StoppedEarly, "More work remains."));
+    assert_eq!(settle(&unfinished).completed_stop, None);
+    assert_eq!(
+        settle(&base(LaneRole::Reader, Outcome::Succeeded, None)).completed_stop,
+        None
+    );
+}
+
+/// The done-exit class proves only a `done` declaration: an unfinished one
+/// keeps its declared stop and never reads as success.
+#[test]
+fn done_exit_never_upgrades_an_unfinished_declaration() {
+    let mut evidence = base(LaneRole::Reader, Outcome::Succeeded, None);
+    evidence.custody.done_exit = true;
+    evidence.handoff = accepted(handoff(HandoffStatus::StoppedEarly, "More work remains."));
+    let fact = settle(&evidence);
+    assert_eq!(fact.settlement_class, SettlementClass::DeclaredStop);
+    assert_ne!(fact.outcome, Outcome::Succeeded);
 }
 
 #[test]

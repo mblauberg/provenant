@@ -559,9 +559,9 @@ pub trait Holder {
     fn budget_warning(&self, _context: &[u8], _tokens: u64, _budget: u64) -> Result<()> {
         Ok(())
     }
-    /// Let Run apply its configured silence policy while the provider is live.
-    /// A failure is advisory and is retried on the next tick.
-    fn provider_activity(&self, _context: &[u8], _last_output: Option<WallTime>) -> Result<()> {
+    /// Let Run apply its configured silence and done-exit policies while the
+    /// provider is live. A failure is advisory and is retried on the next tick.
+    fn provider_activity(&self, _context: &[u8], _activity: ProviderActivity) -> Result<()> {
         Ok(())
     }
     /// Read-only clean-point evidence. Unknown state is not a clean point.
@@ -592,6 +592,15 @@ pub trait Holder {
         exit: &ExitObservation,
         custody: &crate::custody::Recovery,
     ) -> Result<()>;
+}
+/// Live output facts the guardian hands Run's holder about once a second.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ProviderActivity {
+    /// When the capture last grew; `None` before any output.
+    pub last_output: Option<WallTime>,
+    /// The adapter's decoder saw the provider finish its turn and wait only
+    /// on its own background work, with no frame since.
+    pub turn_finished: bool,
 }
 /// Final reservation and immutable exit publication share one storage seam.
 pub trait ExitPublisher {
@@ -999,11 +1008,65 @@ struct Driver<'a> {
 fn context_handoff_due(threshold: u64, context: Option<u64>) -> bool {
     threshold > 0 && context.is_some_and(|context| context >= threshold)
 }
+/// Cross-stream provider activity for Run's holder: the time of the last
+/// output on any stream and the adapter's turn-finished hint. Output a stream
+/// without a frame decoder writes after the hint withdraws it, as a decoded
+/// frame on either stream does through the shared cell. When the hint and such
+/// output land in one poll their order is unknown, so the hint is withdrawn:
+/// a doubtful hint only delays the done-exit stop.
+struct LiveActivity {
+    turn_finished: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    last_output: Option<WallTime>,
+    total_bytes: u64,
+    undecoded_bytes: u64,
+}
+impl LiveActivity {
+    fn new(events: &Events) -> Self {
+        Self {
+            turn_finished: events.turn_finished.clone(),
+            last_output: None,
+            total_bytes: 0,
+            undecoded_bytes: 0,
+        }
+    }
+    /// Record the streams' byte totals after a read; true when any output
+    /// arrived since the last call.
+    fn observe(
+        &mut self,
+        total_bytes: u64,
+        undecoded_bytes: u64,
+        now: impl FnOnce() -> Option<WallTime>,
+    ) -> bool {
+        if undecoded_bytes != self.undecoded_bytes {
+            self.undecoded_bytes = undecoded_bytes;
+            self.turn_finished
+                .store(false, std::sync::atomic::Ordering::Relaxed);
+        }
+        if total_bytes == self.total_bytes {
+            return false;
+        }
+        self.total_bytes = total_bytes;
+        self.last_output = now();
+        true
+    }
+    fn snapshot(&self) -> ProviderActivity {
+        ProviderActivity {
+            last_output: self.last_output,
+            turn_finished: self
+                .turn_finished
+                .load(std::sync::atomic::Ordering::Relaxed),
+        }
+    }
+}
 /// Calls tracked by key before the sink stops de-duplicating and only adds.
 const USAGE_KEYS: usize = 65_536;
 #[derive(Default)]
 struct Events {
     terminal: std::sync::atomic::AtomicBool,
+    /// The latest decoded frame on any stream was the adapter's
+    /// turn-finished hint. Both streams share one cell, so a later frame on
+    /// either stream withdraws it.
+    turn_finished: std::sync::Arc<std::sync::atomic::AtomicBool>,
     rejected: std::sync::atomic::AtomicBool,
     identity_conflict: std::sync::atomic::AtomicBool,
     usage: std::sync::Mutex<Usage>,
@@ -1030,6 +1093,14 @@ impl Usage {
     }
 }
 impl Events {
+    /// A sink for another stream of the same provider, sharing its
+    /// turn-finished hint.
+    fn sibling(&self) -> Self {
+        Self {
+            turn_finished: self.turn_finished.clone(),
+            ..Self::default()
+        }
+    }
     /// Tokens the provider has reported so far.
     fn tokens(&self) -> u64 {
         self.usage.lock().map_or(0, |usage| usage.total)
@@ -1053,10 +1124,15 @@ impl provenant_os::capture::DecodedEventSink for Events {
         event: provenant_os::capture::FrameEvent,
     ) -> std::result::Result<(), provenant_os::exec::QueueLoss> {
         use std::sync::atomic::Ordering;
+        self.turn_finished.store(
+            event == provenant_os::capture::FrameEvent::TurnFinished,
+            Ordering::Relaxed,
+        );
         match event {
             provenant_os::capture::FrameEvent::Terminal => {
                 self.terminal.store(true, Ordering::Relaxed)
             }
+            provenant_os::capture::FrameEvent::TurnFinished => {}
             provenant_os::capture::FrameEvent::ProtocolRejected => {
                 self.rejected.store(true, Ordering::Relaxed)
             }
@@ -1345,7 +1421,8 @@ impl Driver<'_> {
         // acknowledging exec; the in-memory copy now matches that record.
         state = machine::step(state, Event::Started, Tick::at(0)).0;
         let out_events = Events::default();
-        let err_events = Events::default();
+        let err_events = out_events.sibling();
+        let mut activity = LiveActivity::new(&out_events);
         let out_decoder =
             hooks
                 .stdout_decoder
@@ -1404,7 +1481,6 @@ impl Driver<'_> {
             .reactor
             .watch_cancellation_directory(&self.attempt)
             .is_ok();
-        let mut last_output_bytes = 0_u64;
         let mut last_output_at: Option<WallTime> = None;
         let mut first_output_at: Option<WallTime> = None;
         let mut last_activity_policy_ms: Option<u64> = None;
@@ -1463,24 +1539,26 @@ impl Driver<'_> {
             }
             // Record each observed output change so an active provider cannot
             // be mistaken for silent at a short configured threshold.
-            let output_bytes = out
-                .outcome()
-                .total_bytes
-                .saturating_add(err.outcome().total_bytes);
-            if output_bytes != last_output_bytes {
-                last_output_bytes = output_bytes;
-                let observed_at = wall_now();
+            let (out_bytes, err_bytes) = (out.outcome().total_bytes, err.outcome().total_bytes);
+            let undecoded = [
+                (hooks.stdout_decoder.is_none(), out_bytes),
+                (hooks.stderr_decoder.is_none(), err_bytes),
+            ]
+            .iter()
+            .filter(|(undecoded, _)| *undecoded)
+            .fold(0_u64, |sum, (_, bytes)| sum.saturating_add(*bytes));
+            if activity.observe(out_bytes.saturating_add(err_bytes), undecoded, wall_now) {
+                last_output_at = activity.last_output;
                 if first_output_at.is_none() {
-                    first_output_at = observed_at;
+                    first_output_at = last_output_at;
                 }
-                last_output_at = observed_at;
             }
             if exit.is_none()
                 && last_activity_policy_ms.is_none_or(|last| now.saturating_sub(last) >= 1_000)
             {
                 if let Some(holder) = self.holder
                     && holder
-                        .provider_activity(&self.holder_context, last_output_at)
+                        .provider_activity(&self.holder_context, activity.snapshot())
                         .is_err()
                 {
                     warn(
@@ -1649,6 +1727,7 @@ impl Driver<'_> {
                     machine::StopReason::SupervisorSignal => Event::SupervisorSignal,
                     machine::StopReason::TokenBudget => Event::TokenBudget,
                     machine::StopReason::ContextHandoff => Event::ContextHandoff,
+                    machine::StopReason::DeclaredDone => Event::DeclaredDone,
                     machine::StopReason::WallDeadline
                     | machine::StopReason::PostTerminalCleanup
                         if state.stop_attempts().iter().any(|attempt| {

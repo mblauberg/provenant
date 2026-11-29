@@ -52,7 +52,12 @@ pub(crate) fn cancel_requested(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum StopMarker {
     Absent,
-    Steered { requester: provenant_core::ActorId },
+    Steered {
+        requester: provenant_core::ActorId,
+    },
+    /// Run ended a quiet provider after the lane declared done. It is a
+    /// natural completion, not a cancellation.
+    DeclaredDone,
     Stop,
 }
 impl StopMarker {
@@ -72,6 +77,12 @@ impl StopMarker {
                     Self::Steered {
                         requester: request.requester,
                     }
+                }
+                StopIntentState::Requested(request)
+                    if request.reason
+                        == provenant_supervisor::machine::StopReason::DeclaredDone =>
+                {
+                    Self::DeclaredDone
                 }
                 _ => Self::Stop,
             },
@@ -999,7 +1010,7 @@ impl RunStore {
                 schema_version: 2, attempt_id, project_id: context.project_id, attempt_number: u64::from(key.attempt()), revision: 1, generation: 0,
                 delivery_id: task.delivery_id, retry_of: input.request.parent, superseded_by: None, steering: None, requested_route: task.route.clone(), resolved_route: None, applied_route: None, observed_route: None, authority_digest: task.authority_digest, read_only_writable: Vec::new(), write_grants: Vec::new(), git_grants_digest: None, subject: None, head: None, protected_paths: Vec::new(), delivery: None, stop_work: None, warnings: Vec::new(), verified_owner: Some(context.actor_id), session: None,
                 queued_at: input.created_at, started_at: None, priority: None, requested_priority: None, last_output_at: None, first_output_at: None, process_observation_valid: provenant_records::run::Transient(false), provider_launched: None, preparation_failure: None, provider_ms: None, admission_deadline: None, runtime_deadline: None, signals: Vec::new(), state: AttemptState::Queued { extra: Default::default() }, usage: UsageRecord::default(),
-                terminal_basis: None, settlement_class: None, head_progress: None, settlement_evidence: None, declarations: None, declaration_source: None, settlement_policy_applied: Vec::new(), cancellation_disposition: None, settlement_receipts: None, custody_pending: None,
+                terminal_basis: None, settlement_class: None, head_progress: None, settlement_evidence: None, declarations: None, declaration_source: None, completed_stop: None, settlement_policy_applied: Vec::new(), cancellation_disposition: None, settlement_receipts: None, custody_pending: None,
                 prompt: ArtifactRecord {extra: Default::default(),  path: artifact_path(attempt_id, AttemptFile::Prompt.name())?, digest: task.prompt_digest, bytes: input.prompt.len() as u64, complete: true, redacted: false }, result: None, publication_error: None, exit_evidence: None, skipped_routes: Vec::new(),
                 trace: provenant_records::Trace {extra: Default::default(),
                     telemetry_context: Some(telemetry_context.clone()),
@@ -1085,8 +1096,12 @@ impl RunStore {
             publication.fact.outcome,
             Outcome::Succeeded | Outcome::ReviewRequired
         ) && (exit.never_spawned
-            || (outcome_exit != Some(0)
-                && publication.fact.settlement_class != SettlementClass::CompletedBeforeBudget))
+            || !provenant_records::settlement::exit_supports(
+                publication.fact.outcome,
+                outcome_exit == Some(0),
+                Some(publication.fact.settlement_class),
+                publication.fact.completed_stop,
+            ))
         {
             return Err(RunError::Validation("success lacks verified provider exit"));
         }
@@ -1675,6 +1690,7 @@ impl RunStore {
         next.settlement_evidence = publication.evidence;
         next.declarations = publication.fact.declarations;
         next.declaration_source = publication.fact.declaration_source;
+        next.completed_stop = publication.fact.completed_stop;
         next.settlement_policy_applied
             .clone_from(&publication.fact.applied);
         next.publication_error = None;

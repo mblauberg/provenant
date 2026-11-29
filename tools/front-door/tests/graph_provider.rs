@@ -394,6 +394,12 @@ fn fixture() -> Result {
             )?;
             io::stderr().flush()?;
         }
+        let after_done =
+            prompt.contains("done then background wait") || prompt.contains("done then chatter");
+        if after_done {
+            // The lane declares done before its last frames, as a model does.
+            declared(DONE_FENCE.to_owned())?;
+        }
         let frames = if prompt.contains("free limit") {
             include_str!("fixtures/providers/opencode/v2.2.0-free-limit.jsonl")
         } else if prompt.contains("model unavailable") {
@@ -415,6 +421,27 @@ fn fixture() -> Result {
             // Keep the process and its pipes live until the guardian stops it.
             #[allow(clippy::disallowed_methods)] // Bound fixture lifetime if cleanup fails.
             std::thread::park_timeout(std::time::Duration::from_secs(120));
+        }
+        if prompt.contains("done then background wait") {
+            // OpenCode's notice after its last step, then a block on a shell
+            // job the model started in the background (#4174).
+            writeln!(
+                io::stdout(),
+                "{}",
+                json!({"type":"background_wait","timestamp":0,"sessionID":"ses_x"})
+            )?;
+            io::stdout().flush()?;
+            #[allow(clippy::disallowed_methods)] // Bound fixture lifetime if cleanup fails.
+            std::thread::park_timeout(std::time::Duration::from_secs(120));
+        }
+        if prompt.contains("done then chatter") {
+            // Still producing output after done, past the 2s grace in total.
+            for tick in 0..12 {
+                writeln!(io::stderr(), "still finishing {tick}")?;
+                io::stderr().flush()?;
+                #[allow(clippy::disallowed_methods)] // Paces the fixture's output.
+                std::thread::park_timeout(std::time::Duration::from_millis(500));
+            }
         }
         return Ok(());
     }
@@ -5712,6 +5739,127 @@ fn opencode_usage_limit_stops_hanging_provider() -> Result {
     Ok(())
 }
 
+/// A provider that outlives its lane's done declaration, quiet after OpenCode's
+/// `background_wait` notice, is stopped after the hinted grace and settles as
+/// a normal completion from the declaration, with the forced-exit warning.
+fn opencode_done_then_background_wait_settles_succeeded() -> Result {
+    if !graph_fixture_available()? {
+        return Ok(());
+    }
+    let mut rig = TestRig::new()?;
+    let cleanup = rig.process_cleanup();
+    let bin = rig.root.join("provider/bin");
+    fs::create_dir_all(&bin)?;
+    rig.copy_executable(&std::env::current_exe()?, &bin.join("opencode"))?;
+    register_opencode_plans(&rig)?;
+    rig.env.retain(|(key, _)| key != "PATH");
+    rig.env.push((
+        "PATH".into(),
+        format!("{}:/usr/bin:/bin", bin.display()).into(),
+    ));
+    let started = std::time::Instant::now();
+    let lane = run_graph_provider_with_wait(
+        &rig,
+        "opencode-done-background",
+        json!({
+            "id":"provider", "prompt":"done then background wait", "access":"read_only",
+            "route":{"adapter":"opencode","model":"opencode/opencode/glm-5.3-flash-free"}
+        }),
+        // Inside the runner's per-test limit, so a missed stop reports its
+        // evidence instead of timing out.
+        "20s",
+    )?;
+    let attempt = rig
+        .state
+        .join("attempts")
+        .join(lane["attempt_id"].as_str().ok_or("attempt")?);
+    let evidence = || {
+        let mut names: Vec<_> = fs::read_dir(&attempt)
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        names.sort();
+        let read = |name: &str| fs::read_to_string(attempt.join(name)).unwrap_or_default();
+        format!(
+            "{lane}\nfiles: {names:?}\nstop-intent: {}\ndeclarations: {}\nprocess-exit: {}\nstderr: {}",
+            read("stop-intent.json"),
+            read("declarations.jsonl"),
+            read("process-exit.json"),
+            read("stderr.log"),
+        )
+    };
+    assert_eq!(lane["state"], "succeeded", "{}", evidence());
+    // The hinted grace, not the configured 45s or the fixture's 120s park,
+    // ended the provider.
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(25),
+        "{}",
+        evidence()
+    );
+    let exit: Value = serde_json::from_slice(&fs::read(attempt.join("process-exit.json"))?)?;
+    assert_eq!(exit["stop_reason"], "declared_done", "{exit}");
+    let warning = fs::read_to_string(attempt.join("done-exit-warning.json"))?;
+    assert!(
+        warning.contains("LANE_EXIT_AFTER_DONE_FORCED")
+            && warning.contains("lanes.done_exit_grace_seconds"),
+        "{warning}"
+    );
+    cleanup.disarm();
+    Ok(())
+}
+
+/// A provider still writing after done is not cut off: with a 2s grace and
+/// output every half second for six seconds, it exits on its own.
+fn opencode_done_then_chatter_is_not_cut_off() -> Result {
+    if !graph_fixture_available()? {
+        return Ok(());
+    }
+    let mut rig = TestRig::new()?;
+    let cleanup = rig.process_cleanup();
+    let bin = rig.root.join("provider/bin");
+    fs::create_dir_all(&bin)?;
+    rig.copy_executable(&std::env::current_exe()?, &bin.join("opencode"))?;
+    register_opencode_plans(&rig)?;
+    let config = rig.state.join("config.toml");
+    let text = fs::read_to_string(&config)?;
+    fs::write(
+        &config,
+        text.replacen(
+            "[knobs]\n",
+            "[knobs]\n'lanes.done_exit_grace_seconds'=2\n",
+            1,
+        ),
+    )?;
+    rig.env.retain(|(key, _)| key != "PATH");
+    rig.env.push((
+        "PATH".into(),
+        format!("{}:/usr/bin:/bin", bin.display()).into(),
+    ));
+    let lane = run_graph_provider_with_wait(
+        &rig,
+        "opencode-done-chatter",
+        json!({
+            "id":"provider", "prompt":"done then chatter", "access":"read_only",
+            "route":{"adapter":"opencode","model":"opencode/opencode/glm-5.3-flash-free"}
+        }),
+        "60s",
+    )?;
+    assert_eq!(lane["state"], "succeeded", "{lane}");
+    let attempt = rig
+        .state
+        .join("attempts")
+        .join(lane["attempt_id"].as_str().ok_or("attempt")?);
+    let exit: Value = serde_json::from_slice(&fs::read(attempt.join("process-exit.json"))?)?;
+    assert!(exit["stop_reason"].is_null(), "{exit}");
+    assert!(!attempt.join("done-exit-warning.json").exists());
+    cleanup.disarm();
+    Ok(())
+}
+
 fn opencode_stderr_live_quota() -> Result {
     if !graph_fixture_available()? {
         return Ok(());
@@ -6828,6 +6976,14 @@ fn main() -> ExitCode {
             (
                 "graph_node_reads_full_upstream_result_from_its_inputs_directory",
                 graph_node_reads_full_upstream_result_from_its_inputs_directory,
+            ),
+            (
+                "opencode_done_then_background_wait_settles_succeeded",
+                opencode_done_then_background_wait_settles_succeeded,
+            ),
+            (
+                "opencode_done_then_chatter_is_not_cut_off",
+                opencode_done_then_chatter_is_not_cut_off,
             ),
             ("opencode_stderr_live_quota", opencode_stderr_live_quota),
             (

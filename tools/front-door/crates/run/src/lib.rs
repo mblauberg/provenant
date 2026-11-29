@@ -22,6 +22,7 @@ mod db;
 mod declaration;
 mod delivery;
 mod disk;
+mod done_exit;
 mod evidence;
 mod git_context;
 mod holder;

@@ -1108,7 +1108,11 @@ impl RunStore {
         }
         // Warning artifacts hold one bare message string, not a versioned
         // record, so they decode without the strict v1 header.
-        for name in ["stall-warning.json", "orphan-warning.json"] {
+        for name in [
+            "stall-warning.json",
+            "orphan-warning.json",
+            crate::done_exit::WARNING_FILE,
+        ] {
             if let Ok(attempt) = self.attempt_dir(id, false)
                 && let Some(raw) =
                     crate::artifacts::read_sealed_observed(&attempt, name, RECORD_LIMIT)?
@@ -1129,6 +1133,23 @@ impl RunStore {
                     record.warnings.push(warning);
                 }
             }
+        }
+        // The done-exit stop request is durable before its warning is sealed;
+        // an owned request alone still carries the warning after a crash.
+        if !record.warnings.iter().any(|warning| {
+            warning.starts_with(provenant_records::warning::LANE_EXIT_AFTER_DONE_FORCED.as_str())
+        }) && let Ok(attempt) = self.attempt_dir(id, false)
+            && let Ok(provenant_supervisor::custody::StopIntentState::Requested(request)) =
+                provenant_supervisor::custody::read_stop_intent(&attempt, Self::scope(&record))
+            && let Some(warning) = crate::done_exit::recovered_warning(
+                request.reason,
+                record
+                    .limits
+                    .as_ref()
+                    .and_then(|limits| limits.done_exit_grace_seconds.as_ref()),
+            )
+        {
+            record.warnings.push(warning);
         }
         let (checkpoint, checkpoint_readable) = match self.attempt_dir(id, false) {
             Ok(directory) => {
@@ -1754,13 +1775,6 @@ pub(crate) fn validate_attempt(r: &AttemptRecord) -> Result<()> {
                 .result
                 .as_ref()
                 .is_none_or(|result| !result.complete || result.bytes == 0)
-                || (exit_code != Some(0)
-                    && !r.settlement_class.is_some_and(|reason| {
-                        matches!(
-                            reason.rule().terminal_outcome,
-                            provenant_records::run::SettlementTerminalOutcome::Succeeded
-                        )
-                    }))
                 || !route_identity(
                     r.resolved_route.as_ref(),
                     r.applied_route.as_ref(),
@@ -1769,6 +1783,17 @@ pub(crate) fn validate_attempt(r: &AttemptRecord) -> Result<()> {
                 .permits_success(&r.signals))
         {
             return Err(RunError::Validation("invalid stored success"));
+        }
+        // Publication applies the same rule, so every stored decision reads back.
+        if !provenant_records::settlement::exit_supports(
+            outcome,
+            exit_code == Some(0),
+            r.settlement_class,
+            r.completed_stop,
+        ) {
+            return Err(RunError::Validation(
+                "stored outcome lacks a verified provider exit",
+            ));
         }
     }
     Ok(())

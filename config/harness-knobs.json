@@ -10,6 +10,7 @@
       "lanes.token_budget",
       "lanes.budget_action",
       "lanes.budget_grace",
+      "lanes.done_exit_grace_seconds",
       "lanes.publish",
       "lanes.pr",
       "lanes.cargo_cache_max",
@@ -790,6 +791,7 @@
       "policy.LAUNCH_PRIVATE_GIT_OBJECTS_NONE": {"type": "enum", "allowed": "warn, off", "default": "warn", "effect": "A read-only Git launcher whose directory cannot be encoded in PATH is omitted with a warning; the selected Git executable remains explicitly granted. The setting source is named in each warning."},
       "policy.LANE_INSTALL_GIT_NONE": {"type": "enum", "allowed": "warn, off", "default": "warn", "effect": "A missing PATH warns and uses system defaults with the private Git launcher first. The setting source is named in each warning."},
       "policy.LANE_INSTALL_GIT_NONE_2": {"type": "enum", "allowed": "warn, off", "default": "warn", "effect": "An unbound Git launcher whose directory cannot be encoded in PATH is omitted with a warning. The setting source is named in each warning."},
+      "policy.LANE_LAUNCHER_PATH_NONE": {"type": "enum", "allowed": "warn, off", "default": "warn", "effect": "A Provenant launcher whose directory cannot be encoded in PATH is left off it with a warning; the lane's pinned variables are still set. The setting source is named in each warning."},
       "policy.GRAPH_CONCURRENCY_CAP": {"type": "enum", "allowed": "warn, off, refuse", "default": "warn", "effect": "A configured graph concurrency cap is advisory; warn and continue unless policy explicitly selects refusal. The setting source is named in each warning; refuse selects a configured stop, not an immutable boundary."},
       "policy.ADMISSION_SPACING": {"type": "enum", "allowed": "warn, off, refuse", "default": "warn", "effect": "Startup spacing is configured; a lane of the same class started within the window, and the start is still recorded. The setting source is named in each warning; refuse selects a configured stop, not an immutable boundary."},
       "policy.DISK_FLOOR": {"type": "enum", "allowed": "warn, off, refuse", "default": "warn", "effect": "Measured free space below gc.critical_free warns with the figures, their sources and the remedy; submission, admission and new builds share this one decision. Refuse holds new work until space is reclaimed; a record that cannot be written still fails as data integrity. The setting source is named in each warning; refuse selects a configured stop, not an immutable boundary."},
@@ -1191,6 +1193,12 @@
       "reader": "tools/front-door/crates/run/src/launch.rs, tools/front-door/crates/supervisor/src/guardian.rs",
       "effect": "Context size, in tokens one provider call sent, at which the host stops a writer so the graph restarts it on a new route in the same worktree, from its handoff. The stop settles as a declared stop and follows the node's `on_stop` and the graph-wide `limits.continuations`; a node with no other route continues on the same route in a fresh session while each round adds a commit or changes the handoff's `remaining[]`. Commits and uncommitted edits stay in place. 0 is off. Suggested setting 200000. Only providers that report each call's context (Claude) are stopped; providers without per-call context, such as codex, never trigger it and keep today's behaviour.",
       "trade_off": "Lower stops paying for very large contexts sooner but restarts more often, and a restart may lose working state that the handoff does not record; off until a trial shows restart does not lower completion."
+    },
+    "lanes.done_exit_grace_seconds": {
+      "type": "int", "min": 0, "default": 45, "status": "wired",
+      "reader": "tools/front-door/crates/run/src/limits.rs, tools/front-door/crates/run/src/done_exit.rs",
+      "effect": "Seconds a lane's provider may stay alive and quiet after the lane's accepted declaration is done, for example while the provider CLI waits on a background job. After it, Run stops the provider tree through custody with the typed declared_done reason, warns LANE_EXIT_AFTER_DONE_FORCED naming the grace and its source, and settles the attempt from the declaration as a normal completion. Quiet counts from the later of the declaration and the last output, so a provider still writing is never cut off. An adapter that reports its turn finished (OpenCode's background_wait frame) shortens it to 5 seconds. 0 is off.",
+      "trade_off": "Shorter settles a hung provider sooner but can end a provider that is still finishing silent work after declaring done; longer holds the lane, its worktree and graph progress for that time."
     },
     "lanes.token_budget": {
       "type": "int", "min": 0, "default": 1000000, "status": "wired",
