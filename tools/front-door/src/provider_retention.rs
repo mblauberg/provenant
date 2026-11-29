@@ -212,6 +212,9 @@ fn collect_store(
                         report.interrupted_at = collected.interrupted_at.take();
                         report.continuation = collected.continuation.take();
                     }
+                    // A preview-budget stop bounds its class only; without the flag
+                    // the caller reads the interruption as the sweep deadline.
+                    report.preview_budget_stopped |= collected.preview_budget_stopped;
                     report.tightened.append(&mut collected.tightened);
                     report.removed.append(&mut collected.removed);
                     report.attempt_tmp.append(&mut collected.attempt_tmp);
@@ -249,6 +252,9 @@ fn collect_store(
                         report.interrupted_at = collected.interrupted_at.take();
                         report.continuation = collected.continuation.take();
                     }
+                    // A preview-budget stop bounds its class only; without the flag
+                    // the caller reads the interruption as the sweep deadline.
+                    report.preview_budget_stopped |= collected.preview_budget_stopped;
                     report.tightened.append(&mut collected.tightened);
                     report.removed.append(&mut collected.removed);
                     report.attempt_tmp.append(&mut collected.attempt_tmp);
