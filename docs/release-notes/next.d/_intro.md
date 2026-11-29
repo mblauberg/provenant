@@ -1,1 +1,1 @@
-Provenant 2.12.3 makes lanes whose provider stalled or was orphaned readable again, so they can be reconciled and settled. Upgrade with `provenant upgrade`; no record formats change.
+Provenant 2.12.4 keeps every writer lane's commits in its private Git view when the user's shell startup files reorder PATH, and holds a lane for review if its work still bypassed the view. It also makes `provenant upgrade --verify --verify-host` accept a peer label. Upgrade with `provenant upgrade`.
