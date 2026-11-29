@@ -184,6 +184,7 @@ impl Context {
             config,
             review_policy,
             projection: super::projection_from_knobs(&resolved.knobs),
+            peer_probes: super::peer_probes_from_knobs(&resolved.knobs),
             local_observation,
             port_table,
             project_root,

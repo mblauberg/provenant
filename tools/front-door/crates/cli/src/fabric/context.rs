@@ -55,6 +55,9 @@ pub struct Context {
     pub in_lane: bool,
     /// `domains.fabric.project_projection` with its resolved layer and origin.
     pub projection: Sourced<ProjectionMode>,
+    /// Healthy peer probes reused across this context's exchanges
+    /// (`domains.fabric.peer_probe_reuse_ms`).
+    pub(super) peer_probes: provenant_fabric_runtime::hosts::PeerProbeMemo,
     pub(super) executor: SystemExecutor,
     pub(super) home: PathBuf,
     pub(super) cwd: PathBuf,
@@ -534,6 +537,19 @@ fn prompt_limit_source(
 /// Read the projection setting once, keeping its layer and origin so a
 /// mirrored read and an unlocatable writer can both name the setting that
 /// selected the behaviour.
+/// Reuse window for a healthy peer probe; zero probes every exchange.
+pub(super) const PEER_PROBE_REUSE_KEY: &str = "domains.fabric.peer_probe_reuse_ms";
+
+pub(super) fn peer_probes_from_knobs(
+    knobs: &std::collections::BTreeMap<String, Sourced<serde_json::Value>>,
+) -> provenant_fabric_runtime::hosts::PeerProbeMemo {
+    let millis = knobs
+        .get(PEER_PROBE_REUSE_KEY)
+        .and_then(|knob| knob.value.as_u64())
+        .unwrap_or(30_000);
+    provenant_fabric_runtime::hosts::PeerProbeMemo::new(Duration::from_millis(millis))
+}
+
 fn projection_from_knobs(
     knobs: &std::collections::BTreeMap<String, Sourced<serde_json::Value>>,
 ) -> Sourced<ProjectionMode> {
@@ -637,6 +653,7 @@ impl Context {
             config,
             review_policy,
             projection: projection_from_knobs(&resolved.knobs),
+            peer_probes: peer_probes_from_knobs(&resolved.knobs),
             local_observation,
             port_table,
             project_root,
@@ -716,6 +733,7 @@ impl Context {
             config,
             review_policy,
             projection: projection_from_knobs(&resolved.knobs),
+            peer_probes: peer_probes_from_knobs(&resolved.knobs),
             local_observation,
             port_table,
             project_root,
@@ -838,6 +856,7 @@ impl Context {
             config,
             review_policy,
             projection: projection_from_knobs(&resolved.knobs),
+            peer_probes: peer_probes_from_knobs(&resolved.knobs),
             local_observation,
             port_table,
             project_root,
@@ -908,6 +927,7 @@ impl Context {
             config,
             review_policy,
             projection: projection_from_knobs(&resolved.knobs),
+            peer_probes: peer_probes_from_knobs(&resolved.knobs),
             local_observation,
             port_table,
             project_root,
@@ -1219,6 +1239,7 @@ impl Context {
             cwd: &self.cwd,
             executable,
             seconds: self.config.limits.peer_seconds,
+            probes: Some(&self.peer_probes),
         };
         let started = clock.mono_now();
         let exchange = |request: &PeerRequest| {

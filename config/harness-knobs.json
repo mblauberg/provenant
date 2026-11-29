@@ -82,8 +82,10 @@
       "domains.tick.concurrency",
       "domains.wait.advance",
       "domains.wait.advance_budget_ms",
+      "domains.wait.remote_advance_budget_ms",
       "domains.wait.max_timeout_seconds",
       "domains.fabric.project_projection",
+      "domains.fabric.peer_probe_reuse_ms",
       "policy.default",
       "domains.review.later_rounds",
       "domains.review.adjudicator_route",
@@ -1530,12 +1532,24 @@
       "status": "declared",
       "effect": "Maximum time a named status or output read spends advancing its subject, in milliseconds."
     },
+    "domains.wait.remote_advance_budget_ms": {
+      "type": "int",
+      "default": 10000,
+      "status": "declared",
+      "effect": "Maximum time a named read or wait spends advancing a subject with an attempt on a peer, in milliseconds; never below advance_budget_ms and never past the read's own deadline. It affords one remote observation: a status read and each result page."
+    },
     "domains.fabric.project_projection": {
       "type": "enum",
       "values": ["auto", "locate", "mirror"],
       "default": "auto",
       "status": "declared",
       "effect": "How a peer resolves a project for reads: locate it, mirror a snapshot, or try both."
+    },
+    "domains.fabric.peer_probe_reuse_ms": {
+      "type": "int",
+      "default": 30000,
+      "status": "declared",
+      "effect": "How long a healthy peer probe serves the exchanges that follow it in one command, in milliseconds; 0 probes before every exchange."
     },
     "policy.default": {
       "type": "enum",

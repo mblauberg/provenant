@@ -646,6 +646,7 @@ impl F3Facade for BoundFacade<'_> {
                     cwd: &self.factory.cwd,
                     executable,
                     seconds: ctx.config.limits.peer_seconds,
+                    probes: None,
                 };
                 let probe = transport.exchange_with_cap(
                     peer,

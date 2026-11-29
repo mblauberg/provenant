@@ -1039,6 +1039,7 @@ fn ssh_transport_conforms_to_the_peer_transport_port() {
         cwd: Path::new("/home/a/repo"),
         executable: "/usr/bin/ssh".into(),
         seconds: 30,
+        probes: None,
     };
     assert_peer_transport_conforms(&transport, &peer, &health, budget);
     // Only the first exchange reached the executor.
@@ -1103,6 +1104,7 @@ fn fixed_peer_transport_preserves_mutation_uncertainty_without_retry() {
         cwd: Path::new("/home/a/repo"),
         executable: "/usr/bin/ssh".into(),
         seconds: 30,
+        probes: None,
     };
     assert!(
         matches!(transport.exchange(&peer,&request,budget,&CancelToken::new()),Err(PeerError::Unknown{operation_id}) if operation_id==operation)
@@ -1366,6 +1368,7 @@ fn exchange_action_error(executor: &dyn Executor, action: PeerAction) -> PeerErr
         cwd: Path::new("/home/a/repo"),
         executable: "/usr/bin/ssh".into(),
         seconds: 30,
+        probes: None,
     };
     transport
         .exchange(&peer, &request, budget, &CancelToken::new())
@@ -1684,6 +1687,7 @@ fn protocol_mismatch_names_both_versions_without_decoding_payload() {
                 cwd: Path::new("/home/a/repo"),
                 executable: "/usr/bin/ssh".into(),
                 seconds: 30,
+                probes: None,
             };
             let request = PeerRequest {
                 extra: Default::default(),
@@ -1945,6 +1949,7 @@ fn session_handoff_fits_one_frame_and_keeps_its_operation_on_a_lost_reply() {
         cwd: Path::new("/home/a/repo"),
         executable: "/usr/bin/ssh".into(),
         seconds: 30,
+        probes: None,
     };
     assert!(
         matches!(transport.exchange(&peer, &request, budget, &CancelToken::new()), Err(PeerError::Unknown { operation_id }) if operation_id == operation)
@@ -2006,6 +2011,7 @@ fn peer_policy_overrides_remote_executable_and_connect_timeout() {
         cwd: Path::new("/home/a/repo"),
         executable: ssh_path.to_path_buf(),
         seconds: 30,
+        probes: None,
     };
 
     transport
@@ -2062,6 +2068,7 @@ fn peer_exchange_respects_a_fair_probe_cap() {
         cwd: Path::new("/home/a/repo"),
         executable: "/usr/bin/ssh".into(),
         seconds: 30,
+        probes: None,
     };
 
     transport
@@ -2139,6 +2146,7 @@ fn peer_exchange_within_a_deadline_includes_termination_and_reap() {
         cwd: Path::new("/home/a/repo"),
         executable: "/usr/bin/ssh".into(),
         seconds: 30,
+        probes: None,
     };
     let ms = Duration::from_millis;
     let us = Duration::from_micros;
@@ -2171,4 +2179,214 @@ fn peer_exchange_within_a_deadline_includes_termination_and_reap() {
         Err(PeerError::Deadline)
     ));
     assert_eq!(executor.0.lock().unwrap().len(), 3);
+}
+
+/// One healthy probe serves the exchanges that follow it inside the reuse
+/// window; a failed exchange, an expired window or a zero window probes again.
+#[test]
+fn a_recent_healthy_probe_serves_the_next_exchanges_to_that_peer() {
+    let mut clock = TestClock::new(WallTime::from_micros(1).unwrap(), MonoTime::from_micros(1));
+    let local = HostId::from_bytes([1; 16]);
+    let host = HostId::from_bytes([2; 16]);
+    let request = PeerRequest {
+        extra: Default::default(),
+        release: None,
+        release_probe: false,
+        version: 1,
+        protocol: PROTOCOL,
+        target_host: host,
+        source_host: local,
+        trace: Default::default(),
+        agent: "chair".into(),
+        project: ProjectLocator {
+            extra: Default::default(),
+            key: project_key(Path::new("/home/a")),
+            common_dir: "repo/.git".into(),
+        },
+        action: PeerAction::Coordination {
+            extra: Default::default(),
+            input: CoordinationInput::Events {
+                input: EventsInput::Note {
+                    extra: Default::default(),
+                    note: "hello".into(),
+                    dedup_key: None,
+                },
+                extra: Default::default(),
+            },
+            operation_id: None,
+        },
+    };
+    let peer = Peer {
+        host,
+        destination: "worker".into(),
+        remote_executable: None,
+        connect_timeout_seconds: 10,
+    };
+    let ssh = |lose_reply| Ssh {
+        request: Mutex::new(None),
+        lose_reply,
+        calls: AtomicUsize::new(0),
+        expected_executable: "/usr/bin/ssh".into(),
+        expected_connect_timeout: "-oConnectTimeout=10".into(),
+        expected_remote_command: "provenant fabric peer".into(),
+        expected_timeout: None,
+    };
+    let exchange = |clock: &TestClock, ssh: &Ssh, probes: &PeerProbeMemo| {
+        let budget = WaitBudget::cli(clock.mono_now(), 5).unwrap();
+        SshTransport {
+            executor: ssh,
+            clock,
+            home: Path::new("/home/a"),
+            cwd: Path::new("/home/a/repo"),
+            executable: "/usr/bin/ssh".into(),
+            seconds: 30,
+            probes: Some(probes),
+        }
+        .exchange(&peer, &request, budget, &CancelToken::new())
+    };
+    let probes = PeerProbeMemo::new(Duration::from_secs(30));
+    let healthy = ssh(false);
+    assert!(exchange(&clock, &healthy, &probes).is_ok());
+    assert_eq!(
+        healthy.calls.load(Ordering::SeqCst),
+        2,
+        "probe, then the request"
+    );
+    assert!(exchange(&clock, &healthy, &probes).is_ok());
+    assert_eq!(
+        healthy.calls.load(Ordering::SeqCst),
+        3,
+        "the probe is reused"
+    );
+    // A failed exchange forgets the peer, so the next one probes first.
+    let lossy = ssh(true);
+    assert!(exchange(&clock, &lossy, &probes).is_err());
+    assert_eq!(lossy.calls.load(Ordering::SeqCst), 1);
+    assert!(exchange(&clock, &healthy, &probes).is_ok());
+    assert_eq!(healthy.calls.load(Ordering::SeqCst), 5);
+    // An expired window probes again.
+    clock
+        .advance(provenant_core::DurationMicros::from_seconds(31).unwrap())
+        .unwrap();
+    assert!(exchange(&clock, &healthy, &probes).is_ok());
+    assert_eq!(healthy.calls.load(Ordering::SeqCst), 7);
+    // A zero window never reuses a probe.
+    let never = PeerProbeMemo::new(Duration::ZERO);
+    let probed = ssh(false);
+    assert!(exchange(&clock, &probed, &never).is_ok());
+    assert!(exchange(&clock, &probed, &never).is_ok());
+    assert_eq!(probed.calls.load(Ordering::SeqCst), 4);
+}
+
+// Only a real, project-opening Health result proves a peer healthy, and any
+// failed exchange to it re-arms the probe.
+#[test]
+fn a_failed_exchange_or_release_probe_never_leaves_a_healthy_probe_behind() {
+    struct Unreachable;
+    impl Executor for Unreachable {
+        fn execute(&self, _: ExecOptions<'_>) -> Result<ExecOutcome, ExecError> {
+            Ok(ExecOutcome {
+                termination: Termination::Exit(255),
+                stdout: CapturedStream::default(),
+                stderr: CapturedStream::default(),
+                timed_out: false,
+                drain_truncated: false,
+                overflow_stopped: false,
+                cancelled: false,
+                elapsed_micros: 0,
+            })
+        }
+    }
+    let clock = TestClock::new(WallTime::from_micros(1).unwrap(), MonoTime::from_micros(1));
+    let local = HostId::from_bytes([1; 16]);
+    let host = HostId::from_bytes([2; 16]);
+    let request = PeerRequest {
+        extra: Default::default(),
+        release: None,
+        release_probe: false,
+        version: 1,
+        protocol: PROTOCOL,
+        target_host: host,
+        source_host: local,
+        trace: Default::default(),
+        agent: "chair".into(),
+        project: ProjectLocator {
+            extra: Default::default(),
+            key: project_key(Path::new("/home/a")),
+            common_dir: "repo/.git".into(),
+        },
+        action: PeerAction::Coordination {
+            extra: Default::default(),
+            input: CoordinationInput::Events {
+                input: EventsInput::Note {
+                    extra: Default::default(),
+                    note: "hello".into(),
+                    dedup_key: None,
+                },
+                extra: Default::default(),
+            },
+            operation_id: None,
+        },
+    };
+    let peer = Peer {
+        host,
+        destination: "worker".into(),
+        remote_executable: None,
+        connect_timeout_seconds: 10,
+    };
+    let ssh = |lose_reply| Ssh {
+        request: Mutex::new(None),
+        lose_reply,
+        calls: AtomicUsize::new(0),
+        expected_executable: "/usr/bin/ssh".into(),
+        expected_connect_timeout: "-oConnectTimeout=10".into(),
+        expected_remote_command: "provenant fabric peer".into(),
+        expected_timeout: None,
+    };
+    let exchange = |executor: &dyn Executor, probes: &PeerProbeMemo, request: &PeerRequest| {
+        let budget = WaitBudget::cli(clock.mono_now(), 5).unwrap();
+        SshTransport {
+            executor,
+            clock: &clock,
+            home: Path::new("/home/a"),
+            cwd: Path::new("/home/a/repo"),
+            executable: "/usr/bin/ssh".into(),
+            seconds: 30,
+            probes: Some(probes),
+        }
+        .exchange(&peer, request, budget, &CancelToken::new())
+    };
+    let now = || clock.mono_now().as_micros();
+    let probes = PeerProbeMemo::new(Duration::from_secs(30));
+    // A cold probe that succeeds does not outlive the failed exchange behind it.
+    let lossy = ssh(true);
+    assert!(exchange(&lossy, &probes, &request).is_err());
+    assert_eq!(
+        lossy.calls.load(Ordering::SeqCst),
+        2,
+        "probe, then the request"
+    );
+    assert!(!probes.fresh(&peer, now()));
+    // A failed explicit Health exchange forgets an earlier healthy probe.
+    let mut health = request.clone();
+    health.action = PeerAction::Health {
+        extra: Default::default(),
+    };
+    health.protocol = action_fence(&health.action);
+    probes.record(&peer, now());
+    assert!(exchange(&Unreachable, &probes, &health).is_err());
+    assert!(!probes.fresh(&peer, now()));
+    // A release probe opens no project: it neither reuses nor records a probe.
+    let mut release = request.clone();
+    release.release_probe = true;
+    let healthy = ssh(false);
+    assert!(exchange(&healthy, &probes, &release).is_ok());
+    assert!(!probes.fresh(&peer, now()));
+    probes.record(&peer, now());
+    assert!(exchange(&healthy, &probes, &release).is_ok());
+    assert_eq!(
+        healthy.calls.load(Ordering::SeqCst),
+        4,
+        "each release exchange sends its own probe"
+    );
 }

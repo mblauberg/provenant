@@ -1102,6 +1102,57 @@ pub struct SshTransport<'a> {
     /// Absolute, resolved system SSH executable, chosen by composition.
     pub executable: std::path::PathBuf,
     pub seconds: u64,
+    /// Recent healthy probes this transport may reuse; `None` probes every exchange.
+    pub probes: Option<&'a PeerProbeMemo>,
+}
+
+/// Peers whose health probe succeeded recently, so an exchange inside the
+/// reuse window skips its own probe. Without reuse every exchange is two SSH
+/// sessions, and a remote observation (a status read, then each result page)
+/// costs twice the round trips a reader's short wake can afford. A failed
+/// exchange forgets its peer, so the next one probes again.
+#[derive(Debug, Default)]
+pub struct PeerProbeMemo {
+    window: Duration,
+    healthy: std::sync::Mutex<Vec<(HostId, String, u64)>>,
+}
+impl PeerProbeMemo {
+    /// A zero window disables reuse.
+    pub fn new(window: Duration) -> Self {
+        Self {
+            window,
+            healthy: Default::default(),
+        }
+    }
+    fn fresh(&self, peer: &Peer, now: u64) -> bool {
+        let window = u64::try_from(self.window.as_micros()).unwrap_or(u64::MAX);
+        window > 0
+            && self.healthy.lock().is_ok_and(|healthy| {
+                healthy.iter().any(|(host, destination, at)| {
+                    *host == peer.host
+                        && *destination == peer.destination
+                        && now.saturating_sub(*at) < window
+                })
+            })
+    }
+    fn record(&self, peer: &Peer, at: u64) {
+        if self.window.is_zero() {
+            return;
+        }
+        if let Ok(mut healthy) = self.healthy.lock() {
+            healthy.retain(|(host, destination, _)| {
+                *host != peer.host || *destination != peer.destination
+            });
+            healthy.push((peer.host, peer.destination.clone(), at));
+        }
+    }
+    fn forget(&self, peer: &Peer) {
+        if let Ok(mut healthy) = self.healthy.lock() {
+            healthy.retain(|(host, destination, _)| {
+                *host != peer.host || *destination != peer.destination
+            });
+        }
+    }
 }
 fn request_draft_texts<'a>(
     request: &'a mut provenant_records::inbox::RequestDraft,
@@ -1745,42 +1796,85 @@ impl SshTransport<'_> {
         }
         // Reject invalid or oversized requests before even the health probe.
         encode_peer_request(request)?;
-        if !matches!(request.action, PeerAction::Health { .. }) {
-            let mut probe = request.clone();
-            probe.action = PeerAction::Health {
-                extra: Default::default(),
-            };
-            if matches!(
+        // A release probe authenticates without opening the project, so it
+        // neither serves nor proves a healthy probe for later exchanges.
+        let release_probe = request.release_probe
+            || matches!(
                 request.action,
                 PeerAction::SmokeFixture {
                     op: SmokeFixtureOp::Create { .. },
                     ..
                 }
-            ) {
-                probe.release_probe = true;
-            }
+            );
+        let reuse = self.probes.filter(|_| !release_probe);
+        let health = matches!(request.action, PeerAction::Health { .. });
+        if !health
+            && let Some(probes) = reuse
+            && probes.fresh(peer, self.clock.mono_now().as_micros())
+        {
+            // A probe inside the reuse window already proved this peer's
+            // release; the exchange itself still checks host and protocol.
+            return self.forget_on_error(
+                peer,
+                self.exchange_after_probe(peer, request, budget, cancel, cap, within),
+            );
+        }
+        if !health {
+            let mut probe = request.clone();
+            probe.action = PeerAction::Health {
+                extra: Default::default(),
+            };
+            probe.release_probe |= release_probe;
             probe.protocol = action_fence(&probe.action);
             let started = self.clock.mono_now();
-            let response = self.exchange_bounded(peer, &probe, budget, cancel, cap, within)?;
-            if !matches!(response.result, PeerResult::Health { .. }) {
-                return Err(PeerError::Frame);
-            }
+            // The probe records itself only when it returns a Health result.
+            self.exchange_bounded(peer, &probe, budget, cancel, cap, within)?;
             let elapsed = Duration::from_micros(
                 self.clock
                     .mono_now()
                     .as_micros()
                     .saturating_sub(started.as_micros()),
             );
-            return self.exchange_after_probe(
+            return self.forget_on_error(
                 peer,
-                request,
-                budget,
-                cancel,
-                cap.saturating_sub(elapsed),
-                within.map(|limit| limit.saturating_sub(elapsed)),
+                self.exchange_after_probe(
+                    peer,
+                    request,
+                    budget,
+                    cancel,
+                    cap.saturating_sub(elapsed),
+                    within.map(|limit| limit.saturating_sub(elapsed)),
+                ),
             );
         }
-        self.exchange_after_probe(peer, request, budget, cancel, cap, within)
+        let exchanged = self
+            .exchange_after_probe(peer, request, budget, cancel, cap, within)
+            .and_then(|response| {
+                if matches!(response.result, PeerResult::Health { .. }) {
+                    Ok(response)
+                } else {
+                    Err(PeerError::Frame)
+                }
+            });
+        let exchanged = self.forget_on_error(peer, exchanged);
+        if let (Some(probes), Ok(_)) = (reuse, &exchanged) {
+            probes.record(peer, self.clock.mono_now().as_micros());
+        }
+        exchanged
+    }
+
+    /// Any failed exchange re-arms the probe for its peer.
+    fn forget_on_error(
+        &self,
+        peer: &Peer,
+        exchanged: Result<PeerResponse, PeerError>,
+    ) -> Result<PeerResponse, PeerError> {
+        if exchanged.is_err()
+            && let Some(probes) = self.probes
+        {
+            probes.forget(peer);
+        }
+        exchanged
     }
 
     fn exchange_after_probe(

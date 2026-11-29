@@ -4021,9 +4021,26 @@ impl BoundGraphOwner<'_> {
                             self.budget,
                             self.cancel,
                         )
-                        .map_err(|_| provenant_run::RunError::NotFound)
+                        .map_err(RemoteResultRead::from)
                     } else {
-                        store.stream_result(attempt.attempt_id, &call, required_verdict)
+                        store
+                            .stream_result(attempt.attempt_id, &call, required_verdict)
+                            .map_err(RemoteResultRead::Local)
+                    };
+                    let captured = match captured {
+                        // A peer read that ran out of budget or lost its link says
+                        // nothing about the artifact. The attempt stays pending
+                        // under its reference, so the next pass observes it again
+                        // instead of settling a success as a failure or, on the
+                        // pass that submitted it, counting it as a failed launch.
+                        Err(RemoteResultRead::Unreachable) => {
+                            return Ok(AttemptObservation::Pending {
+                                attempt_ref: reference,
+                            });
+                        }
+                        Err(RemoteResultRead::Refused) => Err(provenant_run::RunError::NotFound),
+                        Err(RemoteResultRead::Local(error)) => Err(error),
+                        Ok(result) => Ok(result),
                     };
                     match captured {
                         Ok(mut result) => {
@@ -4450,6 +4467,32 @@ fn peer_handoff(
             .map_err(|reason| provenant_records::handoff::HandoffError::new("$", reason))?;
     }
     sealed.clone()
+}
+
+/// Why a terminal attempt's result could not be read.
+enum RemoteResultRead {
+    /// The peer was not reached in time; the artifact's state is unknown.
+    /// Errors the peer answered with, I/O included, are `Refused`.
+    Unreachable,
+    /// The peer answered and could not show a verified artifact.
+    Refused,
+    /// The local store's own verdict on a local attempt.
+    Local(provenant_run::RunError),
+}
+impl From<FacadeError> for RemoteResultRead {
+    fn from(error: FacadeError) -> Self {
+        if matches!(
+            error,
+            FacadeError::Timeout
+                | FacadeError::Cancelled
+                | FacadeError::Busy
+                | FacadeError::HomeUnavailable
+        ) {
+            Self::Unreachable
+        } else {
+            Self::Refused
+        }
+    }
 }
 
 fn remote_graph_result(
