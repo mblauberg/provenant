@@ -820,11 +820,9 @@ fn a_saved_attempt_reference_never_gains_a_launch_retry_or_a_second_row() {
     let document = graph(vec![node("one", route("first"))]);
     let mut owner = ErrorLauncher {
         now: Some(at(0)),
-        errors: [(
-            2,
-            crate::coordination::facade::FacadeError::ConfinementRefused { resource: None },
-        )]
-        .into(),
+        // A transient read error: a definite refusal blocks the node with
+        // observation_refused instead (see the unobservable-attempt tests).
+        errors: [(2, crate::coordination::facade::FacadeError::HomeUnavailable)].into(),
         observations: VecDeque::from([
             AttemptObservation::Pending {
                 attempt_ref: Some("host/1".into()),

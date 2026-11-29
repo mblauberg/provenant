@@ -1351,34 +1351,25 @@ fn an_attempt_keyed_to_another_graph_is_refused_not_adopted()
         codex_home: None,
     };
     let report = tick_graphs(&resolved, clock.wall_now()?, &FreeWorkers, provenant_core::Deadline::at(provenant_core::MonoTime::from_micros(u64::MAX)))?;
-    assert!(
-        report
-            .errors
-            .iter()
-            .any(|error| error.contains("/owner:") && error.contains("WAKE_ADVANCE_FAILED")),
-        "{:?}",
-        report.errors
-    );
     let after = graph::FileJournal::read_checkpoint(
         &fixture.roots.state,
         fixture.settled.project_id,
         "owner",
     )?
     .ok_or("owner")?;
-    // Tick fills in sourced retry metadata even when the foreign attempt is
-    // refused. All identity and settlement fields must remain unchanged.
-    let mut after_node = serde_json::to_value(&after.nodes[0])?;
-    let mut before_node = serde_json::to_value(&before.nodes[0])?;
-    assert_eq!(after_node["retry"]["retries"], 2);
-    assert_eq!(after_node["retry"]["origin"], "shipped_default");
-    assert_eq!(after_node["launch_retry"]["policy"]["limit"], 3);
-    assert!(after_node["launch_retry"]["deadline"].is_string());
-    for field in ["retry", "launch_retry"] {
-        assert!(after_node.get(field).is_some(), "missing {field}");
-        after_node.as_object_mut().ok_or("node")?.remove(field);
-        before_node.as_object_mut().ok_or("node")?.remove(field);
-    }
-    assert_eq!(after_node, before_node);
+    // The host refuses the foreign key, so the node blocks visibly with its
+    // reference kept (observation_refused); the result is never adopted and
+    // the launch is never replayed.
+    let node = &after.nodes[0];
+    assert_eq!(node.state, graph::NodeState::Blocked, "{:?}", report.errors);
+    assert_eq!(node.advance_code.as_deref(), Some("observation_refused"));
+    assert!(node.launch_retry.is_none());
+    assert_eq!(
+        serde_json::to_value(&node.attempts)?,
+        serde_json::to_value(&before.nodes[0].attempts)?,
+        "identity and settlement fields stay unchanged"
+    );
+    assert!(node.attempts.iter().all(|attempt| attempt.outcome.is_none()));
     assert!(fixture.worktree.exists());
     Ok(())
 }

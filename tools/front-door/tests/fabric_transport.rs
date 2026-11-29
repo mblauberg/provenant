@@ -1423,14 +1423,17 @@ fn unresolved_peer_submits_are_replayed_until_the_peer_acknowledges_them() -> Re
     let config = rig.state.join("config.toml");
     let mut settings: toml_edit::DocumentMut = std::fs::read_to_string(&config)?.parse()?;
     settings["knobs"]["lanes.launch_retry_first_seconds"] = toml_edit::value(1);
+    // With no launch retries at all, a lost reply counted as a failed launch
+    // would block the node at once; an unresolved one is replayed instead.
+    settings["knobs"]["lanes.launch_retry_limit"] = toml_edit::value(0);
     std::fs::write(config, settings.to_string())?;
     let ssh = rig.root.join("ssh");
     let real = rig.root.join("ssh-real");
     std::fs::rename(&ssh, &real)?;
-    // The peer receives every submit, but the first four replies are lost:
-    // more than the default launch retry limit of three.
+    // The peer receives every submit, but the first reply is lost: more than
+    // the launch retry limit allows.
     let lost = rig.root.join("lost-replies");
-    std::fs::write(&lost, "4")?;
+    std::fs::write(&lost, "1")?;
     std::fs::write(
         &ssh,
         format!(
@@ -1461,7 +1464,7 @@ fn unresolved_peer_submits_are_replayed_until_the_peer_acknowledges_them() -> Re
     let settled = tick_until(
         &rig,
         "unresolved-submit",
-        std::time::Duration::from_secs(40),
+        std::time::Duration::from_secs(20),
         |checkpoint| checkpoint["nodes"][0]["state"] == "succeeded",
     )?;
     let node = &settled["data"]["checkpoint"]["nodes"][0];
