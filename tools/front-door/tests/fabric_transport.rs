@@ -1411,6 +1411,82 @@ fn peer_dispatch_recovers_receipt_when_the_submit_reply_is_lost() -> Result {
     Ok(())
 }
 
+/// A launch the peer accepted is acknowledged by its receipt. When the first
+/// observation after that receipt fails, the origin records the reference and
+/// observes it later; it never reads the accepted launch as a failed one and
+/// replays it under its launch retries.
+#[test]
+fn peer_launch_is_acknowledged_when_its_first_observation_fails() -> Result {
+    let mut rig = TestRig::new()?;
+    let cleanup = rig.process_cleanup();
+    let peer = loopback_peer(&mut rig)?;
+    let ssh = rig.root.join("ssh");
+    let real = rig.root.join("ssh-real");
+    std::fs::rename(&ssh, &real)?;
+    let accepted = rig.root.join("accepted");
+    let submits = rig.root.join("submits");
+    // Pass every exchange through, but fail the first run read after an
+    // accepted submit, as a spent driver slice or a dropped link would.
+    std::fs::write(
+        &ssh,
+        format!(
+            "#!/bin/sh\nrequest=$(cat)\ncase \"$request\" in\n  *'\"action\":\"submit\"'*) printf 'x\\n' >>'{submits}'; printf '%s\\n' \"$request\" | '{real}'; status=$?; : >'{accepted}'; exit $status;;\n  *'\"action\":\"run\"'*) if [ -f '{accepted}' ]; then rm '{accepted}'; exit 1; fi;;\nesac\nprintf '%s\\n' \"$request\" | '{real}'\n",
+            submits = submits.display(),
+            accepted = accepted.display(),
+            real = real.display(),
+        ),
+    )?;
+    std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o700))?;
+    let (_, launched) = json_command(
+        &rig,
+        &[
+            "run",
+            "task",
+            "fixture",
+            "--host",
+            "workshop",
+            "--model",
+            "codex/gpt-6-luna",
+            "--name",
+            "acknowledged-launch",
+            "--json",
+        ],
+    )?;
+    let node = &launched["data"]["checkpoint"]["nodes"][0];
+    let reference = node["attempts"][0]["attempt_ref"]
+        .as_str()
+        .ok_or_else(|| format!("accepted launch left no reference: {launched}"))?;
+    assert!(reference.starts_with(&format!("{peer}/")), "{launched}");
+    assert!(node["advance_owner_code"].is_null(), "{launched}");
+    assert!(node["last_launch_retry"].is_null(), "{launched}");
+    assert!(
+        !accepted.exists(),
+        "the failing observation never ran: {launched}"
+    );
+    // The next observation reads the same attempt by reference: one submit.
+    let (_, observed) = launch_named_and_wait(
+        &rig,
+        &[
+            "task",
+            "fixture",
+            "--host",
+            "workshop",
+            "--model",
+            "codex/gpt-6-luna",
+        ],
+        "acknowledged-launch",
+        "15s",
+    )?;
+    assert_eq!(
+        observed["data"]["checkpoint"]["nodes"][0]["attempts"][0]["attempt_ref"], reference,
+        "{observed}"
+    );
+    assert_eq!(std::fs::read_to_string(&submits)?.lines().count(), 1);
+    rig.assert_v1_root_untouched()?;
+    cleanup.disarm();
+    Ok(())
+}
+
 #[test]
 fn peer_dispatch_set_host_reaches_the_peer_attempt() -> Result {
     let mut rig = TestRig::new()?;

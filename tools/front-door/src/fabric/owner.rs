@@ -633,6 +633,34 @@ fn writer_dirty_diagnostic(
 }
 
 impl BoundGraphOwner<'_> {
+    /// The budget of one launch try. A writer's is its sealed provisioning
+    /// budget. A peer launch gets at least one full peer exchange
+    /// (`limits.peer_seconds`) however little of the driver's slice (a
+    /// reader wake or one tick subject) is left; otherwise a reader queued
+    /// behind a slow sibling launch spends its tries before reaching the peer.
+    fn launch_budget(&self, remote: bool) -> WaitBudget {
+        if let Some(budget) = self.writer_launch_budget {
+            return budget;
+        }
+        if !remote {
+            return self.budget;
+        }
+        let now = self.factory.clock.mono_now();
+        let floor = provenant_core::DurationMicros::from_micros(
+            self.factory
+                .context
+                .config
+                .limits
+                .peer_seconds
+                .saturating_mul(1_000_000),
+        );
+        if self.budget.remaining(now).as_micros() >= floor.as_micros() {
+            self.budget
+        } else {
+            WaitBudget::up_to(now, floor)
+        }
+    }
+
     fn fast_forward_writer(
         &self,
         directory: &Path,
@@ -2309,6 +2337,7 @@ impl BoundGraphOwner<'_> {
             node.deadline_seconds,
             node.source_commit,
         );
+        let fresh_launch = replay.stored_ref.is_none();
         let (target, reference) = if let Some(reference) = replay.stored_ref {
             // An accepted attempt is observed by reference: operation replay is
             // actor-scoped, so resubmitting under another actor would launch again.
@@ -2327,7 +2356,21 @@ impl BoundGraphOwner<'_> {
                 StartedAttempt::Refused(observation) => return Ok(observation),
             }
         };
-        let attempt = owner.snapshot(target.clone(), self.budget, self.cancel)?;
+        let attempt = match owner.snapshot(target.clone(), self.budget, self.cancel) {
+            Ok(attempt) => attempt,
+            // The receipt is the launch's acknowledgement. Record its
+            // reference even when the first observation fails (a driver slice
+            // spent on a slow peer launch, say): the next wake observes it by
+            // reference and reports that failure there. Failing here instead
+            // reads an accepted launch as a failed one and spends launch
+            // retries replaying it.
+            Err(_) if fresh_launch && reference.is_some() => {
+                return Ok(AttemptObservation::Pending {
+                    attempt_ref: reference,
+                });
+            }
+            Err(error) => return Err(error),
+        };
         // A local attempt carries this node's exact work key. A remote attempt
         // lives in the receiver's own graph and carries its immutable origin.
         let remote_target = target
@@ -3591,9 +3634,10 @@ impl BoundGraphOwner<'_> {
             warn(warning.clone());
             self.launch_warnings.push(warning);
         }
+        let remote = host.is_some_and(|host| host != self.factory.context.identity.host);
         let receipt = owner.submit_with_access(
             input,
-            self.writer_launch_budget.unwrap_or(self.budget),
+            self.launch_budget(remote),
             self.cancel,
             grants,
             retry_limit,
