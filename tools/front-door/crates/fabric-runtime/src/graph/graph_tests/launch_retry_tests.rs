@@ -1257,6 +1257,46 @@ fn an_unresolved_peer_submit_ends_only_at_its_admission_deadline() {
 }
 
 #[test]
+fn a_contact_failure_after_an_unresolved_submit_keeps_replaying_it() {
+    use crate::coordination::facade::FacadeError;
+    let document = graph(vec![node("one", route("first"))]);
+    let unknown = FacadeError::LaunchUnknown {
+        detail: Some("ssh timed out after 10s".into()),
+        operation_id: provenant_core::OperationId::parse("peer-submit").unwrap(),
+    };
+    // The first submit may have been accepted. Later passes cannot reach the
+    // peer more often than the launch retry limit (3) allows failures.
+    let mut owner = AcceptedOwner {
+        launches: vec![
+            unknown,
+            FacadeError::HomeUnavailable,
+            FacadeError::HomeUnavailable,
+            FacadeError::HomeUnavailable,
+            FacadeError::HomeUnavailable,
+        ],
+        reads: vec![Ok(terminal(GraphAttemptOutcome::Succeeded))],
+        peer: true,
+        now: Some(at(0)),
+        ..Default::default()
+    };
+    let mut journal = MemoryJournal::default();
+    for pass in 0..5 {
+        owner.now = Some(at(pass * 5));
+        let waiting = advance(&document, &mut owner, &mut journal).unwrap();
+        let progress = &waiting.checkpoint.nodes[0];
+        assert_eq!(progress.state, NodeState::Running, "pass {pass}");
+        let retry = progress.launch_retry.as_ref().unwrap();
+        assert_eq!(retry.failures, 0, "pass {pass}: a failed contact resolves nothing");
+        assert_eq!(usize::from(retry.unresolved), pass as usize + 1);
+    }
+    // The replay that reaches the peer is acknowledged and observed.
+    owner.now = Some(at(25));
+    advance(&document, &mut owner, &mut journal).unwrap();
+    let settled = advance(&document, &mut owner, &mut journal).unwrap();
+    assert_eq!(settled.checkpoint.nodes[0].state, NodeState::Succeeded);
+}
+
+#[test]
 fn a_definite_peer_refusal_still_counts_as_a_failed_launch() {
     use crate::coordination::facade::FacadeError;
     let document = graph(vec![node("one", route("first"))]);

@@ -2309,6 +2309,30 @@ pub(crate) fn peer_graph_fields_page(
     })
 }
 
+/// The reference of the receiver root's latest settled attempt, when its
+/// drained subtree names one. The projection lists each node's latest attempt
+/// first, then its latest settled one.
+pub(super) fn peer_root_settled_ref<'a>(
+    fields: &'a provenant_records::run::PeerGraphFields,
+    node: &str,
+) -> Option<&'a str> {
+    fields
+        .peer_subtree
+        .as_ref()?
+        .checkpoint
+        .nodes
+        .iter()
+        .find(|row| row.id == node)?
+        .attempts
+        .iter()
+        .find(|attempt| {
+            attempt.state == provenant_records::graph::AttemptState::Terminal
+                && attempt.attempt_ref.is_some()
+        })?
+        .attempt_ref
+        .as_deref()
+}
+
 pub(super) fn peer_origin_matches(
     fields: &provenant_records::run::PeerGraphFields,
     expected: &provenant_records::WorkKey,

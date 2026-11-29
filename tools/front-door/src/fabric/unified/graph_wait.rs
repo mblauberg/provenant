@@ -534,34 +534,47 @@ pub(in crate::fabric) fn wake_budget_micros(
     remaining_micros.min(millis.saturating_mul(1_000))
 }
 
-/// Whether `graph_id` has an accepted attempt on another host that is not
-/// yet terminal, so its wake must afford a remote observation.
+/// Whether `graph_id` has an attempt on another host that is not yet
+/// terminal, so its wake must afford a remote exchange. That covers an
+/// accepted attempt being observed and one sealed for a peer whose submit is
+/// still being made or replayed: under the local cap its probe and submit time
+/// out, and a timed-out probe reports an unavailable home.
 fn graph_wake_scope(
     roots: &provenant_core::Roots,
     project: provenant_core::ProjectId,
     local: provenant_core::HostId,
     graph_id: &str,
 ) -> WakeScope {
-    use provenant_fabric_runtime::graph::{AttemptState, FileJournal};
+    use provenant_fabric_runtime::graph::FileJournal;
     let Ok(Some(checkpoint)) = FileJournal::read_checkpoint(&roots.state, project, graph_id) else {
         return WakeScope::Local;
     };
     let on_peer = checkpoint.nodes.iter().any(|node| {
-        node.attempts.last().is_some_and(|attempt| {
-            attempt.state != AttemptState::Terminal
-                && attempt
-                    .attempt_ref
-                    .as_deref()
-                    .and_then(|reference| reference.split_once('/'))
-                    .and_then(|(host, _)| host.parse::<provenant_core::HostId>().ok())
-                    .is_some_and(|host| host != local)
-        })
+        node.attempts
+            .last()
+            .is_some_and(|attempt| attempt_on_peer(attempt, local))
     });
     if on_peer {
         WakeScope::Peer
     } else {
         WakeScope::Local
     }
+}
+
+/// A live attempt on another host: its reference names that host, or, before
+/// the peer acknowledges it, its sealed placement does.
+fn attempt_on_peer(
+    attempt: &provenant_fabric_runtime::graph::GraphAttempt,
+    local: provenant_core::HostId,
+) -> bool {
+    attempt.state != provenant_fabric_runtime::graph::AttemptState::Terminal
+        && attempt
+            .attempt_ref
+            .as_deref()
+            .and_then(|reference| reference.split_once('/'))
+            .and_then(|(host, _)| host.parse::<provenant_core::HostId>().ok())
+            .or(attempt.placement_host_id)
+            .is_some_and(|host| host != local)
 }
 
 /// Resolve the reader's progress policy and bound a wake by its configured cap.
@@ -1209,7 +1222,50 @@ pub(crate) fn read_lane_graph(
 
 #[cfg(test)]
 mod wake_budget_tests {
-    use super::{WakeScope, wake_budget_micros};
+    use super::{WakeScope, attempt_on_peer, wake_budget_micros};
+
+    #[test]
+    fn a_submit_sealed_for_a_peer_gets_the_remote_wake_scope_before_its_receipt() {
+        use provenant_fabric_runtime::graph::{AttemptState, GraphAttempt};
+        let local: provenant_core::HostId = "913378dfd34ba8186ff1b9ab8ef121df".parse().unwrap();
+        let peer: provenant_core::HostId = "3cad88a448e84a7253c530d26b0d1c51".parse().unwrap();
+        let attempt = |state: AttemptState, reference: Option<String>, placed| -> GraphAttempt {
+            serde_json::from_value(serde_json::json!({
+                "key": {"graph_id": "g", "node_id": "n", "route_index": 0, "attempt": 1},
+                "route": {"alias": "junior"},
+                "state": state,
+                "attempt_ref": reference,
+                "placement_host_id": placed,
+                "launch_actor": "actor",
+                "launched": true,
+                "input_cap": 1,
+                "input_cap_source": "default",
+            }))
+            .unwrap()
+        };
+        let accepted = format!("{peer}/0123456789abcdef0123456789abcdef");
+        // No receipt yet: the sealed placement alone selects the remote scope.
+        assert!(attempt_on_peer(
+            &attempt(AttemptState::Starting, None, Some(peer)),
+            local
+        ));
+        assert!(attempt_on_peer(
+            &attempt(AttemptState::Running, Some(accepted.clone()), None),
+            local
+        ));
+        assert!(!attempt_on_peer(
+            &attempt(AttemptState::Starting, None, Some(local)),
+            local
+        ));
+        assert!(!attempt_on_peer(
+            &attempt(AttemptState::Starting, None, None),
+            local
+        ));
+        assert!(!attempt_on_peer(
+            &attempt(AttemptState::Terminal, Some(accepted), Some(peer)),
+            local
+        ));
+    }
 
     #[test]
     fn a_subject_on_a_peer_gets_a_remote_observation_budget_within_the_callers_deadline() {

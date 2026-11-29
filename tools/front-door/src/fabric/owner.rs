@@ -2375,6 +2375,36 @@ impl BoundGraphOwner<'_> {
                 attempt_ref: reference,
             });
         }
+        // The receiver's graph owns its root's stop retries and quota redraws
+        // (it carries the route's peer retry limit). Once that graph has
+        // drained, its root's final attempt settles this node, not the first
+        // attempt the receipt named: settling on a redrawn attempt's stop
+        // would restart work the receiver already finished.
+        let (attempt, target, reference) = if remote_target
+            && let Some(settled) = super::peer::peer_root_settled_ref(&attempt.peer, &key.node_id)
+            && reference.as_deref() != Some(settled)
+        {
+            let settled = settled.to_owned();
+            let (host, id) = settled.split_once('/').ok_or(FacadeError::StateCorrupt)?;
+            let host = host.parse().map_err(|_| FacadeError::StateCorrupt)?;
+            if target.host != Some(host) {
+                return Err(FacadeError::StateCorrupt);
+            }
+            let target = AttemptTarget {
+                extra: Default::default(),
+                host: Some(host),
+                attempt: id.parse().map_err(|_| FacadeError::StateCorrupt)?,
+            };
+            let record = owner.snapshot(target.clone(), self.budget, self.cancel)?;
+            if record.key.node() != key.node_id
+                || !super::peer::peer_origin_matches(&record.peer, &expected_origin)
+            {
+                return Err(FacadeError::StateCorrupt);
+            }
+            (record, target, Some(settled))
+        } else {
+            (attempt, target, reference)
+        };
         self.observe_terminal(
             &mut owner,
             attempt,
@@ -3293,7 +3323,15 @@ impl BoundGraphOwner<'_> {
                         .and_then(|bases| bases.integration)
                         .map(|base| base.to_string())
                 });
-            if review_launch {
+            let placed = host.is_some_and(|host| host != self.factory.context.identity.host);
+            if review_launch && placed {
+                // A receiver derives a placed review's range in its own
+                // checkout, which holds the subject a peer writer committed
+                // there; this host may never have fetched it. The receiver
+                // keeps the review role, so it runs the same derivation (and
+                // its refusals) before it launches.
+                base
+            } else if review_launch {
                 let directory = worktree.map_or_else(
                     || self.factory.cwd.clone(),
                     |path| self.factory.cwd.join(path),
