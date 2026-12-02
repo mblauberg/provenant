@@ -38,7 +38,7 @@ use crate::cache::{
     CARGO_CACHE_OWNER, CacheGcPolicy, CacheGcReason, cache_gc_reason_with_newest,
     cache_owner_fingerprint, cache_tombstone, is_cache_digest, read_cache_owner,
 };
-use crate::permissions::PermissionError;
+use crate::permissions::{PermissionError, anchor_at};
 use crate::repo::VerifiedRepo;
 use crate::utility::{GitRead, UtilityBudget, UtilityRuntime, run_utility};
 use crate::worktrees::{
@@ -101,7 +101,7 @@ pub fn lane_caches(home: &Path, policy: &CacheGcPolicy, report: &mut DiskReport)
                     Ok(opened) if metadata.same_identity(&opened) => {
                         classify_lane_cache(&cache, Path::new(&name), policy, newest)
                     }
-                    Ok(_) => Err(PermissionError::AnchorMismatch),
+                    Ok(_) => Err(anchor_at(&path, "lane cache replaced before open")),
                     Err(error) => {
                         report.error(&path, error.to_string());
                         Ok(("refused", None))
@@ -147,7 +147,7 @@ fn classify_lane_cache(
     if let Some((device, inode, fingerprint)) = tombstone {
         let metadata = cache
             .metadata()
-            .map_err(|_| PermissionError::AnchorMismatch)?;
+            .map_err(|_| anchor_at(relative, "lane cache tombstone stat failed"))?;
         if metadata.device != device
             || metadata.inode != inode
             || owner

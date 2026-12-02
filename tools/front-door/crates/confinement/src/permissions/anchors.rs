@@ -11,7 +11,7 @@ use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-pub(super) fn anchor_at(path: &Path, stage: &'static str) -> PermissionError {
+pub(crate) fn anchor_at(path: &Path, stage: &'static str) -> PermissionError {
     PermissionError::AnchorMismatchAt {
         path: path.to_owned(),
         stage,

@@ -61,8 +61,6 @@ pub enum PermissionError {
     CredentialGrant { path: PathBuf, access: &'static str },
     #[error("permission root overlaps a protected path")]
     ProtectedOverlap,
-    #[error("required held path anchor is missing or changed")]
-    AnchorMismatch,
     #[error("held path check failed at {path:?}: {stage}")]
     AnchorMismatchAt { path: PathBuf, stage: &'static str },
     #[error(
@@ -154,8 +152,7 @@ impl PermissionError {
             | Self::Repository(_) => B::OtherWork,
             // A required path that cannot be encoded cannot be enforced in
             // SBPL. Optional discoveries are filtered before compilation.
-            Self::AnchorMismatch
-            | Self::AnchorMismatchAt { .. }
+            Self::AnchorMismatchAt { .. }
             | Self::InvalidFixture
             | Self::PermissionNotRecorded
             | Self::ProtectedOverlap
@@ -254,7 +251,13 @@ mod repository_error_tests {
                 },
                 B::Operation,
             ),
-            (PermissionError::AnchorMismatch, B::Authority),
+            (
+                PermissionError::AnchorMismatchAt {
+                    path: "/fixture".into(),
+                    stage: "fixture",
+                },
+                B::Authority,
+            ),
             (PermissionError::NonUtf8Path, B::Authority),
             (
                 PermissionError::ProfileTooLarge { bytes: 2, limit: 1 },

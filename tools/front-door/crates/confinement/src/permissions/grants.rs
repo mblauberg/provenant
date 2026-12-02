@@ -249,7 +249,10 @@ fn prepare_git_state_directories(container: &PathGrant) -> Result<(), Permission
             };
             traversed.push(name);
             if private_paths.contains(&traversed.as_path()) {
-                verify_cache_metadata(&directory.metadata().map_err(PermissionError::Filesystem)?)?;
+                verify_cache_metadata(
+                    &directory.metadata().map_err(PermissionError::Filesystem)?,
+                    &traversed,
+                )?;
             }
         }
         directory.sync().map_err(PermissionError::Filesystem)?;

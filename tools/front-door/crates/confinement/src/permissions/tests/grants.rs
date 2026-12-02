@@ -512,7 +512,7 @@ fn concurrent_writers_prepare_shared_git_state_in_one_home()
                 authority.git_state.path.join("git-objects"),
             ] {
                 let directory = Directory::open_anchor(&path)?;
-                verify_cache_metadata(&directory.metadata()?)?;
+                verify_cache_metadata(&directory.metadata()?, &path)?;
             }
         }
         assert!(
