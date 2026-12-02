@@ -1951,7 +1951,7 @@ impl PlanCheckError {
                 | PermissionError::CredentialStore { .. } => {
                     "VALIDATION_VALIDATE_PROFILE_SPEC_IMPL_CREDENTIALS"
                 }
-                PermissionError::AnchorMismatch | PermissionError::AnchorMismatchAt { .. } => {
+                PermissionError::AnchorMismatchAt { .. } => {
                     "VALIDATION_VALIDATE_PROFILE_SPEC_IMPL_CREDENTIALS_2"
                 }
                 PermissionError::InvalidPath(_) | PermissionError::InvalidReadOnlyPolicy => {
@@ -2003,9 +2003,7 @@ impl PlanCheckError {
                 | PermissionError::CredentialRootAt { .. }
                 | PermissionError::CredentialGrant { .. }
                 | PermissionError::CredentialStore { .. } => PlanFailure::CredentialRoot,
-                PermissionError::AnchorMismatch | PermissionError::AnchorMismatchAt { .. } => {
-                    PlanFailure::AnchorMismatch
-                }
+                PermissionError::AnchorMismatchAt { .. } => PlanFailure::AnchorMismatch,
                 PermissionError::BroadRoot => PlanFailure::BroadRoot,
                 _ => PlanFailure::Permission,
             }
@@ -2073,9 +2071,7 @@ impl PlanCheckError {
                 | PermissionError::CredentialGrant { .. }
                 | PermissionError::CredentialStore { .. } => G::CredentialRootRefused,
                 PermissionError::ProtectedOverlap => G::ProtectedPathOverlap,
-                PermissionError::AnchorMismatch | PermissionError::AnchorMismatchAt { .. } => {
-                    G::PathAnchorChanged
-                }
+                PermissionError::AnchorMismatchAt { .. } => G::PathAnchorChanged,
                 PermissionError::GitControlHardLinked(_) => G::GitControlHardLinked,
                 PermissionError::NonUtf8Path => G::PathNotUtf8,
                 PermissionError::InvalidFixture => G::InvalidProfileFixture,
@@ -4522,9 +4518,10 @@ pub(super) fn prepare_candidates_inner(
                 reported_plan_errors.insert(route.adapter.clone());
                 reason_boundaries.insert(reasons.len(), error.boundary_class());
                 let mut skipped = error.skipped(&label);
-                // Keep the router's readiness classification alongside the plan fact.
+                // Keep the router's readiness classification alongside the plan
+                // fact. `skipped` already carries this cause; setting it again
+                // would re-derive the detail and drop a located anchor path.
                 skipped.kind = SkipKind::Unavailable;
-                skipped.set_cause(reason.clone());
                 reasons.push(name_skipped_accounts(skipped, &route, &entries));
                 continue;
             }

@@ -131,35 +131,73 @@ pub fn owned_worktree_paths(
             Err(error) if error.is_not_found() => Ok(None),
             Err(error) => Err(error.into()),
         };
+        let registration_path = common.join("worktrees").join(&name);
+        let path = match registered_checkout(&registration, &registration_path) {
+            Ok(Some(path)) => path,
+            // An ownerless registration Git cannot resolve (an interrupted
+            // `worktree add` leaves an admin directory without `gitdir`)
+            // names no checkout. It stays protected under the common
+            // directory, lane checkouts stay protected by their declared
+            // allocation roots, and it is reported without refusing every
+            // writer on the host. Git itself treats it as prunable. A
+            // backlink that exists but cannot be read or parsed may still
+            // name a live checkout, so it refuses below.
+            Ok(None) if matches!(owner, Ok(None)) => {
+                listing.issues.push(OwnedWorktreeIssue {
+                    path: registration_path,
+                    reason: "registration has no gitdir backlink and names no checkout; `git worktree prune` in its repository clears it".to_owned(),
+                });
+                continue;
+            }
+            // Owner evidence names a lane checkout this inventory cannot
+            // locate, so it cannot be protected: refuse.
+            Ok(None) => return Err(WorktreeError::InvalidOutput),
+            Err(error) => return Err(error),
+        };
         if matches!(owner, Ok(None)) && custody_slots.is_empty() {
             continue;
         }
-        let bytes = read_bounded(&registration, OsStr::new("gitdir"), 4096)?;
-        let backlink =
-            crate::repo::parse_git_path(&bytes, b"").ok_or(WorktreeError::InvalidOutput)?;
-        let marker =
-            crate::repo::resolve_git_path(&common.join("worktrees").join(name), &backlink)?;
-        if marker.file_name() != Some(OsStr::new(".git")) {
-            return Err(WorktreeError::InvalidOutput);
-        }
-        let path = marker.parent().ok_or(WorktreeError::InvalidOutput)?;
-        let canonical = crate::permissions::resolve_boundary_path(path)
+        let canonical = crate::permissions::resolve_boundary_path(&path)
             .map_err(|_| WorktreeError::InvalidOutput)?;
         match owner {
             Err(error) => listing.issues.push(OwnedWorktreeIssue {
-                path: path.to_owned(),
+                path,
                 reason: error.to_string(),
             }),
             Ok(owner)
                 if owner.is_some()
                     || custody_slots.contains(&PathBuf::from(state_dir_name(&canonical))) =>
             {
-                listing.paths.push(path.to_owned());
+                listing.paths.push(path);
             }
             Ok(_) => {}
         }
     }
     Ok(listing)
+}
+
+/// The checkout a linked-worktree registration names through its `gitdir`
+/// backlink, or `None` when the registration has no backlink at all.
+fn registered_checkout(
+    registration: &Directory,
+    registration_path: &Path,
+) -> Result<Option<PathBuf>, WorktreeError> {
+    let bytes = match read_bounded(registration, OsStr::new("gitdir"), 4096) {
+        Ok(bytes) => bytes,
+        Err(error) if error.is_not_found() => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let backlink = crate::repo::parse_git_path(&bytes, b"").ok_or(WorktreeError::InvalidOutput)?;
+    let marker = crate::repo::resolve_git_path(registration_path, &backlink)?;
+    if marker.file_name() != Some(OsStr::new(".git")) {
+        return Err(WorktreeError::InvalidOutput);
+    }
+    Ok(Some(
+        marker
+            .parent()
+            .ok_or(WorktreeError::InvalidOutput)?
+            .to_owned(),
+    ))
 }
 
 /// Every registered checkout whose owner record is readable, paired with its

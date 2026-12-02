@@ -1,6 +1,6 @@
 //! Lane cache collection.
 
-use crate::permissions::{PermissionError, validate_absolute};
+use crate::permissions::{PermissionError, anchor_at, validate_absolute};
 use crate::worktrees::Occupancy;
 use provenant_config::RetentionIssue;
 use provenant_os::fs::{
@@ -390,7 +390,10 @@ pub fn measure_tree_with_progress(
         .metadata()
         .map_err(cache_fs_error("stat measured tree", display_root))?;
     if root_metadata.kind != FileKind::Directory {
-        return Err(PermissionError::AnchorMismatch);
+        return Err(anchor_at(
+            display_root,
+            "measured tree root is not a directory",
+        ));
     }
 
     let resumed = detail
@@ -446,7 +449,7 @@ pub fn measure_tree_with_progress(
                         .metadata()
                         .map_err(cache_fs_error("stat measured directory", &path))?;
                     if !metadata.unchanged(&child_metadata) {
-                        return Err(PermissionError::AnchorMismatch);
+                        return Err(anchor_at(&path, "measured directory changed while open"));
                     }
                     let mut entries = child
                         .entries()
@@ -659,7 +662,9 @@ pub(crate) fn preview_worktree_cargo_cache(
     let Some(root) = open_cache_root(&cache_root)? else {
         return Ok(None);
     };
-    let name = path.file_name().ok_or(PermissionError::AnchorMismatch)?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| anchor_at(&path, "private cache path has no name"))?;
     let directory = match root.open_verified_directory(name) {
         Ok(directory) => directory,
         Err(error) if error.is_not_found() => return Ok(None),
@@ -669,13 +674,17 @@ pub(crate) fn preview_worktree_cargo_cache(
         &directory
             .metadata()
             .map_err(cache_fs_error("stat private cache", &path))?,
+        &path,
     )?;
     let Some(owner) = read_cache_owner(&directory, &path)? else {
         return Ok(None);
     };
     let identity = worktree.identity();
     if owner.path != worktree.path() || owner.identity != (identity.device, identity.inode) {
-        return Err(PermissionError::AnchorMismatch);
+        return Err(anchor_at(
+            &path,
+            "private cache owner names another worktree",
+        ));
     }
     let measured = measure_tree_with_progress(&directory, &path, None, &|| true)?;
     let Some(stats) = measured.stats else {
@@ -978,7 +987,9 @@ fn sweep_cache_root(
             };
         }
 
-        let name = current.take().ok_or(PermissionError::AnchorMismatch)?;
+        let name = current
+            .take()
+            .ok_or_else(|| anchor_at(cache_root, "cache sweep cursor lost its entry"))?;
         if next.is_none() && scan.permits() {
             match entries.next() {
                 Some(Ok(name)) => next = Some(name),
@@ -1204,9 +1215,12 @@ fn prune_worktree_cache(
         .metadata()
         .map_err(cache_fs_error("fstat", Path::new(name)))?;
     if !metadata.same_identity(&opened) {
-        return Err(PermissionError::AnchorMismatch);
+        return Err(anchor_at(
+            Path::new(name),
+            "cache entry replaced before open",
+        ));
     }
-    verify_cache_metadata(&opened)?;
+    verify_cache_metadata(&opened, Path::new(name))?;
     let owner = read_cache_owner(&cache, Path::new(name))?;
     if policy.selected_only
         && owner
@@ -1279,7 +1293,10 @@ fn prune_worktree_cache(
                 .as_ref()
                 .is_some_and(|owner| cache_owner_fingerprint(owner) != fingerprint)
         {
-            return Err(PermissionError::AnchorMismatch);
+            return Err(anchor_at(
+                Path::new(name),
+                "cache tombstone identity changed",
+            ));
         }
         // A crash after marker unlink but before rmdir can leave a remnant.
         // Tombstone names reserve detached directories for collection, even
@@ -1348,7 +1365,9 @@ fn prune_worktree_cache(
     }
     if policy.dry_run {
         if reason == CacheGcReason::Idle {
-            let owner = owner.as_ref().ok_or(PermissionError::AnchorMismatch)?;
+            let owner = owner
+                .as_ref()
+                .ok_or_else(|| anchor_at(Path::new(name), "idle cache has no owner"))?;
             // Probe only: a dry run never needs to hold writer exclusion.
             if let Err(state) = writer_guard(&owner.path) {
                 report.kept.push(CacheGcEntry {
@@ -1365,7 +1384,9 @@ fn prune_worktree_cache(
         let removal_name = if tombstone.is_some() {
             name
         } else {
-            let original_owner = owner.as_ref().ok_or(PermissionError::AnchorMismatch)?;
+            let original_owner = owner
+                .as_ref()
+                .ok_or_else(|| anchor_at(Path::new(name), "cache entry has no owner"))?;
             detached = OsString::from(format!(
                 ".gc-{:016x}{:016x}{}-{}",
                 opened.device,
@@ -1750,9 +1771,9 @@ fn verify_detached_cache(
     // The held original descriptor alone cannot identify what was renamed.
     let after = cache_gc_operation("stat", Path::new(name), || root.metadata_at(name, false))
         .map_err(cache_fs_error("stat", Path::new(name)))?;
-    verify_cache_metadata(&after)?;
+    verify_cache_metadata(&after, Path::new(name))?;
     if !expected.same_identity(&after) {
-        return Err(PermissionError::AnchorMismatch);
+        return Err(anchor_at(Path::new(name), "detached cache replaced"));
     }
     // Only a verified tombstone may dispose of lock-named cache payload.
     // Verified-open failures keep their operation and path.
@@ -1761,18 +1782,18 @@ fn verify_detached_cache(
     })
     .map_err(|error| match error {
         FsError::PayloadMismatch { .. } | FsError::NotPrivate { .. } => {
-            PermissionError::AnchorMismatch
+            anchor_at(Path::new(name), "detached cache payload changed")
         }
         error => cache_fs_error("open verified directory", Path::new(name))(error),
     })?;
     let verified = cache
         .metadata()
         .map_err(cache_fs_error("fstat", Path::new(name)))?;
-    verify_cache_metadata(&verified)?;
+    verify_cache_metadata(&verified, Path::new(name))?;
     if !expected.same_identity(&verified)
         || &read_cache_owner(cache.directory(), Path::new(name))? != owner
     {
-        return Err(PermissionError::AnchorMismatch);
+        return Err(anchor_at(Path::new(name), "claimed detached cache changed"));
     }
     Ok(cache)
 }
@@ -2146,16 +2167,22 @@ fn remove_cache_contents_at(
     }
 }
 
+/// A private store directory is a directory the effective user owns with mode
+/// exactly 0700. A refusal names the path and which property failed.
 pub(crate) fn verify_cache_metadata(
     metadata: &provenant_os::fs::Metadata,
+    path: &Path,
 ) -> Result<(), PermissionError> {
-    if metadata.kind != FileKind::Directory
-        || metadata.uid != provenant_os::fs::effective_uid()
-        || metadata.mode & 0o7777 != 0o700
-    {
-        return Err(PermissionError::AnchorMismatch);
-    }
-    Ok(())
+    let stage = if metadata.kind != FileKind::Directory {
+        "private store is not a directory"
+    } else if metadata.uid != provenant_os::fs::effective_uid() {
+        "private store is owned by another user"
+    } else if metadata.mode & 0o7777 != 0o700 {
+        "private store mode is not 0700"
+    } else {
+        return Ok(());
+    };
+    Err(anchor_at(path, stage))
 }
 
 #[cfg(test)]

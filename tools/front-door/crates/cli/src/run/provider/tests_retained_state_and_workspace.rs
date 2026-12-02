@@ -1121,10 +1121,42 @@ fn launch_inventory_protects_owned_worktrees_in_another_registered_project()
     // when it has no lane-provenance marker. Empty retired slots grant none.
     let custody_slot = PathBuf::from(provenant_confinement::worktrees::state_dir_name(&unowned));
     assert!(
-        provenant_confinement::worktrees::owned_worktree_paths(&foreign_common, &[custody_slot])?
-            .paths
-            .contains(&unowned)
+        provenant_confinement::worktrees::owned_worktree_paths(
+            &foreign_common,
+            std::slice::from_ref(&custody_slot)
+        )?
+        .paths
+        .contains(&unowned)
     );
+    // An interrupted `git worktree add` leaves an ownerless admin directory
+    // without `gitdir`. It names no checkout: the inventory reports it and
+    // still protects every resolvable checkout instead of refusing the host.
+    // An owned registration without its backlink still refuses (pinned in
+    // `malformed_sibling_owner_record_is_protected_not_refused`).
+    let interrupted = foreign_common.join("worktrees/interrupted-add");
+    std::fs::create_dir(&interrupted)?;
+    let reported = |listing: &provenant_confinement::worktrees::OwnedWorktreeListing| {
+        listing
+            .issues
+            .iter()
+            .any(|issue| issue.path == interrupted && issue.reason.contains("git worktree prune"))
+    };
+    let listing =
+        provenant_confinement::worktrees::owned_worktree_paths(&foreign_common, &[custody_slot])?;
+    assert!(listing.paths.contains(&unowned));
+    assert!(reported(&listing));
+    // Without custody the registration is still reported.
+    assert!(reported(
+        &provenant_confinement::worktrees::owned_worktree_paths(&foreign_common, &[])?
+    ));
+    // A backlink that exists but cannot be parsed may still name a live
+    // checkout, so it refuses rather than warns.
+    std::fs::write(interrupted.join("gitdir"), b"")?;
+    assert!(
+        provenant_confinement::worktrees::owned_worktree_paths(&foreign_common, &[]).is_err()
+    );
+    std::fs::remove_file(interrupted.join("gitdir"))?;
+    std::fs::remove_dir(&interrupted)?;
     assert!(
         !inventory_for(&foreign)?
             .protected()
