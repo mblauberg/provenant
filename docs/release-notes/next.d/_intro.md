@@ -1,1 +1,1 @@
-Provenant 2.12.6 lets a review placed on a peer host review a commit that only the peer holds, and stops counting a slow peer health check against a peer launch that is still unresolved. Upgrade with `provenant upgrade`.
+Provenant 2.12.7 stops one interrupted `git worktree add` in any bound project from refusing every writer on the host: the leftover registration is now reported as a warning, and confinement refusals name the path and check that failed. Upgrade with `provenant upgrade`.
