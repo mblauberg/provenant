@@ -131,17 +131,16 @@ pub fn owned_worktree_paths(
             Err(error) if error.is_not_found() => Ok(None),
             Err(error) => Err(error.into()),
         };
-        if matches!(owner, Ok(None)) && custody_slots.is_empty() {
-            continue;
-        }
         let registration_path = common.join("worktrees").join(&name);
-        // One registration Git cannot resolve (an interrupted `worktree add`
-        // leaves an admin directory without `gitdir`) names no checkout. It
-        // stays protected under the common directory and is reported, but it
-        // must not refuse every writer on the host.
         let path = match registered_checkout(&registration, &registration_path) {
             Ok(path) => path,
-            Err(error) => {
+            // An ownerless registration Git cannot resolve (an interrupted
+            // `worktree add` leaves an admin directory without `gitdir`)
+            // names no checkout. It stays protected under the common
+            // directory, lane checkouts stay protected by their declared
+            // allocation roots, and it is reported without refusing every
+            // writer on the host. Git itself treats it as prunable.
+            Err(error) if matches!(owner, Ok(None)) => {
                 listing.issues.push(OwnedWorktreeIssue {
                     path: registration_path,
                     reason: format!(
@@ -150,7 +149,13 @@ pub fn owned_worktree_paths(
                 });
                 continue;
             }
+            // Owner evidence names a lane checkout this inventory cannot
+            // locate, so it cannot be protected: refuse.
+            Err(error) => return Err(error),
         };
+        if matches!(owner, Ok(None)) && custody_slots.is_empty() {
+            continue;
+        }
         let canonical = crate::permissions::resolve_boundary_path(&path)
             .map_err(|_| WorktreeError::InvalidOutput)?;
         match owner {
