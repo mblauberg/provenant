@@ -1149,6 +1149,13 @@ fn launch_inventory_protects_owned_worktrees_in_another_registered_project()
     assert!(reported(
         &provenant_confinement::worktrees::owned_worktree_paths(&foreign_common, &[])?
     ));
+    // A backlink that exists but cannot be parsed may still name a live
+    // checkout, so it refuses rather than warns.
+    std::fs::write(interrupted.join("gitdir"), b"")?;
+    assert!(
+        provenant_confinement::worktrees::owned_worktree_paths(&foreign_common, &[]).is_err()
+    );
+    std::fs::remove_file(interrupted.join("gitdir"))?;
     std::fs::remove_dir(&interrupted)?;
     assert!(
         !inventory_for(&foreign)?
