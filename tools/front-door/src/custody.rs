@@ -62,10 +62,20 @@ impl<'a> RetirementWriter<'a> {
         }
     }
 
-    fn error(
+    /// A cancelled store call is the sweep deadline or a fence, not a failure of
+    /// the retirement authority: report it as `Cancelled` so callers stop quietly.
+    pub(crate) fn error(
         error: impl std::error::Error + Send + Sync + 'static,
     ) -> provenant_confinement::worktrees::WorktreeError {
-        provenant_confinement::worktrees::WorktreeError::Retirement(Box::new(error))
+        use provenant_confinement::worktrees::WorktreeError;
+        let error: Box<dyn std::error::Error + Send + Sync> = Box::new(error);
+        match error.downcast::<provenant_fabric_store::Error>() {
+            Ok(store) if matches!(*store, provenant_fabric_store::Error::Cancelled) => {
+                WorktreeError::Cancelled
+            }
+            Ok(store) => WorktreeError::Retirement(store),
+            Err(other) => WorktreeError::Retirement(other),
+        }
     }
 
     fn require_project(
@@ -1126,4 +1136,23 @@ pub fn settle_landing(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod cancellation_tests {
+    use super::RetirementWriter;
+    use provenant_confinement::worktrees::WorktreeError;
+
+    // Spec: docs/specs/disk.md#bounded-sweeps
+    #[test]
+    fn a_cancelled_store_call_is_cancellation_not_a_retirement_failure() {
+        assert!(matches!(
+            RetirementWriter::error(provenant_fabric_store::Error::Cancelled),
+            WorktreeError::Cancelled
+        ));
+        assert!(matches!(
+            RetirementWriter::error(provenant_fabric_store::Error::NotFound),
+            WorktreeError::Retirement(_)
+        ));
+    }
 }

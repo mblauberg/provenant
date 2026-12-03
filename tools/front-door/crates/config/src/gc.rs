@@ -291,17 +291,68 @@ retention_classes! {
     },
 }
 
+/// The reclaim phase: classes whose bytes a low-disk pass exists to free. A
+/// scheduled pass runs them first, whatever its saved cursor, so no scan or ref
+/// retirement can spend the budget before bytes are reclaimed. Every other
+/// class is rolling: the cursor resumes it after the reclaim phase.
+pub const RECLAIM_PHASE: &[RetentionKind] = &[RetentionKind::AttemptScratch];
+
+impl RetentionClass {
+    pub fn is_reclaim(&self) -> bool {
+        RECLAIM_PHASE.contains(&self.class)
+    }
+}
+
 /// One scheduler for retention adapters. Full GC includes regular GC classes;
 /// Pressure collection runs only explicitly pressure-safe adapters; it never ages
 /// provider state or full-only history and checkpoints. Never ages custody fences.
+/// The reclaim phase comes first, then the rolling classes in registry order.
 pub fn retention_schedule(
     trigger: RetentionTrigger,
 ) -> impl Iterator<Item = &'static RetentionClass> {
-    RETENTION_CLASSES.iter().filter(move |class| {
+    let scheduled = move |class: &&'static RetentionClass| {
         class.triggers.contains(&trigger)
             || (trigger == RetentionTrigger::FullGc
                 && class.triggers.contains(&RetentionTrigger::Gc))
-    })
+    };
+    RETENTION_CLASSES
+        .iter()
+        .filter(move |class| scheduled(class) && class.is_reclaim())
+        .chain(
+            RETENTION_CLASSES
+                .iter()
+                .filter(move |class| scheduled(class) && !class.is_reclaim()),
+        )
+}
+
+/// What a pass runs, given the class its saved cursor stopped in. The reclaim
+/// phase always runs; a rolling class runs from the saved class on. A saved class
+/// this trigger does not schedule resumes at the next scheduled class after it in
+/// registry order, so a cursor saved by one trigger carries to another. Nothing
+/// saved, a saved reclaim class, an unknown name or `complete` (the previous cycle
+/// finished) restarts the rolling classes.
+pub fn resume_schedule(
+    schedule: &[&'static RetentionClass],
+    saved: Option<&str>,
+) -> Vec<&'static RetentionClass> {
+    let order = |kind: RetentionKind| RETENTION_CLASSES.iter().position(|c| c.class == kind);
+    let named = |name: &str| {
+        RETENTION_CLASSES
+            .iter()
+            .position(|c| format!("{:?}", c.class) == name)
+    };
+    let saved_order = saved
+        .and_then(named)
+        .filter(|&at| !RETENTION_CLASSES[at].is_reclaim());
+    let rolling_from = |class: &RetentionClass| match (saved, saved_order) {
+        (_, Some(at)) => order(class.class) >= Some(at),
+        _ => true,
+    };
+    schedule
+        .iter()
+        .copied()
+        .filter(|class| class.is_reclaim() || rolling_from(class))
+        .collect()
 }
 
 /// Kernel pressure level at which new lanes wait. The memory floor is advisory.
@@ -1004,6 +1055,128 @@ pub fn parse_cache_size(text: &str) -> Result<u64, &'static str> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    const SCHEDULED: [RetentionTrigger; 3] = [
+        RetentionTrigger::Gc,
+        RetentionTrigger::Pressure,
+        RetentionTrigger::FullGc,
+    ];
+
+    fn schedule(trigger: RetentionTrigger) -> Vec<&'static RetentionClass> {
+        retention_schedule(trigger).collect()
+    }
+
+    fn names(classes: &[&RetentionClass]) -> Vec<RetentionKind> {
+        classes.iter().map(|class| class.class).collect()
+    }
+
+    // Spec: docs/specs/disk.md#bounded-sweeps
+    #[test]
+    fn reclaim_phase_is_scheduled_before_every_rolling_class() {
+        for kind in RECLAIM_PHASE {
+            let class = RETENTION_CLASSES.iter().find(|c| c.class == *kind).unwrap();
+            for trigger in SCHEDULED {
+                assert!(
+                    retention_schedule(trigger).any(|c| c.class == *kind),
+                    "{kind:?} must run on {trigger:?}"
+                );
+            }
+            assert!(class.is_reclaim());
+        }
+        for trigger in SCHEDULED {
+            let classes = schedule(trigger);
+            let reclaim = classes.iter().take_while(|c| c.is_reclaim()).count();
+            assert!(reclaim > 0, "{trigger:?}");
+            assert!(
+                classes[reclaim..].iter().all(|c| !c.is_reclaim()),
+                "{trigger:?} lists a reclaim class after a rolling one"
+            );
+            let registry: Vec<_> = RETENTION_CLASSES
+                .iter()
+                .filter(|c| !c.is_reclaim() && classes.iter().any(|s| s.class == c.class))
+                .map(|c| c.class)
+                .collect();
+            assert_eq!(names(&classes[reclaim..]), registry, "{trigger:?}");
+        }
+    }
+
+    // Spec: docs/specs/disk.md#bounded-sweeps
+    #[test]
+    fn a_saved_cursor_never_skips_the_reclaim_phase() {
+        let saved = RETENTION_CLASSES
+            .iter()
+            .map(|c| Some(format!("{:?}", c.class)))
+            .chain([None, Some("complete".into()), Some("Renamed".into())]);
+        for saved in saved {
+            for trigger in SCHEDULED {
+                let full = schedule(trigger);
+                let run = resume_schedule(&full, saved.as_deref());
+                let reclaim = full.iter().filter(|c| c.is_reclaim()).count();
+                assert_eq!(
+                    names(&run[..reclaim]),
+                    names(&full[..reclaim]),
+                    "{saved:?} on {trigger:?} skipped the reclaim phase"
+                );
+                let rolling = names(&run[reclaim..]);
+                let expected = names(&full[reclaim..]);
+                assert!(
+                    expected.ends_with(&rolling),
+                    "{saved:?} on {trigger:?} must resume a suffix of the rolling classes"
+                );
+            }
+        }
+    }
+
+    // Spec: docs/specs/disk.md#bounded-sweeps
+    #[test]
+    fn a_saved_class_resumes_across_triggers_at_the_next_scheduled_class() {
+        for trigger in SCHEDULED {
+            let full = schedule(trigger);
+            let rolling: Vec<&RetentionClass> =
+                full.iter().copied().filter(|c| !c.is_reclaim()).collect();
+            for (at, class) in RETENTION_CLASSES.iter().enumerate() {
+                if class.is_reclaim() {
+                    continue;
+                }
+                let run = resume_schedule(&full, Some(&format!("{:?}", class.class)));
+                let after: Vec<&RetentionClass> =
+                    run.iter().copied().filter(|c| !c.is_reclaim()).collect();
+                let expected: Vec<&RetentionClass> = rolling
+                    .iter()
+                    .copied()
+                    .filter(|c| {
+                        RETENTION_CLASSES
+                            .iter()
+                            .position(|r| r.class == c.class)
+                            .unwrap()
+                            >= at
+                    })
+                    .collect();
+                assert_eq!(
+                    names(&after),
+                    names(&expected),
+                    "{:?} on {trigger:?}",
+                    class.class
+                );
+            }
+        }
+        // A cursor saved by a pressure pass in a class only full GC schedules
+        // still resumes after it, not at the top.
+        let pressure = schedule(RetentionTrigger::Pressure);
+        let only_full = RETENTION_CLASSES
+            .iter()
+            .rfind(|c| !c.is_reclaim() && !pressure.iter().any(|p| p.class == c.class))
+            .unwrap();
+        let run = resume_schedule(&pressure, Some(&format!("{:?}", only_full.class)));
+        let order = |k: RetentionKind| RETENTION_CLASSES.iter().position(|c| c.class == k).unwrap();
+        assert!(
+            run.iter()
+                .filter(|c| !c.is_reclaim())
+                .all(|c| order(c.class) > order(only_full.class))
+        );
+    }
+
     #[test]
     fn gc_idle_duration_accepts_zero_and_units_without_overflow() {
         for (input, expected) in [
