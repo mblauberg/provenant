@@ -3,6 +3,7 @@
 
 import argparse
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -12,6 +13,17 @@ import urllib.parse
 try:
     import yaml
 except ImportError:
+    venv_python = Path(__file__).resolve().parent.parent / ".venv" / "bin" / "python3"
+    if (
+        os.environ.get("_PROVENANT_CHECK_HARNESS_REEXEC") != "1"
+        and venv_python.is_file()
+        and os.access(venv_python, os.X_OK)
+    ):
+        os.environ["_PROVENANT_CHECK_HARNESS_REEXEC"] = "1"
+        try:
+            os.execv(str(venv_python), [str(venv_python), *sys.argv])
+        except OSError:
+            pass
     sys.exit("check-harness: install PyYAML (python3 -m pip install PyYAML)")
 
 

@@ -25,6 +25,11 @@ than retired in place: its only producer was the lane Cargo cache, which writer
 lanes no longer create, so no lane sets it and no consumer can read it. The
 removal is named in the release notes even though it lands outside a major.
 
+`PROVENANT_SEED_ORIGIN` (introduced in v2.6.3 for standalone seed clones) is
+also no longer emitted: `build.prepare` now runs directly inside linked
+worktrees and slots (`src/worktrees.rs`) rather than standalone seed clones.
+Consumers should not rely on it.
+
 - Why: a consumer must know which surfaces it may build on before it builds,
   and promising only what is used keeps the rest free to improve.
 - Owner: `crates/core/src/consumer_env.rs`
