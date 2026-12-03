@@ -1747,10 +1747,10 @@ pub(crate) fn collect(
             cached_base_refs.as_deref(),
             cancel,
         );
+        outcomes.extend(remote);
         if cancel.is_cancelled() {
             return without_cancelled(outcomes, cancel);
         }
-        outcomes.extend(remote);
     }
     let mut targets = upstream.into_iter().collect::<Vec<_>>();
     for (_, target) in &endpoints {
@@ -1777,13 +1777,13 @@ pub(crate) fn collect(
                 cached_base_refs.as_deref(),
                 cancel,
             );
-            if cancel.is_cancelled() {
-                return without_cancelled(outcomes, cancel);
-            }
-            if outcome.outcome == ArtefactState::Failed {
+            if outcome.outcome == ArtefactState::Failed && !cancel.is_cancelled() {
                 warning::warn(removal_warning(&outcome));
             }
             outcomes.push(outcome);
+            if cancel.is_cancelled() {
+                return without_cancelled(outcomes, cancel);
+            }
         }
     }
     for record in &created {
@@ -1802,13 +1802,13 @@ pub(crate) fn collect(
                 cached_base_refs.as_deref(),
                 cancel,
             );
-            if cancel.is_cancelled() {
-                return without_cancelled(outcomes, cancel);
-            }
-            if outcome.outcome == ArtefactState::Failed {
+            if outcome.outcome == ArtefactState::Failed && !cancel.is_cancelled() {
                 warning::warn(removal_warning(&outcome));
             }
             outcomes.push(outcome);
+            if cancel.is_cancelled() {
+                return without_cancelled(outcomes, cancel);
+            }
         }
     }
     if first_foreign && requested_apply {

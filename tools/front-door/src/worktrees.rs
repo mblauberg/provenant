@@ -4581,7 +4581,10 @@ impl provenant_config::RetentionCollector for GcAdapters<'_> {
                     if self.stop_requested() || cancel.is_cancelled() {
                         self.stop_at(
                             Some(project_path.clone()),
-                            candidate_path.clone(),
+                            stopped_candidate
+                                .borrow()
+                                .clone()
+                                .or_else(|| candidate_path.clone()),
                             stopped_detail
                                 .into_inner()
                                 .or(project_resume_detail.clone()),
