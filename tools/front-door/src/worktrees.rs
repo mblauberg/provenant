@@ -4576,7 +4576,21 @@ impl provenant_config::RetentionCollector for GcAdapters<'_> {
                 },
             );
             match cleanup {
-                Ok(cleanup) => self.data.worktree_cleanup.push(cleanup),
+                Ok(cleanup) => {
+                    self.data.worktree_cleanup.push(cleanup);
+                    // Ref retirement stops quietly when cancelled: revisit this
+                    // project next pass rather than moving on past its refs.
+                    if cancel.is_cancelled() {
+                        self.stop_at(
+                            Some(project_path.clone()),
+                            candidate_path.clone(),
+                            stopped_detail
+                                .into_inner()
+                                .or(project_resume_detail.clone()),
+                        )?;
+                        break;
+                    }
+                }
                 Err(_) => {
                     self.data.unobserved_projects.push(project.path.clone());
                     if self.stop_requested() || cancel.is_cancelled() {

@@ -175,9 +175,15 @@ not schedule resumes at the next scheduled class after it. The registry
 declares a reclaim phase (attempt scratch): it runs first on every pass,
 whatever the saved cursor, ahead of the rolling classes, ref retirement and the
 scans, so a pass under the free floor always reclaims bytes and they cannot
-consume its budget. The cursor resumes only the rolling classes after it. A
-sweep that reaches its budget stops retiring refs without a per-ref warning; a
-cancelled store call is cancellation, never a retirement-authority failure. Within each resume page, scratch
+consume its budget. The cursor resumes only the rolling classes after it; a
+stop inside the reclaim phase saves the reclaim position, so the rolling classes
+then restart from the top. Pressure sweeps skip ref retirement, so a full sweep
+resuming a pressure cursor revisits the earlier projects' refs when the rotation
+wraps.
+
+A sweep that reaches its budget stops retiring refs without a per-ref warning and
+revisits that project next pass; a cancelled store call is cancellation, never a
+retirement-authority failure. Within each resume page, scratch
 candidates are ranked largest first by a bounded best-effort census; the
 sequence cursor still advances past the whole page, so a stop resumes without
 repeating work. Each run-store class preview (attempt scratch, provider state,
