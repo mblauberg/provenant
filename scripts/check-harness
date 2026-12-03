@@ -13,17 +13,28 @@ import urllib.parse
 try:
     import yaml
 except ImportError:
-    venv_python = Path(__file__).resolve().parent.parent / ".venv" / "bin" / "python3"
-    if (
-        os.environ.get("_PROVENANT_CHECK_HARNESS_REEXEC") != "1"
-        and venv_python.is_file()
-        and os.access(venv_python, os.X_OK)
-    ):
-        os.environ["_PROVENANT_CHECK_HARNESS_REEXEC"] = "1"
+    if os.environ.get("_PROVENANT_CHECK_HARNESS_REEXEC") != "1":
+        script_root = Path(__file__).resolve().parent.parent
+        candidates = [script_root / ".venv" / "bin" / "python3"]
         try:
-            os.execv(str(venv_python), [str(venv_python), *sys.argv])
-        except OSError:
+            common = subprocess.check_output(
+                ["git", "-C", str(script_root), "rev-parse", "--path-format=absolute", "--git-common-dir"],
+                stderr=subprocess.DEVNULL,
+                text=True,
+            ).strip()
+            if common:
+                primary_venv = Path(common).resolve().parent / ".venv" / "bin" / "python3"
+                if primary_venv not in candidates:
+                    candidates.append(primary_venv)
+        except (OSError, subprocess.CalledProcessError):
             pass
+        for venv_python in candidates:
+            if venv_python.is_file() and os.access(venv_python, os.X_OK):
+                os.environ["_PROVENANT_CHECK_HARNESS_REEXEC"] = "1"
+                try:
+                    os.execv(str(venv_python), [str(venv_python), *sys.argv])
+                except OSError:
+                    continue
     sys.exit("check-harness: install PyYAML (python3 -m pip install PyYAML)")
 
 
