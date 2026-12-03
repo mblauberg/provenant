@@ -1509,6 +1509,19 @@ pub(crate) fn fetched_target(fetched: &(String, GitOid)) -> Option<LandingTarget
     })
 }
 
+/// A cancelled sweep reports no failures: every store call after the deadline
+/// only repeats the cancellation, and the next pass revisits the project.
+fn without_cancelled(outcomes: Vec<ArtefactOutcome>, cancel: &CancelToken) -> Vec<ArtefactOutcome> {
+    if cancel.is_cancelled() {
+        outcomes
+            .into_iter()
+            .filter(|outcome| outcome.outcome != ArtefactState::Failed)
+            .collect()
+    } else {
+        outcomes
+    }
+}
+
 /// One GC pass over the ledger: only proven landed, unchanged created refs go.
 /// `upstream` is the default branch GC already fetched, when it did.
 pub(crate) fn collect(
@@ -1712,7 +1725,7 @@ pub(crate) fn collect(
     // report the cancellation again, once per ref.
     for record in &created {
         if cancel.is_cancelled() {
-            return outcomes;
+            return without_cancelled(outcomes, cancel);
         }
         if !matches!(&record.endpoint, RefEndpoint::Remote { .. }) {
             continue;
@@ -1721,7 +1734,7 @@ pub(crate) fn collect(
             .iter()
             .find(|(endpoint, _)| endpoint == &record.endpoint)
             .and_then(|(_, target)| target.as_ref());
-        outcomes.extend(remote_outcomes(
+        let remote = remote_outcomes(
             context,
             &ledger,
             record,
@@ -1733,7 +1746,11 @@ pub(crate) fn collect(
             local_scope.as_ref(),
             cached_base_refs.as_deref(),
             cancel,
-        ));
+        );
+        if cancel.is_cancelled() {
+            return without_cancelled(outcomes, cancel);
+        }
+        outcomes.extend(remote);
     }
     let mut targets = upstream.into_iter().collect::<Vec<_>>();
     for (_, target) in &endpoints {
@@ -1746,7 +1763,7 @@ pub(crate) fn collect(
     if !requested_apply || first_foreign {
         for (reference, tip) in &untracked_local {
             if cancel.is_cancelled() {
-                return outcomes;
+                return without_cancelled(outcomes, cancel);
             }
             let outcome = local_candidate_outcome(
                 context,
@@ -1760,6 +1777,9 @@ pub(crate) fn collect(
                 cached_base_refs.as_deref(),
                 cancel,
             );
+            if cancel.is_cancelled() {
+                return without_cancelled(outcomes, cancel);
+            }
             if outcome.outcome == ArtefactState::Failed {
                 warning::warn(removal_warning(&outcome));
             }
@@ -1768,7 +1788,7 @@ pub(crate) fn collect(
     }
     for record in &created {
         if cancel.is_cancelled() {
-            return outcomes;
+            return without_cancelled(outcomes, cancel);
         }
         if record.endpoint == RefEndpoint::Local {
             let outcome = local_outcome(
@@ -1782,6 +1802,9 @@ pub(crate) fn collect(
                 cached_base_refs.as_deref(),
                 cancel,
             );
+            if cancel.is_cancelled() {
+                return without_cancelled(outcomes, cancel);
+            }
             if outcome.outcome == ArtefactState::Failed {
                 warning::warn(removal_warning(&outcome));
             }
@@ -1791,7 +1814,7 @@ pub(crate) fn collect(
     if first_foreign && requested_apply {
         let _ = worktrees::acknowledge_foreign_preview(context);
     }
-    outcomes
+    without_cancelled(outcomes, cancel)
 }
 
 /// Settlement of an integrated lane: its own remote branch, when a delivery
@@ -2411,6 +2434,26 @@ mod tests {
             Ok(())
         })?;
         Ok(())
+    }
+
+    #[test]
+    // Spec: docs/specs/disk.md#bounded-sweeps
+    fn a_cancelled_sweep_reports_no_ref_failures() {
+        let outcomes = || {
+            vec![
+                ArtefactOutcome::new(Artefact::LocalBranch, "a", ArtefactState::Failed),
+                ArtefactOutcome::new(Artefact::LocalBranch, "b", ArtefactState::Retained),
+            ]
+        };
+        let cancel = CancelToken::new();
+        assert_eq!(without_cancelled(outcomes(), &cancel).len(), 2);
+        cancel.cancel();
+        let kept = without_cancelled(outcomes(), &cancel);
+        assert!(
+            kept.iter()
+                .all(|outcome| outcome.outcome != ArtefactState::Failed)
+        );
+        assert_eq!(kept.len(), 1);
     }
 
     #[test]

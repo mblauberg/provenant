@@ -3290,27 +3290,6 @@ fn gc(
             common_dir: binding.common_dir().to_owned(),
         })
         .collect();
-    if initial_cursor
-        .as_ref()
-        .is_some_and(|cursor| cursor.class == "complete")
-    {
-        if let Some(lease) = lease.take() {
-            lease
-                .complete()
-                .map_err(|error| Error::RetentionCollection(error.to_string()))?;
-        }
-        return Ok(GcData {
-            sweep_budget_seconds,
-            sweep_budget_source,
-            sweep_warning,
-            retired_projects,
-            notice: Some(
-                "all retention classes had completed before the prior sweep reached its budget"
-                    .into(),
-            ),
-            ..Default::default()
-        });
-    }
     if command.scheduled {
         let floor = free_floor;
         if provenant_confinement::disk::lane_available_bytes(roots.state.as_path(), &home, &project)
@@ -3778,9 +3757,20 @@ fn gc(
             .as_ref()
             .map(|cursor| cursor.class.as_str()),
     );
+    // A saved rolling position survives the reclaim phase running ahead of it:
+    // reclaim classes checkpoint it unchanged instead of overwriting it.
+    let rolling_saved = adapters.resume_cursor.clone().filter(|cursor| {
+        classes
+            .iter()
+            .any(|class| !class.is_reclaim() && format!("{:?}", class.class) == cursor.class)
+    });
     let mut stopped = false;
     for (class_index, class) in classes.iter().enumerate() {
         let class_name = format!("{:?}", class.class);
+        let held = class
+            .is_reclaim()
+            .then_some(rolling_saved.as_ref())
+            .flatten();
         adapters.active_class = class_name.clone();
         adapters.project_start = adapters
             .resume_cursor
@@ -3793,7 +3783,7 @@ fn gc(
             .filter(|cursor| cursor.class == class_name)
             .and_then(|cursor| cursor.candidate.clone());
         if adapters.stop_requested() {
-            let cursor = crate::gc_sweep::Cursor {
+            let cursor = held.cloned().unwrap_or_else(|| crate::gc_sweep::Cursor {
                 class: class_name.clone(),
                 project: adapters.project_start,
                 candidate: adapters.candidate_start,
@@ -3802,7 +3792,7 @@ fn gc(
                     .as_ref()
                     .filter(|cursor| cursor.class == class_name)
                     .and_then(|cursor| cursor.detail.clone()),
-            };
+            });
             if let Some(lease) = &mut adapters.lease {
                 lease
                     .checkpoint(cursor.clone())
@@ -3812,7 +3802,9 @@ fn gc(
             stopped = true;
             break;
         }
-        if let Some(lease) = &mut adapters.lease {
+        if held.is_none()
+            && let Some(lease) = &mut adapters.lease
+        {
             lease
                 .checkpoint(crate::gc_sweep::Cursor {
                     class: class_name.clone(),
@@ -3880,11 +3872,17 @@ fn gc(
                     candidate: None,
                     detail: None,
                 },
-                |next| crate::gc_sweep::Cursor {
-                    class: format!("{:?}", next.class),
-                    project: None,
-                    candidate: None,
-                    detail: None,
+                |next| {
+                    let name = format!("{:?}", next.class);
+                    rolling_saved
+                        .clone()
+                        .filter(|saved| saved.class == name)
+                        .unwrap_or(crate::gc_sweep::Cursor {
+                            class: name,
+                            project: None,
+                            candidate: None,
+                            detail: None,
+                        })
                 },
             );
             if let Some(lease) = &mut adapters.lease {
@@ -4575,22 +4573,9 @@ impl provenant_config::RetentionCollector for GcAdapters<'_> {
                     Ok(report)
                 },
             );
+            let cleanup_ok = cleanup.is_ok();
             match cleanup {
-                Ok(cleanup) => {
-                    self.data.worktree_cleanup.push(cleanup);
-                    // Ref retirement stops quietly when cancelled: revisit this
-                    // project next pass rather than moving on past its refs.
-                    if cancel.is_cancelled() {
-                        self.stop_at(
-                            Some(project_path.clone()),
-                            candidate_path.clone(),
-                            stopped_detail
-                                .into_inner()
-                                .or(project_resume_detail.clone()),
-                        )?;
-                        break;
-                    }
-                }
+                Ok(cleanup) => self.data.worktree_cleanup.push(cleanup),
                 Err(_) => {
                     self.data.unobserved_projects.push(project.path.clone());
                     if self.stop_requested() || cancel.is_cancelled() {
@@ -4609,6 +4594,14 @@ impl provenant_config::RetentionCollector for GcAdapters<'_> {
             let detail = stopped_detail.into_inner();
             if candidate.is_some() || detail.is_some() {
                 self.stop_at(Some(project_path), candidate, detail)?;
+            } else if cleanup_ok && cancel.is_cancelled() {
+                // Ref retirement stops quietly when cancelled: revisit this
+                // project next pass rather than moving on past its refs.
+                self.stop_at(
+                    Some(project_path),
+                    candidate_path.clone(),
+                    project_resume_detail.clone(),
+                )?;
             }
             if self.stopped_cursor.is_some() {
                 break;

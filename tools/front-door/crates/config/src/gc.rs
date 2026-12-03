@@ -329,8 +329,8 @@ pub fn retention_schedule(
 /// phase always runs; a rolling class runs from the saved class on. A saved class
 /// this trigger does not schedule resumes at the next scheduled class after it in
 /// registry order, so a cursor saved by one trigger carries to another. Nothing
-/// saved, a saved reclaim class or an unknown name restarts the rolling classes;
-/// `complete` means they finished.
+/// saved, a saved reclaim class, an unknown name or `complete` (the previous cycle
+/// finished) restarts the rolling classes.
 pub fn resume_schedule(
     schedule: &[&'static RetentionClass],
     saved: Option<&str>,
@@ -345,7 +345,6 @@ pub fn resume_schedule(
         .and_then(named)
         .filter(|&at| !RETENTION_CLASSES[at].is_reclaim());
     let rolling_from = |class: &RetentionClass| match (saved, saved_order) {
-        (Some("complete"), _) => false,
         (_, Some(at)) => order(class.class) >= Some(at),
         _ => true,
     };

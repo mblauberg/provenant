@@ -175,7 +175,7 @@ not schedule resumes at the next scheduled class after it. The registry
 declares a reclaim phase (attempt scratch): it runs first on every pass,
 whatever the saved cursor, ahead of the rolling classes, ref retirement and the
 scans, so a pass under the free floor always reclaims bytes and they cannot
-consume its budget. The cursor resumes only the rolling classes after it; a
+consume its budget. The cursor resumes only the rolling classes after it (a finished cycle starts the next from the top); a
 stop inside the reclaim phase saves the reclaim position, so the rolling classes
 then restart from the top. Pressure sweeps skip ref retirement, so a full sweep
 resuming a pressure cursor revisits the earlier projects' refs when the rotation
