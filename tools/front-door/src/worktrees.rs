@@ -3760,7 +3760,7 @@ fn gc(
     // A saved rolling position survives the reclaim phase running ahead of it:
     // reclaim classes checkpoint it unchanged instead of overwriting it.
     let rolling_saved = adapters.resume_cursor.clone().filter(|cursor| {
-        classes
+        provenant_config::RETENTION_CLASSES
             .iter()
             .any(|class| !class.is_reclaim() && format!("{:?}", class.class) == cursor.class)
     });
