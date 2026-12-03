@@ -96,8 +96,6 @@ struct Progress {
     budget_seconds: u64,
     released: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    trigger: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     scope: Option<String>,
     #[serde(default)]
     cursor: Option<Cursor>,
@@ -118,8 +116,10 @@ struct ScopeCursor {
     cursor: Cursor,
 }
 
-fn scope_key(trigger: &str, scope: &str) -> String {
-    format!("{trigger}|{scope}")
+/// A cursor belongs to its project scope alone: the pressure and full sweeps of
+/// one project share the rolling classes, so either resumes the other's.
+fn scope_key(scope: &str) -> String {
+    scope.to_owned()
 }
 
 fn scope_cursor_name(key: &str) -> OsString {
@@ -271,21 +271,15 @@ impl Lease {
         self.progress.epoch
     }
 
-    pub fn trigger(&self) -> Option<&str> {
-        self.progress.trigger.as_deref()
-    }
-
     pub fn scope(&self) -> Option<&str> {
         self.progress.scope.as_deref()
     }
 
-    pub fn matches_identity(&self, trigger: &str, scope: &str) -> bool {
-        self.cursor().is_none()
-            || (self.trigger().is_none_or(|saved| saved == trigger)
-                && self.scope().is_none_or(|saved| saved == scope))
+    pub fn matches_identity(&self, scope: &str) -> bool {
+        self.cursor().is_none() || self.scope().is_none_or(|saved| saved == scope)
     }
 
-    pub fn set_identity(&mut self, trigger: &str, scope: &str) -> Result<(), io::Error> {
+    pub fn set_identity(&mut self, scope: &str) -> Result<(), io::Error> {
         let _lock = metadata_lock_for_release(&self.directory).map_err(io::Error::other)?;
         if !progress_has_epoch(&self.directory, self.progress.epoch) {
             if let Some(cancel) = &self.fenced_cancel {
@@ -293,9 +287,8 @@ impl Lease {
             }
             return Ok(());
         }
-        let key = scope_key(trigger, scope);
+        let key = scope_key(scope);
         let cursor = read_scope_cursor(&self.directory, &key)?;
-        self.progress.trigger = Some(trigger.into());
         self.progress.scope = Some(scope.into());
         self.progress.cursor = cursor;
         self.progress.released = false;
@@ -350,8 +343,8 @@ impl Lease {
             }
             return Ok(());
         }
-        if let (Some(trigger), Some(scope)) = (self.trigger(), self.scope()) {
-            let key = scope_key(trigger, scope);
+        if let Some(scope) = self.scope() {
+            let key = scope_key(scope);
             write_scope_cursor(&self.directory, &key, &cursor)?;
         }
         self.progress.cursor = Some(cursor);
@@ -368,8 +361,8 @@ impl Lease {
             }
             return Ok(());
         }
-        if let (Some(trigger), Some(scope)) = (self.trigger(), self.scope()) {
-            let key = scope_key(trigger, scope);
+        if let Some(scope) = self.scope() {
+            let key = scope_key(scope);
             clear_scope_cursor(&self.directory, &key)?;
         }
         self.progress.cursor = None;
@@ -545,8 +538,8 @@ pub(crate) fn acquire(
         );
     }
     let cursor = if let Some(progress) = &old {
-        if let (Some(trigger), Some(scope)) = (&progress.trigger, &progress.scope) {
-            read_scope_cursor(&directory, &scope_key(trigger, scope))?
+        if let Some(scope) = &progress.scope {
+            read_scope_cursor(&directory, &scope_key(scope))?
         } else {
             progress.cursor.clone()
         }
@@ -561,7 +554,6 @@ pub(crate) fn acquire(
         boot_identity: clock.boot_identity().ok(),
         budget_seconds: budget.as_secs().max(1),
         released: false,
-        trigger: old.as_ref().and_then(|progress| progress.trigger.clone()),
         scope: old.as_ref().and_then(|progress| progress.scope.clone()),
         cursor,
         scope_cursors_v2: true,
@@ -818,12 +810,12 @@ mod tests {
         let Acquire::Held(mut first) = acquire(&root, budget, &clock).unwrap() else {
             panic!("new sweep is busy");
         };
-        first.set_identity("full_gc", "manual:first").unwrap();
+        first.set_identity("manual:first").unwrap();
         drop(first);
         let Acquire::Held(next) = acquire(&root, budget, &clock).unwrap() else {
             panic!("released sweep is busy");
         };
-        assert!(next.matches_identity("full_gc", "manual:second"));
+        assert!(next.matches_identity("manual:second"));
     }
 
     // Spec: docs/specs/disk.md#bounded-sweeps
@@ -926,7 +918,6 @@ mod tests {
             boot_identity: clock.boot_identity().ok(),
             budget_seconds: 5,
             released: false,
-            trigger: None,
             scope: None,
             cursor: None,
             scope_cursors_v2: false,
@@ -1015,7 +1006,6 @@ mod tests {
             boot_identity: clock.boot_identity().ok(),
             budget_seconds: 30,
             released: false,
-            trigger: None,
             scope: None,
             cursor: Some(Cursor {
                 class: "GitWorktrees".into(),
@@ -1072,7 +1062,7 @@ mod tests {
 
     // Spec: docs/specs/disk.md#bounded-sweeps
     #[test]
-    fn saved_cursor_is_bound_to_its_trigger_and_selector_scope() {
+    fn saved_cursor_is_bound_to_its_selector_scope_not_its_trigger() {
         let temp = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(temp.path()).unwrap();
         let clock = test_clock();
@@ -1081,7 +1071,7 @@ mod tests {
             Acquire::Held(lease) => lease,
             Acquire::Busy(_) => panic!("new sweep should acquire its lease"),
         };
-        lease.set_identity("full_gc", "scheduled").unwrap();
+        lease.set_identity("scheduled").unwrap();
         let cursor = Cursor {
             class: "GitWorktrees".into(),
             project: Some("/repo/project".into()),
@@ -1097,16 +1087,16 @@ mod tests {
         };
         assert_eq!(resumed.cursor(), Some(&cursor));
         assert!(resumed.warning.is_none());
-        assert!(resumed.matches_identity("full_gc", "scheduled"));
-        assert!(!resumed.matches_identity("pressure", "scheduled"));
-        assert!(!resumed.matches_identity("full_gc", "manual:repo-a"));
+        // Any trigger of the same scope resumes it: identity has no trigger.
+        assert!(resumed.matches_identity("scheduled"));
+        assert!(!resumed.matches_identity("manual:repo-a"));
 
-        // A mismatched request starts fresh without destroying the saved cursor.
-        resumed.set_identity("pressure", "scheduled").unwrap();
+        // A different scope starts fresh without destroying the saved cursor.
+        resumed.set_identity("manual:repo-a").unwrap();
         assert_eq!(resumed.cursor(), None);
 
-        // Switching back or running as full_gc resumes from the saved cursor.
-        resumed.set_identity("full_gc", "scheduled").unwrap();
+        // Returning to the saved scope resumes from its cursor.
+        resumed.set_identity("scheduled").unwrap();
         assert_eq!(resumed.cursor(), Some(&cursor));
     }
 
@@ -1125,7 +1115,7 @@ mod tests {
             class: "newer".into(),
             ..Cursor::default()
         };
-        let key = scope_key("full_gc", "first");
+        let key = scope_key("first");
         let legacy = Progress {
             pid: 2_000_000_000,
             epoch: 3,
@@ -1134,7 +1124,6 @@ mod tests {
             boot_identity: clock.boot_identity().ok(),
             budget_seconds: 30,
             released: false,
-            trigger: Some("full_gc".into()),
             scope: Some("first".into()),
             cursor: Some(old),
             scope_cursors_v2: false,
@@ -1147,7 +1136,7 @@ mod tests {
         let Acquire::Held(mut resumed) = acquire(&root, budget, &clock).unwrap() else {
             panic!("dead sweep is busy")
         };
-        resumed.set_identity("full_gc", "first").unwrap();
+        resumed.set_identity("first").unwrap();
         assert_eq!(resumed.cursor(), Some(&newer));
     }
 
@@ -1166,7 +1155,6 @@ mod tests {
             boot_identity: clock.boot_identity().ok(),
             budget_seconds: 30,
             released: false,
-            trigger: Some("full_gc".into()),
             scope: Some("first".into()),
             cursor: Some(Cursor {
                 class: "old".into(),
@@ -1181,7 +1169,7 @@ mod tests {
         let Acquire::Held(mut resumed) = acquire(&root, budget, &clock).unwrap() else {
             panic!("dead sweep is busy")
         };
-        resumed.set_identity("full_gc", "first").unwrap();
+        resumed.set_identity("first").unwrap();
         assert_eq!(resumed.cursor(), None);
     }
 
@@ -1196,7 +1184,7 @@ mod tests {
             class: "kept".into(),
             ..Cursor::default()
         };
-        let key = scope_key("full_gc", "first");
+        let key = scope_key("first");
         let legacy = Progress {
             pid: 2_000_000_000,
             epoch: 3,
@@ -1205,7 +1193,6 @@ mod tests {
             boot_identity: clock.boot_identity().ok(),
             budget_seconds: 30,
             released: false,
-            trigger: Some("full_gc".into()),
             scope: Some("first".into()),
             cursor: Some(cursor.clone()),
             scope_cursors_v2: false,
@@ -1225,7 +1212,7 @@ mod tests {
         let Acquire::Held(mut resumed) = acquire(&root, budget, &clock).unwrap() else {
             panic!("released sweep is busy")
         };
-        resumed.set_identity("full_gc", "first").unwrap();
+        resumed.set_identity("first").unwrap();
         assert_eq!(resumed.cursor(), Some(&cursor));
     }
 
@@ -1238,7 +1225,7 @@ mod tests {
         let Acquire::Held(mut lease) = acquire(&root, budget, &clock).unwrap() else {
             panic!("new sweep is busy")
         };
-        lease.set_identity("full_gc", "first").unwrap();
+        lease.set_identity("first").unwrap();
         let old = Cursor {
             class: "old".into(),
             ..Cursor::default()
@@ -1249,23 +1236,23 @@ mod tests {
         };
         lease.checkpoint(old.clone()).unwrap();
         // Simulate a crash between publishing the sidecar and the lease record.
-        write_scope_cursor(&lease.directory, &scope_key("full_gc", "first"), &newer).unwrap();
+        write_scope_cursor(&lease.directory, &scope_key("first"), &newer).unwrap();
         lease
             .directory
             .atomic_write(
-                &scope_cursor_name(&scope_key("full_gc", "second")),
+                &scope_cursor_name(&scope_key("second")),
                 ".test-",
                 b"invalid",
                 PublishMode::Replace,
             )
             .unwrap();
-        assert!(lease.set_identity("full_gc", "second").is_err());
+        assert!(lease.set_identity("second").is_err());
         assert_eq!(lease.scope(), Some("first"));
         drop(lease);
         let Acquire::Held(mut resumed) = acquire(&root, budget, &clock).unwrap() else {
             panic!("released sweep is busy")
         };
-        resumed.set_identity("full_gc", "first").unwrap();
+        resumed.set_identity("first").unwrap();
         assert_eq!(resumed.cursor(), Some(&newer));
     }
 
@@ -1287,7 +1274,7 @@ mod tests {
         let cursors = scope_names
             .iter()
             .enumerate()
-            .map(|(index, scope)| (scope_key("full_gc", scope), cursor_for(index)))
+            .map(|(index, scope)| (scope_key(scope), cursor_for(index)))
             .collect::<BTreeMap<_, _>>();
         let legacy = Progress {
             pid: 2_000_000_000,
@@ -1297,7 +1284,6 @@ mod tests {
             boot_identity: clock.boot_identity().ok(),
             budget_seconds: 30,
             released: false,
-            trigger: Some("full_gc".into()),
             scope: Some(scope_names[0].clone()),
             cursor: Some(cursor_for(0)),
             scope_cursors_v2: false,
@@ -1334,20 +1320,20 @@ mod tests {
         );
 
         for (index, scope) in scope_names.iter().enumerate() {
-            lease.set_identity("full_gc", scope).unwrap();
+            lease.set_identity(scope).unwrap();
             assert_eq!(lease.cursor(), Some(&cursor_for(index)), "scope {index}");
         }
 
-        lease.set_identity("full_gc", &scope_names[0]).unwrap();
+        lease.set_identity(&scope_names[0]).unwrap();
         lease.complete().unwrap();
 
         let mut resumed = match acquire(&root, budget, &clock).unwrap() {
             Acquire::Held(lease) => lease,
             Acquire::Busy(_) => panic!("completed scope should release its lease"),
         };
-        resumed.set_identity("full_gc", &scope_names[0]).unwrap();
+        resumed.set_identity(&scope_names[0]).unwrap();
         assert_eq!(resumed.cursor(), None);
-        resumed.set_identity("full_gc", &scope_names[1]).unwrap();
+        resumed.set_identity(&scope_names[1]).unwrap();
         assert_eq!(resumed.cursor(), Some(&cursor_for(1)));
     }
 

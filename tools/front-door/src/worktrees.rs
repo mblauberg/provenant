@@ -3223,11 +3223,6 @@ fn gc(
     if lease.is_some() && sweep_should_continue(&deadline, lease.as_ref()) {
         crate::output::prune_reports(roots.state.as_path());
     }
-    let trigger_identity = if command.pressure {
-        "pressure"
-    } else {
-        "full_gc"
-    };
     let scope_identity = if command.scheduled {
         "scheduled".to_owned()
     } else {
@@ -3238,7 +3233,7 @@ fn gc(
     };
     let identity_mismatch = lease
         .as_ref()
-        .is_some_and(|lease| !lease.matches_identity(trigger_identity, &scope_identity));
+        .is_some_and(|lease| !lease.matches_identity(&scope_identity));
     let mut sweep_warning = None;
     if identity_mismatch {
         let warning = lease
@@ -3246,17 +3241,17 @@ fn gc(
             .and_then(|lease| lease.warning.clone())
             .map(|takeover| {
                 format!(
-                    "{takeover}; saved GC sweep belongs to a different trigger or project scope; started fresh and preserved its cursor"
+                    "{takeover}; saved GC sweep belongs to a different project scope; started fresh and preserved its cursor"
                 )
             })
             .unwrap_or_else(|| {
-                "saved GC sweep belongs to a different trigger or project scope; started fresh and preserved its cursor".into()
+                "saved GC sweep belongs to a different project scope; started fresh and preserved its cursor".into()
             });
         append_sweep_warning(&mut sweep_warning, warning);
     }
     if let Some(lease) = &mut lease {
         lease
-            .set_identity(trigger_identity, &scope_identity)
+            .set_identity(&scope_identity)
             .map_err(|error| Error::RetentionCollection(error.to_string()))?;
     }
     let initial_cursor = lease.as_ref().and_then(|lease| lease.cursor().cloned());
@@ -3773,29 +3768,18 @@ fn gc(
     } else {
         provenant_config::RetentionTrigger::FullGc
     };
-    let mut classes = provenant_config::retention_schedule(trigger).collect::<Vec<_>>();
-    // Attempt scratch is the cheapest, highest-churn class: it moves first so
-    // a bounded pass always spends its budget on the work that frees the most
-    // space before it reaches the slower classes.
-    if let Some(index) = classes
-        .iter()
-        .position(|class| class.class == provenant_config::RetentionKind::AttemptScratch)
-    {
-        let first = classes.remove(index);
-        classes.insert(0, first);
-    }
-    let resume_index = adapters.resume_cursor.as_ref().and_then(|cursor| {
-        if cursor.class == "complete" {
-            Some(classes.len())
-        } else {
-            classes
-                .iter()
-                .position(|class| format!("{:?}", class.class) == cursor.class)
-        }
-    });
-    let first_index = resume_index.unwrap_or(0);
+    // The registry declares the reclaim phase and its order; a saved cursor
+    // resumes only the rolling classes, so bytes are reclaimed on every pass.
+    let schedule = provenant_config::retention_schedule(trigger).collect::<Vec<_>>();
+    let classes = provenant_config::resume_schedule(
+        &schedule,
+        adapters
+            .resume_cursor
+            .as_ref()
+            .map(|cursor| cursor.class.as_str()),
+    );
     let mut stopped = false;
-    for (class_index, class) in classes.iter().enumerate().skip(first_index) {
+    for (class_index, class) in classes.iter().enumerate() {
         let class_name = format!("{:?}", class.class);
         adapters.active_class = class_name.clone();
         adapters.project_start = adapters

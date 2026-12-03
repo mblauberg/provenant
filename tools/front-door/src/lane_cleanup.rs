@@ -1708,7 +1708,12 @@ pub(crate) fn collect(
     });
     // Remote refs first, so a branch whose remote copy just went is judged
     // against the same fetched targets.
+    // A cancelled sweep stops here quietly: every later store call would only
+    // report the cancellation again, once per ref.
     for record in &created {
+        if cancel.is_cancelled() {
+            return outcomes;
+        }
         if !matches!(&record.endpoint, RefEndpoint::Remote { .. }) {
             continue;
         }
@@ -1740,6 +1745,9 @@ pub(crate) fn collect(
     }
     if !requested_apply || first_foreign {
         for (reference, tip) in &untracked_local {
+            if cancel.is_cancelled() {
+                return outcomes;
+            }
             let outcome = local_candidate_outcome(
                 context,
                 &ledger,
@@ -1759,6 +1767,9 @@ pub(crate) fn collect(
         }
     }
     for record in &created {
+        if cancel.is_cancelled() {
+            return outcomes;
+        }
         if record.endpoint == RefEndpoint::Local {
             let outcome = local_outcome(
                 context,
