@@ -150,7 +150,7 @@ pub enum Claim {
         #[command(flatten)]
         operation: Operation,
     },
-    /// Inspect custody
+    /// Inspect custody, with the state of the attempt that holds it
     Verify { subject: Subject },
     /// Release custody
     Release {
@@ -230,6 +230,32 @@ pub fn edge_diagnostic(error: &EdgeError) -> Option<provenant_records::diagnosti
     }
 }
 
+/// The state of the attempt that holds a subject. The ledger keeps a settled
+/// attempt as holder until another takes over, so the holder alone does not say
+/// whether a branch is in use. `unknown` is an attempt this host cannot read, and
+/// a chair-held subject has no attempt.
+fn holder_state(
+    ctx: &Context,
+    holder: &Value,
+    clock: &dyn Clock,
+    cancel: &CancelToken,
+) -> Option<Value> {
+    let attempt = holder["attempt"].as_str()?;
+    let read = || {
+        let id = provenant_core::AttemptId::parse(attempt).ok()?;
+        let call = provenant_run::Request { clock, cancel };
+        let context = provenant_run::ExecutionContext {
+            state_root: ctx.roots.state.clone(),
+            project_id: ctx.identity.project,
+            actor_id: ActorId::from_bytes([0; 16]),
+            read_prompts: false,
+        };
+        let store = provenant_run::RunStore::open_read_only(&context, &call).ok()??;
+        let state = serde_json::to_value(store.record(id, &call).ok()?.state).ok()?;
+        Some(state["state"].clone())
+    };
+    Some(read().unwrap_or_else(|| "unknown".into()))
+}
 fn json(value: impl Serialize) -> Result<Value, EdgeError> {
     Ok(serde_json::to_value(value)?)
 }
@@ -519,10 +545,16 @@ fn execute(
             }),
             operation,
         )?,
-        Fabric::Claim(Claim::Verify { subject }) => observe(Mutation::Claim(ClaimInput::Verify {
-            extra: Default::default(),
-            subject,
-        }))?,
+        Fabric::Claim(Claim::Verify { subject }) => {
+            let mut value = observe(Mutation::Claim(ClaimInput::Verify {
+                extra: Default::default(),
+                subject,
+            }))?;
+            if let Some(state) = holder_state(&ctx, &value["record"]["holder"], &clock, &cancel) {
+                value["holder_state"] = state;
+            }
+            value
+        }
         Fabric::Claim(Claim::Release { subject, operation }) => mutate(
             Mutation::Claim(ClaimInput::Release {
                 extra: Default::default(),

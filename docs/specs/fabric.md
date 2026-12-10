@@ -81,6 +81,9 @@ Claims never expire, lock or refuse overlapping advisory ownership: acquiring
 another holder's item warns, records the previous holder in the same transaction
 and proceeds. Gone holders leave unattended items for adoption, unknown native
 presence stays unknown, and run writer leases still own worktree custody.
+`fabric claim verify SUBJECT` adds `holder_state`, the holding attempt's run state, because a
+settled attempt stays the recorded holder until another takes over. `branch:NAME` therefore
+answers whether any session's writer is on a branch; `unknown` proves neither answer.
 Cursors advance monotonically; an unreachable peer is Unknown.
 - Why: unattended work must stay discoverable without making advisory custody
   another admission boundary.
