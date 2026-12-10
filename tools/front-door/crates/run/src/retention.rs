@@ -1,6 +1,8 @@
 //! Temporary and provider-private state retention after terminal settlement.
 use crate::reclaim::Reclaimable;
-use crate::scratch_proof::{Disposable, Excluded, Provider, Verdict, prove, view_status};
+use crate::scratch_proof::{
+    Budget, Excluded, Provider, Removal, Verdict, pinned, prove, view_status,
+};
 use crate::{
     artifacts::{seal, subdir},
     *,
@@ -560,16 +562,23 @@ impl RunStore {
                         .join("tmp");
                     sizes.entries.clear();
                     sizes.errors.clear();
-                    let present = !std::fs::symlink_metadata(&temporary)
-                        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
-                    let bytes = if present && scan.permits(call) {
-                        sizes
-                            .measure("attempt_tmp", &temporary)
-                            .and_then(|index| sizes.entries.get(index))
-                            .map_or(0, |entry| entry.allocated_bytes)
-                    } else {
-                        0
-                    };
+                    // A freed remainder ranks with the `tmp` it came from.
+                    let mut bytes = 0_u64;
+                    for path in [
+                        &temporary,
+                        &temporary.with_file_name(crate::artifacts::FREED),
+                    ] {
+                        let present = !std::fs::symlink_metadata(path)
+                            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
+                        if present && scan.permits(call) {
+                            bytes = bytes.saturating_add(
+                                sizes
+                                    .measure("attempt_tmp", path)
+                                    .and_then(|index| sizes.entries.get(index))
+                                    .map_or(0, |entry| entry.allocated_bytes),
+                            );
+                        }
+                    }
                     ranked.push((bytes, row));
                 }
                 ranked.sort_by(|left, right| {
@@ -771,6 +780,19 @@ impl RunStore {
                         let idle = i64::try_from(policy.idle_seconds)
                             .unwrap_or(i64::MAX)
                             .saturating_mul(1_000_000);
+                        // A freed remainder with no `tmp` beside it is owed, whatever its
+                        // age or the cap. Beside a `tmp`, that `tmp` decides; any error
+                        // but not-found on it means it may be there.
+                        let remainder = || {
+                            let scratch = crate::plan::scratch_root(
+                                self.context.state_root.as_path(),
+                                record.attempt_id,
+                            );
+                            std::fs::symlink_metadata(scratch.join("tmp"))
+                                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+                                && std::fs::symlink_metadata(scratch.join(crate::artifacts::FREED))
+                                    .is_ok()
+                        };
                         let over_cap = || {
                             policy.scratch_cap_bytes > 0
                                 && observe_scratch(
@@ -784,7 +806,7 @@ impl RunStore {
                                 )
                                 .is_some_and(|seen| seen.bytes > policy.scratch_cap_bytes)
                         };
-                        !continuing && (age >= idle || over_cap())
+                        !continuing && (age >= idle || remainder() || over_cap())
                     });
                     // The sealed effect list names the effects that apply. The
                     // mutable receipts are authoritative for their completion.
@@ -856,8 +878,9 @@ impl RunStore {
                                 Some(Excluded::new(&attempt, &_publication, _writer.as_ref())),
                                 Some(&record),
                                 Provider::Unknown,
+                                &Budget::new(call.cancel, allowance()),
                             )? {
-                                Verdict::Disposable(proof) => proof,
+                                Verdict::Remove(proof) => proof,
                                 Verdict::Keep(keep) => {
                                     report.kept.push(ProviderStateIssue {
                                         path: temporary.clone(),
@@ -866,7 +889,7 @@ impl RunStore {
                                     return Ok(());
                                 }
                             };
-                            collect_temporary(
+                            let done = collect_temporary(
                                 &proof,
                                 &scratch,
                                 &temporary,
@@ -875,11 +898,7 @@ impl RunStore {
                                 &mut temporary_sizes,
                                 &|| scan.permits(call),
                             )?;
-                            if !dry_run
-                                && scratch
-                                    .metadata_at(OsStr::new("tmp"), false)
-                                    .is_err_and(|error| error.is_not_found())
-                            {
+                            if done {
                                 self.write(call, |tx| {
                                 tx.execute(
                                     "UPDATE attempts SET tmp_retained=0 WHERE id=?1 AND project=?2 AND terminal=1",
@@ -1203,8 +1222,16 @@ impl RunStore {
             Err(error) if missing_directory(&error) => None,
             Err(error) => return Err(error),
         };
-        if std::fs::symlink_metadata(&temporary)
-            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        let gone = std::fs::symlink_metadata(&temporary)
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
+        // A freed remainder is debt to finish, not scratch to judge, so it skips
+        // the grace below; the locks and the removal still apply.
+        let remainder = temporary.with_file_name(crate::artifacts::FREED);
+        // Only not-found means nothing is left; any other error goes on to the
+        // locked removal, which reports it.
+        if gone
+            && std::fs::symlink_metadata(&remainder)
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
         {
             if !dry_run {
                 self.clear_grace_marker(id, attempt.as_ref(), unproven.record, call)?;
@@ -1219,7 +1246,7 @@ impl RunStore {
         let launched = unproven.record.and_then(|record| record.provider_launched);
         if launched != Some(false) {
             let unproved = match attempt.as_ref() {
-                Some(attempt) => view_status(attempt)?.map(|keep| keep.reason()),
+                Some(attempt) => view_status(attempt, true)?.map(|keep| keep.reason()),
                 None => Some("the attempt directory that would prove it is missing".into()),
             };
             if let Some(reason) = unproved {
@@ -1260,7 +1287,7 @@ impl RunStore {
             )
         };
         // A recent marker decides it without walking the tree.
-        if let Some(remaining) = marked_ns.and_then(remaining_seconds) {
+        if !gone && let Some(remaining) = marked_ns.and_then(remaining_seconds) {
             report.kept.push(ProviderStateIssue {
                 path: temporary,
                 reason: within_grace(remaining),
@@ -1273,6 +1300,7 @@ impl RunStore {
             return Err(RunError::Cancelled);
         }
         let reason = match seen {
+            _ if gone => None,
             // One recent write is enough, however much of the tree was seen.
             Some(seen) => match remaining_seconds(seen.newest_ns) {
                 Some(remaining) => Some(within_grace(remaining)),
@@ -1336,8 +1364,15 @@ impl RunStore {
             }
             _ => None,
         };
-        let proof = match prove(parsed, excluded, unproven.record, Provider::Recorded)? {
-            Verdict::Disposable(proof) => proof,
+        let budget = Budget::new(call.cancel, unproven.allowance);
+        let proof = match prove(
+            parsed,
+            excluded,
+            unproven.record,
+            Provider::Recorded,
+            &budget,
+        )? {
+            Verdict::Remove(proof) => proof,
             Verdict::Keep(keep) => {
                 report.kept.push(ProviderStateIssue {
                     path: temporary,
@@ -1346,7 +1381,7 @@ impl RunStore {
                 return Ok(());
             }
         };
-        if let Err(error) = collect_temporary(
+        match collect_temporary(
             &proof,
             &scratch,
             &temporary,
@@ -1355,25 +1390,22 @@ impl RunStore {
             sizes,
             &keep_going,
         ) {
-            if retention_interrupted(&error) {
-                return Err(error);
+            Err(error) => {
+                if retention_interrupted(&error) {
+                    return Err(error);
+                }
+                record_issue(report, temporary, &error);
             }
-            record_issue(report, temporary, &error);
-            return Ok(());
-        }
-        // A held Cargo lock keeps the tree without an error.
-        if !dry_run
-            && scratch
-                .metadata_at(OsStr::new("tmp"), false)
-                .is_err_and(|error| error.is_not_found())
-        {
-            self.clear_grace_marker(id, attempt.as_ref(), unproven.record, call)?;
+            // A held Cargo lock or a preview leaves the marker, without an error.
+            Ok(false) => {}
+            Ok(true) => self.clear_grace_marker(id, attempt.as_ref(), unproven.record, call)?,
         }
         Ok(())
     }
 
-    /// Clear the retained marker of an attempt whose `tmp` is gone, unless it
-    /// still owes Git ref cleanup: the marker also drives those retries.
+    /// Clear the retained marker of an attempt whose `tmp` is gone or trimmed to
+    /// its private Git, unless it still owes Git ref cleanup: the marker also
+    /// drives those retries.
     fn clear_grace_marker(
         &self,
         id: &str,
@@ -1794,19 +1826,11 @@ fn issue(report: &mut PayloadReport, path: PathBuf, error: &RunError) {
     }
 }
 
-/// Whether the attempt's payload holds anything custody still needs: the shared
-/// scratch proof, taken under the locks `excluded` names. A view whose binding
-/// is permanent says nothing by its presence, so the proof reads the work in it.
+/// Whether the attempt's payload must stay whole because settlement keeps its
+/// private view for a person or has not finished with it: the shared scratch
+/// proof's check that runs no Git, taken under the locks `excluded` names.
 fn pinned_payload(excluded: Excluded<'_>, record: &AttemptRecord) -> Result<bool> {
-    Ok(matches!(
-        prove(
-            record.attempt_id,
-            Some(excluded),
-            Some(record),
-            Provider::Unknown
-        )?,
-        Verdict::Keep(_)
-    ))
+    pinned(record.attempt_id, excluded, record)
 }
 
 /// Entries and time the advisory size reads (ranking, deferred bytes) share.
@@ -2398,32 +2422,34 @@ pub(crate) fn collect_empty_scratch_root(scratch: &Directory) -> Result<()> {
     Ok(())
 }
 
+/// Free what `proof` allows of an attempt's `tmp`, or measure it for a preview.
+/// Returns whether nothing is left owed: the removal ran to the end, so the
+/// retained marker may go. A preview, or a Cargo lock that keeps the tree, owes it.
 fn collect_temporary(
-    proof: &Disposable<'_>,
+    proof: &Removal<'_>,
     scratch: &Directory,
     path: &std::path::Path,
     dry_run: bool,
     report: &mut ProviderStateGc,
     preview_sizes: &mut provenant_os::disk::DiskReport,
     keep_going: &dyn Fn() -> bool,
-) -> Result<()> {
+) -> Result<bool> {
     if !keep_going() {
         return Err(RunError::Cancelled);
     }
 
     let name = OsStr::new("tmp");
+    // Without `tmp` only a freed remainder can be left, and the removal below
+    // finishes it, so a missing `tmp` is "done" only after that.
     let metadata = match scratch.metadata_at(name, false) {
-        Ok(metadata) => metadata,
-        Err(error) if error.is_not_found() => {
-            if !dry_run {
-                crate::short_temporary::remove(path);
-                collect_empty_scratch_root(scratch)?;
-            }
-            return Ok(());
-        }
+        Ok(metadata) => Some(metadata),
+        Err(error) if error.is_not_found() => None,
         Err(error) => return Err(error.into()),
     };
-    let _cargo_guards = if metadata.kind == FileKind::Directory {
+    let _cargo_guards = if metadata
+        .as_ref()
+        .is_some_and(|metadata| metadata.kind == FileKind::Directory)
+    {
         let tmp_dir = scratch.open_verified_directory(name)?;
         match provenant_confinement::cache::lock_scratch_cargo_profiles(&tmp_dir, keep_going) {
             Some(guards) => guards,
@@ -2433,7 +2459,7 @@ fn collect_temporary(
                     path: path.into(),
                     reason: "Cargo lock held or tmp could not be probed".into(),
                 });
-                return Ok(());
+                return Ok(false);
             }
         }
     } else {
@@ -2444,7 +2470,18 @@ fn collect_temporary(
         // each attempt. Size errors are explicit lower bounds only.
         preview_sizes.entries.clear();
         let measured = preview_sizes;
-        measured.measure_at("attempt_tmp", scratch, name, path);
+        if metadata.is_some() {
+            match proof {
+                Removal::Free(_) => {
+                    measured.measure_at("attempt_tmp", scratch, name, path);
+                }
+                Removal::Trim(proof) => measure_trim(proof, scratch, path, measured)?,
+            }
+        }
+        if crate::artifacts::freed_remains(scratch)? {
+            let freed = OsStr::new(crate::artifacts::FREED);
+            measured.measure_at("attempt_tmp", scratch, freed, &path.with_file_name(freed));
+        }
         for error in measured.errors.drain(..) {
             report.errors.push(ProviderStateIssue {
                 path: error.path,
@@ -2456,9 +2493,15 @@ fn collect_temporary(
         })
     } else {
         let mut bytes = 0;
-        let result = crate::artifacts::remove_unreserved_terminal_temporary(
-            proof, scratch, path, keep_going, &mut bytes,
-        );
+        let result = match proof {
+            Removal::Free(proof) => crate::artifacts::remove_unreserved_terminal_temporary(
+                proof, scratch, path, keep_going, &mut bytes,
+            ),
+            Removal::Trim(proof) => crate::artifacts::trim_terminal_temporary(
+                proof, scratch, path, keep_going, &mut bytes,
+            )
+            .map_err(RunError::from),
+        };
         if result.is_err() && bytes > 0 {
             report.partial_tmp.push(AttemptTmpRemoval {
                 path: path.into(),
@@ -2469,12 +2512,42 @@ fn collect_temporary(
         scratch.sync()?;
         bytes
     };
-    report.attempt_tmp.push(AttemptTmpRemoval {
-        path: path.into(),
-        bytes,
-    });
-    if !dry_run {
+    // A view already trimmed to its private Git has nothing more to report.
+    if bytes > 0 || (metadata.is_some() && matches!(proof, Removal::Free(_))) {
+        report.attempt_tmp.push(AttemptTmpRemoval {
+            path: path.into(),
+            bytes,
+        });
+    }
+    if !dry_run && (metadata.is_none() || matches!(proof, Removal::Free(_))) {
         collect_empty_scratch_root(scratch)?;
+    }
+    Ok(!dry_run)
+}
+
+/// Measure what a trim would free: every entry of `tmp` but the bound
+/// candidate, and every entry of the candidate but its private Git. Reads only.
+fn measure_trim(
+    proof: &crate::scratch_proof::Trimmable<'_>,
+    scratch: &Directory,
+    path: &std::path::Path,
+    measured: &mut provenant_os::disk::DiskReport,
+) -> Result<()> {
+    let tmp = scratch.open_verified_directory(OsStr::new("tmp"))?;
+    let candidate = OsStr::new(proof.candidate());
+    for entry in tmp.entries()? {
+        let entry = entry?;
+        if entry != candidate {
+            measured.measure_at("attempt_tmp", &tmp, &entry, &path.join(&entry));
+            continue;
+        }
+        let held = tmp.open_verified_directory(&entry)?;
+        for part in held.entries()? {
+            let part = part?;
+            if part != OsStr::new("git-common") && part != OsStr::new("git-objects") {
+                measured.measure_at("attempt_tmp", &held, &part, &path.join(&entry).join(&part));
+            }
+        }
     }
     Ok(())
 }

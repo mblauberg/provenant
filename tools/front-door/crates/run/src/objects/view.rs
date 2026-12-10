@@ -270,7 +270,7 @@ fn registered_merge_head(source: &ObjectSource) -> Result<Option<Vec<u8>>> {
     }
 }
 
-fn registered_directory(source: &ObjectSource) -> Result<Option<Directory>> {
+pub(super) fn registered_directory(source: &ObjectSource) -> Result<Option<Directory>> {
     let registry = match source
         .refs
         .open_verified_directory(OsStr::new(provenant_core::LANE_GIT_WORKTREES_DIR))
@@ -488,7 +488,7 @@ pub(crate) fn bind(attempt: &Directory, scratch: &Path) -> Result<()> {
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct ObjectBinding {
     schema_version: u64,
-    candidate: String,
+    pub(super) candidate: String,
     identities: ViewIdentities,
     #[serde(default, flatten)]
     extra: provenant_records::ExtraFields,
@@ -639,126 +639,6 @@ pub(crate) fn bound_source(attempt: &Directory) -> Result<Option<ObjectSource>> 
         return Err(RunError::Validation("private Git view identity changed"));
     }
     Ok(Some(ObjectSource { objects, refs }))
-}
-
-/// Whether the private view holds nothing beyond `head`, the commit settlement
-/// published: its branch still ends there and its index stages nothing else. A
-/// process that outlived the provider can commit or stage after settlement. A
-/// view whose object store is gone holds no work. The identities in the binding
-/// guard an import; this only reads, so it does not need them.
-pub(crate) fn view_holds_only(attempt: &Directory, head: GitOid) -> Result<bool> {
-    let Some(binding) = object_binding(attempt)? else {
-        return Ok(true);
-    };
-    let temporary = crate::plan::temporary_dir(attempt)?;
-    let opened = temporary
-        .open_verified_directory(OsStr::new(&binding.candidate))
-        .and_then(|scratch| {
-            let objects = scratch.open_verified_directory(OsStr::new("git-objects"))?;
-            Ok((scratch, objects))
-        });
-    let (scratch, objects) = match opened {
-        Ok(opened) => opened,
-        Err(error) if error.is_not_found() => return Ok(true),
-        Err(error) => return Err(error.into()),
-    };
-    let refs = scratch.open_verified_directory(OsStr::new("git-common"))?;
-    let name = refs.read_stable(OsStr::new("HEAD"), 1024)?;
-    let branch = std::str::from_utf8(&name)
-        .ok()
-        .and_then(|name| name.trim().strip_prefix("ref: "))
-        .ok_or_else(invalid)?;
-    let tip = provenant_os::git::private_branch_tip(&refs, branch).map_err(|_| invalid())?;
-    Ok(tip == head && index_holds_only(&refs, &objects, head)?)
-}
-
-/// An owner-only directory outside every attempt, removed when dropped. A
-/// kill leaves it in the system temporary directory, which the operating system
-/// empties; nothing under the run store or an attempt ever holds it.
-struct PrivateTemporary(std::path::PathBuf);
-
-impl PrivateTemporary {
-    fn new() -> Result<Self> {
-        use std::os::unix::fs::DirBuilderExt as _;
-        let parent = std::env::temp_dir().canonicalize().map_err(RunError::Io)?;
-        for _ in 0..8 {
-            let name = provenant_os::fs::temporary_name()?;
-            let path = parent.join(format!("provenant-index{}", name.to_string_lossy()));
-            match std::fs::DirBuilder::new().mode(0o700).create(&path) {
-                Ok(()) => return Ok(Self(path)),
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(error) => return Err(RunError::Io(error)),
-            }
-        }
-        Err(invalid())
-    }
-}
-
-impl Drop for PrivateTemporary {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-/// Whether the view's index matches `head`. The lane can write everything in the
-/// view, so Git reads a copy of the index from a throwaway repository that loads
-/// none of the lane's configuration. The worktree and project can be long gone;
-/// the view's object store names the host objects itself. The throwaway lives
-/// outside the attempt, so a preview of collection writes nothing to it.
-fn index_holds_only(refs: &Directory, objects: &Directory, head: GitOid) -> Result<bool> {
-    let index = match refs.read_stable(OsStr::new("index"), 64 * 1024 * 1024) {
-        Ok(index) => index,
-        Err(error) if error.is_not_found() => return Ok(true),
-        Err(error) => return Err(error.into()),
-    };
-    let git = provenant_os::git::git_executable().ok_or(RunError::GitUnavailable)?;
-    let head = head.to_string();
-    let temporary = PrivateTemporary::new()?;
-    let clean = Directory::open_anchor(&temporary.0)?;
-    let path = clean.current_path()?;
-    let format = if head.len() == 64 { "sha256" } else { "sha1" };
-    execute(
-        &git,
-        &path,
-        &path,
-        &args(&[
-            "init",
-            "--bare",
-            "--quiet",
-            "--template=",
-            &format!("--object-format={format}"),
-            path.to_str().ok_or_else(invalid)?,
-        ]),
-        None,
-    )?;
-    clean
-        .atomic_write(
-            OsStr::new("index"),
-            ".index-",
-            &index,
-            PublishMode::NoReplace,
-        )?
-        .require_durable()?;
-    let staged = execute_bounded(
-        &git,
-        &path,
-        &path,
-        &args(&[
-            "diff-index",
-            "--cached",
-            "--name-only",
-            "--no-renames",
-            "-z",
-            &head,
-            "--",
-        ]),
-        None,
-        Execution {
-            object_directory: Some(&objects.current_path()?),
-            ..Execution::default()
-        },
-    )?;
-    Ok(staged.is_empty())
 }
 
 const NATIVE_INDEX_RECORD: &str = "provenant-native-index.json";

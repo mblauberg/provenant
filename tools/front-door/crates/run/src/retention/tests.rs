@@ -75,12 +75,28 @@ type Seeded = (
 );
 
 fn seeded() -> std::result::Result<Seeded, Box<dyn std::error::Error>> {
+    seeded_for(|_, _| None)
+}
+
+/// A seeded attempt whose sealed request names a writer, as one with a
+/// `writer_scratch` view does.
+fn seeded_writer() -> std::result::Result<Seeded, Box<dyn std::error::Error>> {
+    seeded_for(|project, _| Some(host_writer(project)))
+}
+
+fn seeded_for(
+    writer: impl FnOnce(
+        provenant_core::ProjectId,
+        &Path,
+    ) -> Option<provenant_records::run::WriterRequest>,
+) -> std::result::Result<Seeded, Box<dyn std::error::Error>> {
     let temp = tempfile::tempdir()?;
     let context = context(temp.path())?;
     let (clock, cancel) = (clock(), CancelToken::new());
     let call = call(&clock, &cancel);
     let store = RunStore::open(&context, &call)?;
-    let input = input();
+    let mut input = input();
+    input.request.task.writer = writer(context.project_id, context.state_root.as_path());
     store.create(&input, &call)?;
     let attempt = context
         .state_root
@@ -1429,7 +1445,9 @@ fn collecting_tmp_prunes_only_empty_attempt_scratch_roots() -> TestResult {
         std::time::Duration::from_secs(1),
     );
     collect_temporary(
-        &crate::scratch_proof::Disposable::unchecked_for_fixture(input.attempt_id),
+        &crate::scratch_proof::Removal::Free(
+            crate::scratch_proof::Disposable::unchecked_for_fixture(input.attempt_id),
+        ),
         &Directory::open_anchor(&scratch_root)?,
         &temporary,
         false,
@@ -1447,7 +1465,9 @@ fn collecting_tmp_prunes_only_empty_attempt_scratch_roots() -> TestResult {
     private(&temporary)?;
     fs::write(temporary.join("payload"), "disposable")?;
     collect_temporary(
-        &crate::scratch_proof::Disposable::unchecked_for_fixture(input.attempt_id),
+        &crate::scratch_proof::Removal::Free(
+            crate::scratch_proof::Disposable::unchecked_for_fixture(input.attempt_id),
+        ),
         &Directory::open_anchor(&scratch_root)?,
         &temporary,
         false,
@@ -1584,7 +1604,7 @@ fn scratch_budget_resume_finishes_the_open_sequence_page() -> TestResult {
 
     // Scratch is ranked by size, so the later attempt is reclaimed first.
     // Stop as soon as it is gone, at the earlier attempt's apply boundary.
-    let keep_going = || second_tmp.exists();
+    let keep_going = || second_tmp.exists() || second_tmp.with_file_name("tmp.free").exists();
     let root = Directory::open_anchor(context.state_root.as_path())?;
     let now = WallTime::from_micros(200 + 31 * DAY_MICROS)?;
     let partial = store.gc_temporary(
@@ -1854,7 +1874,8 @@ fn scratch_budget_stops_inside_an_attempt_and_resumes_remaining_files() -> TestR
         partial.temporary_bytes() > 0,
         "partial reclaimed bytes remain observable"
     );
-    let remaining = fs::read_dir(&temporary)?.count();
+    // The stopped free left a remainder, which has lost part of its files.
+    let remaining = fs::read_dir(temporary.with_file_name("tmp.free"))?.count();
     assert!(
         remaining > 0 && remaining < 256,
         "bounded pass makes durable progress"
@@ -2136,8 +2157,10 @@ fn gc_reclaims_only_old_terminal_tmp_and_previews_paths_and_bytes() -> TestResul
 }
 
 /// A proof for a mechanics test whose scratch has no attempt behind it.
-fn fixture_proof() -> crate::scratch_proof::Disposable<'static> {
-    crate::scratch_proof::Disposable::unchecked_for_fixture(AttemptId::from_bytes([1; 16]))
+fn fixture_proof() -> crate::scratch_proof::Removal<'static> {
+    crate::scratch_proof::Removal::Free(crate::scratch_proof::Disposable::unchecked_for_fixture(
+        AttemptId::from_bytes([1; 16]),
+    ))
 }
 
 #[test]
@@ -2862,7 +2885,7 @@ fn a_pending_continuation_keeps_its_source_and_expired_resume_spends_nothing() -
         .create(scratch_root_of(&attempt).join("tmp"))?;
     fs::write(scratch_root_of(&attempt).join("tmp/payload"), "disposable")?;
     let report = sweep(&store, &context, 1, DAY_MICROS, false, &call)?;
-    assert_eq!(report.kept.len(), 1);
+    assert_eq!(report.kept.len(), 1, "{:?}", report.kept);
     assert!(report.attempt_tmp.is_empty());
     assert!(
         scratch_root_of(&attempt).join("tmp/payload").exists(),
@@ -2971,17 +2994,30 @@ struct Pair {
 /// Two terminal attempts, each holding 256 KiB of provider state; the
 /// first finished earlier.
 fn pair() -> std::result::Result<Pair, Box<dyn std::error::Error>> {
+    pair_for(false)
+}
+
+/// The same pair, each attempt's sealed request naming a writer.
+fn pair_writers() -> std::result::Result<Pair, Box<dyn std::error::Error>> {
+    pair_for(true)
+}
+
+fn pair_for(writer: bool) -> std::result::Result<Pair, Box<dyn std::error::Error>> {
     let temp = tempfile::tempdir()?;
     let context = context(temp.path())?;
     let (clock, cancel) = (clock(), CancelToken::new());
     let call = call(&clock, &cancel);
     let store = RunStore::open(&context, &call)?;
-    let first = input();
+    let mut first = input();
     let mut second = input();
     second.attempt_id = provenant_core::AttemptId::from_bytes([14; 16]);
     second.operation_id = provenant_core::OperationId::parse("run-test-b")?;
     second.attempt_id = AttemptId::from_bytes([16; 16]);
     crate::tests::rekey(&mut second);
+    if writer {
+        first.request.task.writer = Some(host_writer(context.project_id));
+        second.request.task.writer = Some(host_writer(context.project_id));
+    }
     let mut paths = vec![];
     for (index, prepared) in [&first, &second].into_iter().enumerate() {
         store.create(prepared, &call)?;
@@ -3358,7 +3394,7 @@ fn settled_scratch_without_custody_proof_is_collected_after_grace() -> TestResul
 // Spec: docs/specs/disk.md#scratch-and-cache-custody
 fn a_sealed_marker_outranks_a_never_launched_record() -> TestResult {
     use provenant_core::Clock;
-    let (_temp, context, store, input, attempt) = seeded()?;
+    let (_temp, context, store, input, attempt) = seeded_writer()?;
     let (clock, cancel) = (clock(), CancelToken::new());
     let call = call(&clock, &cancel);
     withdraw(&store, &input, &call)?;
@@ -3406,15 +3442,70 @@ fn a_sealed_marker_outranks_a_never_launched_record() -> TestResult {
     Ok(())
 }
 
+/// An object no repository holds.
+const MISSING_OBJECT: &str = "2222222222222222222222222222222222222222";
+
+/// Run Git in `dir`, with `index` as its index when given.
+#[allow(clippy::disallowed_methods)] // Builds fixture repositories with real Git.
+fn git_in(dir: &Path, args: &[&str], index: Option<&Path>) -> String {
+    let mut command = std::process::Command::new(provenant_os::git::git_executable().unwrap());
+    command
+        .env_clear()
+        .envs([
+            ("PATH", "/usr/bin:/bin"),
+            ("GIT_CONFIG_GLOBAL", "/dev/null"),
+            ("GIT_CONFIG_NOSYSTEM", "1"),
+            ("GIT_AUTHOR_NAME", "t"),
+            ("GIT_AUTHOR_EMAIL", "t@t"),
+            ("GIT_COMMITTER_NAME", "t"),
+            ("GIT_COMMITTER_EMAIL", "t@t"),
+        ])
+        .current_dir(dir)
+        .args(args);
+    if let Some(index) = index {
+        command.env("GIT_INDEX_FILE", index);
+    }
+    let output = command.output().unwrap();
+    assert!(output.status.success(), "git {args:?}");
+    String::from_utf8(output.stdout).unwrap().trim().to_owned()
+}
+
+/// A real host repository, shared by every test and never written after its
+/// first commit. That commit is the head every `writer_scratch` view settled at.
+fn host_repo() -> &'static (PathBuf, String) {
+    static HOST: std::sync::OnceLock<(PathBuf, String)> = std::sync::OnceLock::new();
+    HOST.get_or_init(|| {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().canonicalize().unwrap();
+        std::mem::forget(temp);
+        git_in(&path, &["init", "-q"], None);
+        git_in(&path, &["commit", "--allow-empty", "-qm", "base"], None);
+        let head = git_in(&path, &["rev-parse", "HEAD"], None);
+        (path, head)
+    })
+}
+
 /// The head settlement published for every `writer_scratch` fixture.
-const SETTLED_HEAD: &str = "1111111111111111111111111111111111111111";
+fn settled_head() -> &'static str {
+    &host_repo().1
+}
 
 fn private_branch(attempt: &Path) -> std::path::PathBuf {
     scratch_root_of(attempt).join("tmp/candidate-0/git-common/refs/heads/lane")
 }
 
+/// The writer a sealed request names when its view is the shared host's.
+fn host_writer(project: provenant_core::ProjectId) -> provenant_records::run::WriterRequest {
+    provenant_records::run::WriterRequest {
+        extra: Default::default(),
+        custody_project: Some(project),
+        project: host_repo().0.clone(),
+        worktree: host_repo().0.join("lane"),
+    }
+}
+
 /// Give a settled attempt private scratch and a writer's bound private Git view
-/// at `SETTLED_HEAD`, all last written three days before `now`.
+/// at the host's head, all last written three days before `now`.
 fn writer_scratch(attempt: &Path, files: usize, now: WallTime) -> TestResult {
     let scratch = scratch_root_of(attempt).join("tmp");
     fs::DirBuilder::new()
@@ -3436,8 +3527,11 @@ fn writer_scratch(attempt: &Path, files: usize, now: WallTime) -> TestResult {
     }
     let head = view.join("git-common/HEAD");
     fs::write(&head, "ref: refs/heads/lane\n")?;
-    fs::write(private_branch(attempt), SETTLED_HEAD)?;
-    tree.extend([head, private_branch(attempt)]);
+    fs::write(private_branch(attempt), settled_head())?;
+    // Launch seeds an index; this one stages nothing beyond the settled head.
+    let index = view.join("git-common/index");
+    git_in(&host_repo().0, &["read-tree", settled_head()], Some(&index));
+    tree.extend([head, private_branch(attempt), index]);
     let candidate = crate::plan::temporary_dir(&held)?
         .current_path()?
         .join("candidate-0");
@@ -3445,7 +3539,7 @@ fn writer_scratch(attempt: &Path, files: usize, now: WallTime) -> TestResult {
     crate::artifacts::seal(
         &held,
         "writer-terminal.json",
-        &crate::db::bytes(&serde_json::json!({"schema_version": 1, "head": SETTLED_HEAD}))?,
+        &crate::db::bytes(&serde_json::json!({"schema_version": 1, "head": settled_head()}))?,
         crate::RECORD_LIMIT,
     )?;
     let binding = attempt.join("writer-objects.json");
@@ -3528,7 +3622,7 @@ fn set_disposition(
 // Spec: docs/specs/disk.md#scratch-and-cache-custody
 fn work_the_host_holds_frees_writer_scratch_without_the_grace() -> TestResult {
     use provenant_core::Clock;
-    let (_temp, context, store, input, attempt) = seeded()?;
+    let (_temp, context, store, input, attempt) = seeded_writer()?;
     let (clock, cancel) = (clock(), CancelToken::new());
     let call = call(&clock, &cancel);
     let scope = RunStore::scope(&withdraw(&store, &input, &call)?);
@@ -3543,14 +3637,14 @@ fn work_the_host_holds_frees_writer_scratch_without_the_grace() -> TestResult {
     Ok(())
 }
 
-#[test]
-// Spec: docs/specs/disk.md#scratch-and-cache-custody
-fn no_age_collects_a_launched_writers_unimported_git() -> TestResult {
-    use provenant_core::Clock;
-    let (_temp, context, store, input, attempt) = seeded()?;
-    let (clock, cancel) = (clock(), CancelToken::new());
-    let call = call(&clock, &cancel);
-    let record = withdraw(&store, &input, &call)?;
+/// Withdraw the attempt as one whose provider launched, with its import receipt
+/// done, as a writer cancelled before its import has.
+fn launched(
+    store: &RunStore,
+    input: &PreparedRun,
+    call: &Request<'_>,
+) -> std::result::Result<provenant_records::custody::Scope, Box<dyn std::error::Error>> {
+    let record = withdraw(store, input, call)?;
     let scope = RunStore::scope(&record);
     let mut record = serde_json::to_value(record)?;
     record["provider_launched"] = true.into();
@@ -3561,7 +3655,6 @@ fn no_age_collects_a_launched_writers_unimported_git() -> TestResult {
         "UPDATE attempts SET record=?1 WHERE id=?2",
         rusqlite::params![serde_json::to_vec(&record)?, input.attempt_id.to_string()],
     )?;
-    // A writer cancelled before its import also has a completed receipt.
     let receipts = provenant_records::run::SettlementReceipts {
         git_import: provenant_records::run::EffectDisposition::Done,
         ..Default::default()
@@ -3570,6 +3663,237 @@ fn no_age_collects_a_launched_writers_unimported_git() -> TestResult {
         "UPDATE settlement_receipts SET record=?1 WHERE attempt=?2",
         rusqlite::params![crate::db::bytes(&receipts)?, input.attempt_id.to_string()],
     )?;
+    Ok(scope)
+}
+
+#[test]
+// Spec: docs/specs/disk.md#scratch-and-cache-custody
+fn a_launched_writer_without_a_binding_keeps_its_scratch() -> TestResult {
+    use provenant_core::Clock;
+    let (_temp, context, store, input, attempt) = seeded_writer()?;
+    let (clock, cancel) = (clock(), CancelToken::new());
+    let call = call(&clock, &cancel);
+    let scope = launched(&store, &input, &call)?;
+    let now = provenant_os::clock::SystemClock.wall_now()?;
+    writer_scratch(&attempt, 1, now)?;
+    set_disposition(&attempt, scope, crate::writer::WRITER_SETTLED)?;
+    crate::settlement::complete(&Directory::open_anchor(&attempt)?, scope)?;
+    fs::remove_file(attempt.join("writer-objects.json"))?;
+    let payload = scratch_root_of(&attempt).join("tmp/payload-0");
+    // The request names a writer, so a missing binding is not "nothing to keep".
+    let kept = collect_scratch(&store, &context, 0, now, &call)?;
+    assert!(kept.attempt_tmp.is_empty(), "{kept:?}");
+    assert!(payload.is_file());
+    // A request that cannot be read decides nothing.
+    let request = attempt.join("request.json");
+    fs::rename(&request, attempt.join("request.aside"))?;
+    let kept = collect_scratch(&store, &context, 0, now, &call)?;
+    assert!(kept.attempt_tmp.is_empty(), "{kept:?}");
+    fs::rename(attempt.join("request.aside"), &request)?;
+    Ok(())
+}
+
+#[test]
+// Spec: docs/specs/disk.md#scratch-and-cache-custody
+fn a_pruned_lane_worktree_does_not_hide_the_host_that_holds_the_work() -> TestResult {
+    use provenant_core::Clock;
+    // The sealed request's project is the lane's own linked worktree, which Git
+    // removes once the work has merged. The primary checkout sealed at launch is
+    // the host.
+    let host = host_repo().0.clone();
+    let lane = tempfile::tempdir()?;
+    let worktree = lane.path().canonicalize()?.join("lane");
+    git_in(
+        &host,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "pruned-lane",
+            worktree.to_str().ok_or("path")?,
+        ],
+        None,
+    );
+    let (_temp, context, store, input, attempt) = seeded_for(|project, _| {
+        Some(provenant_records::run::WriterRequest {
+            extra: Default::default(),
+            custody_project: Some(project),
+            project: worktree.clone(),
+            worktree: worktree.clone(),
+        })
+    })?;
+    let (clock, cancel) = (clock(), CancelToken::new());
+    let call = call(&clock, &cancel);
+    let scope = launched(&store, &input, &call)?;
+    let now = provenant_os::clock::SystemClock.wall_now()?;
+    writer_scratch(&attempt, 1, now)?;
+    set_disposition(&attempt, scope, crate::writer::WRITER_SETTLED)?;
+    crate::settlement::complete(&Directory::open_anchor(&attempt)?, scope)?;
+    crate::artifacts::seal(
+        &Directory::open_anchor(&attempt)?,
+        "primary-checkout.json",
+        &crate::db::bytes(&serde_json::json!({
+            "schema_version": 1, "scope": scope, "checkout": host, "refs": {},
+        }))?,
+        crate::RECORD_LIMIT,
+    )?;
+    git_in(
+        &host,
+        &[
+            "worktree",
+            "remove",
+            "--force",
+            worktree.to_str().ok_or("path")?,
+        ],
+        None,
+    );
+    git_in(&host, &["branch", "-D", "pruned-lane"], None);
+    assert!(!worktree.exists());
+    // An object the host lacks keeps the view's Git even though its worktree is
+    // gone; the rest of tmp goes.
+    let lost = private_object(&attempt)?;
+    let collected = collect_scratch(&store, &context, 0, now, &call)?;
+    assert_eq!(collected.attempt_tmp.len(), 1, "{collected:?}");
+    assert_eq!(survivors(&attempt)?, only_private_git(), "{collected:?}");
+    // The trim dropped the marker; a later reconciliation sets it again and frees
+    // the rest once the host holds the object.
+    fs::remove_file(&lost)?;
+    store.set_temporary_retained(input.attempt_id, true, &call)?;
+    let collected = collect_scratch(&store, &context, 0, now, &call)?;
+    assert_eq!(collected.attempt_tmp.len(), 1, "{collected:?}");
+    assert!(survivors(&attempt)?.is_empty());
+    Ok(())
+}
+
+/// A linked worktree of the host with a modified tracked file and an untracked
+/// one, and what a reader sees of it.
+fn lane_worktree(parent: &Path) -> std::result::Result<PathBuf, Box<dyn std::error::Error>> {
+    let worktree = parent.canonicalize()?.join("lane");
+    let path = worktree.to_str().ok_or("path")?;
+    git_in(
+        &host_repo().0,
+        &["worktree", "add", "-q", "-b", "kept-lane", path],
+        None,
+    );
+    fs::write(worktree.join("tracked.txt"), "committed\n")?;
+    git_in(&worktree, &["add", "tracked.txt"], None);
+    git_in(&worktree, &["commit", "-qm", "track"], None);
+    fs::write(worktree.join("tracked.txt"), "modified, not staged\n")?;
+    fs::write(worktree.join("untracked.txt"), b"\x00untracked\xff")?;
+    Ok(worktree)
+}
+
+fn lane_work(worktree: &Path) -> std::result::Result<Vec<Vec<u8>>, Box<dyn std::error::Error>> {
+    Ok(vec![
+        fs::read(worktree.join("tracked.txt"))?,
+        fs::read(worktree.join("untracked.txt"))?,
+        git_in(worktree, &["status", "--porcelain"], None).into_bytes(),
+    ])
+}
+
+#[test]
+// Spec: docs/specs/disk.md#scratch-and-cache-custody
+fn a_trim_and_a_full_free_leave_the_lanes_worktree_as_it_was() -> TestResult {
+    use provenant_core::Clock;
+    let lane = tempfile::tempdir()?;
+    let worktree = lane_worktree(lane.path())?;
+    let before = lane_work(&worktree)?;
+    let (_temp, context, store, input, attempt) = seeded_for(|project, _| {
+        Some(provenant_records::run::WriterRequest {
+            extra: Default::default(),
+            custody_project: Some(project),
+            project: host_repo().0.clone(),
+            worktree: worktree.clone(),
+        })
+    })?;
+    let (clock, cancel) = (clock(), CancelToken::new());
+    let call = call(&clock, &cancel);
+    let scope = launched(&store, &input, &call)?;
+    let now = provenant_os::clock::SystemClock.wall_now()?;
+    writer_scratch(&attempt, 1, now)?;
+    set_disposition(&attempt, scope, crate::writer::WRITER_SETTLED)?;
+    crate::settlement::complete(&Directory::open_anchor(&attempt)?, scope)?;
+    let lost = private_object(&attempt)?;
+    let trimmed = collect_scratch(&store, &context, 0, now, &call)?;
+    assert_eq!(survivors(&attempt)?, only_private_git(), "{trimmed:?}");
+    assert_eq!(lane_work(&worktree)?, before, "a trim touched the worktree");
+    fs::remove_file(&lost)?;
+    store.set_temporary_retained(input.attempt_id, true, &call)?;
+    let freed = collect_scratch(&store, &context, 0, now, &call)?;
+    assert!(survivors(&attempt)?.is_empty(), "{freed:?}");
+    assert_eq!(
+        lane_work(&worktree)?,
+        before,
+        "a full free touched the worktree"
+    );
+    git_in(
+        &host_repo().0,
+        &[
+            "worktree",
+            "remove",
+            "--force",
+            worktree.to_str().ok_or("path")?,
+        ],
+        None,
+    );
+    Ok(())
+}
+
+#[test]
+// Spec: docs/specs/disk.md#scratch-and-cache-custody
+fn a_worktree_inside_its_own_scratch_keeps_all_of_it() -> TestResult {
+    use provenant_core::Clock;
+    let (_temp, context, store, input, attempt) = seeded_for(|project, state| {
+        Some(provenant_records::run::WriterRequest {
+            extra: Default::default(),
+            custody_project: Some(project),
+            project: host_repo().0.clone(),
+            worktree: crate::plan::scratch_root(state, crate::tests::input().attempt_id)
+                .join("tmp/candidate-0/lane"),
+        })
+    })?;
+    let (clock, cancel) = (clock(), CancelToken::new());
+    let call = call(&clock, &cancel);
+    let scope = launched(&store, &input, &call)?;
+    let now = provenant_os::clock::SystemClock.wall_now()?;
+    writer_scratch(&attempt, 1, now)?;
+    let worktree = scratch_root_of(&attempt).join("tmp/candidate-0/lane");
+    fs::create_dir(&worktree)?;
+    fs::write(worktree.join("untracked.txt"), b"only copy")?;
+    set_disposition(&attempt, scope, crate::writer::WRITER_SETTLED)?;
+    crate::settlement::complete(&Directory::open_anchor(&attempt)?, scope)?;
+    let kept = collect_scratch(&store, &context, 0, now, &call)?;
+    assert!(kept.attempt_tmp.is_empty(), "{kept:?}");
+    assert!(worktree.join("untracked.txt").is_file());
+    assert!(scratch_root_of(&attempt).join("tmp/payload-0").is_file());
+    Ok(())
+}
+
+#[test]
+// Spec: docs/specs/disk.md#scratch-and-cache-custody
+fn a_launched_read_only_attempt_has_no_binding_and_frees_its_scratch() -> TestResult {
+    use provenant_core::Clock;
+    let (_temp, context, store, input, attempt) = seeded()?;
+    let (clock, cancel) = (clock(), CancelToken::new());
+    let call = call(&clock, &cancel);
+    launched(&store, &input, &call)?;
+    let now = provenant_os::clock::SystemClock.wall_now()?;
+    writer_scratch(&attempt, 1, now)?;
+    fs::remove_file(attempt.join("writer-objects.json"))?;
+    let collected = collect_scratch(&store, &context, 0, now, &call)?;
+    assert_eq!(collected.attempt_tmp.len(), 1, "{collected:?}");
+    Ok(())
+}
+
+#[test]
+// Spec: docs/specs/disk.md#scratch-and-cache-custody
+fn no_age_collects_a_launched_writers_unimported_git() -> TestResult {
+    use provenant_core::Clock;
+    let (_temp, context, store, input, attempt) = seeded_writer()?;
+    let (clock, cancel) = (clock(), CancelToken::new());
+    let call = call(&clock, &cancel);
+    let scope = launched(&store, &input, &call)?;
     let now = provenant_os::clock::SystemClock.wall_now()?;
     writer_scratch(&attempt, 1, now)?;
     for disposition in [
@@ -3605,12 +3929,465 @@ fn no_age_collects_a_launched_writers_unimported_git() -> TestResult {
         assert!(kept.attempt_tmp.is_empty(), "{retained}: {kept:?}");
         fs::remove_file(attempt.join(retained))?;
     }
-    fs::write(private_branch(&attempt), SETTLED_HEAD.replace('1', "2"))?;
+    // A marker that cannot be read proves nothing, so the view is kept.
+    let unreadable = attempt.join("retained-index.json");
+    fs::write(&unreadable, b"{}")?;
+    fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o666))?;
     let kept = collect_scratch(&store, &context, 0, now, &call)?;
-    assert!(kept.attempt_tmp.is_empty(), "a later commit: {kept:?}");
-    fs::write(private_branch(&attempt), SETTLED_HEAD)?;
+    assert!(
+        kept.attempt_tmp.is_empty(),
+        "an unreadable marker: {kept:?}"
+    );
+    fs::remove_file(&unreadable)?;
+    // A view that cannot be read proves nothing, so all of tmp is kept: a missing
+    // index frees nothing.
+    let view = scratch_root_of(&attempt).join("tmp/candidate-0/git-common");
+    fs::rename(view.join("index"), view.join("index.aside"))?;
+    let kept = collect_scratch(&store, &context, 0, now, &call)?;
+    assert!(kept.attempt_tmp.is_empty(), "no index: {kept:?}");
+    assert!(scratch_root_of(&attempt).join("tmp/payload-0").is_file());
+    fs::rename(view.join("index.aside"), view.join("index"))?;
+    // Settled, and the view's own Git holds an object the host lacks: whatever
+    // else tmp holds goes and the private Git stays. The trim drops the marker, so
+    // a pass reads the attempt again only once something sets it.
+    let lost = private_object(&attempt)?;
     let collected = collect_scratch(&store, &context, 0, now, &call)?;
     assert_eq!(collected.attempt_tmp.len(), 1, "{collected:?}");
+    assert_eq!(survivors(&attempt)?, only_private_git(), "{collected:?}");
+    store.set_temporary_retained(input.attempt_id, true, &call)?;
+    let again = collect_scratch(&store, &context, 0, now, &call)?;
+    assert!(again.attempt_tmp.is_empty(), "{again:?}");
+    assert_eq!(survivors(&attempt)?, only_private_git(), "{again:?}");
+    assert!(lost.is_file());
+    // Once the host holds it, nothing is owed: all of tmp goes.
+    fs::remove_file(&lost)?;
+    store.set_temporary_retained(input.attempt_id, true, &call)?;
+    let collected = collect_scratch(&store, &context, 0, now, &call)?;
+    assert_eq!(collected.attempt_tmp.len(), 1, "{collected:?}");
+    assert!(survivors(&attempt)?.is_empty());
+    Ok(())
+}
+
+/// A loose object in the view's own store that the host lacks, with some build
+/// output beside the view's Git.
+fn private_object(attempt: &Path) -> std::result::Result<PathBuf, Box<dyn std::error::Error>> {
+    let view = scratch_root_of(attempt).join("tmp/candidate-0");
+    let fan = view.join("git-objects").join(&MISSING_OBJECT[..2]);
+    fs::create_dir_all(&fan)?;
+    let lost = fan.join(&MISSING_OBJECT[2..]);
+    fs::write(&lost, b"work")?;
+    fs::create_dir_all(view.join("target/debug"))?;
+    fs::write(view.join("target/debug/artifact"), b"regenerable")?;
+    Ok(lost)
+}
+
+/// What a trim leaves of tmp, relative to it, to two levels.
+fn only_private_git() -> Vec<String> {
+    ["candidate-0/git-common", "candidate-0/git-objects"]
+        .map(str::to_owned)
+        .to_vec()
+}
+
+/// The entries left in the attempt's tmp, to two levels, sorted.
+fn survivors(attempt: &Path) -> std::result::Result<Vec<String>, Box<dyn std::error::Error>> {
+    let tmp = scratch_root_of(attempt).join("tmp");
+    let mut found = Vec::new();
+    let Ok(entries) = fs::read_dir(&tmp) else {
+        return Ok(found);
+    };
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if entry.file_type()?.is_dir() && name.starts_with("candidate") {
+            for inner in fs::read_dir(entry.path())? {
+                found.push(format!("{name}/{}", inner?.file_name().to_string_lossy()));
+            }
+        } else {
+            found.push(name);
+        }
+    }
+    found.sort();
+    Ok(found)
+}
+
+#[test]
+// Spec: docs/specs/disk.md#scratch-and-cache-custody
+fn a_preview_of_a_trim_counts_what_it_would_free_and_writes_nothing() -> TestResult {
+    use provenant_core::Clock;
+    let (_temp, context, store, input, attempt) = seeded_writer()?;
+    let (clock, cancel) = (clock(), CancelToken::new());
+    let call = call(&clock, &cancel);
+    let scope = launched(&store, &input, &call)?;
+    let now = provenant_os::clock::SystemClock.wall_now()?;
+    writer_scratch(&attempt, 3, now)?;
+    set_disposition(&attempt, scope, crate::writer::WRITER_SETTLED)?;
+    crate::settlement::complete(&Directory::open_anchor(&attempt)?, scope)?;
+    private_object(&attempt)?;
+    let before = survivors(&attempt)?;
+    let policy = ScratchPolicy {
+        grace_seconds: 0,
+        ..ScratchPolicy::new(0)
+    };
+    let preview = store.gc_temporary(
+        &Directory::open_anchor(context.state_root.as_path())?,
+        &policy,
+        now,
+        true,
+        &call,
+        &RetentionScan::default(),
+    )?;
+    assert_eq!(preview.attempt_tmp.len(), 1, "{preview:?}");
+    assert!(preview.attempt_tmp[0].bytes > 0, "{preview:?}");
+    assert_eq!(survivors(&attempt)?, before);
+    assert!(scratch_root_of(&attempt).join("tmp/payload-0").is_file());
+    Ok(())
+}
+
+/// A writer's full free, proved and then stopped after `allowed` checks of its
+/// removal, as a crash or a cancelled pass leaves it.
+fn stopped_free(
+    attempt: &Path,
+    id: AttemptId,
+    allowed: usize,
+) -> std::result::Result<(), Box<dyn std::error::Error>> {
+    use crate::scratch_proof::{Budget, Excluded, Provider, Removal, Verdict, prove};
+    let directory = Directory::open_anchor(attempt)?;
+    let lock = |name: &str| {
+        directory.try_lock(
+            std::ffi::OsStr::new(name),
+            provenant_os::fs::LockMode::Exclusive,
+        )
+    };
+    let (publication, writer) = (lock("publication.lock")?, lock("writer.lock")?);
+    let cancel = CancelToken::new();
+    let excluded = Excluded::new(&directory, &publication, Some(&writer));
+    let Verdict::Remove(Removal::Free(proof)) = prove(
+        id,
+        Some(excluded),
+        None,
+        Provider::Unknown,
+        &Budget::cancellable(&cancel),
+    )?
+    else {
+        return Err("the view must be held".into());
+    };
+    let steps = std::cell::Cell::new(0);
+    let stopped = crate::artifacts::remove_unreserved_terminal_temporary(
+        &proof,
+        &Directory::open_anchor(&scratch_root_of(attempt))?,
+        &scratch_root_of(attempt).join("tmp"),
+        &|| {
+            steps.set(steps.get() + 1);
+            steps.get() < allowed
+        },
+        &mut 0,
+    );
+    assert!(stopped.is_err(), "the removal was not interrupted");
+    Ok(())
+}
+
+#[test]
+// Spec: docs/specs/disk.md#scratch-and-cache-custody
+fn a_full_free_stopped_after_its_rename_finishes_on_the_next_pass() -> TestResult {
+    use provenant_core::Clock;
+    // Straight after the rename, and part way through the deletion.
+    for allowed in [2, 6] {
+        let (_temp, context, store, input, attempt) = seeded_writer()?;
+        let (clock, cancel) = (clock(), CancelToken::new());
+        let call = call(&clock, &cancel);
+        let scope = launched(&store, &input, &call)?;
+        let now = provenant_os::clock::SystemClock.wall_now()?;
+        writer_scratch(&attempt, 3, now)?;
+        set_disposition(&attempt, scope, crate::writer::WRITER_SETTLED)?;
+        crate::settlement::complete(&Directory::open_anchor(&attempt)?, scope)?;
+        stopped_free(&attempt, input.attempt_id, allowed)?;
+        // The rename is the commit point: there is no view, only a remainder.
+        let root = scratch_root_of(&attempt);
+        assert!(!root.join("tmp").exists(), "{allowed}");
+        assert!(root.join("tmp.free").is_dir(), "{allowed}");
+        store.set_temporary_retained(input.attempt_id, true, &call)?;
+        let policy = ScratchPolicy {
+            grace_seconds: 0,
+            ..ScratchPolicy::new(0)
+        };
+        let state = Directory::open_anchor(context.state_root.as_path())?;
+        let scan = RetentionScan::default();
+        let preview = store.gc_temporary(&state, &policy, now, true, &call, &scan)?;
+        assert!(
+            preview.attempt_tmp.iter().all(|tmp| tmp.bytes > 0),
+            "{preview:?}"
+        );
+        assert_eq!(preview.attempt_tmp.len(), 1, "{allowed}: {preview:?}");
+        assert!(root.join("tmp.free").is_dir(), "a preview deleted it");
+        assert!(store.temporary_retained(input.attempt_id, &call)?);
+        let collected = collect_scratch(&store, &context, 0, now, &call)?;
+        assert_eq!(collected.attempt_tmp.len(), 1, "{allowed}: {collected:?}");
+        assert!(!root.exists(), "{allowed}: {collected:?}");
+        assert!(
+            !store.temporary_retained(input.attempt_id, &call)?,
+            "{allowed}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+// Spec: docs/specs/disk.md#scratch-and-cache-custody
+fn a_remainder_is_finished_whatever_its_age_or_the_scratch_cap() -> TestResult {
+    use provenant_core::Clock;
+    // The free began because the scratch was over the cap; once its `tmp` is
+    // renamed the cap no longer measures it, and gc.idle has not passed.
+    for writer in [true, false] {
+        let (_temp, context, store, input, attempt) =
+            if writer { seeded_writer()? } else { seeded()? };
+        let (clock, cancel) = (clock(), CancelToken::new());
+        let call = call(&clock, &cancel);
+        let real = provenant_os::clock::SystemClock.wall_now()?;
+        let tmp = scratch_root_of(&attempt).join("tmp");
+        if writer {
+            let scope = launched(&store, &input, &call)?;
+            writer_scratch(&attempt, 1, real)?;
+            set_disposition(&attempt, scope, crate::writer::WRITER_SETTLED)?;
+            crate::settlement::complete(&Directory::open_anchor(&attempt)?, scope)?;
+        } else {
+            withdraw(&store, &input, &call)?;
+            fs::DirBuilder::new().mode(0o700).create(&tmp)?;
+        }
+        fs::write(tmp.join("payload-big"), vec![1; 8192])?;
+        stopped_free(&attempt, input.attempt_id, 2)?;
+        let root = scratch_root_of(&attempt);
+        assert!(!tmp.exists() && root.join("tmp.free").is_dir(), "{writer}");
+        store.set_temporary_retained(input.attempt_id, true, &call)?;
+        let unowned = |_: &AttemptRecord, _: &CanonicalRequest| ScratchOwner::Unowned;
+        let policy = ScratchPolicy {
+            scratch_cap_bytes: 4096,
+            owner: (!writer).then_some(&unowned),
+            ..ScratchPolicy::new(7 * 86_400)
+        };
+        // Three days into a seven-day idle window.
+        let now = WallTime::from_micros(200 + 3 * DAY_MICROS)?;
+        let state = Directory::open_anchor(context.state_root.as_path())?;
+        let scan = RetentionScan::default();
+        let collected = store.gc_temporary(&state, &policy, now, false, &call, &scan)?;
+        assert_eq!(collected.attempt_tmp.len(), 1, "{writer}: {collected:?}");
+        assert!(!root.exists(), "{writer}: {collected:?}");
+        assert!(
+            !store.temporary_retained(input.attempt_id, &call)?,
+            "{writer}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+// Spec: docs/specs/disk.md#scratch-and-cache-custody
+fn a_remainder_beside_tmp_waits_for_that_tmp() -> TestResult {
+    let (_temp, context, store, input, attempt) = seeded()?;
+    let (clock, cancel) = (clock(), CancelToken::new());
+    let call = call(&clock, &cancel);
+    withdraw(&store, &input, &call)?;
+    let root = scratch_root_of(&attempt);
+    let (tmp, planted) = (root.join("tmp"), root.join("tmp.free"));
+    for dir in [&tmp, &planted] {
+        fs::DirBuilder::new().mode(0o700).create(dir)?;
+        fs::write(dir.join("payload"), b"small")?;
+    }
+    let unowned = |_: &AttemptRecord, _: &CanonicalRequest| ScratchOwner::Unowned;
+    let policy = ScratchPolicy {
+        scratch_cap_bytes: 1 << 20,
+        owner: Some(&unowned),
+        ..ScratchPolicy::new(7 * 86_400)
+    };
+    let state = Directory::open_anchor(context.state_root.as_path())?;
+    let pass = |days: i64| -> crate::Result<ProviderStateGc> {
+        let now = WallTime::from_micros(200 + days * DAY_MICROS)?;
+        store.gc_temporary(
+            &state,
+            &policy,
+            now,
+            false,
+            &call,
+            &RetentionScan::default(),
+        )
+    };
+    // Under the idle age and the cap, `tmp` decides, so both stay.
+    let early = pass(3)?;
+    assert!(early.attempt_tmp.is_empty(), "{early:?}");
+    assert!(tmp.is_dir() && planted.is_dir());
+    // Once `tmp` is due, the remainder goes first and then `tmp`.
+    let due = pass(8)?;
+    assert_eq!(due.attempt_tmp.len(), 1, "{due:?}");
+    assert!(!root.exists(), "{due:?}");
+    Ok(())
+}
+
+#[test]
+// Spec: docs/specs/disk.md#scratch-and-cache-custody
+fn a_planted_remainder_never_changes_how_tmp_is_judged() -> TestResult {
+    use provenant_core::Clock;
+    for kind in ["directory", "file", "link"] {
+        for lacking in [true, false] {
+            let label = format!("{kind}, host lacks work: {lacking}");
+            let (temp, context, store, input, attempt) = seeded_writer()?;
+            let (clock, cancel) = (clock(), CancelToken::new());
+            let call = call(&clock, &cancel);
+            let scope = launched(&store, &input, &call)?;
+            let now = provenant_os::clock::SystemClock.wall_now()?;
+            writer_scratch(&attempt, 1, now)?;
+            set_disposition(&attempt, scope, crate::writer::WRITER_SETTLED)?;
+            crate::settlement::complete(&Directory::open_anchor(&attempt)?, scope)?;
+            let lost = lacking.then(|| private_object(&attempt)).transpose()?;
+            let outside = temp.path().join("outside");
+            fs::create_dir(&outside)?;
+            fs::write(outside.join("keep"), b"not scratch")?;
+            let root = scratch_root_of(&attempt);
+            let planted = root.join("tmp.free");
+            match kind {
+                "directory" => {
+                    let deep = planted.join("deep");
+                    fs::DirBuilder::new()
+                        .recursive(true)
+                        .mode(0o700)
+                        .create(&deep)?;
+                    fs::write(deep.join("file"), b"x")?;
+                    std::os::unix::fs::symlink(&outside, deep.join("out"))?;
+                }
+                "file" => fs::write(&planted, b"x")?,
+                _ => std::os::unix::fs::symlink(&outside, &planted)?,
+            }
+            collect_scratch(&store, &context, 0, now, &call)?;
+            assert!(fs::symlink_metadata(&planted).is_err(), "{label}");
+            assert!(outside.join("keep").is_file(), "{label}: followed a link");
+            match lost {
+                // The view holds work the host lacks: a trim, Git whole.
+                Some(lost) => {
+                    assert!(lost.is_file(), "{label}");
+                    assert_eq!(survivors(&attempt)?, only_private_git(), "{label}");
+                }
+                None => {
+                    assert!(survivors(&attempt)?.is_empty(), "{label}");
+                    assert!(!root.exists(), "{label}");
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+// Spec: docs/specs/disk.md#scratch-and-cache-custody
+fn a_remainder_that_cannot_be_deleted_keeps_tmp_and_the_marker() -> TestResult {
+    use provenant_core::Clock;
+    let (_temp, context, store, input, attempt) = seeded_writer()?;
+    let (clock, cancel) = (clock(), CancelToken::new());
+    let call = call(&clock, &cancel);
+    let scope = launched(&store, &input, &call)?;
+    let now = provenant_os::clock::SystemClock.wall_now()?;
+    writer_scratch(&attempt, 1, now)?;
+    set_disposition(&attempt, scope, crate::writer::WRITER_SETTLED)?;
+    crate::settlement::complete(&Directory::open_anchor(&attempt)?, scope)?;
+    // A directory other users can enter is refused, as a payload tree is.
+    let planted = scratch_root_of(&attempt).join("tmp.free");
+    fs::DirBuilder::new().mode(0o755).create(&planted)?;
+    fs::set_permissions(&planted, fs::Permissions::from_mode(0o755))?;
+    store.set_temporary_retained(input.attempt_id, true, &call)?;
+    let collected = collect_scratch(&store, &context, 0, now, &call)?;
+    assert!(
+        collected
+            .errors
+            .iter()
+            .any(|issue| issue.path.ends_with("tmp")),
+        "{collected:?}"
+    );
+    assert!(planted.is_dir());
+    assert_eq!(
+        survivors(&attempt)?,
+        [
+            "candidate-0/git-common",
+            "candidate-0/git-objects",
+            "payload-0"
+        ]
+        .map(str::to_owned)
+    );
+    assert!(store.temporary_retained(input.attempt_id, &call)?);
+    Ok(())
+}
+
+#[test]
+// Spec: docs/specs/disk.md#scratch-and-cache-custody
+fn a_trim_interrupted_half_way_finishes_on_the_next_pass() -> TestResult {
+    use provenant_core::Clock;
+    let (_temp, context, store, input, attempt) = seeded_writer()?;
+    let (clock, cancel) = (clock(), CancelToken::new());
+    let call = call(&clock, &cancel);
+    let scope = launched(&store, &input, &call)?;
+    let now = provenant_os::clock::SystemClock.wall_now()?;
+    writer_scratch(&attempt, 1, now)?;
+    set_disposition(&attempt, scope, crate::writer::WRITER_SETTLED)?;
+    crate::settlement::complete(&Directory::open_anchor(&attempt)?, scope)?;
+    let lost = private_object(&attempt)?;
+    let bulk = scratch_root_of(&attempt).join("tmp/bulk");
+    fs::create_dir(&bulk)?;
+    for number in 0..40 {
+        fs::write(bulk.join(format!("file-{number}")), b"regenerable")?;
+    }
+    // A removal that stops after a few steps leaves the Git whole.
+    let scratch = Directory::open_anchor(&scratch_root_of(&attempt))?;
+    let steps = std::cell::Cell::new(0);
+    let stopped = crate::artifacts::trim_terminal_temporary(
+        &crate::scratch_proof::Trimmable::unchecked_for_fixture(input.attempt_id, "candidate-0"),
+        &scratch,
+        &scratch_root_of(&attempt).join("tmp"),
+        &|| {
+            steps.set(steps.get() + 1);
+            steps.get() < 6
+        },
+        &mut 0,
+    );
+    assert!(stopped.is_err(), "the removal was not interrupted");
+    assert!(lost.is_file());
+    assert!(survivors(&attempt)?.len() > only_private_git().len());
+    // The next pass completes it.
+    let collected = collect_scratch(&store, &context, 0, now, &call)?;
+    assert_eq!(collected.attempt_tmp.len(), 1, "{collected:?}");
+    assert_eq!(survivors(&attempt)?, only_private_git(), "{collected:?}");
+    assert!(lost.is_file());
+    Ok(())
+}
+
+#[test]
+// Spec: docs/specs/disk.md#scratch-and-cache-custody
+fn a_proof_covers_only_the_attempt_directory_it_read() -> TestResult {
+    use crate::scratch_proof::{Budget, Excluded, Provider, Removal, Verdict, prove};
+    let (_temp, _context, _store, input, attempt) = seeded()?;
+    let cancel = CancelToken::new();
+    let budget = Budget::cancellable(&cancel);
+    let directory = Directory::open_anchor(&attempt)?;
+    let lock = |name: &str| {
+        directory.try_lock(
+            std::ffi::OsStr::new(name),
+            provenant_os::fs::LockMode::Exclusive,
+        )
+    };
+    let (publication, writer) = (lock("publication.lock")?, lock("writer.lock")?);
+    let excluded = || Excluded::new(&directory, &publication, Some(&writer));
+    let other = provenant_core::AttemptId::from_bytes([77; 16]);
+    assert_ne!(other, input.attempt_id);
+    assert!(matches!(
+        prove(other, Some(excluded()), None, Provider::Unknown, &budget),
+        Err(RunError::Validation(_))
+    ));
+    // Its own id is judged on the view, not refused: no view, so disposable.
+    assert!(matches!(
+        prove(
+            input.attempt_id,
+            Some(excluded()),
+            None,
+            Provider::Unknown,
+            &budget
+        )?,
+        Verdict::Remove(Removal::Free(_))
+    ));
     Ok(())
 }
 
@@ -3618,7 +4395,7 @@ fn no_age_collects_a_launched_writers_unimported_git() -> TestResult {
 // Spec: docs/specs/disk.md#bounded-sweeps
 fn one_large_tree_leaves_the_rest_of_the_pass_decidable() -> TestResult {
     use provenant_core::Clock;
-    let pair = pair()?;
+    let pair = pair_writers()?;
     let (clock, cancel) = (clock(), CancelToken::new());
     let call = call(&clock, &cancel);
     let now = provenant_os::clock::SystemClock.wall_now()?;
@@ -3633,7 +4410,7 @@ fn one_large_tree_leaves_the_rest_of_the_pass_decidable() -> TestResult {
 // Spec: docs/specs/disk.md#bounded-sweeps
 fn a_walk_over_its_budget_keeps_the_tree_and_finishes_the_pass() -> TestResult {
     use provenant_core::Clock;
-    let pair = pair()?;
+    let pair = pair_writers()?;
     let (clock, cancel) = (clock(), CancelToken::new());
     let call = call(&clock, &cancel);
     let now = provenant_os::clock::SystemClock.wall_now()?;
@@ -3663,7 +4440,7 @@ fn a_walk_over_its_budget_keeps_the_tree_and_finishes_the_pass() -> TestResult {
 // Spec: docs/specs/disk.md#scratch-and-cache-custody
 fn scratch_that_may_be_a_launched_writers_needs_its_attempt_directory() -> TestResult {
     use provenant_core::Clock;
-    let (_temp, context, store, input, attempt) = seeded()?;
+    let (_temp, context, store, input, attempt) = seeded_writer()?;
     let (clock, cancel) = (clock(), CancelToken::new());
     let call = call(&clock, &cancel);
     withdraw(&store, &input, &call)?;
@@ -3687,7 +4464,7 @@ fn scratch_that_may_be_a_launched_writers_needs_its_attempt_directory() -> TestR
 // Spec: docs/specs/disk.md#bounded-sweeps
 fn scratch_kept_for_a_cargo_lock_keeps_its_marker() -> TestResult {
     use provenant_core::Clock;
-    let (_temp, context, store, input, attempt) = seeded()?;
+    let (_temp, context, store, input, attempt) = seeded_writer()?;
     let (clock, cancel) = (clock(), CancelToken::new());
     let call = call(&clock, &cancel);
     withdraw(&store, &input, &call)?;

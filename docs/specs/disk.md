@@ -76,31 +76,78 @@ attempts are never collected by a cap.
 - Why: a single large settled attempt must not hold the volume hostage until
   its idle age passes, while uncertain measurement must never authorise removal.
 
-The sealed settlement disposition decides whether a writer's private Git is
-still needed: `WRITER_SETTLED` is sealed only once the host branch contains the
-lane's verified head. Settlement must also have completed, and the private view
-must hold nothing more: its branch still ends at that head, its index matches it
-and no unfinished merge was retained. GC reads the branch and index when it
-decides, because a process can commit or stage after settlement. The binding
-that names the private view is permanent, and the import receipt also completes
-for a writer cancelled before its import or whose worktree was removed, so
-neither proves anything. A writer whose work the
-host holds follows `gc.idle` like any other attempt. Any other launched writer's
-private Git can be the only copy of its work, so no age, cap or grace collects
-it, and the report names why. The same holds when the attempt directory that
-would prove it is missing.
+The sealed settlement disposition decides whether a writer's private Git is still
+needed. `WRITER_SETTLED` is sealed only once the host branch contains the lane's
+verified head, settlement must also have completed, and no retained-index or
+private-merge marker may exist. The binding that names the private view is
+permanent, and the import receipt also completes for a writer cancelled before its
+import or whose worktree was removed, so neither proves anything. Any other
+launched writer's `tmp` is kept whole, at any age, cap or grace, and the report
+names why. The same holds when the attempt directory that would prove it is
+missing.
 
-One proof guards every removal of a writer's `tmp`: a scheduled pass, its preview, the
-grace release, and the reconciliation that runs when settlement releases custody
-(a tick, a reboot or a retry). A removal cannot be written without it, and it is
-taken under the locks the removal holds. Work kept for a person (staged paths, an
-unfinished merge, commits the host lacks, a view that could not be read, a missing
-attempt directory) stays whatever settled the attempt. Reconciliation then drops
-the retained marker, as it does for a refused import, so neither it nor the scratch
-pass, which reads only marked attempts, repeats the Git proof. A view that
-settlement still reads keeps its marker and is judged again once settlement completes.
-The proof reads the index through a throwaway repository outside the attempt, so a
-preview writes nothing to it.
+A lane's `tmp` is temporary by contract: its work belongs in its worktree or in Git.
+
+The invariant is that deleting scratch never deletes a Git object the host lacks.
+Such an object can live only in the view's own object store, so a settled writer's
+`tmp` is freed one of two ways, decided by one proof taken under the locks the
+removal holds:
+
+- Free all of `tmp` when the host holds everything in the view. The view's
+  identities match the sealed binding and no Git operation is open (a leftover
+  `index.lock` counts as one). Every object in the view's own store, loose by name
+  and packed from each pack's index, is in the host's store; the view's alternates
+  are never read, and a pack without an index counts as not held. Each index equals
+  the settled head's tree and none is split. The view has no registration but the
+  lane's own. The host borrows no objects from the run store, directly or through
+  nested alternates; alternates that cannot be followed safely (a quoted path, more
+  than 8 levels, more than 64 stores, a file over 1 MiB) count as borrowing. The
+  free renames `tmp` to `tmp.free` in the same scratch root without replacing
+  anything, syncs the directory, then deletes it. The rename is the commit point:
+  before it the view is whole and is proved again, after it there is no view, only a
+  remainder. Scheduled GC finishes a remainder on its own at any age and under any
+  scratch cap; beside a `tmp` it waits for that `tmp`, and the removal finishes it
+  first. An attempt that is continuing or whose settlement effects are not done waits
+  as usual, as does a view kept whole, with its remainder. Reconcile finishes either
+  as it removes. The retained marker and the scratch root go only once it is gone. A
+  remainder that cannot be deleted is reported and keeps `tmp` and the marker. A
+  preview counts its bytes and writes nothing. Whatever a lane leaves under `tmp.free`
+  is temporary by contract, and never changes how `tmp` is judged.
+- Otherwise trim: free everything in `tmp` except the bound candidate's
+  `git-common` and `git-objects`, in place, so the sealed paths stay valid. The
+  retained marker is dropped only once the trim is complete, and an interrupted trim
+  is repeated by the next pass. A kept private Git has no age limit and no other
+  release: it costs a few megabytes per view (about 4 MB measured), while the build
+  output beside it, which is almost all of `tmp`, is gone. A view that is readable
+  but not provably held is trimmed too: one with another registration, more than
+  1,000,000 objects, an index or a pack index over 64 MiB, or a host whose alternates
+  cannot be followed as above.
+
+A view that cannot be read is kept whole and tried again: a missing or swapped part,
+a missing host repository or index, a Git call that times out, a spent pass or
+preview budget, or a cancelled pass. The same keep applies to everything settlement
+has not finished with, and for a writer whose worktree lies inside its own `tmp`,
+which no launch mode does. No ref, stash, reflog or reachability rule is needed: each is
+only a name for an object, and the store is what a removal deletes.
+
+The host is the primary checkout sealed at launch (the sealed request's project only
+when there is none, since that can be a lane worktree pruned after its merge), never
+the view's alternates. The proof costs one `git cat-file --batch-check`, one
+`git show-index` per pack and one `git diff-index` per index. All run in the
+host, and `diff-index` reads a copy of the index kept outside the attempt, so a
+preview writes nothing to the attempt and reports the bytes a trim would free. Every Git call shares the caller's
+cancellation and what is left of its pass or preview budget, up to 10 seconds per
+view.
+- Rejected: reachability from a host ref, because a squash merge deletes the branch
+  and so would keep almost every finished writer; existence in the host store is the
+  rule, and scratch is not a backup of what the host later prunes. `WRITER_SETTLED`
+  is sealed only once the host branch contains the head, so losing that head later
+  needs someone to delete the branch in the host and Git to prune it. Keeping the
+  private Git for every such head would grow without limit in a repository that
+  squash-merges. Deciding by the
+  refs, stashes and reflogs in the view, which name work but are not the work: any
+  unnamed or packed object escaped them. Keeping all of `tmp` for a view with work
+  the host lacks, which held about 2.5 GB of build output for 138 MB of Git.
 - Why: reading the binding as unimported work kept every finished writer's
   scratch, while a grace that ignored the disposition could delete real commits.
 
@@ -220,9 +267,10 @@ revisits that project next pass; a cancelled store call is cancellation, never a
 retirement-authority failure. Within each resume page, scratch
 candidates are ranked largest first by a bounded best-effort census; the
 sequence cursor still advances past the whole page, so a stop resumes without
-repeating work. The candidates are the attempts with a scratch root on disk, not
-the rows that carry the retained marker, which also drives Git cleanup retries
-and outlives the directory. A measurement that decides a candidate has its own
+repeating work. The candidates are the attempts that both carry the retained
+marker and have a scratch root on disk: a scratch root without the marker is not
+visited, and a marked row whose directory is gone is not a candidate (the marker
+also drives Git cleanup retries and outlives the directory). A measurement that decides a candidate has its own
 allowance (half of `gc.sweep_budget`, or what is left of the preview budget), so
 one large tree never leaves the rest undecided: a walk that outlasts it keeps the
 tree, reports it and moves on. After collecting, an applied pass

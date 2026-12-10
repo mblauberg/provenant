@@ -17,14 +17,16 @@ use std::{
     time::Duration,
 };
 
+mod proof;
 mod view;
 pub(crate) mod worktree;
+pub(crate) use proof::{ViewState, view_holds_only};
 #[cfg(test)]
 use view::object_binding;
 pub(crate) use view::{
     IndexSync, NATIVE_INDEX_REMEDY, ObjectSource, bound_source, incomplete_git_operation,
     merge_objects, prepare_bound, prepare_read_only, private_tip, rebase_operation_ref,
-    sync_native_index, update_private_tip, view_holds_only,
+    sync_native_index, update_private_tip,
 };
 #[cfg(test)]
 pub(crate) use view::{bind, followed_native_index, prepare_refs, seed_native_index};

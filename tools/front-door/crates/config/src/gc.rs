@@ -197,7 +197,7 @@ retention_classes! {
         owner: Run,
         adapter: attempt_scratch,
         eligibility: Declared,
-        detail: "released, unreserved attempt; finished work, unowned idle lifetime, over-cap scratch or unreadable record past the grace",
+        detail: "released, unreserved attempt; finished work, unowned idle lifetime, over-cap scratch or unreadable record past the grace; a launched writer's private Git the host may lack is kept",
         settings: ["gc.idle", "gc.attempt_scratch_max", "gc.scratch_grace"],
         triggers: GC
     },
