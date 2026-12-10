@@ -190,6 +190,10 @@ pub enum TransportError {
     Unreadable { cause: GitConfigCause },
     #[error("could not resolve lane roots during {step}: {detail}")]
     LaneRoots { step: &'static str, detail: String },
+    /// The host's declared lane-writable paths could not be read, so the roots
+    /// a lane can write are unknown. The detail names the file and key.
+    #[error("lane path declarations could not be read: {detail}")]
+    UnreadableDeclarations { detail: String },
     /// A malformed port table is a port error, not a Git configuration error.
     /// The detail already names the file and key that must be corrected.
     #[error("port configuration could not be read: {detail}")]
@@ -216,7 +220,9 @@ impl LaneRoots {
         Self(all, Vec::new())
     }
 
-    /// The lane areas of a project checkout: its configured worktrees and scratch.
+    /// The lane areas of a project checkout: its configured worktrees and
+    /// scratch, and the directories the host declares writable for its lanes
+    /// (`shared_paths` and `writer_writes`).
     pub fn project(root: &Path, host_state: &Path) -> Result<Self, TransportError> {
         let ports =
             provenant_config::PortTable::read_for(Some(root), host_state).map_err(|error| {
@@ -224,22 +230,32 @@ impl LaneRoots {
                     detail: error.to_string(),
                 }
             })?;
-        Ok(Self::project_roots(root, ports))
+        Self::project_roots(root, ports, Some(host_state))
     }
 
     /// Project-declared roots when the caller has no validated host state to
-    /// read host-level port overrides from.
+    /// read host-level port overrides and declared writable paths from.
     pub fn project_without_host_state(root: &Path) -> Result<Self, TransportError> {
         let ports = provenant_config::PortTable::read_project_only(root).map_err(|error| {
             TransportError::UnreadablePorts {
                 detail: error.to_string(),
             }
         })?;
-        Ok(Self::project_roots(root, ports))
+        Self::project_roots(root, ports, None)
     }
 
-    fn project_roots(root: &Path, ports: provenant_config::PortTable) -> Self {
-        Self::layout_roots(root, ports, true)
+    /// The one place a project's lane-writable roots are assembled: the layout
+    /// the port table compiles, plus any declared writable directory.
+    fn project_roots(
+        root: &Path,
+        ports: provenant_config::PortTable,
+        host_state: Option<&Path>,
+    ) -> Result<Self, TransportError> {
+        let mut roots = Self::layout_roots(root, ports, true).into_paths();
+        if let Some(host_state) = host_state {
+            roots.extend(declared_writes(root, host_state)?);
+        }
+        Ok(Self::new(roots))
     }
 
     /// Host-managed roots beneath a common Git directory with no project
@@ -369,6 +385,55 @@ impl LaneRoots {
                 || path.ancestors().skip(1).any(|parent| resolve(parent).starts_with(root))
         })
     }
+}
+
+/// The directories the host declares writable for the lanes of the project
+/// checked out at `root`: its `shared_paths` and its `writer_writes` (the
+/// project's list replacing the host's). A lane writes there, so a Git
+/// configuration that includes a file from, or names a program in, one is as
+/// lane-controlled as a worktree. `read_paths` stay out: a lane cannot write
+/// them. A checkout with no project identity declares nothing.
+/// Spec: docs/specs/consumer-contract.md#lane-paths-and-dependency-preparation-are-declared-not-compiled-in
+fn declared_writes(root: &Path, host_state: &Path) -> Result<Vec<PathBuf>, TransportError> {
+    let Some(project) = provenant_config::project_id_for_path(root) else {
+        return Ok(Vec::new());
+    };
+    let project = project.to_string();
+    let unreadable = |error: std::io::Error| TransportError::UnreadableDeclarations {
+        detail: cause_text(error),
+    };
+    let lanes: provenant_config::lanes_config::LanesSettings =
+        provenant_config::read_domain(host_state, "lanes").map_err(unreadable)?;
+    let run = crate::run_config::RunConfig::read(host_state).map_err(unreadable)?;
+    let shared = lanes
+        .projects
+        .get(&project)
+        .map(|settings| settings.shared_paths.as_slice())
+        .unwrap_or_default();
+    let home = shared
+        .iter()
+        .any(|entry| entry.starts_with("~"))
+        .then(account_home)
+        .flatten();
+    let mut declared: Vec<PathBuf> = run
+        .writer_write_roots_for(&project)
+        .map(Path::to_path_buf)
+        .collect();
+    declared.extend(
+        shared
+            .iter()
+            .filter_map(|entry| match entry.strip_prefix("~") {
+                Ok(relative) => home.as_ref().map(|home| home.join(relative)),
+                Err(_) => Some(root.join(entry)),
+            }),
+    );
+    Ok(declared)
+}
+
+/// The current account's home directory, for a `~/` declared path.
+fn account_home() -> Option<PathBuf> {
+    let account = provenant_os::sys::account(provenant_os::sys::Account::Current).ok()??;
+    Some(PathBuf::from(account.home))
 }
 
 pub(crate) fn normalise(path: &Path) -> PathBuf {
@@ -719,6 +784,60 @@ mod tests {
         assert_eq!(entries[2].file(Path::new("/repo")), None);
         assert!(parse_listing(b"file:x", &test_ctx()).is_err());
         assert!(parse_listing(b"", &test_ctx()).is_ok_and(|entries| entries.is_empty()));
+        Ok(())
+    }
+
+    /// A directory the host declares writable for a project's lanes is as
+    /// lane-controlled as its worktrees, so a Git configuration read from one is
+    /// refused. A `read_paths` entry is not writable and is not a lane root.
+    #[test]
+    fn declared_writable_paths_are_lane_roots_and_read_paths_are_not() -> TestResult {
+        let temp = tempfile::tempdir()?;
+        let base = std::fs::canonicalize(temp.path())?;
+        let root = base.join("project");
+        let state = base.join("state");
+        let writes = base.join("writes");
+        for dir in [root.join(".git"), state.clone(), writes.clone()] {
+            std::fs::create_dir_all(dir)?;
+        }
+        let id = provenant_config::project_id_for_path(&root).ok_or("project id")?;
+        let file_in = |dir: PathBuf| dir.join("extra.cfg");
+        let refused = |roots: &LaneRoots, file: PathBuf| -> TestResult {
+            let origin = format!("file:{}", file.display());
+            let entries = parse_listing(&listing(&[(&origin, "user.name\nsomeone")]), &test_ctx())?;
+            let outcome = check_listing(&entries, &root, roots, &test_ctx());
+            assert!(
+                matches!(outcome, Err(TransportError::LaneConfig { .. })),
+                "{file:?}: {outcome:?}"
+            );
+            Ok(())
+        };
+
+        // Nothing declared: only the compiled layout is a lane root.
+        let roots = LaneRoots::project(&root, &state)?;
+        assert!(!roots.contains(&file_in(root.join("shared/locks"))));
+        assert!(!roots.contains(&file_in(writes.clone())));
+
+        std::fs::write(
+            state.join("config.toml"),
+            format!(
+                "schema_version = 1\n\
+                 [domains.lanes.projects.\"{id}\"]\n\
+                 shared_paths = ['shared/locks']\n\
+                 read_paths = ['host-scripts']\n\
+                 [domains.run.projects.\"{id}\"]\n\
+                 writer_writes = ['{}']\n",
+                writes.display()
+            ),
+        )?;
+        let roots = LaneRoots::project(&root, &state)?;
+        refused(&roots, file_in(root.join("shared/locks")))?;
+        refused(&roots, file_in(writes.clone()))?;
+        assert!(!roots.contains(&file_in(root.join("host-scripts"))));
+        assert!(!roots.contains(&file_in(root.join("shared"))));
+        // Without host state the declarations are unavailable, as host ports are.
+        let without = LaneRoots::project_without_host_state(&root)?;
+        assert!(!without.contains(&file_in(root.join("shared/locks"))));
         Ok(())
     }
 

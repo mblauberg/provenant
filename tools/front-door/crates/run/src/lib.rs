@@ -282,6 +282,7 @@ impl From<&provenant_confinement::transport::TransportError> for TransportRefusa
             TransportError::LaneProgram { .. } => Self::LaneProgram,
             TransportError::Unreadable { .. }
             | TransportError::UnreadablePorts { .. }
+            | TransportError::UnreadableDeclarations { .. }
             | TransportError::LaneRoots { .. } => Self::Unreadable,
         }
     }

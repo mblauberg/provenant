@@ -12,7 +12,7 @@ pub(super) struct Context<'a> {
     pub common_git: Option<&'a Path>,
     pub worktree_gitdir: Option<&'a Path>,
     pub writer: bool,
-    pub settings: Option<&'a crate::domains::ProjectLanesConfig>,
+    pub settings: Option<&'a provenant_config::lanes_config::ProjectLanesConfig>,
     pub project: &'a str,
     pub policy: &'a provenant_records::policy::Policy,
 }
@@ -433,7 +433,7 @@ mod tests {
                 nested_confinement: false,
             },
         })?;
-        let settings = crate::domains::ProjectLanesConfig {
+        let settings = provenant_config::lanes_config::ProjectLanesConfig {
             shared_paths: vec![
                 ".claude".into(),
                 "shared/locks".into(),
@@ -753,7 +753,7 @@ mod tests {
                 nested_confinement: false,
             },
         })?;
-        let settings = crate::domains::ProjectLanesConfig {
+        let settings = provenant_config::lanes_config::ProjectLanesConfig {
             exec_roots: vec!["vendor-tools".into(), "file".into()],
             ..Default::default()
         };
@@ -862,7 +862,7 @@ mod tests {
                 nested_confinement: false,
             },
         })?;
-        let settings = crate::domains::ProjectLanesConfig {
+        let settings = provenant_config::lanes_config::ProjectLanesConfig {
             exec_roots: vec!["tools-link".into()],
             ..Default::default()
         };
@@ -931,7 +931,7 @@ mod tests {
             path,
             scope: PathScope::Subtree,
         };
-        let settings = crate::domains::ProjectLanesConfig {
+        let settings = provenant_config::lanes_config::ProjectLanesConfig {
             shared_paths: vec!["both".into()],
             read_paths: vec![
                 "host-scripts".into(),
@@ -1095,7 +1095,7 @@ mod tests {
             path,
             scope: PathScope::Subtree,
         };
-        let settings = crate::domains::ProjectLanesConfig {
+        let settings = provenant_config::lanes_config::ProjectLanesConfig {
             exec_roots: vec!["vendor-tools".into()],
             ..Default::default()
         };

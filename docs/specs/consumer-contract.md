@@ -81,18 +81,26 @@ paths, and show each entry's key in the launch receipt's `project_paths`;
 already covers resolves to the shared grant. A directory name that earlier
 layouts used, such as `.agent-run`, carries no grant and no Git-transport
 classification unless declared; `read_paths` is the replacement for its old
-read grant. For dependencies, `build.prepare` is the one mechanism when a
-project declares it. Only a project with no `build.prepare` gets the fallback:
-a writer worktree with a pnpm lockfile and no completed install receives
-`pnpm install --frozen-lockfile` on the host before its provider starts
-(`lanes.prepare_deps`), because a sandboxed lane cannot reach the network or
-the package store and a lockfile is a repository-neutral signal. The skipped
-launch receipt names `build_prepare_declared` when the port wins.
+read grant. A directory a lane can write is never trusted for host Git
+configuration or programs, so each declared `shared_paths` entry and each
+`writer_writes` entry (the project's list replacing the host's) is a lane root
+for the Git-transport guard, beside the worktrees; `read_paths` is not, since a
+lane cannot write there. For dependencies, `build.prepare` is the one mechanism
+for a worktree it prepared: the receipt it leaves in the worktree's private Git
+directory holds the digest of the effective declaration. Any other writer
+worktree (one added with plain Git, or one whose step failed or predates the
+declaration) gets the fallback: with a pnpm lockfile and no completed install it
+receives `pnpm install --frozen-lockfile` on the host before its provider
+starts (`lanes.prepare_deps`), because a sandboxed lane cannot reach the
+network or the package store and a lockfile is a repository-neutral signal.
+Either way a writer worktree has its dependencies exactly one way. The skipped
+launch receipt names `build_prepare_ran` when the port wins.
 
 - Why: a repository must be able to read every grant and installer that applies to
   it from its own declarations, and two installers in one worktree can race or
   disagree on flags.
-- Owner: `crates/cli/src/run/provider/confinement.rs`, `crates/cli/src/run/provider/preparation.rs`
+- Owner: `crates/cli/src/run/provider/confinement.rs`, `crates/cli/src/run/provider/preparation.rs`,
+  `crates/confinement/src/transport.rs`, `crates/run/src/build/prepare.rs`
 
 ## Commands
 

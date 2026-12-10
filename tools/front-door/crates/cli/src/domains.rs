@@ -1,9 +1,9 @@
 //! The binary edge registers the closed aggregate of landed domain owners.
+use provenant_config::lanes_config::LanesSettings;
 use provenant_config::{DomainConfig, DomainSection, DomainSections, FieldMetadata, SectionError};
 use provenant_records::landing::STRATEGY_CHOICES;
 pub use provenant_records::landing::{Compose, GateKind, Strategy};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -741,73 +741,6 @@ timeout_seconds = 60
     FieldMetadata::int("land.tiers.{tier}.local_gate.timeout_seconds", 1, i64::MAX),
 ]);
 
-pub use provenant_records::UserSkillsMode;
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct LanesSettings {
-    pub user_skills: UserSkillsMode,
-    pub skill_stage_max_bytes: u64,
-    #[serde(default)]
-    pub projects: std::collections::BTreeMap<String, ProjectLanesConfig>,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ProjectLanesConfig {
-    #[serde(default)]
-    pub user_skills: Option<UserSkillsMode>,
-    #[serde(default)]
-    pub shared_paths: Vec<PathBuf>,
-    /// Existing paths this project's writers may read but not write.
-    #[serde(default)]
-    pub read_paths: Vec<PathBuf>,
-    /// Capability grants for this project's writer lanes.
-    #[serde(default)]
-    pub grants: Vec<String>,
-    #[serde(default)]
-    pub exec_roots: Vec<PathBuf>,
-}
-
-impl Default for LanesSettings {
-    fn default() -> Self {
-        Self {
-            user_skills: UserSkillsMode::default(),
-            skill_stage_max_bytes: 16 * 1024 * 1024,
-            projects: Default::default(),
-        }
-    }
-}
-
-impl LanesSettings {
-    pub fn user_skills_for(&self, project: Option<&str>) -> UserSkillsMode {
-        project
-            .and_then(|id| self.projects.get(id))
-            .and_then(|p| p.user_skills)
-            .unwrap_or(self.user_skills)
-    }
-}
-
-impl DomainConfig for LanesSettings {
-    fn validate(&self) -> Vec<SectionError> {
-        Vec::new()
-    }
-}
-
-const LANES_SECTION: DomainSection = DomainSection::new::<LanesSettings>(
-    "lanes",
-    |_| "user_skills = \"discover\"\nskill_stage_max_bytes = 16777216\n",
-)
-.with_fields(&[
-    FieldMetadata::enumeration("user_skills", &["discover", "off"]),
-    FieldMetadata::new("skill_stage_max_bytes", "int"),
-    FieldMetadata::enumeration("projects.{project}.user_skills", &["discover", "off"]),
-    FieldMetadata::new("projects.{project}.shared_paths", "array"),
-    FieldMetadata::new("projects.{project}.read_paths", "array"),
-    FieldMetadata::new("projects.{project}.grants", "array"),
-    FieldMetadata::new("projects.{project}.exec_roots", "array"),
-]);
-
 // A slice keeps the section count derived from the entries themselves. A
 // hand-maintained array length went stale when two branches each added a
 // section, breaking the build; there is no length here to forget to update.
@@ -823,7 +756,7 @@ static ENTRIES: &[DomainSection] = &[
     provenant_fabric_runtime::config::SECTION,
     provenant_confinement::run_config::SECTION,
     PR_SECTION,
-    LANES_SECTION,
+    provenant_config::lanes_config::SECTION,
     crate::steward::SECTION,
     provenant_config::HOOKS_SECTION,
 ];
@@ -834,9 +767,11 @@ pub static SECTIONS: DomainSections<Domains> = DomainSections::new(ENTRIES);
 mod tests {
     use super::*;
     use crate::config_shape::{covered_by, typed_paths};
+    use provenant_config::lanes_config::ProjectLanesConfig;
     use provenant_core::{PathResolver, Roots};
+    use provenant_records::UserSkillsMode;
     use serde_json::json;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
 
     fn registry_declarations() -> Vec<String> {
         let registry: serde_json::Value =
