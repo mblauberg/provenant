@@ -105,13 +105,14 @@ removal holds:
   free renames `tmp` to `tmp.free` in the same scratch root without replacing
   anything, syncs the directory, then deletes it. The rename is the commit point:
   before it the view is whole and is proved again, after it there is no view, only a
-  remainder. Scheduled GC, at any age and under any scratch cap, and reconcile
-  finish a remainder before any other removal of that attempt's scratch; a view kept
-  whole keeps its remainder. The retained marker and the scratch root go only once
-  it is gone. A remainder that cannot be
-  deleted is reported and keeps `tmp` and the marker. A preview counts its bytes
-  and writes nothing. Whatever a lane leaves under `tmp.free` is temporary by
-  contract, and never changes how `tmp` is judged.
+  remainder. Scheduled GC finishes a remainder on its own at any age and under any
+  scratch cap; beside a `tmp` it waits for that `tmp`, and the removal finishes it
+  first. An attempt that is continuing or whose settlement effects are not done waits
+  as usual, as does a view kept whole, with its remainder. Reconcile finishes either
+  as it removes. The retained marker and the scratch root go only once it is gone. A
+  remainder that cannot be deleted is reported and keeps `tmp` and the marker. A
+  preview counts its bytes and writes nothing. Whatever a lane leaves under `tmp.free`
+  is temporary by contract, and never changes how `tmp` is judged.
 - Otherwise trim: free everything in `tmp` except the bound candidate's
   `git-common` and `git-objects`, in place, so the sealed paths stay valid. The
   retained marker is dropped only once the trim is complete, and an interrupted trim

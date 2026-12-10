@@ -4181,6 +4181,48 @@ fn a_remainder_is_finished_whatever_its_age_or_the_scratch_cap() -> TestResult {
 
 #[test]
 // Spec: docs/specs/disk.md#scratch-and-cache-custody
+fn a_remainder_beside_tmp_waits_for_that_tmp() -> TestResult {
+    let (_temp, context, store, input, attempt) = seeded()?;
+    let (clock, cancel) = (clock(), CancelToken::new());
+    let call = call(&clock, &cancel);
+    withdraw(&store, &input, &call)?;
+    let root = scratch_root_of(&attempt);
+    let (tmp, planted) = (root.join("tmp"), root.join("tmp.free"));
+    for dir in [&tmp, &planted] {
+        fs::DirBuilder::new().mode(0o700).create(dir)?;
+        fs::write(dir.join("payload"), b"small")?;
+    }
+    let unowned = |_: &AttemptRecord, _: &CanonicalRequest| ScratchOwner::Unowned;
+    let policy = ScratchPolicy {
+        scratch_cap_bytes: 1 << 20,
+        owner: Some(&unowned),
+        ..ScratchPolicy::new(7 * 86_400)
+    };
+    let state = Directory::open_anchor(context.state_root.as_path())?;
+    let pass = |days: i64| -> crate::Result<ProviderStateGc> {
+        let now = WallTime::from_micros(200 + days * DAY_MICROS)?;
+        store.gc_temporary(
+            &state,
+            &policy,
+            now,
+            false,
+            &call,
+            &RetentionScan::default(),
+        )
+    };
+    // Under the idle age and the cap, `tmp` decides, so both stay.
+    let early = pass(3)?;
+    assert!(early.attempt_tmp.is_empty(), "{early:?}");
+    assert!(tmp.is_dir() && planted.is_dir());
+    // Once `tmp` is due, the remainder goes first and then `tmp`.
+    let due = pass(8)?;
+    assert_eq!(due.attempt_tmp.len(), 1, "{due:?}");
+    assert!(!root.exists(), "{due:?}");
+    Ok(())
+}
+
+#[test]
+// Spec: docs/specs/disk.md#scratch-and-cache-custody
 fn a_planted_remainder_never_changes_how_tmp_is_judged() -> TestResult {
     use provenant_core::Clock;
     for kind in ["directory", "file", "link"] {

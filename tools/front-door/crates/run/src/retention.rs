@@ -780,16 +780,18 @@ impl RunStore {
                         let idle = i64::try_from(policy.idle_seconds)
                             .unwrap_or(i64::MAX)
                             .saturating_mul(1_000_000);
-                        // A freed remainder is always owed, whatever its age or the cap.
+                        // A freed remainder with no `tmp` beside it is owed, whatever its
+                        // age or the cap. Beside a `tmp`, that `tmp` decides; any error
+                        // but not-found on it means it may be there.
                         let remainder = || {
-                            std::fs::symlink_metadata(
-                                crate::plan::scratch_root(
-                                    self.context.state_root.as_path(),
-                                    record.attempt_id,
-                                )
-                                .join(crate::artifacts::FREED),
-                            )
-                            .is_ok()
+                            let scratch = crate::plan::scratch_root(
+                                self.context.state_root.as_path(),
+                                record.attempt_id,
+                            );
+                            std::fs::symlink_metadata(scratch.join("tmp"))
+                                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+                                && std::fs::symlink_metadata(scratch.join(crate::artifacts::FREED))
+                                    .is_ok()
                         };
                         let over_cap = || {
                             policy.scratch_cap_bytes > 0
