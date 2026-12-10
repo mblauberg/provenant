@@ -733,7 +733,6 @@ mod tests {
         assert_eq!(progress.next_micros, interval.as_micros() as i64);
     }
 
-    // Spec: docs/specs/lane-contracts.md#observation-events
     #[test]
     fn a_clock_that_stepped_back_re_indexes_every_graph() {
         let hour = 3_600_000_000;
@@ -742,6 +741,7 @@ mod tests {
         assert_eq!(index_graphs_since(2 * hour, hour), 0);
     }
 
+    // Spec: docs/specs/lane-contracts.md#observation-events
     #[test]
     fn oversized_forge_metadata_is_bounded_with_explicit_truncation() {
         let payload = json!({"check_run":{"id":1,"head_sha":"abc",
