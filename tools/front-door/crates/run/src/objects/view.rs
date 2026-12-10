@@ -62,6 +62,12 @@ pub(crate) fn copy_index(
     Ok(())
 }
 
+/// What `git-common/objects/info/alternates` holds: the view's own object store,
+/// which reaches the host's through its own alternates.
+pub(super) fn common_alternates(objects: &Path) -> Vec<u8> {
+    format!("{}\n", quote_alternate(objects)).into_bytes()
+}
+
 pub(crate) fn prepare_refs(
     git: &Path,
     repo: &VerifiedRepo,
@@ -112,7 +118,14 @@ fn prepare_refs_from(
         Err(error) => return Err(error.into()),
     }
     write(&common, "HEAD", head.as_bytes())?;
-    directory(&common, OsStr::new("objects"))?;
+    // The lane's objects live in git-objects, so a tool that borrows this
+    // directory as an alternate must be pointed there to find what its refs name.
+    let store = directory(&common, OsStr::new("objects"))?;
+    write(
+        &directory(&store, OsStr::new("info"))?,
+        "alternates",
+        &common_alternates(&scratch.current_path()?.join("git-objects")),
+    )?;
     directory(&common, OsStr::new("refs"))?;
     // Git's view of the lane is a registered linked worktree: the private
     // gitdir sits below the common dir, carries its backlink to the checkout

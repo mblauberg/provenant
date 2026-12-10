@@ -331,6 +331,8 @@ fn shared_git_state_writes_are_scoped_and_host_owned_paths_stay_read_only()
         common.join("config.worktree.lock"),
         objects.join("info/alternates"),
         objects.join("info/http-alternates"),
+        common.join("objects/info/alternates"),
+        common.join("objects/info/http-alternates"),
     ] {
         assert!(
             rule_index_with_targets(

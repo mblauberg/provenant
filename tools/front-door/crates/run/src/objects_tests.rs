@@ -4774,3 +4774,131 @@ fn host_git_uses_the_pinned_attempt_common_directory() -> TestResult {
     );
     Ok(())
 }
+
+/// A directory that stands in for Git's exec path. Every Git run it starts
+/// counts its depth in the environment, logs its arguments, and stops at
+/// depth 6 or after 200 runs, so a tool that fetches without end still ends.
+fn bounded_exec_path(fixture: &Fixture, name: &str) -> TestResult<PathBuf> {
+    let exec = fixture.root.join(format!("bounded-exec-{name}"));
+    fs::create_dir(&exec)?;
+    let real = git(
+        &fixture.git,
+        &fixture.home,
+        &fixture.root,
+        None,
+        &["--exec-path"],
+    )?;
+    for entry in fs::read_dir(String::from_utf8(real.stdout)?.trim())? {
+        let entry = entry?;
+        if entry.file_name() != "git" {
+            symlink(entry.path(), exec.join(entry.file_name()))?;
+        }
+    }
+    let script = exec.join("git");
+    fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\n\
+             d=${{LAZY_DEPTH:-0}}; d=$((d+1)); LAZY_DEPTH=$d; export LAZY_DEPTH\n\
+             echo \"$d $*\" >> \"$LAZY_LOG\"\n\
+             [ \"$d\" -le 6 ] && [ \"$(wc -l < \"$LAZY_LOG\")\" -le 200 ] || exit 97\n\
+             GIT_EXEC_PATH='{}'; export GIT_EXEC_PATH\n\
+             exec '{}' \"$@\"\n",
+            exec.display(),
+            fixture.git.display()
+        ),
+    )?;
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755))?;
+    Ok(exec)
+}
+
+/// Fetch from a promisor remote into a partial clone that borrows `common`'s
+/// objects as an alternate, as a lane's tool may. Returns the exit status and
+/// how many lazy fetches Git started, which a missing object makes it repeat.
+fn borrowing_fetch(fixture: &Fixture, name: &str, common: &Path) -> TestResult<(bool, usize)> {
+    let remote = fixture.root.join(format!("remote-{name}"));
+    fs::create_dir(&remote)?;
+    let remote_git = |args: &[&str]| git(&fixture.git, &fixture.home, &remote, None, args);
+    remote_git(&["init", "-q", "-b", "master"])?;
+    for (key, value) in [
+        ("uploadpack.allowFilter", "true"),
+        ("uploadpack.allowAnySHA1InWant", "true"),
+    ] {
+        remote_git(&["config", key, value])?;
+    }
+    fs::write(remote.join("file"), "remote\n")?;
+    remote_git(&["add", "file"])?;
+    remote_git(&["commit", "-qm", "remote"])?;
+    let want = oid(remote_git(&["rev-parse", "HEAD"])?)?.to_string();
+    let borrower = fixture.root.join(format!("borrower-{name}"));
+    git(
+        &fixture.git,
+        &fixture.home,
+        &fixture.root,
+        None,
+        &[
+            "init",
+            "-q",
+            "--bare",
+            borrower.to_str().ok_or("path is not UTF-8")?,
+        ],
+    )?;
+    fs::write(
+        borrower.join("objects/info/alternates"),
+        format!("{}\n", common.join("objects").display()),
+    )?;
+    let borrower_git = |args: &[&str]| git(&fixture.git, &fixture.home, &borrower, None, args);
+    borrower_git(&[
+        "remote",
+        "add",
+        "origin",
+        remote.to_str().ok_or("path is not UTF-8")?,
+    ])?;
+    for (key, value) in [
+        ("remote.origin.promisor", "true"),
+        ("remote.origin.partialclonefilter", "blob:none"),
+    ] {
+        borrower_git(&["config", key, value])?;
+    }
+    let exec = bounded_exec_path(fixture, name)?;
+    let log = fixture.root.join(format!("{name}.log"));
+    fs::write(&log, "")?;
+    let status = Command::new(exec.join("git"))
+        .env_clear()
+        .envs(provenant_os::fixture::fixture_git_settings())
+        .env("PATH", format!("{}:/usr/bin:/bin", exec.display()))
+        .env("HOME", &fixture.home)
+        .env("GIT_EXEC_PATH", &exec)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("LAZY_LOG", &log)
+        .current_dir(&borrower)
+        .args(["fetch", "--no-tags", "--filter=blob:none", "origin", &want])
+        .output()?
+        .status;
+    let lazy = fs::read_to_string(&log)?
+        .lines()
+        .filter(|line| line.contains("negotiationAlgorithm=noop"))
+        .count();
+    Ok((status.success(), lazy))
+}
+
+#[test]
+fn a_tool_borrowing_the_common_directory_finds_every_object_its_refs_name() -> TestResult {
+    let mut fixture = Fixture::new("sha1")?;
+    let (_attempt, scratch) = fixture.overlay()?;
+    let common = scratch.join("git-common");
+    // The lane's commit is in git-objects only, and its ref is in git-common.
+    assert!(object_path(&scratch.join("git-objects"), fixture.head).is_file());
+    assert!(!object_path(&common.join("objects"), fixture.head).exists());
+    let (ok, lazy) = borrowing_fetch(&fixture, "pointed", &common)?;
+    assert_eq!(lazy, 0, "a borrower fetched lazily for the lane's commit");
+    assert!(ok);
+    // Without the pointer, as views of 2.12.8 and earlier are, the same
+    // borrower cannot find it and fetches lazily until the bound stops it.
+    fs::remove_dir_all(common.join("objects/info"))?;
+    let (_, lazy) = borrowing_fetch(&fixture, "bare", &common)?;
+    assert!(lazy > 0, "the control no longer reproduces the loop");
+    Ok(())
+}

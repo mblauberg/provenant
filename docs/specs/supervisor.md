@@ -456,8 +456,10 @@ parent floor requires a profile, and its receipt reports inherited enforcement.
 
 Each writer owns an attempt-private Git view with separate refs, index, objects,
 configuration and credentials, using the repository object store as a read-only
-alternate. The repository's refs, config, alternates, hooks and admin metadata
-stay read-only to lanes. The host imports verified objects and moves the branch
+alternate. The view's common directory carries an `objects/info/alternates` that
+points at the view's object store, so a tool borrowing it finds every object its
+refs name. The repository's refs, config, alternates, hooks and admin metadata
+stay read-only to lanes, as do both alternates files and `http-alternates`. The host imports verified objects and moves the branch
 by compare-and-swap ([launch custody](run-launch.md#admission-and-custody)). The
 lane Git wrapper binds commands that implicitly target its worktree; commands
 with an explicit repository selector, other repositories and transport endpoints
