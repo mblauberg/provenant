@@ -1784,11 +1784,13 @@ fn unified_status_uses_one_row_contract_and_selects_attempts() {
     assert_eq!(rows[1]["id"], "g/parent");
     for row in rows.iter().filter(|row| row["kind"] == "attempt") {
         let target = provenant_cli::Target::parse(row["id"].as_str().unwrap()).unwrap();
-        let resolved =
-            provenant_cli::target::resolve(&target, Want::Attempt { settled: false }, Vec::new, |_| {
-                Ok::<_, std::convert::Infallible>(Some(run.checkpoint.clone()))
-            })
-            .unwrap();
+        let resolved = provenant_cli::target::resolve(
+            &target,
+            Want::Attempt { settled: false },
+            Vec::new,
+            |_| Ok::<_, std::convert::Infallible>(Some(run.checkpoint.clone())),
+        )
+        .unwrap();
         assert_eq!(resolved.attempt_ref.as_deref(), row["attempt_id"].as_str());
         assert_eq!(
             resolved.number.map(|number| number.get()),
