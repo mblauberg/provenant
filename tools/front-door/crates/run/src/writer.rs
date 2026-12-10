@@ -4210,7 +4210,7 @@ mod terminal;
 mod uncommitted_tests;
 pub(crate) use terminal::{
     HostWork, WRITER_SETTLED, WriterTerminal, host_work, pushed_head, retained_marker,
-    terminal_head,
+    sealed_writer, terminal_head,
 };
 #[derive(serde::Serialize)]
 struct WriterManifest {

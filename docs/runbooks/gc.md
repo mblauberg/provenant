@@ -54,6 +54,46 @@ provenant --project /absolute/path/to/repo gc --apply --json
   bytes are unknown when not measured. Previews say what would be collected,
   and a class not reached is unmeasured. An undecided candidate is kept.
 
+## Kept writer scratch
+
+A writer's private Git (`<state>/attempt-scratch/<attempt>/tmp/<candidate>/git-common`
+for refs and the index, `git-objects` for objects) is kept at any age while it may
+be the only copy of the lane's work: staged paths, an unfinished Git operation, an
+object or ref the host repository lacks (a stash, a tag, a side branch, a detached
+HEAD), a refused import, or a view that could not be read. Once reconcile decides
+such a view is kept for a person it drops the attempt's retained marker, so the
+attempt leaves later `provenant gc` reports. Find it by the sealed record beside it:
+
+```sh
+ls <state>/attempts/*/{retained-index.json,private-merge-retained.json,object-import-refused.json} 2>/dev/null
+```
+
+An unreadable view (a Git timeout, an unmounted repository) keeps its marker and is
+tried again by the next pass; fix the cause and let it run. Look at a kept view with
+plain, read-only Git:
+
+```sh
+V=<state>/attempt-scratch/<attempt>/tmp/<candidate>
+view() { GIT_DIR=$V/git-common GIT_COMMON_DIR=$V/git-common GIT_OBJECT_DIRECTORY=$V/git-objects git "$@"; }
+view for-each-ref                       # branches, tags, stash
+view stash list
+view diff --cached --name-status HEAD   # staged paths
+view log --oneline --branches --not <host-head-oid>
+```
+
+Recover it into the host repository, then keep the copy there:
+
+```sh
+view bundle create /tmp/rescue.bundle --all
+git -C <host-checkout> fetch /tmp/rescue.bundle 'refs/heads/*:refs/rescued/*' refs/stash:refs/rescued/stash
+view diff --cached --binary HEAD > /tmp/staged.patch   # later: git apply --index
+```
+
+Release the scratch afterwards by removing that one attempt's `tmp` directory
+(`<state>/attempt-scratch/<attempt>/tmp`); nothing else under the state root
+changes. There is no command for this: `provenant gc` never removes work the host
+lacks.
+
 ## What is removed and when
 
 `RETENTION_CLASSES` in `crates/config/src/gc.rs` declares each class, its

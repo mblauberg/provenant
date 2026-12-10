@@ -99,8 +99,24 @@ attempt directory) stays whatever settled the attempt. Reconciliation then drops
 the retained marker, as it does for a refused import, so neither it nor the scratch
 pass, which reads only marked attempts, repeats the Git proof. A view that
 settlement still reads keeps its marker and is judged again once settlement completes.
-The proof reads the index through a throwaway repository outside the attempt, so a
-preview writes nothing to it.
+The host's own object store answers, never the lane's view. A view is held only
+when its identities match the sealed binding (a missing or swapped part is unreadable,
+never held), no Git operation is under way, and, wherever HEAD or a branch ends, every ref tip in it (all namespaces,
+tags, every stash reflog entry, and a detached HEAD in the common directory or the
+worktree registration) and the settled head exist in the host store, and each index
+equals the settled head's tree. The host is the primary checkout sealed at launch (the sealed request's project only
+when there is none, since that can be a lane worktree pruned after its merge), never
+the view's alternates, and a missing index, request or host repository keeps the
+view. It costs one `git cat-file --batch-check` plus one `git diff-index` per index,
+which runs on a copy outside the attempt, so a preview writes nothing to it. A
+launched writer whose request names a writer but whose binding is missing is kept; a
+read-only attempt has none and frees its scratch.
+- Rejected: reachability from a host ref, because a squash merge deletes the branch
+  and so would keep almost every finished writer; existence in the host store is the
+  rule, and scratch is not a backup of what the host later prunes. Commits found only
+  in a branch reflog, because amended and rebased commits are normally there and the
+  lane replaced them on purpose. Recording the refs copied at launch: a stash the host
+  has since pruned keeps its view, which costs disk, not work.
 - Why: reading the binding as unimported work kept every finished writer's
   scratch, while a grace that ignored the disposition could delete real commits.
 
@@ -220,9 +236,10 @@ revisits that project next pass; a cancelled store call is cancellation, never a
 retirement-authority failure. Within each resume page, scratch
 candidates are ranked largest first by a bounded best-effort census; the
 sequence cursor still advances past the whole page, so a stop resumes without
-repeating work. The candidates are the attempts with a scratch root on disk, not
-the rows that carry the retained marker, which also drives Git cleanup retries
-and outlives the directory. A measurement that decides a candidate has its own
+repeating work. The candidates are the attempts that both carry the retained
+marker and have a scratch root on disk: a scratch root without the marker is not
+visited, and a marked row whose directory is gone is not a candidate (the marker
+also drives Git cleanup retries and outlives the directory). A measurement that decides a candidate has its own
 allowance (half of `gc.sweep_budget`, or what is left of the preview budget), so
 one large tree never leaves the rest undecided: a walk that outlasts it keeps the
 tree, reports it and moves on. After collecting, an applied pass

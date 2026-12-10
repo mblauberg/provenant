@@ -573,6 +573,7 @@ fn settlement_finish_case(
             crate::writer::host_work(&attempt)?,
             crate::writer::HostWork::Held
         );
+        host_store_decides(&attempt, &candidate, &fixture, &private_git)?;
     }
     assert!(
         native_status()?.is_empty(),
@@ -661,6 +662,37 @@ fn settlement_finish_case(
             "{case}: reconcile removed an unfinished merge"
         );
         std::fs::remove_file(&marker)?;
+        // Unreadable may be temporary: the marker stays, and the next pass frees
+        // the view once it reads again.
+        let objects = candidate.join("git-objects");
+        let aside = candidate.join("git-objects.aside");
+        std::fs::rename(&objects, &aside)?;
+        store.set_temporary_retained(id, true, &call)?;
+        let found = store.reconcile_with_observer(id, &providers, &call, &observer)?;
+        assert!(
+            found
+                .iter()
+                .any(|(_, state)| matches!(state, crate::Reconciled::TemporaryRetained { .. })),
+            "{case}: an unreadable view is reported: {found:?}"
+        );
+        assert!(
+            store.temporary_retained(id, &call)?,
+            "{case}: an unreadable view must stay marked for the next pass"
+        );
+        assert!(
+            candidate.is_dir(),
+            "{case}: reconcile removed an unreadable view"
+        );
+        std::fs::rename(&aside, &objects)?;
+        // Work the host lacks outranks everything else a reconcile may see.
+        let stash = candidate.join("git-common/refs/stash");
+        std::fs::write(&stash, format!("{}\n", "2".repeat(40)))?;
+        assert!(
+            !reconcile_frees()?,
+            "{case}: reconcile freed a stash the host lacks"
+        );
+        assert!(candidate.is_dir(), "{case}: reconcile removed a stash");
+        std::fs::remove_file(&stash)?;
         // Ordinary success still frees its scratch through reconciliation.
         assert!(
             reconcile_frees()?,
@@ -671,6 +703,147 @@ fn settlement_finish_case(
     }
     Ok(())
 }
+/// The host's own object store decides whether a finished view holds work, never
+/// the lane's: each change below is work the host lacks (or a view that cannot be
+/// trusted), and each is undone, so the view must be freed again at the end.
+fn host_store_decides(
+    attempt: &Directory,
+    candidate: &std::path::Path,
+    fixture: &crate::delivery_tests::PrepareFixture,
+    private_git: &dyn Fn(&[&str]) -> std::result::Result<String, Box<dyn std::error::Error>>,
+) -> std::result::Result<(), Box<dyn std::error::Error>> {
+    use crate::writer::{HostWork, host_work};
+    let common = candidate.join("git-common");
+    let head = private_git(&["rev-parse", "HEAD"])?;
+    let tree = private_git(&["rev-parse", "HEAD^{tree}"])?;
+    let commit = |message: &str| {
+        private_git(&[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit-tree",
+            &tree,
+            "-p",
+            &head,
+            "-m",
+            message,
+        ])
+    };
+    let kept = |label: &str| -> std::result::Result<(), Box<dyn std::error::Error>> {
+        assert_eq!(host_work(attempt)?, HostWork::Outstanding, "{label}");
+        Ok(())
+    };
+    let freed = |label: &str| -> std::result::Result<(), Box<dyn std::error::Error>> {
+        assert_eq!(host_work(attempt)?, HostWork::Held, "{label}");
+        Ok(())
+    };
+    // An amended or rebased commit only the lane's store has was replaced on purpose.
+    let lost = commit("amended")?;
+    freed("an amended commit")?;
+    // The host's own stash, copied at launch, is not work.
+    let host_tree = fixture.git_text(&["rev-parse", "HEAD^{tree}"])?;
+    let host_head = fixture.git_text(&["rev-parse", "HEAD"])?;
+    let host_stash = fixture.git_text(&[
+        "commit-tree",
+        &host_tree,
+        "-p",
+        &host_head,
+        "-m",
+        "host stash",
+    ])?;
+    private_git(&["update-ref", "--create-reflog", "refs/stash", &host_stash])?;
+    freed("the host's stash")?;
+    private_git(&["update-ref", "-d", "refs/stash"])?;
+    // Anything the host lacks is work, wherever the lane put it.
+    private_git(&["update-ref", "--create-reflog", "refs/stash", &lost])?;
+    kept("a stash")?;
+    private_git(&["update-ref", "refs/stash", &head])?;
+    kept("an older stash entry")?;
+    private_git(&["update-ref", "-d", "refs/stash"])?;
+    freed("no stash")?;
+    for reference in ["refs/heads/side", "refs/tags/rescued", "refs/notes/n"] {
+        private_git(&["update-ref", reference, &lost])?;
+        kept(reference)?;
+        private_git(&["pack-refs", "--all"])?;
+        kept(&format!("{reference} packed"))?;
+        private_git(&["update-ref", "-d", reference])?;
+        freed(reference)?;
+    }
+    // Both HEADs are tips: a detached one names a commit no ref may.
+    let registration = common.join("worktrees/lane");
+    for path in [common.join("HEAD"), registration.join("HEAD")] {
+        let original = std::fs::read(&path)?;
+        std::fs::write(&path, format!("{lost}\n"))?;
+        kept(&format!("detached {}", path.display()))?;
+        std::fs::write(&path, original)?;
+        freed("restored HEAD")?;
+    }
+    // An index the registration keeps for itself is checked too.
+    let original = std::fs::read(common.join("index"))?;
+    let empty = private_git(&["hash-object", "-w", "/dev/null"])?;
+    private_git(&[
+        "update-index",
+        "--add",
+        "--cacheinfo",
+        &format!("100644,{empty},added.txt"),
+    ])?;
+    let staged = std::fs::read(common.join("index"))?;
+    std::fs::write(common.join("index"), &original)?;
+    std::fs::write(registration.join("index"), staged)?;
+    kept("a staged registration index")?;
+    std::fs::remove_file(registration.join("index"))?;
+    freed("no registration index")?;
+    // A Git operation under way is kept for a person to resume.
+    for marker in ["CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_START"] {
+        for directory in [&common, &registration] {
+            std::fs::write(directory.join(marker), format!("{head}\n"))?;
+            kept(marker)?;
+            std::fs::remove_file(directory.join(marker))?;
+        }
+    }
+    freed("operations finished")?;
+    // Anything missing that should be there is unreadable, never held.
+    let unreadable = |label: &str| -> std::result::Result<(), Box<dyn std::error::Error>> {
+        assert!(
+            matches!(host_work(attempt)?, HostWork::Unreadable(_)),
+            "{label}"
+        );
+        Ok(())
+    };
+    let swap = |name: &str, replace: bool| -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let path = candidate.join(name);
+        let aside = candidate.join(format!("{name}.aside"));
+        std::fs::rename(&path, &aside)?;
+        if replace {
+            std::fs::create_dir(&path)?;
+        }
+        unreadable(&format!("{name} swapped={replace}"))?;
+        if replace {
+            std::fs::remove_dir(&path)?;
+        }
+        std::fs::rename(&aside, &path)?;
+        Ok(())
+    };
+    swap("git-objects", false)?;
+    swap("git-objects", true)?;
+    swap("git-common", true)?;
+    let index = common.join("index");
+    std::fs::rename(&index, common.join("index.aside"))?;
+    unreadable("no index")?;
+    std::fs::rename(common.join("index.aside"), &index)?;
+    // A swapped candidate: another directory under the recorded name.
+    let moved = candidate.with_extension("moved");
+    std::fs::rename(candidate, &moved)?;
+    std::fs::create_dir(candidate)?;
+    unreadable("a swapped candidate")?;
+    std::fs::remove_dir(candidate)?;
+    std::fs::rename(&moved, candidate)?;
+    // The host repository gone is unreadable too, not "the work is held".
+    freed("everything restored")?;
+    Ok(())
+}
+
 #[test]
 fn clean_settlement_retry_accepts_deleted_private_view_with_retirement_receipt()
 -> std::result::Result<(), Box<dyn std::error::Error>> {

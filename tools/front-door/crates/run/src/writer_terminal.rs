@@ -73,6 +73,30 @@ pub(crate) enum HostWork {
     Unreadable(String),
 }
 
+/// The writer the sealed request names, `None` for an attempt that has none
+/// (a read-only run). A request that cannot be read is an error, never "no writer".
+pub(crate) fn sealed_writer(attempt: &Directory) -> Result<Option<crate::WriterRequest>> {
+    let raw = crate::artifacts::read_sealed(attempt, "request.json", crate::RECORD_LIMIT)?
+        .ok_or(RunError::Validation("the sealed request is missing"))?;
+    Ok(crate::db::decode::<crate::CanonicalRequest>(&raw)?
+        .task
+        .writer)
+}
+
+/// The host checkout whose object store answers for the view: the primary
+/// checkout the host sealed at launch, else the sealed request's project. The
+/// request's project can be the lane's own worktree, which is pruned once its
+/// work has merged, so it is only the fallback.
+fn host_checkout(attempt: &Directory) -> Result<Option<std::path::PathBuf>> {
+    if let Some(raw) =
+        crate::artifacts::read_sealed(attempt, super::PRIMARY_PIN, crate::RECORD_LIMIT)?
+    {
+        let pin: super::PrimaryPin = crate::db::decode(&raw)?;
+        return Ok(Some(pin.checkout.into()));
+    }
+    Ok(sealed_writer(attempt)?.map(|writer| writer.project))
+}
+
 /// Whether settlement proved that the host repository holds the writer's work.
 /// The import receipt cannot say this: it is also `Done` for a writer cancelled
 /// before its import, or whose worktree was removed.
@@ -110,9 +134,16 @@ pub(crate) fn host_work(attempt: &Directory) -> Result<HostWork> {
         return Ok(HostWork::Pending);
     };
     // A view that cannot be read proves nothing, so it is kept.
-    Ok(match crate::objects::view_holds_only(attempt, head) {
-        Ok(true) => HostWork::Held,
-        Ok(false) => HostWork::Outstanding,
-        Err(error) => HostWork::Unreadable(error.to_string()),
-    })
+    let project = match host_checkout(attempt) {
+        Ok(Some(project)) => project,
+        Ok(None) => return Ok(HostWork::Unreadable("no host checkout is recorded".into())),
+        Err(error) => return Ok(HostWork::Unreadable(error.to_string())),
+    };
+    Ok(
+        match crate::objects::view_holds_only(attempt, head, &project) {
+            Ok(true) => HostWork::Held,
+            Ok(false) => HostWork::Outstanding,
+            Err(error) => HostWork::Unreadable(error.to_string()),
+        },
+    )
 }

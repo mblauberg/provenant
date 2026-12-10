@@ -1219,7 +1219,7 @@ impl RunStore {
         let launched = unproven.record.and_then(|record| record.provider_launched);
         if launched != Some(false) {
             let unproved = match attempt.as_ref() {
-                Some(attempt) => view_status(attempt)?.map(|keep| keep.reason()),
+                Some(attempt) => view_status(attempt, true)?.map(|keep| keep.reason()),
                 None => Some("the attempt directory that would prove it is missing".into()),
             };
             if let Some(reason) = unproved {

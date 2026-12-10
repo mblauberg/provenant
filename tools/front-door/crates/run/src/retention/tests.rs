@@ -75,12 +75,25 @@ type Seeded = (
 );
 
 fn seeded() -> std::result::Result<Seeded, Box<dyn std::error::Error>> {
+    seeded_for(|_| None)
+}
+
+/// A seeded attempt whose sealed request names a writer, as one with a
+/// `writer_scratch` view does.
+fn seeded_writer() -> std::result::Result<Seeded, Box<dyn std::error::Error>> {
+    seeded_for(|project| Some(host_writer(project)))
+}
+
+fn seeded_for(
+    writer: impl FnOnce(provenant_core::ProjectId) -> Option<provenant_records::run::WriterRequest>,
+) -> std::result::Result<Seeded, Box<dyn std::error::Error>> {
     let temp = tempfile::tempdir()?;
     let context = context(temp.path())?;
     let (clock, cancel) = (clock(), CancelToken::new());
     let call = call(&clock, &cancel);
     let store = RunStore::open(&context, &call)?;
-    let input = input();
+    let mut input = input();
+    input.request.task.writer = writer(context.project_id);
     store.create(&input, &call)?;
     let attempt = context
         .state_root
@@ -2971,17 +2984,30 @@ struct Pair {
 /// Two terminal attempts, each holding 256 KiB of provider state; the
 /// first finished earlier.
 fn pair() -> std::result::Result<Pair, Box<dyn std::error::Error>> {
+    pair_for(false)
+}
+
+/// The same pair, each attempt's sealed request naming a writer.
+fn pair_writers() -> std::result::Result<Pair, Box<dyn std::error::Error>> {
+    pair_for(true)
+}
+
+fn pair_for(writer: bool) -> std::result::Result<Pair, Box<dyn std::error::Error>> {
     let temp = tempfile::tempdir()?;
     let context = context(temp.path())?;
     let (clock, cancel) = (clock(), CancelToken::new());
     let call = call(&clock, &cancel);
     let store = RunStore::open(&context, &call)?;
-    let first = input();
+    let mut first = input();
     let mut second = input();
     second.attempt_id = provenant_core::AttemptId::from_bytes([14; 16]);
     second.operation_id = provenant_core::OperationId::parse("run-test-b")?;
     second.attempt_id = AttemptId::from_bytes([16; 16]);
     crate::tests::rekey(&mut second);
+    if writer {
+        first.request.task.writer = Some(host_writer(context.project_id));
+        second.request.task.writer = Some(host_writer(context.project_id));
+    }
     let mut paths = vec![];
     for (index, prepared) in [&first, &second].into_iter().enumerate() {
         store.create(prepared, &call)?;
@@ -3358,7 +3384,7 @@ fn settled_scratch_without_custody_proof_is_collected_after_grace() -> TestResul
 // Spec: docs/specs/disk.md#scratch-and-cache-custody
 fn a_sealed_marker_outranks_a_never_launched_record() -> TestResult {
     use provenant_core::Clock;
-    let (_temp, context, store, input, attempt) = seeded()?;
+    let (_temp, context, store, input, attempt) = seeded_writer()?;
     let (clock, cancel) = (clock(), CancelToken::new());
     let call = call(&clock, &cancel);
     withdraw(&store, &input, &call)?;
@@ -3406,15 +3432,69 @@ fn a_sealed_marker_outranks_a_never_launched_record() -> TestResult {
     Ok(())
 }
 
+/// An object no repository holds.
+const MISSING_OBJECT: &str = "2222222222222222222222222222222222222222";
+
+/// Run Git in `dir`, with `index` as its index when given.
+fn git_in(dir: &Path, args: &[&str], index: Option<&Path>) -> String {
+    let mut command = std::process::Command::new(provenant_os::git::git_executable().unwrap());
+    command
+        .env_clear()
+        .envs([
+            ("PATH", "/usr/bin:/bin"),
+            ("GIT_CONFIG_GLOBAL", "/dev/null"),
+            ("GIT_CONFIG_NOSYSTEM", "1"),
+            ("GIT_AUTHOR_NAME", "t"),
+            ("GIT_AUTHOR_EMAIL", "t@t"),
+            ("GIT_COMMITTER_NAME", "t"),
+            ("GIT_COMMITTER_EMAIL", "t@t"),
+        ])
+        .current_dir(dir)
+        .args(args);
+    if let Some(index) = index {
+        command.env("GIT_INDEX_FILE", index);
+    }
+    let output = command.output().unwrap();
+    assert!(output.status.success(), "git {args:?}");
+    String::from_utf8(output.stdout).unwrap().trim().to_owned()
+}
+
+/// A real host repository, shared by every test and never written after its
+/// first commit. That commit is the head every `writer_scratch` view settled at.
+fn host_repo() -> &'static (PathBuf, String) {
+    static HOST: std::sync::OnceLock<(PathBuf, String)> = std::sync::OnceLock::new();
+    HOST.get_or_init(|| {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().canonicalize().unwrap();
+        std::mem::forget(temp);
+        git_in(&path, &["init", "-q"], None);
+        git_in(&path, &["commit", "--allow-empty", "-qm", "base"], None);
+        let head = git_in(&path, &["rev-parse", "HEAD"], None);
+        (path, head)
+    })
+}
+
 /// The head settlement published for every `writer_scratch` fixture.
-const SETTLED_HEAD: &str = "1111111111111111111111111111111111111111";
+fn settled_head() -> &'static str {
+    &host_repo().1
+}
 
 fn private_branch(attempt: &Path) -> std::path::PathBuf {
     scratch_root_of(attempt).join("tmp/candidate-0/git-common/refs/heads/lane")
 }
 
+/// The writer a sealed request names when its view is the shared host's.
+fn host_writer(project: provenant_core::ProjectId) -> provenant_records::run::WriterRequest {
+    provenant_records::run::WriterRequest {
+        extra: Default::default(),
+        custody_project: Some(project),
+        project: host_repo().0.clone(),
+        worktree: host_repo().0.join("lane"),
+    }
+}
+
 /// Give a settled attempt private scratch and a writer's bound private Git view
-/// at `SETTLED_HEAD`, all last written three days before `now`.
+/// at the host's head, all last written three days before `now`.
 fn writer_scratch(attempt: &Path, files: usize, now: WallTime) -> TestResult {
     let scratch = scratch_root_of(attempt).join("tmp");
     fs::DirBuilder::new()
@@ -3436,8 +3516,11 @@ fn writer_scratch(attempt: &Path, files: usize, now: WallTime) -> TestResult {
     }
     let head = view.join("git-common/HEAD");
     fs::write(&head, "ref: refs/heads/lane\n")?;
-    fs::write(private_branch(attempt), SETTLED_HEAD)?;
-    tree.extend([head, private_branch(attempt)]);
+    fs::write(private_branch(attempt), settled_head())?;
+    // Launch seeds an index; this one stages nothing beyond the settled head.
+    let index = view.join("git-common/index");
+    git_in(&host_repo().0, &["read-tree", settled_head()], Some(&index));
+    tree.extend([head, private_branch(attempt), index]);
     let candidate = crate::plan::temporary_dir(&held)?
         .current_path()?
         .join("candidate-0");
@@ -3445,7 +3528,7 @@ fn writer_scratch(attempt: &Path, files: usize, now: WallTime) -> TestResult {
     crate::artifacts::seal(
         &held,
         "writer-terminal.json",
-        &crate::db::bytes(&serde_json::json!({"schema_version": 1, "head": SETTLED_HEAD}))?,
+        &crate::db::bytes(&serde_json::json!({"schema_version": 1, "head": settled_head()}))?,
         crate::RECORD_LIMIT,
     )?;
     let binding = attempt.join("writer-objects.json");
@@ -3528,7 +3611,7 @@ fn set_disposition(
 // Spec: docs/specs/disk.md#scratch-and-cache-custody
 fn work_the_host_holds_frees_writer_scratch_without_the_grace() -> TestResult {
     use provenant_core::Clock;
-    let (_temp, context, store, input, attempt) = seeded()?;
+    let (_temp, context, store, input, attempt) = seeded_writer()?;
     let (clock, cancel) = (clock(), CancelToken::new());
     let call = call(&clock, &cancel);
     let scope = RunStore::scope(&withdraw(&store, &input, &call)?);
@@ -3543,14 +3626,14 @@ fn work_the_host_holds_frees_writer_scratch_without_the_grace() -> TestResult {
     Ok(())
 }
 
-#[test]
-// Spec: docs/specs/disk.md#scratch-and-cache-custody
-fn no_age_collects_a_launched_writers_unimported_git() -> TestResult {
-    use provenant_core::Clock;
-    let (_temp, context, store, input, attempt) = seeded()?;
-    let (clock, cancel) = (clock(), CancelToken::new());
-    let call = call(&clock, &cancel);
-    let record = withdraw(&store, &input, &call)?;
+/// Withdraw the attempt as one whose provider launched, with its import receipt
+/// done, as a writer cancelled before its import has.
+fn launched(
+    store: &RunStore,
+    input: &PreparedRun,
+    call: &Request<'_>,
+) -> std::result::Result<provenant_records::custody::Scope, Box<dyn std::error::Error>> {
+    let record = withdraw(store, input, call)?;
     let scope = RunStore::scope(&record);
     let mut record = serde_json::to_value(record)?;
     record["provider_launched"] = true.into();
@@ -3561,7 +3644,6 @@ fn no_age_collects_a_launched_writers_unimported_git() -> TestResult {
         "UPDATE attempts SET record=?1 WHERE id=?2",
         rusqlite::params![serde_json::to_vec(&record)?, input.attempt_id.to_string()],
     )?;
-    // A writer cancelled before its import also has a completed receipt.
     let receipts = provenant_records::run::SettlementReceipts {
         git_import: provenant_records::run::EffectDisposition::Done,
         ..Default::default()
@@ -3570,6 +3652,128 @@ fn no_age_collects_a_launched_writers_unimported_git() -> TestResult {
         "UPDATE settlement_receipts SET record=?1 WHERE attempt=?2",
         rusqlite::params![crate::db::bytes(&receipts)?, input.attempt_id.to_string()],
     )?;
+    Ok(scope)
+}
+
+#[test]
+// Spec: docs/specs/disk.md#scratch-and-cache-custody
+fn a_launched_writer_without_a_binding_keeps_its_scratch() -> TestResult {
+    use provenant_core::Clock;
+    let (_temp, context, store, input, attempt) = seeded_writer()?;
+    let (clock, cancel) = (clock(), CancelToken::new());
+    let call = call(&clock, &cancel);
+    let scope = launched(&store, &input, &call)?;
+    let now = provenant_os::clock::SystemClock.wall_now()?;
+    writer_scratch(&attempt, 1, now)?;
+    set_disposition(&attempt, scope, crate::writer::WRITER_SETTLED)?;
+    crate::settlement::complete(&Directory::open_anchor(&attempt)?, scope)?;
+    fs::remove_file(attempt.join("writer-objects.json"))?;
+    let payload = scratch_root_of(&attempt).join("tmp/payload-0");
+    // The request names a writer, so a missing binding is not "nothing to keep".
+    let kept = collect_scratch(&store, &context, 0, now, &call)?;
+    assert!(kept.attempt_tmp.is_empty(), "{kept:?}");
+    assert!(payload.is_file());
+    // A request that cannot be read decides nothing.
+    let request = attempt.join("request.json");
+    fs::rename(&request, attempt.join("request.aside"))?;
+    let kept = collect_scratch(&store, &context, 0, now, &call)?;
+    assert!(kept.attempt_tmp.is_empty(), "{kept:?}");
+    fs::rename(attempt.join("request.aside"), &request)?;
+    Ok(())
+}
+
+#[test]
+// Spec: docs/specs/disk.md#scratch-and-cache-custody
+fn a_pruned_lane_worktree_does_not_hide_the_host_that_holds_the_work() -> TestResult {
+    use provenant_core::Clock;
+    // The sealed request's project is the lane's own linked worktree, which Git
+    // removes once the work has merged. The primary checkout sealed at launch is
+    // the host.
+    let host = host_repo().0.clone();
+    let lane = tempfile::tempdir()?;
+    let worktree = lane.path().canonicalize()?.join("lane");
+    git_in(
+        &host,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "pruned-lane",
+            worktree.to_str().ok_or("path")?,
+        ],
+        None,
+    );
+    let (_temp, context, store, input, attempt) = seeded_for(|project| {
+        Some(provenant_records::run::WriterRequest {
+            extra: Default::default(),
+            custody_project: Some(project),
+            project: worktree.clone(),
+            worktree: worktree.clone(),
+        })
+    })?;
+    let (clock, cancel) = (clock(), CancelToken::new());
+    let call = call(&clock, &cancel);
+    let scope = launched(&store, &input, &call)?;
+    let now = provenant_os::clock::SystemClock.wall_now()?;
+    writer_scratch(&attempt, 1, now)?;
+    set_disposition(&attempt, scope, crate::writer::WRITER_SETTLED)?;
+    crate::settlement::complete(&Directory::open_anchor(&attempt)?, scope)?;
+    crate::artifacts::seal(
+        &Directory::open_anchor(&attempt)?,
+        "primary-checkout.json",
+        &crate::db::bytes(&serde_json::json!({
+            "schema_version": 1, "scope": scope, "checkout": host, "refs": {},
+        }))?,
+        crate::RECORD_LIMIT,
+    )?;
+    git_in(
+        &host,
+        &[
+            "worktree",
+            "remove",
+            "--force",
+            worktree.to_str().ok_or("path")?,
+        ],
+        None,
+    );
+    git_in(&host, &["branch", "-D", "pruned-lane"], None);
+    assert!(!worktree.exists());
+    // An unimported stash keeps the view even though its worktree is gone.
+    let stash = scratch_root_of(&attempt).join("tmp/candidate-0/git-common/refs/stash");
+    fs::write(&stash, format!("{MISSING_OBJECT}\n"))?;
+    let kept = collect_scratch(&store, &context, 0, now, &call)?;
+    assert!(kept.attempt_tmp.is_empty(), "{kept:?}");
+    fs::remove_file(&stash)?;
+    let collected = collect_scratch(&store, &context, 0, now, &call)?;
+    assert_eq!(collected.attempt_tmp.len(), 1, "{collected:?}");
+    Ok(())
+}
+
+#[test]
+// Spec: docs/specs/disk.md#scratch-and-cache-custody
+fn a_launched_read_only_attempt_has_no_binding_and_frees_its_scratch() -> TestResult {
+    use provenant_core::Clock;
+    let (_temp, context, store, input, attempt) = seeded()?;
+    let (clock, cancel) = (clock(), CancelToken::new());
+    let call = call(&clock, &cancel);
+    launched(&store, &input, &call)?;
+    let now = provenant_os::clock::SystemClock.wall_now()?;
+    writer_scratch(&attempt, 1, now)?;
+    fs::remove_file(attempt.join("writer-objects.json"))?;
+    let collected = collect_scratch(&store, &context, 0, now, &call)?;
+    assert_eq!(collected.attempt_tmp.len(), 1, "{collected:?}");
+    Ok(())
+}
+
+#[test]
+// Spec: docs/specs/disk.md#scratch-and-cache-custody
+fn no_age_collects_a_launched_writers_unimported_git() -> TestResult {
+    use provenant_core::Clock;
+    let (_temp, context, store, input, attempt) = seeded_writer()?;
+    let (clock, cancel) = (clock(), CancelToken::new());
+    let call = call(&clock, &cancel);
+    let scope = launched(&store, &input, &call)?;
     let now = provenant_os::clock::SystemClock.wall_now()?;
     writer_scratch(&attempt, 1, now)?;
     for disposition in [
@@ -3605,10 +3809,70 @@ fn no_age_collects_a_launched_writers_unimported_git() -> TestResult {
         assert!(kept.attempt_tmp.is_empty(), "{retained}: {kept:?}");
         fs::remove_file(attempt.join(retained))?;
     }
-    fs::write(private_branch(&attempt), SETTLED_HEAD.replace('1', "2"))?;
+    // Settled, but the view holds a commit or an object the host lacks: a later
+    // commit, a rescue branch, any stash entry, a tag, or a detached HEAD.
+    let view = scratch_root_of(&attempt).join("tmp/candidate-0/git-common");
+    let lacks = format!("{MISSING_OBJECT}\n");
+    let rewrite = |path: &str, content: &str| -> TestResult {
+        let path = view.join(path);
+        fs::create_dir_all(path.parent().ok_or("parent")?)?;
+        Ok(fs::write(path, content)?)
+    };
+    let heads = format!("{}\n", settled_head());
+    for (name, path, content, restore) in [
+        ("a later commit", "refs/heads/lane", &lacks, &heads),
+        ("a rescue branch", "refs/heads/rescue", &lacks, &lacks),
+        ("a stash", "refs/stash", &lacks, &lacks),
+        ("a tag", "refs/tags/v1", &lacks, &lacks),
+        (
+            "a detached HEAD",
+            "HEAD",
+            &lacks,
+            &"ref: refs/heads/lane\n".to_owned(),
+        ),
+    ] {
+        rewrite(path, content)?;
+        let kept = collect_scratch(&store, &context, 0, now, &call)?;
+        assert!(kept.attempt_tmp.is_empty(), "{name}: {kept:?}");
+        if restore == &lacks {
+            fs::remove_file(view.join(path))?;
+        } else {
+            rewrite(path, restore)?;
+        }
+    }
+    // An older stash entry is work too, though the newest one is the host's.
+    rewrite("refs/stash", &heads)?;
+    rewrite(
+        "logs/refs/stash",
+        &format!(
+            "{} {} t <t@t> 1 +0000\twip\n",
+            "0".repeat(40),
+            MISSING_OBJECT
+        ),
+    )?;
     let kept = collect_scratch(&store, &context, 0, now, &call)?;
-    assert!(kept.attempt_tmp.is_empty(), "a later commit: {kept:?}");
-    fs::write(private_branch(&attempt), SETTLED_HEAD)?;
+    assert!(
+        kept.attempt_tmp.is_empty(),
+        "an older stash entry: {kept:?}"
+    );
+    // The host's own stash, copied at launch, is not work.
+    fs::write(
+        view.join("logs/refs/stash"),
+        format!(
+            "{} {} t <t@t> 1 +0000\twip\n",
+            "0".repeat(40),
+            settled_head()
+        ),
+    )?;
+    // A missing index, and an operation under way, are kept.
+    fs::rename(view.join("index"), view.join("index.aside"))?;
+    let kept = collect_scratch(&store, &context, 0, now, &call)?;
+    assert!(kept.attempt_tmp.is_empty(), "no index: {kept:?}");
+    fs::rename(view.join("index.aside"), view.join("index"))?;
+    rewrite("CHERRY_PICK_HEAD", &heads)?;
+    let kept = collect_scratch(&store, &context, 0, now, &call)?;
+    assert!(kept.attempt_tmp.is_empty(), "a cherry-pick: {kept:?}");
+    fs::remove_file(view.join("CHERRY_PICK_HEAD"))?;
     let collected = collect_scratch(&store, &context, 0, now, &call)?;
     assert_eq!(collected.attempt_tmp.len(), 1, "{collected:?}");
     Ok(())
@@ -3618,7 +3882,7 @@ fn no_age_collects_a_launched_writers_unimported_git() -> TestResult {
 // Spec: docs/specs/disk.md#bounded-sweeps
 fn one_large_tree_leaves_the_rest_of_the_pass_decidable() -> TestResult {
     use provenant_core::Clock;
-    let pair = pair()?;
+    let pair = pair_writers()?;
     let (clock, cancel) = (clock(), CancelToken::new());
     let call = call(&clock, &cancel);
     let now = provenant_os::clock::SystemClock.wall_now()?;
@@ -3633,7 +3897,7 @@ fn one_large_tree_leaves_the_rest_of_the_pass_decidable() -> TestResult {
 // Spec: docs/specs/disk.md#bounded-sweeps
 fn a_walk_over_its_budget_keeps_the_tree_and_finishes_the_pass() -> TestResult {
     use provenant_core::Clock;
-    let pair = pair()?;
+    let pair = pair_writers()?;
     let (clock, cancel) = (clock(), CancelToken::new());
     let call = call(&clock, &cancel);
     let now = provenant_os::clock::SystemClock.wall_now()?;
@@ -3663,7 +3927,7 @@ fn a_walk_over_its_budget_keeps_the_tree_and_finishes_the_pass() -> TestResult {
 // Spec: docs/specs/disk.md#scratch-and-cache-custody
 fn scratch_that_may_be_a_launched_writers_needs_its_attempt_directory() -> TestResult {
     use provenant_core::Clock;
-    let (_temp, context, store, input, attempt) = seeded()?;
+    let (_temp, context, store, input, attempt) = seeded_writer()?;
     let (clock, cancel) = (clock(), CancelToken::new());
     let call = call(&clock, &cancel);
     withdraw(&store, &input, &call)?;
@@ -3687,7 +3951,7 @@ fn scratch_that_may_be_a_launched_writers_needs_its_attempt_directory() -> TestR
 // Spec: docs/specs/disk.md#bounded-sweeps
 fn scratch_kept_for_a_cargo_lock_keeps_its_marker() -> TestResult {
     use provenant_core::Clock;
-    let (_temp, context, store, input, attempt) = seeded()?;
+    let (_temp, context, store, input, attempt) = seeded_writer()?;
     let (clock, cancel) = (clock(), CancelToken::new());
     let call = call(&clock, &cancel);
     withdraw(&store, &input, &call)?;

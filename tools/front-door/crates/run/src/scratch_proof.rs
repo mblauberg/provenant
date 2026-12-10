@@ -97,14 +97,29 @@ pub(crate) enum Verdict<'a> {
 
 /// What the attempt directory says about its view, without the locks. Use it to
 /// skip work; only [`prove`] authorises a removal.
-pub(crate) fn view_status(attempt: &Directory) -> Result<Option<Keep>> {
-    // Private Git objects live in the sibling scratch's `tmp` (#3947). Check the
-    // binding first: without one there is nothing to keep, and a linked or
+pub(crate) fn view_status(attempt: &Directory, launched: bool) -> Result<Option<Keep>> {
+    // Private Git objects live in the sibling scratch's `tmp` (#3947). A
+    // read-only attempt has no binding and nothing to keep, and its linked or
     // loose-mode tmp must stay collectable so GC can report the refusal at its
-    // own path instead of aborting the whole census.
+    // own path instead of aborting the whole census. A launched writer without a
+    // binding is not that case: the request decides, and a request that cannot be
+    // read keeps the view. A writer that never launched never had a view to bind.
     match attempt.metadata_at(OsStr::new("writer-objects.json"), false) {
         Ok(_) => {}
-        Err(error) if error.is_not_found() => return Ok(None),
+        Err(error) if error.is_not_found() && !launched => return Ok(None),
+        Err(error) if error.is_not_found() => {
+            return Ok(match crate::writer::sealed_writer(attempt) {
+                Ok(None) => None,
+                Err(error) => Some(Keep::Unreadable(error.to_string())),
+                Ok(Some(_)) => match crate::plan::temporary_exists(attempt) {
+                    Ok(false) => None,
+                    Ok(true) => Some(Keep::Outstanding(
+                        "the writer has no private Git binding, so its private Git is kept",
+                    )),
+                    Err(error) => Some(Keep::Unreadable(error.to_string())),
+                },
+            });
+        }
         Err(error) => return Err(error.into()),
     }
     if !crate::plan::temporary_exists(attempt)? {
@@ -140,6 +155,12 @@ pub(crate) fn prove<'a>(
     record: Option<&AttemptRecord>,
     provider: Provider,
 ) -> Result<Verdict<'a>> {
+    // The proof covers the directory it read, so the id must be that directory's.
+    if let Some(excluded) = excluded.as_ref()
+        && excluded.attempt.current_path()?.file_name() != Some(OsStr::new(&id.to_string()))
+    {
+        return Err(RunError::Validation("scratch proof names another attempt"));
+    }
     let disposable = |excluded| {
         Verdict::Disposable(Disposable {
             id,
@@ -166,7 +187,8 @@ pub(crate) fn prove<'a>(
             "without its attempt directory nothing can show what the host holds, so its private Git is kept",
         )));
     };
-    Ok(match view_status(excluded.attempt)? {
+    let launched = record.is_none_or(|record| record.provider_launched != Some(false));
+    Ok(match view_status(excluded.attempt, launched)? {
         None => disposable(Some(excluded)),
         Some(keep) => Verdict::Keep(keep),
     })
