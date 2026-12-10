@@ -130,7 +130,8 @@ mod tests {
             harness: Harness::Claude,
             in_lane: false,
         };
-        let deadline = || Instant::now() + Duration::from_millis(100);
+        // Long enough never to expire on a loaded host; expiry is tested with a past instant.
+        let deadline = || Instant::now() + Duration::from_secs(30);
         assert!(
             reader
                 .read("chair-a", MAX_OFFER_BYTES, deadline())?
