@@ -30,7 +30,11 @@ provenant --project /absolute/path/to/repo gc --apply --json
   is collected without waiting out `gc.idle`; the effective value and source
   appear as `attempt scratch cap` in text and `attempt_scratch_max_bytes`/
   `attempt_scratch_max_source` in JSON. An unmeasurable tree stays.
-- A settled attempt whose record is unreadable or cannot prove custody is kept
+- A writer's scratch follows `gc.idle` once the host branch contains its work.
+  If its import was refused, cancelled or never finished, or it left staged
+  changes, its private Git is kept at any age, including by the reconcile that follows
+  settlement; `provenant reconcile LANE` retries an unfinished import.
+- Any other settled attempt whose record is unreadable or cannot prove custody is kept
   only for `gc.scratch_grace` (default `1d`, source shown by `provenant gc`),
   measured from the scratch tree's newest write. Fresh locks and no live
   continuation still gate collection; settlement releases the same scratch.
@@ -49,6 +53,80 @@ provenant --project /absolute/path/to/repo gc --apply --json
   decided, collected and deferred with their bytes when measured; retained
   bytes are unknown when not measured. Previews say what would be collected,
   and a class not reached is unmeasured. An undecided candidate is kept.
+
+## Kept writer scratch
+
+A writer's private Git (`<state>/attempt-scratch/<attempt>/tmp/<candidate>/git-common`
+for refs and the index, `git-objects` for objects) is kept at any age while it may
+hold work the host repository lacks: an object in the view's own store the host
+does not have (a commit on a side branch, a tag, a stash entry, a detached HEAD, a
+dropped commit no ref names, a packed object), staged paths in an index, an unfinished
+Git operation or a leftover `index.lock`, or a split index. Only that Git is kept: the
+rest of `tmp`, which is almost all of it, is freed, and what remains is a few megabytes
+per attempt. All of `tmp` is kept when settlement refused or never finished the import,
+or recorded staged paths or an unfinished merge (the files named below). A view that
+could not be read is also kept whole, and tried again. Once reconcile decides a view is kept for a person it drops
+the attempt's retained marker, so the attempt leaves later `provenant gc` reports.
+Find it by the private Git still on disk: a finished writer that is still listed
+well after `gc.idle` was kept.
+
+Anything else a lane left in `tmp` goes in a trim as well as in a full free, including
+uncommitted files in a second worktree or a clone it made there. Commit or copy such
+work out of `tmp` before the attempt settles.
+
+A `tmp.free` beside `tmp`, or alone, is a freed view whose deletion stopped. It holds
+no kept work and needs no recovery. Alone, the next pass finishes it at any age; beside a
+`tmp`, it waits for that `tmp`, as does an attempt still continuing or settling.
+
+```sh
+S=<state>
+find "$S/attempt-scratch" -mindepth 2 -maxdepth 2 -type d -name tmp | while read -r tmp; do
+  attempt=$(basename "$(dirname "$tmp")")
+  [ -e "$S/attempts/$attempt/writer-objects.json" ] && echo "$attempt"
+done
+```
+
+`retained-index.json`, `private-merge-retained.json` or `object-import-refused.json`
+in `<state>/attempts/<attempt>` names the cause when settlement recorded one. A stash
+or side branch has no such record, so look at the view itself.
+
+An unreadable view (a Git timeout, an unmounted repository) keeps its marker and is
+tried again by the next pass; fix the cause and let it run.
+
+To release kept scratch, copy the private Git somewhere durable first. The copy holds
+everything the view had, including older stash entries, a detached HEAD, conflicted
+paths and an open merge or rebase, and it is usually a few megabytes:
+
+```sh
+V=<state>/attempt-scratch/<attempt>/tmp/<candidate>
+KEPT=<durable-directory>/<attempt>
+mkdir -p "$KEPT" && cp -Rp "$V/git-common" "$V/git-objects" "$KEPT/"
+diff -r "$V/git-common" "$KEPT/git-common" && diff -r "$V/git-objects" "$KEPT/git-objects" && echo identical
+```
+
+Only after `identical`, remove that one attempt's `tmp` directory
+(`<state>/attempt-scratch/<attempt>/tmp`); change nothing else under the state root.
+There is no command for this: `provenant gc` never removes work the host lacks. The
+copy reads the host repository's objects through `git-objects/info/alternates`, so it
+needs that repository to stay where it is, and objects no host ref reaches can be
+pruned there: recover the work soon.
+
+Put the copy's objects where plain Git expects them, look at the work, and fetch what
+you want to keep into the host by object ID:
+
+```sh
+rmdir "$KEPT/git-common/objects" && mv "$KEPT/git-objects" "$KEPT/git-common/objects"
+K=$KEPT/git-common
+git --git-dir="$K" for-each-ref                      # branches, tags, newest stash
+git --git-dir="$K" stash list --format='%gd %H'      # every stash entry
+cat "$K/HEAD" "$K"/worktrees/*/HEAD                  # a detached HEAD names a commit
+git --git-dir="$K" diff --cached --name-status HEAD  # staged paths in the common index
+for i in "$K"/worktrees/*/index; do GIT_INDEX_FILE=$i git --git-dir="$K" diff-index --cached --name-status HEAD; done  # the registration's own index, when it has one
+git -C <host-checkout> fetch "$K" <object-id>:refs/rescued/<name>
+```
+
+Staged paths, conflicts and an open merge or rebase live only in the copy. Keep it until
+that work is finished or known to be superseded.
 
 ## What is removed and when
 

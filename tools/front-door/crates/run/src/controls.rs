@@ -4900,14 +4900,16 @@ impl RunStore {
             && crate::holder::object_import_refused(&directory, scope)?.is_none();
         // An unreadable reservation cannot establish absence of custody.
         if let Some(issue) = listing.issues.first() {
-            let temporary = self.attempt_scratch_dir(id, false).and_then(|scratch| {
-                scratch
-                    .metadata_at(std::ffi::OsStr::new("tmp"), false)
-                    .map_err(Into::into)
-            });
-            if !pending_writer
-                && matches!(temporary, Err(RunError::Filesystem(ref error)) if error.is_not_found())
-            {
+            // A freed remainder is scratch still owed, so it keeps the marker too.
+            let remains = self
+                .attempt_scratch_dir(id, false)
+                .and_then(|scratch| artifacts::temporary_remains(&scratch));
+            let gone = match &remains {
+                Ok(remains) => !remains,
+                Err(RunError::Filesystem(error)) => error.is_not_found(),
+                Err(_) => false,
+            };
+            if !pending_writer && gone {
                 self.set_temporary_retained(id, false, call)?;
                 return Ok(None);
             }
@@ -5001,18 +5003,24 @@ impl RunStore {
             self.set_temporary_retained(id, false, call)?;
             return Ok(None);
         }
-        let scratch = match self.attempt_scratch_dir(id, false).and_then(|scratch| {
-            match scratch.metadata_at(std::ffi::OsStr::new("tmp"), false) {
+        let scratch = match self.attempt_scratch_dir(id, false) {
+            // A freed remainder still owes its deletion, which the locked
+            // removal below does.
+            Ok(scratch) => match artifacts::temporary_remains(&scratch) {
+                Ok(true) => scratch,
                 // Already collected: prune the emptied per-attempt root too.
-                Err(error) if error.is_not_found() => {
+                Ok(false) => {
                     crate::retention::collect_empty_scratch_root(&scratch)?;
-                    Err(error.into())
+                    self.set_temporary_retained(id, false, call)?;
+                    return Ok(None);
                 }
-                Err(error) => Err(error.into()),
-                Ok(_) => Ok(scratch),
-            }
-        }) {
-            Ok(scratch) => scratch,
+                Err(error) => {
+                    return Ok(Some(Reconciled::TemporaryRetained {
+                        path,
+                        reason: error.to_string().into(),
+                    }));
+                }
+            },
             Err(RunError::Filesystem(error)) if error.is_not_found() => {
                 self.set_temporary_retained(id, false, call)?;
                 return Ok(None);
@@ -5067,6 +5075,13 @@ impl RunStore {
             let mut grace_report = ProviderStateGc::default();
             self.collect_grace_scratch(
                 &id.to_string(),
+                &crate::retention::Unproven {
+                    cause: &"attempt custody is not released",
+                    record: Some(record),
+                    // Settlement only takes what it can see at once; GC walks
+                    // the rest under its sweep budget.
+                    allowance: crate::retention::SCRATCH_GLANCE,
+                },
                 call.clock
                     .wall_now()
                     .map_err(|_| RunError::Validation("wall clock"))?,
@@ -5088,11 +5103,10 @@ impl RunStore {
             std::ffi::OsStr::new("publication.lock"),
             provenant_os::fs::LockMode::Exclusive,
         )?;
-        let remove = || -> Result<()> {
-            match scratch.metadata_at(std::ffi::OsStr::new("tmp"), false) {
-                Err(error) if error.is_not_found() => return Ok(()),
-                Err(error) => return Err(error.into()),
-                Ok(_) => {}
+        // `None` when tmp is gone; otherwise why the host's work is not proven.
+        let remove = || -> Result<Option<crate::scratch_proof::Keep>> {
+            if !artifacts::temporary_remains(&scratch)? {
+                return Ok(None);
             }
             // A read-only guardian reserves the attempt itself. Hold
             // its exclusion lock and refuse any retained reservation.
@@ -5108,18 +5122,76 @@ impl RunStore {
                 Ok(false) => {}
                 Err(error) => return Err(error.into()),
             }
-            artifacts::remove_unreserved_terminal_temporary(
-                &scratch,
-                &path,
-                &|| !call.cancel.is_cancelled(),
-                &mut 0,
-            )?;
-            crate::retention::collect_empty_scratch_root(&scratch)
+            // Released custody and a finished owner do not show the host holds
+            // the writer's work: settlement may have kept staged paths or an
+            // unfinished merge in the view for a person, and recovery that
+            // sealed that in this same pass does not stop this removal. Prove
+            // it under the locks held here, whatever settled it and when.
+            let proof = match crate::scratch_proof::prove(
+                id,
+                Some(crate::scratch_proof::Excluded::new(
+                    &attempt,
+                    &_publication,
+                    Some(&_lease),
+                )),
+                Some(record),
+                crate::scratch_proof::Provider::Recorded,
+                &crate::scratch_proof::Budget::cancellable(call.cancel),
+            )? {
+                crate::scratch_proof::Verdict::Remove(proof) => proof,
+                crate::scratch_proof::Verdict::Keep(keep) => return Ok(Some(keep)),
+            };
+            let keep_going = || !call.cancel.is_cancelled();
+            match &proof {
+                crate::scratch_proof::Removal::Free(proof) => {
+                    artifacts::remove_unreserved_terminal_temporary(
+                        proof,
+                        &scratch,
+                        &path,
+                        &keep_going,
+                        &mut 0,
+                    )?;
+                    crate::retention::collect_empty_scratch_root(&scratch)?;
+                }
+                // The private Git stays; the rest of tmp, which is the bulk, goes.
+                crate::scratch_proof::Removal::Trim(proof) => {
+                    artifacts::trim_terminal_temporary(
+                        proof,
+                        &scratch,
+                        &path,
+                        &keep_going,
+                        &mut 0,
+                    )?;
+                    scratch.sync()?;
+                }
+            }
+            Ok(None)
         };
         Ok(Some(match remove() {
-            Ok(()) => {
+            Ok(None) => {
                 self.set_temporary_retained(id, false, call)?;
                 Reconciled::TemporaryRemoved
+            }
+            // Settlement still reads the view. The marker stays, so the next
+            // reconcile pass and scheduled GC look again; neither runs Git
+            // until settlement is complete.
+            Ok(Some(crate::scratch_proof::Keep::Pending)) => return Ok(None),
+            // Kept for a person, as a refused import is: nothing later changes
+            // that, so drop the marker and neither reconcile nor the scheduled
+            // scratch pass (which visits only marked attempts) runs the Git
+            // proof again.
+            Ok(Some(crate::scratch_proof::Keep::Outstanding(_))) => {
+                self.set_temporary_retained(id, false, call)?;
+                return Ok(None);
+            }
+            Ok(Some(crate::scratch_proof::Keep::Unreadable(error))) => {
+                Reconciled::TemporaryRetained {
+                    path,
+                    reason: TemporaryReason::new(
+                        TemporaryReasonKind::Error,
+                        format!("private view unreadable, kept: {error}"),
+                    ),
+                }
             }
             Err(error) => Reconciled::TemporaryRetained {
                 path,

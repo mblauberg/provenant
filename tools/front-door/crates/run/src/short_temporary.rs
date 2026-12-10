@@ -162,7 +162,10 @@ mod tests {
     #[test]
     fn macos_alias_keeps_socket_paths_within_sun_path_and_is_removed_with_tmp() -> Check {
         let temp = tempfile::tempdir()?;
-        let scratch = std::fs::canonicalize(temp.path())?.join("attempt-scratch/attempt");
+        let id = provenant_core::AttemptId::from_bytes([7; 16]);
+        let scratch = std::fs::canonicalize(temp.path())?
+            .join("attempt-scratch")
+            .join(id.to_string());
         let temporary = scratch.join("tmp");
         std::fs::create_dir_all(temporary.join("candidate-0"))?;
         use std::os::unix::fs::PermissionsExt as _;
@@ -187,6 +190,7 @@ mod tests {
         assert!(socket.as_os_str().len() < 104, "{}", socket.display());
 
         crate::artifacts::remove_unreserved_terminal_temporary(
+            &crate::scratch_proof::Disposable::unchecked_for_fixture(id),
             &attempt,
             &temporary,
             &|| true,

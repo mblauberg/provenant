@@ -4932,6 +4932,8 @@ impl provenant_config::RetentionCollector for GcAdapters<'_> {
                 detail: self.resume_detail(),
                 keep_going: Some(&keep_going),
                 preview_budget: Duration::from_secs(self.data.preview_budget_seconds),
+                // Half, so a tree too large to walk is left behind, not retried.
+                walk_budget: Duration::from_secs(self.data.sweep_budget_seconds) / 2,
             };
             crate::provider_retention::collect_provider_state(
                 self.roots,
@@ -4975,6 +4977,8 @@ impl provenant_config::RetentionCollector for GcAdapters<'_> {
                 detail: self.resume_detail(),
                 keep_going: Some(&keep_going),
                 preview_budget: Duration::from_secs(self.data.preview_budget_seconds),
+                // Half, so a tree too large to walk is left behind, not retried.
+                walk_budget: Duration::from_secs(self.data.sweep_budget_seconds) / 2,
             };
             crate::provider_retention::collect_attempt_scratch(
                 self.roots,
@@ -5024,6 +5028,8 @@ impl provenant_config::RetentionCollector for GcAdapters<'_> {
                 detail: self.resume_detail(),
                 keep_going: Some(&keep_going),
                 preview_budget: Duration::from_secs(self.data.preview_budget_seconds),
+                // Half, so a tree too large to walk is left behind, not retried.
+                walk_budget: Duration::from_secs(self.data.sweep_budget_seconds) / 2,
             };
             crate::provider_retention::collect_payload_cap(
                 (self.command.pressure && !self.command.scheduled).then_some(self.project_ids),

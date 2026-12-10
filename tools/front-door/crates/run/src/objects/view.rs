@@ -270,7 +270,7 @@ fn registered_merge_head(source: &ObjectSource) -> Result<Option<Vec<u8>>> {
     }
 }
 
-fn registered_directory(source: &ObjectSource) -> Result<Option<Directory>> {
+pub(super) fn registered_directory(source: &ObjectSource) -> Result<Option<Directory>> {
     let registry = match source
         .refs
         .open_verified_directory(OsStr::new(provenant_core::LANE_GIT_WORKTREES_DIR))
@@ -488,7 +488,7 @@ pub(crate) fn bind(attempt: &Directory, scratch: &Path) -> Result<()> {
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct ObjectBinding {
     schema_version: u64,
-    candidate: String,
+    pub(super) candidate: String,
     identities: ViewIdentities,
     #[serde(default, flatten)]
     extra: provenant_records::ExtraFields,

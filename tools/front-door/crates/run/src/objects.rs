@@ -17,8 +17,10 @@ use std::{
     time::Duration,
 };
 
+mod proof;
 mod view;
 pub(crate) mod worktree;
+pub(crate) use proof::{ViewState, view_holds_only};
 #[cfg(test)]
 use view::object_binding;
 pub(crate) use view::{

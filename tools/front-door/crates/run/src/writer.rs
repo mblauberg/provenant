@@ -3638,7 +3638,7 @@ impl WriterLaunch {
                 schema_version: 1,
                 scope: custody.scope(),
                 kind: "quarantine_manifest",
-                disposition: "writer_settled",
+                disposition: WRITER_SETTLED,
             })?,
             crate::RECORD_LIMIT,
         )?;
@@ -4208,7 +4208,10 @@ mod terminal;
 #[cfg(test)]
 #[path = "writer_uncommitted_tests.rs"]
 mod uncommitted_tests;
-pub(crate) use terminal::{WriterTerminal, pushed_head, terminal_head};
+pub(crate) use terminal::{
+    Settlement, WRITER_SETTLED, WriterTerminal, host_checkout, pushed_head, retained_marker,
+    sealed_writer, settlement, terminal_head,
+};
 #[derive(serde::Serialize)]
 struct WriterManifest {
     #[serde(flatten)]

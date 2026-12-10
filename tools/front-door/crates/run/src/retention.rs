@@ -1,5 +1,8 @@
 //! Temporary and provider-private state retention after terminal settlement.
 use crate::reclaim::Reclaimable;
+use crate::scratch_proof::{
+    Budget, Excluded, Provider, Removal, Verdict, pinned, prove, view_status,
+};
 use crate::{
     artifacts::{seal, subdir},
     *,
@@ -137,6 +140,10 @@ pub struct RetentionScan<'a> {
     /// Wall time allowed for one read-only preview before it reports that the
     /// remaining attempts need an applied pass.
     pub preview_budget: std::time::Duration,
+    /// Longest an applied pass may walk one candidate to decide it. Keep it
+    /// below the sweep budget: a walk the sweep itself cuts off is not a
+    /// decision, so the next pass would resume at the same candidate.
+    pub walk_budget: std::time::Duration,
 }
 impl Default for RetentionScan<'_> {
     fn default() -> Self {
@@ -145,6 +152,7 @@ impl Default for RetentionScan<'_> {
             detail: None,
             keep_going: None,
             preview_budget: std::time::Duration::from_secs(1),
+            walk_budget: std::time::Duration::MAX,
         }
     }
 }
@@ -496,19 +504,28 @@ impl RunStore {
         let mut temporary_sizes = provenant_os::disk::DiskReport::with_walk_budget(
             self.context.state_root.as_path().into(),
             0,
-            10_000,
-            std::time::Duration::from_millis(500),
+            ADVISORY_ENTRIES,
+            SCRATCH_GLANCE,
         )
         .with_cancellation(call.cancel.clone());
         #[allow(clippy::disallowed_methods)] // Bound read-only maintenance in real time.
         let preview_started = std::time::Instant::now();
         let preview_budget = scan.preview_budget;
+        // Each candidate that needs a measurement to be decided gets its own:
+        // one large tree must not leave the rest of the pass undecided. A
+        // preview shares what is left of its budget.
+        let allowance = || {
+            if dry_run {
+                preview_budget.saturating_sub(preview_started.elapsed())
+            } else {
+                scan.walk_budget
+            }
+        };
+        let on_disk = scratch
+            .map(|policy| self.scratch_on_disk(policy.attempts))
+            .transpose()?;
         loop {
-            let mut rows = match self.retention_page(
-                scratch.is_some(),
-                scratch.and_then(|p| p.attempts),
-                after,
-            ) {
+            let mut rows = match self.retention_page(scratch.is_some(), on_disk.as_deref(), after) {
                 Ok(rows) => rows,
                 Err(error) if retention_interrupted(&error) => {
                     report.interrupted_at =
@@ -530,8 +547,8 @@ impl RunStore {
                 let mut sizes = provenant_os::disk::DiskReport::with_walk_budget(
                     self.context.state_root.as_path().into(),
                     0,
-                    10_000,
-                    std::time::Duration::from_millis(500),
+                    ADVISORY_ENTRIES,
+                    SCRATCH_GLANCE,
                 )
                 .with_cancellation(call.cancel.clone());
                 let mut ranked = Vec::with_capacity(rows.len());
@@ -545,16 +562,23 @@ impl RunStore {
                         .join("tmp");
                     sizes.entries.clear();
                     sizes.errors.clear();
-                    let present = !std::fs::symlink_metadata(&temporary)
-                        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
-                    let bytes = if present && scan.permits(call) {
-                        sizes
-                            .measure("attempt_tmp", &temporary)
-                            .and_then(|index| sizes.entries.get(index))
-                            .map_or(0, |entry| entry.allocated_bytes)
-                    } else {
-                        0
-                    };
+                    // A freed remainder ranks with the `tmp` it came from.
+                    let mut bytes = 0_u64;
+                    for path in [
+                        &temporary,
+                        &temporary.with_file_name(crate::artifacts::FREED),
+                    ] {
+                        let present = !std::fs::symlink_metadata(path)
+                            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
+                        if present && scan.permits(call) {
+                            bytes = bytes.saturating_add(
+                                sizes
+                                    .measure("attempt_tmp", path)
+                                    .and_then(|index| sizes.entries.get(index))
+                                    .map_or(0, |entry| entry.allocated_bytes),
+                            );
+                        }
+                    }
                     ranked.push((bytes, row));
                 }
                 ranked.sort_by(|left, right| {
@@ -659,6 +683,7 @@ impl RunStore {
                             if let Some(policy) = scratch {
                                 return self.collect_grace_scratch(
                                     &id,
+                                    &Unproven { cause: &error, record: None, allowance: allowance() },
                                     now,
                                     dry_run,
                                     policy,
@@ -675,6 +700,7 @@ impl RunStore {
                         if let Some(policy) = scratch {
                             return self.collect_grace_scratch(
                                 &id,
+                                &Unproven { cause: &error, record: None, allowance: allowance() },
                                 now,
                                 dry_run,
                                 policy,
@@ -710,6 +736,11 @@ impl RunStore {
                             {
                                 return self.collect_grace_scratch(
                                     &id,
+                                    &Unproven {
+                                        cause: &error,
+                                        record: Some(&record),
+                                        allowance: allowance(),
+                                    },
                                     now,
                                     dry_run,
                                     policy,
@@ -745,44 +776,38 @@ impl RunStore {
                     // attempt observes the same minimum scratch idle period,
                     // unless a bounded measurement finds its scratch over the
                     // configured cap. An unmeasured tree is never over cap.
-                    let cap = scratch.and_then(|policy| {
-                        (policy.scratch_cap_bytes > 0).then_some(policy.scratch_cap_bytes)
+                    let scratch_eligible = scratch.is_some_and(|policy| {
+                        let idle = i64::try_from(policy.idle_seconds)
+                            .unwrap_or(i64::MAX)
+                            .saturating_mul(1_000_000);
+                        // A freed remainder with no `tmp` beside it is owed, whatever its
+                        // age or the cap. Beside a `tmp`, that `tmp` decides; any error
+                        // but not-found on it means it may be there.
+                        let remainder = || {
+                            let scratch = crate::plan::scratch_root(
+                                self.context.state_root.as_path(),
+                                record.attempt_id,
+                            );
+                            std::fs::symlink_metadata(scratch.join("tmp"))
+                                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+                                && std::fs::symlink_metadata(scratch.join(crate::artifacts::FREED))
+                                    .is_ok()
+                        };
+                        let over_cap = || {
+                            policy.scratch_cap_bytes > 0
+                                && observe_scratch(
+                                    &crate::plan::scratch_root(
+                                        self.context.state_root.as_path(),
+                                        record.attempt_id,
+                                    )
+                                    .join("tmp"),
+                                    allowance().min(SCRATCH_GLANCE),
+                                    keep_going,
+                                )
+                                .is_some_and(|seen| seen.bytes > policy.scratch_cap_bytes)
+                        };
+                        !continuing && (age >= idle || remainder() || over_cap())
                     });
-                    let over_cap = match cap {
-                        Some(cap) if !continuing => {
-                            let temporary = self
-                                .context
-                                .state_root
-                                .as_path()
-                                .join(crate::plan::ATTEMPT_SCRATCH)
-                                .join(&id)
-                                .join("tmp");
-                            temporary_sizes.entries.clear();
-                            temporary_sizes.errors.clear();
-                            let present = !std::fs::symlink_metadata(&temporary)
-                                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
-                            let measured = if present && scan.permits(call) {
-                                temporary_sizes.measure("attempt_tmp", &temporary)
-                            } else {
-                                None
-                            };
-                            measured
-                                .filter(|_| temporary_sizes.errors.is_empty())
-                                .map(|index| temporary_sizes.entries[index].allocated_bytes)
-                                .is_some_and(|bytes| bytes > cap)
-                        }
-                        _ => false,
-                    };
-                    let scratch_eligible = if let Some(policy) = scratch {
-                        !continuing
-                            && (age
-                                >= i64::try_from(policy.idle_seconds)
-                                    .unwrap_or(i64::MAX)
-                                    .saturating_mul(1_000_000)
-                                || over_cap)
-                    } else {
-                        false
-                    };
                     // The sealed effect list names the effects that apply. The
                     // mutable receipts are authoritative for their completion.
                     let effects_done = if scratch_eligible {
@@ -799,12 +824,7 @@ impl RunStore {
                                 {
                                     return Err(RunError::Conflict);
                                 }
-                                let raw: Option<Vec<u8>> = rusqlite::OptionalExtension::optional(self.db.query_row(
-                                    "SELECT record FROM settlement_receipts WHERE attempt=?1 AND generation=?2",
-                                    rusqlite::params![id, crate::db::sql_int(record.generation)?], |row| row.get(0),
-                                ))?;
-                                let receipts: Option<provenant_records::run::SettlementReceipts> =
-                                    raw.as_deref().map(crate::db::decode_column).transpose()?;
+                                let receipts = self.current_receipts(&record)?;
                                 match receipts {
                                     Some(receipts) => effects.effects.iter().all(|(effect, _)| {
                                         use provenant_records::run::{
@@ -845,47 +865,32 @@ impl RunStore {
                             };
                             // A launched writer's cleanup can be deferred by a
                             // busy writer lock too; keep its scratch until done.
-                            let pending_writer_cleanup = if matches!(
-                                record.state,
-                                AttemptState::Terminal { .. }
-                            ) && crate::artifacts::read_sealed(
-                                &attempt,
-                                "writer-git-pins.json",
-                                crate::RECORD_LIMIT,
-                            )?
-                            .is_some()
-                            {
-                                let raw: Option<Vec<u8>> = rusqlite::OptionalExtension::optional(
-                                self.db.query_row(
-                                    "SELECT record FROM settlement_receipts WHERE attempt=?1 AND generation=?2",
-                                    rusqlite::params![id, crate::db::sql_int(record.generation)?],
-                                    |row| row.get(0),
-                                ),
-                            )?;
-                                // Without a receipt the cleanup state is unknown: keep the
-                                // attempt for reconciliation rather than failing collection.
-                                match raw {
-                                    Some(raw) => {
-                                        let receipts: provenant_records::run::SettlementReceipts =
-                                            crate::db::decode_column(&raw)?;
-                                        !matches!(
-                                            receipts.cleanup_custody_release,
-                                            provenant_records::run::EffectDisposition::Done
-                                        )
-                                    }
-                                    None => true,
-                                }
-                            } else {
-                                false
-                            };
-                            if pending_writer_cleanup {
+                            if self.writer_cleanup_pending(&attempt, &record)? {
                                 report.kept.push(ProviderStateIssue {
                                     path: temporary.clone(),
                                     reason: "writer cleanup remains pending".into(),
                                 });
                                 return Ok(());
                             }
-                            collect_temporary(
+                            // Proved again under the locks this removal holds.
+                            let proof = match prove(
+                                record.attempt_id,
+                                Some(Excluded::new(&attempt, &_publication, _writer.as_ref())),
+                                Some(&record),
+                                Provider::Unknown,
+                                &Budget::new(call.cancel, allowance()),
+                            )? {
+                                Verdict::Remove(proof) => proof,
+                                Verdict::Keep(keep) => {
+                                    report.kept.push(ProviderStateIssue {
+                                        path: temporary.clone(),
+                                        reason: keep.reason(),
+                                    });
+                                    return Ok(());
+                                }
+                            };
+                            let done = collect_temporary(
+                                &proof,
                                 &scratch,
                                 &temporary,
                                 dry_run,
@@ -893,11 +898,7 @@ impl RunStore {
                                 &mut temporary_sizes,
                                 &|| scan.permits(call),
                             )?;
-                            if !dry_run
-                                && scratch
-                                    .metadata_at(OsStr::new("tmp"), false)
-                                    .is_err_and(|error| error.is_not_found())
-                            {
+                            if done {
                                 self.write(call, |tx| {
                                 tx.execute(
                                     "UPDATE attempts SET tmp_retained=0 WHERE id=?1 AND project=?2 AND terminal=1",
@@ -1068,10 +1069,128 @@ impl RunStore {
                 after = reclaim_after(cursor);
             }
         }
+        if !dry_run && scratch.is_some_and(|policy| policy.attempts.is_none()) {
+            self.clear_absent_scratch(call, scan)?;
+        }
         Ok(report)
     }
 
+    /// Attempts with a scratch root on disk, the only ones a scratch pass can
+    /// reclaim. The retained marker is not that list: it also drives Git cleanup
+    /// retries, so it outlives the directory.
+    fn scratch_on_disk(&self, within: Option<&[AttemptId]>) -> Result<Vec<AttemptId>> {
+        let root = match self
+            .root
+            .open_verified_directory(OsStr::new(crate::plan::ATTEMPT_SCRATCH))
+        {
+            Ok(root) => root,
+            Err(error) if error.is_not_found() => return Ok(Vec::new()),
+            Err(error) => return Err(error.into()),
+        };
+        let mut present = Vec::new();
+        for name in root.entries()? {
+            let Some(id) = name?.to_str().and_then(|name| name.parse().ok()) else {
+                continue;
+            };
+            if within.is_none_or(|ids| ids.contains(&id)) {
+                present.push(id);
+            }
+        }
+        Ok(present)
+    }
+
+    /// Clear the retained marker of settled attempts whose scratch is gone and
+    /// which owe no further effect, so later passes and reconciliation skip them.
+    /// It runs after collection and stops with the sweep.
+    fn clear_absent_scratch(&self, call: &Request<'_>, scan: &RetentionScan<'_>) -> Result<()> {
+        let mut after = 0;
+        while scan.permits(call) {
+            let rows = match self.retention_page(true, None, after) {
+                Ok(rows) => rows,
+                Err(error) if retention_interrupted(&error) => return Ok(()),
+                Err(error) => return Err(error),
+            };
+            let Some(last) = rows.last() else { break };
+            after = last.0;
+            // An attempt that cannot be read keeps its marker for
+            // reconciliation, which reports the cause.
+            let settled = rows
+                .iter()
+                .filter(|(_, id, _, raw)| self.absent_scratch_settled(id, raw).unwrap_or(false))
+                .map(|(_, id, ..)| id)
+                .collect::<Vec<_>>();
+            if settled.is_empty() {
+                continue;
+            }
+            match self.write(call, |tx| {
+                let mut clear =
+                    tx.prepare("UPDATE attempts SET tmp_retained=0 WHERE id=?1 AND terminal=1")?;
+                for id in &settled {
+                    clear.execute([id])?;
+                }
+                Ok(())
+            }) {
+                Ok(()) => {}
+                Err(error) if retention_interrupted(&error) => return Ok(()),
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+
+    fn absent_scratch_settled(&self, id: &str, raw: &[u8]) -> Result<bool> {
+        use provenant_records::run::EffectDisposition::Done;
+        let record: AttemptRecord = crate::db::decode_attempt(raw)?;
+        let scratch =
+            crate::plan::scratch_root(self.context.state_root.as_path(), record.attempt_id);
+        if record.attempt_id.to_string() != id
+            || !std::fs::symlink_metadata(scratch)
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        {
+            return Ok(false);
+        }
+        let attempt = self.attempt_dir(record.attempt_id, false)?;
+        attempt.metadata_at(OsStr::new(AttemptFile::Release.name()), false)?;
+        Ok(self.current_receipts(&record)?.is_some_and(|receipts| {
+            receipts.git_import == Done
+                && receipts.manifest_conflict == Done
+                && receipts.delivery == Done
+        }) && !self.writer_cleanup_pending(&attempt, &record)?)
+    }
+
+    /// The receipts of a terminal attempt's current generation: the one source
+    /// for whether its settlement effects completed.
+    fn current_receipts(
+        &self,
+        record: &AttemptRecord,
+    ) -> Result<Option<provenant_records::run::SettlementReceipts>> {
+        let raw: Option<Vec<u8>> = rusqlite::OptionalExtension::optional(self.db.query_row(
+            "SELECT record FROM settlement_receipts WHERE attempt=?1 AND generation=?2",
+            rusqlite::params![
+                record.attempt_id.to_string(),
+                crate::db::sql_int(record.generation)?
+            ],
+            |row| row.get(0),
+        ))?;
+        raw.as_deref().map(crate::db::decode_column).transpose()
+    }
+
+    /// Whether a writer still owes Git ref cleanup. Without a receipt the state
+    /// is unknown, so the attempt stays for reconciliation.
+    fn writer_cleanup_pending(&self, attempt: &Directory, record: &AttemptRecord) -> Result<bool> {
+        if crate::artifacts::read_sealed(attempt, "writer-git-pins.json", crate::RECORD_LIMIT)?
+            .is_none()
+        {
+            return Ok(false);
+        }
+        Ok(self.current_receipts(record)?.is_none_or(|receipts| {
+            receipts.cleanup_custody_release != provenant_records::run::EffectDisposition::Done
+        }))
+    }
+
     /// Collect scratch for a settled attempt whose record cannot prove custody.
+    /// Private Git of a launched writer is never collected here unless the host
+    /// holds its work: it can be the only copy of the lane's commits.
     /// The grace is measured from the newest observed write in the scratch tree
     /// and its private-Git marker, so a live writer keeps its own lifetime.
     /// Fresh publication, writer and continuation checks still gate removal.
@@ -1079,6 +1198,7 @@ impl RunStore {
     pub(crate) fn collect_grace_scratch(
         &self,
         id: &str,
+        unproven: &Unproven<'_>,
         now: WallTime,
         dry_run: bool,
         policy: &ScratchPolicy<'_>,
@@ -1102,74 +1222,101 @@ impl RunStore {
             Err(error) if missing_directory(&error) => None,
             Err(error) => return Err(error),
         };
-        if std::fs::symlink_metadata(&temporary)
-            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        let gone = std::fs::symlink_metadata(&temporary)
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
+        // A freed remainder is debt to finish, not scratch to judge, so it skips
+        // the grace below; the locks and the removal still apply.
+        let remainder = temporary.with_file_name(crate::artifacts::FREED);
+        // Only not-found means nothing is left; any other error goes on to the
+        // locked removal, which reports it.
+        if gone
+            && std::fs::symlink_metadata(&remainder)
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
         {
             if !dry_run {
-                self.write(call, |tx| {
-                    tx.execute(
-                        "UPDATE attempts SET tmp_retained=0 WHERE id=?1 AND terminal=1",
-                        [id],
-                    )?;
-                    Ok(())
-                })?;
+                self.clear_grace_marker(id, attempt.as_ref(), unproven.record, call)?;
             }
             return Ok(());
         }
-        sizes.entries.clear();
-        sizes.errors.clear();
-        let measured = scan
-            .permits(call)
-            .then(|| sizes.measure("attempt_tmp", &temporary))
-            .flatten();
-        let Some((bytes, newest_ns)) = measured.map(|index| {
-            let entry = &sizes.entries[index];
-            (entry.allocated_bytes, entry.newest_write_ns)
-        }) else {
-            report.kept.push(ProviderStateIssue {
-                path: temporary,
-                reason: "custody proof unavailable; scratch grace could not be observed, kept"
-                    .into(),
-            });
-            return Ok(());
-        };
-        if !sizes.errors.is_empty() {
-            report.kept.push(ProviderStateIssue {
-                path: temporary,
-                reason: "custody proof unavailable; partial scratch census keeps it".into(),
-            });
-            return Ok(());
+        let cause = unproven.cause;
+        // A quick reject, so a view that is kept for good costs no walk and no
+        // locks on each sweep. Without the attempt directory nothing can show
+        // what the host holds. Only the proof below, taken under the locks the
+        // removal holds, authorises a removal.
+        let launched = unproven.record.and_then(|record| record.provider_launched);
+        if launched != Some(false) {
+            let unproved = match attempt.as_ref() {
+                Some(attempt) => view_status(attempt, true)?.map(|keep| keep.reason()),
+                None => Some("the attempt directory that would prove it is missing".into()),
+            };
+            if let Some(reason) = unproved {
+                report.kept.push(ProviderStateIssue {
+                    path: temporary,
+                    reason: format!("custody proof unavailable ({cause}); {reason}"),
+                });
+                return Ok(());
+            }
         }
         // A marker refreshed by settlement or a private-Git import restarts the
-        // grace; an idle tree has no live writer to protect.
-        let newest_ns = attempt.as_ref().map_or(newest_ns, |run| {
-            let marker_names = [
-                OsStr::new("writer-objects.json"),
-                OsStr::new(AttemptFile::Release.name()),
-            ];
-            let newest = marker_names.into_iter().fold(newest_ns, |newest, name| {
-                run.metadata_at(name, false)
-                    .map_or(newest, |meta| newest.max(meta.modified_ns))
-            });
-            // A reservation refreshed by a live guardian also restarts the
-            // grace; an old, unrenewed one is not proof of a live holder.
-            match run.open_verified_directory(OsStr::new(id)) {
-                Ok(evidence) => evidence
-                    .metadata_at(OsStr::new("reservation.json"), false)
-                    .map_or(newest, |meta| newest.max(meta.modified_ns)),
-                Err(_) => newest,
-            }
+        // grace, as does a reservation refreshed by a live guardian; an old,
+        // unrenewed one is not proof of a live holder.
+        let marked_ns = attempt.as_ref().and_then(|run| {
+            let modified = |directory: &Directory, name: &str| {
+                directory
+                    .metadata_at(OsStr::new(name), false)
+                    .ok()
+                    .map(|meta| meta.modified_ns)
+            };
+            modified(run, "writer-objects.json")
+                .max(modified(run, AttemptFile::Release.name()))
+                .max(
+                    run.open_verified_directory(OsStr::new(id))
+                        .ok()
+                        .and_then(|evidence| modified(&evidence, "reservation.json")),
+                )
         });
         let grace_micros = i128::from(policy.grace_seconds) * 1_000_000;
-        let elapsed = (i128::from(now.as_micros()) - newest_ns / 1_000).max(0);
-        if elapsed < grace_micros {
-            let remaining = (grace_micros - elapsed) / 1_000_000;
+        let remaining_seconds = |newest_ns: i128| {
+            let elapsed = (i128::from(now.as_micros()) - newest_ns / 1_000).max(0);
+            (elapsed < grace_micros).then(|| (grace_micros - elapsed) / 1_000_000)
+        };
+        let within_grace = |remaining: i128| {
+            format!(
+                "custody proof unavailable ({cause}); scratch grace {}s, {remaining}s remaining",
+                policy.grace_seconds
+            )
+        };
+        // A recent marker decides it without walking the tree.
+        if !gone && let Some(remaining) = marked_ns.and_then(remaining_seconds) {
             report.kept.push(ProviderStateIssue {
                 path: temporary,
-                reason: format!(
-                    "custody proof unavailable; scratch grace {}s, {}s remaining ({} bytes retained)",
-                    policy.grace_seconds, remaining, bytes
-                ),
+                reason: within_grace(remaining),
+            });
+            return Ok(());
+        }
+        let keep_going = || scan.permits(call);
+        let seen = observe_scratch(&temporary, unproven.allowance, &keep_going);
+        if !keep_going() {
+            return Err(RunError::Cancelled);
+        }
+        let reason = match seen {
+            _ if gone => None,
+            // One recent write is enough, however much of the tree was seen.
+            Some(seen) => match remaining_seconds(seen.newest_ns) {
+                Some(remaining) => Some(within_grace(remaining)),
+                None if seen.complete => None,
+                None => Some(format!(
+                    "custody proof unavailable ({cause}); partial scratch census keeps it"
+                )),
+            },
+            None => Some(format!(
+                "custody proof unavailable ({cause}); scratch grace could not be observed, kept"
+            )),
+        };
+        if let Some(reason) = reason {
+            report.kept.push(ProviderStateIssue {
+                path: temporary,
+                reason,
             });
             return Ok(());
         }
@@ -1210,26 +1357,80 @@ impl RunStore {
             Err(error) if missing_directory(&error) => return Ok(()),
             Err(error) => return Err(error),
         };
-        let keep_going = || scan.permits(call);
-        if let Err(error) =
-            collect_temporary(&scratch, &temporary, dry_run, report, sizes, &keep_going)
-        {
-            if retention_interrupted(&error) {
-                return Err(error);
+        // The proof the removal needs, taken under the locks held above.
+        let excluded = match (attempt.as_ref(), _publication.as_ref()) {
+            (Some(run), Some(publication)) => {
+                Some(Excluded::new(run, publication, _writer.as_ref()))
             }
-            record_issue(report, temporary, &error);
-            return Ok(());
-        }
-        if !dry_run {
-            self.write(call, |tx| {
-                tx.execute(
-                    "UPDATE attempts SET tmp_retained=0 WHERE id=?1 AND terminal=1",
-                    [id],
-                )?;
-                Ok(())
-            })?;
+            _ => None,
+        };
+        let budget = Budget::new(call.cancel, unproven.allowance);
+        let proof = match prove(
+            parsed,
+            excluded,
+            unproven.record,
+            Provider::Recorded,
+            &budget,
+        )? {
+            Verdict::Remove(proof) => proof,
+            Verdict::Keep(keep) => {
+                report.kept.push(ProviderStateIssue {
+                    path: temporary,
+                    reason: format!("custody proof unavailable ({cause}); {}", keep.reason()),
+                });
+                return Ok(());
+            }
+        };
+        match collect_temporary(
+            &proof,
+            &scratch,
+            &temporary,
+            dry_run,
+            report,
+            sizes,
+            &keep_going,
+        ) {
+            Err(error) => {
+                if retention_interrupted(&error) {
+                    return Err(error);
+                }
+                record_issue(report, temporary, &error);
+            }
+            // A held Cargo lock or a preview leaves the marker, without an error.
+            Ok(false) => {}
+            Ok(true) => self.clear_grace_marker(id, attempt.as_ref(), unproven.record, call)?,
         }
         Ok(())
+    }
+
+    /// Clear the retained marker of an attempt whose `tmp` is gone or trimmed to
+    /// its private Git, unless it still owes Git ref cleanup: the marker also
+    /// drives those retries.
+    fn clear_grace_marker(
+        &self,
+        id: &str,
+        attempt: Option<&Directory>,
+        record: Option<&AttemptRecord>,
+        call: &Request<'_>,
+    ) -> Result<()> {
+        let owed = match (attempt, record) {
+            (Some(run), Some(record)) => self.writer_cleanup_pending(run, record)?,
+            (Some(run), None) => {
+                crate::artifacts::read_sealed(run, "writer-git-pins.json", crate::RECORD_LIMIT)?
+                    .is_some()
+            }
+            (None, _) => false,
+        };
+        if owed {
+            return Ok(());
+        }
+        self.write(call, |tx| {
+            tx.execute(
+                "UPDATE attempts SET tmp_retained=0 WHERE id=?1 AND terminal=1",
+                [id],
+            )?;
+            Ok(())
+        })
     }
 
     fn retention_after(&self, start: Option<AttemptId>) -> Result<i64> {
@@ -1370,6 +1571,14 @@ struct Held {
     _settlement: LockGuard,
 }
 
+impl Held {
+    /// The locks that exclude settlement and guardians while the attempt's
+    /// scratch is judged and removed.
+    fn excluded(&self) -> Excluded<'_> {
+        Excluded::new(&self.attempt, &self._publication, self._writer.as_ref())
+    }
+}
+
 impl RunStore {
     pub(crate) fn scratch_in_use(&self, id: AttemptId) -> Result<bool> {
         Ok(self.db.query_row(
@@ -1461,7 +1670,10 @@ impl RunStore {
         // Age cannot grant custody of private, unimported Git objects or an
         // attempt whose loss has not been proven. Apply this to every payload
         // collector, including temporary cleanup and log retention.
-        if pinned_payload(&attempt, record)? {
+        if pinned_payload(
+            Excluded::new(&attempt, &_publication, _writer.as_ref()),
+            record,
+        )? {
             return Err(RunError::Validation(
                 "payload retained: custody proof unavailable",
             ));
@@ -1614,28 +1826,51 @@ fn issue(report: &mut PayloadReport, path: PathBuf, error: &RunError) {
     }
 }
 
-/// Whether the attempt's payload holds anything custody still needs. Callers
-/// hold the attempt's locks.
-fn pinned_payload(attempt: &Directory, record: &AttemptRecord) -> Result<bool> {
-    let uncertain_loss = matches!(
-        record.state,
-        AttemptState::Terminal {
-            outcome: Outcome::Lost,
-            exit_code: None,
-            ..
-        }
-    ) && record.exit_evidence.is_none();
-    // Private Git objects live in the sibling scratch's `tmp` until their
-    // import settles (#3947). The old attempt-record path is never probed.
-    // Check the binding first: without one there is nothing to pin, and a
-    // linked or loose-mode tmp must stay collectable so GC can report the
-    // refusal at its own path instead of aborting the whole census.
-    let private_git = match attempt.metadata_at(OsStr::new("writer-objects.json"), false) {
-        Ok(_) => crate::plan::temporary_exists(attempt)?,
-        Err(error) if error.is_not_found() => false,
-        Err(error) => return Err(error.into()),
-    };
-    Ok(uncertain_loss || private_git)
+/// Whether the attempt's payload must stay whole because settlement keeps its
+/// private view for a person or has not finished with it: the shared scratch
+/// proof's check that runs no Git, taken under the locks `excluded` names.
+fn pinned_payload(excluded: Excluded<'_>, record: &AttemptRecord) -> Result<bool> {
+    pinned(record.attempt_id, excluded, record)
+}
+
+/// Entries and time the advisory size reads (ranking, deferred bytes) share.
+/// No decision depends on them.
+const ADVISORY_ENTRIES: usize = 10_000;
+
+/// A quick look at one scratch tree, for a decision a later pass can still make.
+pub(crate) const SCRATCH_GLANCE: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Why a settled attempt's custody is unproven, and how long one walk of its
+/// scratch may take.
+pub(crate) struct Unproven<'a> {
+    pub cause: &'a dyn std::fmt::Display,
+    /// `None` when the record is unreadable; treated as launched.
+    pub record: Option<&'a AttemptRecord>,
+    pub allowance: std::time::Duration,
+}
+
+/// One walk of a scratch tree. `bytes` is a lower bound unless `complete`.
+struct ScratchSeen {
+    bytes: u64,
+    newest_ns: i128,
+    complete: bool,
+}
+
+fn observe_scratch(
+    path: &std::path::Path,
+    allowance: std::time::Duration,
+    keep_going: &dyn Fn() -> bool,
+) -> Option<ScratchSeen> {
+    let parent = Directory::open_anchor(path.parent()?).ok()?;
+    let mut walk =
+        provenant_os::disk::DiskReport::with_walk_budget(path.into(), 0, usize::MAX, allowance);
+    let index =
+        walk.measure_at_while("attempt_tmp", &parent, path.file_name()?, path, keep_going)?;
+    Some(ScratchSeen {
+        bytes: walk.entries[index].allocated_bytes,
+        newest_ns: walk.entries[index].newest_write_ns,
+        complete: walk.errors.is_empty(),
+    })
 }
 
 /// Allocated bytes of the evictable payload: provider state and history,
@@ -1925,7 +2160,8 @@ impl RunStore {
                     }
                     let (held, pinned) = match self.hold_attempt(&record, call) {
                         Ok(Some(held)) => {
-                            let pinned = held.continuing || pinned_payload(&held.attempt, &record)?;
+                            let pinned =
+                                held.continuing || pinned_payload(held.excluded(), &record)?;
                             (Some(held), pinned)
                         }
                         Ok(None) => (None, true),
@@ -2013,7 +2249,7 @@ impl RunStore {
         let Some(held) = self.hold_attempt(&record, call)? else {
             return Ok(false);
         };
-        if held.continuing || pinned_payload(&held.attempt, &record)? {
+        if held.continuing || pinned_payload(held.excluded(), &record)? {
             return Ok(false);
         }
         let attempt = &held.attempt;
@@ -2186,31 +2422,34 @@ pub(crate) fn collect_empty_scratch_root(scratch: &Directory) -> Result<()> {
     Ok(())
 }
 
+/// Free what `proof` allows of an attempt's `tmp`, or measure it for a preview.
+/// Returns whether nothing is left owed: the removal ran to the end, so the
+/// retained marker may go. A preview, or a Cargo lock that keeps the tree, owes it.
 fn collect_temporary(
+    proof: &Removal<'_>,
     scratch: &Directory,
     path: &std::path::Path,
     dry_run: bool,
     report: &mut ProviderStateGc,
     preview_sizes: &mut provenant_os::disk::DiskReport,
     keep_going: &dyn Fn() -> bool,
-) -> Result<()> {
+) -> Result<bool> {
     if !keep_going() {
         return Err(RunError::Cancelled);
     }
 
     let name = OsStr::new("tmp");
+    // Without `tmp` only a freed remainder can be left, and the removal below
+    // finishes it, so a missing `tmp` is "done" only after that.
     let metadata = match scratch.metadata_at(name, false) {
-        Ok(metadata) => metadata,
-        Err(error) if error.is_not_found() => {
-            if !dry_run {
-                crate::short_temporary::remove(path);
-                collect_empty_scratch_root(scratch)?;
-            }
-            return Ok(());
-        }
+        Ok(metadata) => Some(metadata),
+        Err(error) if error.is_not_found() => None,
         Err(error) => return Err(error.into()),
     };
-    let _cargo_guards = if metadata.kind == FileKind::Directory {
+    let _cargo_guards = if metadata
+        .as_ref()
+        .is_some_and(|metadata| metadata.kind == FileKind::Directory)
+    {
         let tmp_dir = scratch.open_verified_directory(name)?;
         match provenant_confinement::cache::lock_scratch_cargo_profiles(&tmp_dir, keep_going) {
             Some(guards) => guards,
@@ -2220,7 +2459,7 @@ fn collect_temporary(
                     path: path.into(),
                     reason: "Cargo lock held or tmp could not be probed".into(),
                 });
-                return Ok(());
+                return Ok(false);
             }
         }
     } else {
@@ -2231,7 +2470,18 @@ fn collect_temporary(
         // each attempt. Size errors are explicit lower bounds only.
         preview_sizes.entries.clear();
         let measured = preview_sizes;
-        measured.measure_at("attempt_tmp", scratch, name, path);
+        if metadata.is_some() {
+            match proof {
+                Removal::Free(_) => {
+                    measured.measure_at("attempt_tmp", scratch, name, path);
+                }
+                Removal::Trim(proof) => measure_trim(proof, scratch, path, measured)?,
+            }
+        }
+        if crate::artifacts::freed_remains(scratch)? {
+            let freed = OsStr::new(crate::artifacts::FREED);
+            measured.measure_at("attempt_tmp", scratch, freed, &path.with_file_name(freed));
+        }
         for error in measured.errors.drain(..) {
             report.errors.push(ProviderStateIssue {
                 path: error.path,
@@ -2243,9 +2493,15 @@ fn collect_temporary(
         })
     } else {
         let mut bytes = 0;
-        let result = crate::artifacts::remove_unreserved_terminal_temporary(
-            scratch, path, keep_going, &mut bytes,
-        );
+        let result = match proof {
+            Removal::Free(proof) => crate::artifacts::remove_unreserved_terminal_temporary(
+                proof, scratch, path, keep_going, &mut bytes,
+            ),
+            Removal::Trim(proof) => crate::artifacts::trim_terminal_temporary(
+                proof, scratch, path, keep_going, &mut bytes,
+            )
+            .map_err(RunError::from),
+        };
         if result.is_err() && bytes > 0 {
             report.partial_tmp.push(AttemptTmpRemoval {
                 path: path.into(),
@@ -2256,12 +2512,42 @@ fn collect_temporary(
         scratch.sync()?;
         bytes
     };
-    report.attempt_tmp.push(AttemptTmpRemoval {
-        path: path.into(),
-        bytes,
-    });
-    if !dry_run {
+    // A view already trimmed to its private Git has nothing more to report.
+    if bytes > 0 || (metadata.is_some() && matches!(proof, Removal::Free(_))) {
+        report.attempt_tmp.push(AttemptTmpRemoval {
+            path: path.into(),
+            bytes,
+        });
+    }
+    if !dry_run && (metadata.is_none() || matches!(proof, Removal::Free(_))) {
         collect_empty_scratch_root(scratch)?;
+    }
+    Ok(!dry_run)
+}
+
+/// Measure what a trim would free: every entry of `tmp` but the bound
+/// candidate, and every entry of the candidate but its private Git. Reads only.
+fn measure_trim(
+    proof: &crate::scratch_proof::Trimmable<'_>,
+    scratch: &Directory,
+    path: &std::path::Path,
+    measured: &mut provenant_os::disk::DiskReport,
+) -> Result<()> {
+    let tmp = scratch.open_verified_directory(OsStr::new("tmp"))?;
+    let candidate = OsStr::new(proof.candidate());
+    for entry in tmp.entries()? {
+        let entry = entry?;
+        if entry != candidate {
+            measured.measure_at("attempt_tmp", &tmp, &entry, &path.join(&entry));
+            continue;
+        }
+        let held = tmp.open_verified_directory(&entry)?;
+        for part in held.entries()? {
+            let part = part?;
+            if part != OsStr::new("git-common") && part != OsStr::new("git-objects") {
+                measured.measure_at("attempt_tmp", &held, &part, &path.join(&entry).join(&part));
+            }
+        }
     }
     Ok(())
 }
