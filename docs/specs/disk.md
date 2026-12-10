@@ -158,6 +158,11 @@ ordinary dirty-work and custody guards still decide removal.
 
 ## Bounded sweeps
 
+The daily sweep that `provenant tick` starts runs at a lower CPU priority (nice 10), as do the Git
+commands it starts. Sweeps for low space and `provenant gc` itself keep their priority.
+- Why: nothing waits for the daily sweep, while live lanes and builds share its host. Below the free
+  floor, space is what they are waiting for.
+
 Each sweep observes the overridable `gc.sweep_budget`, reports its value and
 source, and records where it stopped so a later sweep continues there. Its
 single-flight guard is released on every exit, and a dead or over-budget holder
