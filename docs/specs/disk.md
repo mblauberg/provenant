@@ -97,7 +97,9 @@ removal holds:
   identities match the sealed binding and no Git operation is open (a leftover
   `index.lock` counts as one). Every object in the view's own store, loose by name
   and packed from each pack's index, is in the host's store; the view's alternates
-  are never read, and a pack without an index counts as not held. Each index equals
+  are never read, and a pack without an index counts as not held. `git-common/objects`
+  holds nothing, or only the pointer to the view's store that preparation writes,
+  byte for byte; anything else there counts as not held. Each index equals
   the settled head's tree and none is split. The view has no registration but the
   lane's own. The host borrows no objects from the run store, directly or through
   nested alternates; alternates that cannot be followed safely (a quoted path, more

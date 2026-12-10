@@ -115,7 +115,7 @@ pub(super) fn worktree_git_state_namespace(
 
 /// Host-maintained Git files stay immutable within the writable data children.
 #[cfg(any(target_os = "macos", feature = "snapshot"))]
-pub(super) fn worktree_git_state_host_files(container: &PathGrant) -> [PathGrant; 10] {
+pub(super) fn worktree_git_state_host_files(container: &PathGrant) -> [PathGrant; 12] {
     [
         container.path.join("git-common/config"),
         container.path.join("git-common/config.lock"),
@@ -127,6 +127,10 @@ pub(super) fn worktree_git_state_host_files(container: &PathGrant) -> [PathGrant
         container.path.join("git-common/gitdir.lock"),
         container.path.join("git-objects/info/alternates"),
         container.path.join("git-objects/info/http-alternates"),
+        container.path.join("git-common/objects/info/alternates"),
+        container
+            .path
+            .join("git-common/objects/info/http-alternates"),
     ]
     .map(|path| PathGrant {
         path,
