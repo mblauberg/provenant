@@ -89,6 +89,18 @@ host holds follows `gc.idle` like any other attempt. Any other launched writer's
 private Git can be the only copy of its work, so no age, cap or grace collects
 it, and the report names why. The same holds when the attempt directory that
 would prove it is missing.
+
+One proof guards every removal of a writer's `tmp`: a scheduled pass, its preview, the
+grace release, and the reconciliation that runs when settlement releases custody
+(a tick, a reboot or a retry). A removal cannot be written without it, and it is
+taken under the locks the removal holds. Work kept for a person (staged paths, an
+unfinished merge, commits the host lacks, a view that could not be read, a missing
+attempt directory) stays whatever settled the attempt. Reconciliation then drops
+the retained marker, as it does for a refused import, so neither it nor the scratch
+pass, which reads only marked attempts, repeats the Git proof. A view that
+settlement still reads keeps its marker and is judged again once settlement completes.
+The proof reads the index through a throwaway repository outside the attempt, so a
+preview writes nothing to it.
 - Why: reading the binding as unimported work kept every finished writer's
   scratch, while a grace that ignored the disposition could delete real commits.
 

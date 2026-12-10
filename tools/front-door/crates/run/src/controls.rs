@@ -5095,9 +5095,10 @@ impl RunStore {
             std::ffi::OsStr::new("publication.lock"),
             provenant_os::fs::LockMode::Exclusive,
         )?;
-        let remove = || -> Result<()> {
+        // `None` when tmp is gone; otherwise why the host's work is not proven.
+        let remove = || -> Result<Option<crate::scratch_proof::Keep>> {
             match scratch.metadata_at(std::ffi::OsStr::new("tmp"), false) {
-                Err(error) if error.is_not_found() => return Ok(()),
+                Err(error) if error.is_not_found() => return Ok(None),
                 Err(error) => return Err(error.into()),
                 Ok(_) => {}
             }
@@ -5115,18 +5116,59 @@ impl RunStore {
                 Ok(false) => {}
                 Err(error) => return Err(error.into()),
             }
+            // Released custody and a finished owner do not show the host holds
+            // the writer's work: settlement may have kept staged paths or an
+            // unfinished merge in the view for a person, and recovery that
+            // sealed that in this same pass does not stop this removal. Prove
+            // it under the locks held here, whatever settled it and when.
+            let proof = match crate::scratch_proof::prove(
+                id,
+                Some(crate::scratch_proof::Excluded::new(
+                    &attempt,
+                    &_publication,
+                    Some(&_lease),
+                )),
+                Some(record),
+                crate::scratch_proof::Provider::Recorded,
+            )? {
+                crate::scratch_proof::Verdict::Disposable(proof) => proof,
+                crate::scratch_proof::Verdict::Keep(keep) => return Ok(Some(keep)),
+            };
             artifacts::remove_unreserved_terminal_temporary(
+                &proof,
                 &scratch,
                 &path,
                 &|| !call.cancel.is_cancelled(),
                 &mut 0,
             )?;
-            crate::retention::collect_empty_scratch_root(&scratch)
+            crate::retention::collect_empty_scratch_root(&scratch)?;
+            Ok(None)
         };
         Ok(Some(match remove() {
-            Ok(()) => {
+            Ok(None) => {
                 self.set_temporary_retained(id, false, call)?;
                 Reconciled::TemporaryRemoved
+            }
+            // Settlement still reads the view. The marker stays, so the next
+            // reconcile pass and scheduled GC look again; neither runs Git
+            // until settlement is complete.
+            Ok(Some(crate::scratch_proof::Keep::Pending)) => return Ok(None),
+            // Kept for a person, as a refused import is: nothing later changes
+            // that, so drop the marker and neither reconcile nor the scheduled
+            // scratch pass (which visits only marked attempts) runs the Git
+            // proof again.
+            Ok(Some(crate::scratch_proof::Keep::Outstanding(_))) => {
+                self.set_temporary_retained(id, false, call)?;
+                return Ok(None);
+            }
+            Ok(Some(crate::scratch_proof::Keep::Unreadable(error))) => {
+                Reconciled::TemporaryRetained {
+                    path,
+                    reason: TemporaryReason::new(
+                        TemporaryReasonKind::Error,
+                        format!("private view unreadable, kept: {error}"),
+                    ),
+                }
             }
             Err(error) => Reconciled::TemporaryRetained {
                 path,

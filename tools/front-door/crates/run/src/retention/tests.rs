@@ -1429,6 +1429,7 @@ fn collecting_tmp_prunes_only_empty_attempt_scratch_roots() -> TestResult {
         std::time::Duration::from_secs(1),
     );
     collect_temporary(
+        &crate::scratch_proof::Disposable::unchecked_for_fixture(input.attempt_id),
         &Directory::open_anchor(&scratch_root)?,
         &temporary,
         false,
@@ -1446,6 +1447,7 @@ fn collecting_tmp_prunes_only_empty_attempt_scratch_roots() -> TestResult {
     private(&temporary)?;
     fs::write(temporary.join("payload"), "disposable")?;
     collect_temporary(
+        &crate::scratch_proof::Disposable::unchecked_for_fixture(input.attempt_id),
         &Directory::open_anchor(&scratch_root)?,
         &temporary,
         false,
@@ -2133,6 +2135,11 @@ fn gc_reclaims_only_old_terminal_tmp_and_previews_paths_and_bytes() -> TestResul
     Ok(())
 }
 
+/// A proof for a mechanics test whose scratch has no attempt behind it.
+fn fixture_proof() -> crate::scratch_proof::Disposable<'static> {
+    crate::scratch_proof::Disposable::unchecked_for_fixture(AttemptId::from_bytes([1; 16]))
+}
+
 #[test]
 fn temporary_preview_preserves_directory_permissions() -> TestResult {
     use std::os::unix::fs::PermissionsExt;
@@ -2149,9 +2156,15 @@ fn temporary_preview_preserves_directory_permissions() -> TestResult {
         100,
         std::time::Duration::from_secs(1),
     );
-    collect_temporary(&attempt, &temporary, true, &mut report, &mut sizes, &|| {
-        true
-    })?;
+    collect_temporary(
+        &fixture_proof(),
+        &attempt,
+        &temporary,
+        true,
+        &mut report,
+        &mut sizes,
+        &|| true,
+    )?;
     assert_eq!(
         std::fs::metadata(&temporary)?.permissions().mode() & 0o777,
         0o500
@@ -2230,13 +2243,20 @@ fn collect_temporary_spares_tmp_when_cargo_lock_is_held() -> TestResult {
         other => panic!("expected acquired, got {other:?}"),
     };
 
-    collect_temporary(&attempt, &temporary, true, &mut report, &mut sizes, &|| {
-        true
-    })?;
+    collect_temporary(
+        &fixture_proof(),
+        &attempt,
+        &temporary,
+        true,
+        &mut report,
+        &mut sizes,
+        &|| true,
+    )?;
     assert!(report.attempt_tmp.is_empty());
     assert_eq!(report.kept.len(), 1);
     report.kept.clear();
     collect_temporary(
+        &fixture_proof(),
         &attempt,
         &temporary,
         false,
@@ -3331,6 +3351,58 @@ fn settled_scratch_without_custody_proof_is_collected_after_grace() -> TestResul
     assert_eq!(collected.attempt_tmp.len(), 1, "{collected:?}");
     assert_eq!(collected.attempt_tmp[0].path, scratch);
     assert!(!scratch.exists());
+    Ok(())
+}
+
+#[test]
+// Spec: docs/specs/disk.md#scratch-and-cache-custody
+fn a_sealed_marker_outranks_a_never_launched_record() -> TestResult {
+    use provenant_core::Clock;
+    let (_temp, context, store, input, attempt) = seeded()?;
+    let (clock, cancel) = (clock(), CancelToken::new());
+    let call = call(&clock, &cancel);
+    withdraw(&store, &input, &call)?;
+    let scratch = scratch_root_of(&attempt).join("tmp");
+    fs::DirBuilder::new().mode(0o700).create(&scratch)?;
+    fs::write(scratch.join("payload"), vec![1; 8_192])?;
+    fs::write(attempt.join("writer-objects.json"), b"{}")?;
+    // The record says the provider never ran, yet settlement sealed that it
+    // kept work in the view. The marker is the evidence; the record is a claim.
+    crate::artifacts::seal(
+        &Directory::open_anchor(&attempt)?,
+        "private-merge-retained.json",
+        b"{}",
+        crate::RECORD_LIMIT,
+    )?;
+    let now = provenant_os::clock::SystemClock.wall_now()?;
+    let old = std::time::UNIX_EPOCH
+        .checked_add(std::time::Duration::from_micros(
+            u64::try_from(now.as_micros())?
+                .saturating_sub(u64::try_from(DAY_MICROS)?.saturating_mul(3)),
+        ))
+        .ok_or("fixture time")?;
+    for path in [
+        &scratch,
+        &scratch.join("payload"),
+        &attempt.join("writer-objects.json"),
+    ] {
+        std::fs::File::open(path)?.set_times(std::fs::FileTimes::new().set_modified(old))?;
+    }
+    let unowned = |_: &AttemptRecord, _: &CanonicalRequest| ScratchOwner::Unowned;
+    let policy = ScratchPolicy {
+        grace_seconds: 86_400,
+        owner: Some(&unowned),
+        ..ScratchPolicy::new(0)
+    };
+    let root = Directory::open_anchor(context.state_root.as_path())?;
+    let report =
+        store.gc_temporary(&root, &policy, now, false, &call, &RetentionScan::default())?;
+    assert!(report.attempt_tmp.is_empty(), "{report:?}");
+    assert!(scratch.join("payload").is_file());
+    fs::remove_file(attempt.join("private-merge-retained.json"))?;
+    let report =
+        store.gc_temporary(&root, &policy, now, false, &call, &RetentionScan::default())?;
+    assert_eq!(report.attempt_tmp.len(), 1, "{report:?}");
     Ok(())
 }
 

@@ -527,7 +527,10 @@ fn settlement_finish_case(
         let marker = attempt.current_path()?.join("retained-index.json");
         let aside = marker.with_extension("aside");
         std::fs::rename(&marker, &aside)?;
-        assert!(!crate::writer::host_holds_work(&attempt)?);
+        assert_eq!(
+            crate::writer::host_work(&attempt)?,
+            crate::writer::HostWork::Outstanding
+        );
         std::fs::rename(&aside, &marker)?;
         assert_eq!(private_git(&["show", ":base.txt"])?, staged_contents.trim());
         assert_eq!(std::fs::read_to_string(&staged_file)?, base_contents);
@@ -566,12 +569,106 @@ fn settlement_finish_case(
             retained,
             "unfinished clean work retains scratch after release"
         );
-        assert!(crate::writer::host_holds_work(&attempt)?);
+        assert_eq!(
+            crate::writer::host_work(&attempt)?,
+            crate::writer::HostWork::Held
+        );
     }
     assert!(
         native_status()?.is_empty(),
         "{case}: native Git state must stay clean"
     );
+
+    // Whatever settled the attempt and whenever, nothing frees a view the host
+    // does not hold (#4218). Removing the worktree finishes the scratch owner,
+    // so reconciliation, which a tick runs right after settlement releases
+    // custody, reaches its removal.
+    std::fs::remove_dir_all(&fixture.writer.worktree)?;
+    let observer = provenant_supervisor::census::SystemProcessObserver;
+    let providers = crate::dispatch_tests::Fake::default();
+    let reconcile_frees = || -> std::result::Result<bool, Box<dyn std::error::Error>> {
+        store.set_temporary_retained(id, true, &call)?;
+        let found = store.reconcile_with_observer(id, &providers, &call, &observer)?;
+        Ok(found
+            .iter()
+            .any(|(_, state)| matches!(state, crate::Reconciled::TemporaryRemoved)))
+    };
+    let attempt_path = attempt.current_path()?;
+    if private_staged {
+        assert!(!reconcile_frees()?, "{case}: reconcile freed staged work");
+        assert!(candidate.is_dir(), "{case}: reconcile removed staged work");
+        assert!(
+            !store.temporary_retained(id, &call)?,
+            "{case}: kept work is not cleanup debt"
+        );
+        // A guardian settles without the marker, so the index itself decides.
+        let marker = attempt_path.join("retained-index.json");
+        let aside = marker.with_extension("aside");
+        std::fs::rename(&marker, &aside)?;
+        assert!(
+            !reconcile_frees()?,
+            "{case}: reconcile freed a staged index"
+        );
+        assert!(
+            candidate.is_dir(),
+            "{case}: reconcile removed a staged index"
+        );
+        // Reading the view writes nothing to the attempt, even for a preview,
+        // so a kill mid-read leaves nothing behind.
+        let listing = |dir: &std::path::Path| -> std::result::Result<Vec<String>, Box<dyn std::error::Error>> {
+            let mut names = std::fs::read_dir(dir)?
+                .map(|entry| entry.map(|entry| entry.file_name().to_string_lossy().into_owned()))
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            names.sort();
+            Ok(names)
+        };
+        let before = listing(&attempt_path)?;
+        let root = Directory::open_anchor(execution.state_root.as_path())?;
+        let later = clock
+            .wall_now()?
+            .checked_add(provenant_core::DurationMicros::from_seconds(2 * 86_400)?)?;
+        for dry_run in [true, false] {
+            store.set_temporary_retained(id, true, &call)?;
+            let report = store.gc_temporary(
+                &root,
+                &crate::ScratchPolicy::new(0),
+                later,
+                dry_run,
+                &call,
+                &crate::RetentionScan::default(),
+            )?;
+            assert!(report.attempt_tmp.is_empty(), "{case}: {report:?}");
+            assert!(candidate.is_dir(), "{case}: GC removed a staged index");
+            assert_eq!(listing(&attempt_path)?, before, "{case}: dry_run={dry_run}");
+        }
+        // Even a read-only attempt directory leaves the verdict intact.
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&attempt_path, std::fs::Permissions::from_mode(0o500))?;
+        let verdict = crate::writer::host_work(&attempt);
+        std::fs::set_permissions(&attempt_path, std::fs::Permissions::from_mode(0o700))?;
+        assert_eq!(verdict?, crate::writer::HostWork::Outstanding);
+        std::fs::rename(&aside, &marker)?;
+    } else {
+        // An unfinished merge is kept for a person even though the index is clean.
+        let marker = attempt_path.join("private-merge-retained.json");
+        crate::artifacts::seal(&attempt, "private-merge-retained.json", b"{}", RECORD_LIMIT)?;
+        assert!(
+            !reconcile_frees()?,
+            "{case}: reconcile freed an unfinished merge"
+        );
+        assert!(
+            candidate.is_dir(),
+            "{case}: reconcile removed an unfinished merge"
+        );
+        std::fs::remove_file(&marker)?;
+        // Ordinary success still frees its scratch through reconciliation.
+        assert!(
+            reconcile_frees()?,
+            "{case}: a finished writer keeps its scratch"
+        );
+        assert!(!candidate.exists(), "{case}: scratch left behind");
+        assert!(!store.temporary_retained(id, &call)?);
+    }
     Ok(())
 }
 #[test]
