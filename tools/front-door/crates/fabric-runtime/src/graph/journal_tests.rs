@@ -1186,6 +1186,80 @@ fn pending_index_reads_only_pending_checkpoints_after_rebuild() {
 }
 
 #[test]
+fn name_probes_agree_with_the_directory_listing() {
+    let (_temp, root, project) = checkpoint_scale_fixture(0, 1);
+    let directory = root
+        .as_path()
+        .join("fabric/graphs")
+        .join(project.to_string());
+    // Each kind of entry that reserves a name, in runs that end either side of
+    // the doubling steps, plus a name outside its run.
+    let write = |name: String| std::fs::write(directory.join(name), b"").unwrap();
+    for length in 1..=9_u64 {
+        for k in 2..2 + length {
+            write(match k % 3 {
+                0 => format!("graph-run{length}-{k}.json"),
+                1 => format!("graph-run{length}-{k}.reserved"),
+                _ => format!("run{length}-{k}.events.jsonl"),
+            });
+        }
+        write(format!("graph-run{length}-{}.reserved", length + 400));
+        write(format!("graph-run{length}-{}.lock", length + 2));
+    }
+    let listed = FileJournal::reserved_graph_ids(&root, project).unwrap();
+    assert!(listed.is_sorted());
+    for length in 1..=9_u64 {
+        assert_eq!(
+            FileJournal::last_graph_suffix(&root, project, &format!("run{length}"), 2).unwrap(),
+            Some(length + 1)
+        );
+        for k in 1..length + 4 {
+            let id = format!("run{length}-{k}");
+            assert_eq!(
+                FileJournal::graph_id_reserved(&root, project, &id).unwrap(),
+                listed.contains(&id),
+                "{id}"
+            );
+        }
+    }
+    assert_eq!(
+        FileJournal::last_graph_suffix(&root, project, "absent", 2).unwrap(),
+        None
+    );
+    // Names taken at every doubling step are not a run: only 2 and 3 are.
+    for k in (0..64).map(|bit| (1_u64 << bit) + 1).chain([u64::MAX]) {
+        write(format!("graph-steps-{k}.reserved"));
+    }
+    assert_eq!(
+        FileJournal::last_graph_suffix(&root, project, "steps", 2).unwrap(),
+        Some(3)
+    );
+}
+
+#[test]
+fn graphs_modified_since_skips_older_checkpoints_only() {
+    let (_temp, root, project) = checkpoint_scale_fixture(2, 1);
+    let old = root
+        .as_path()
+        .join("fabric/graphs")
+        .join(project.to_string())
+        .join("graph-graph-0001.json");
+    let set_modified = |seconds| {
+        std::fs::File::options()
+            .write(true)
+            .open(&old)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds))
+            .unwrap();
+    };
+    let since = |micros| FileJournal::graph_ids_modified_since(&root, project, micros).unwrap();
+    set_modified(1_000);
+    assert_eq!(since(0), ["graph-0000", "graph-0001", "graph-0002"]);
+    assert_eq!(since(1_000_000_000).len(), 3);
+    assert_eq!(since(1_000_000_001), ["graph-0000", "graph-0002"]);
+}
+
+#[test]
 #[ignore = "manual checkpoint read timing"]
 #[allow(
     clippy::print_stderr,

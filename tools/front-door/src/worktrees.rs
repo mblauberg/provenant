@@ -2582,7 +2582,7 @@ fn gc_project(
 }
 
 /// An unreadable run store cannot prove which pins are settled, so the
-/// backstop keeps them all. Warn and let the rest of the sweep run: failing the
+/// backstop keeps every pin it has not already collected. Warn and let the rest of the sweep run: failing the
 /// project here would skip settled-lane collection and the path-based pass.
 fn warn_import_pin_collection(project: &Path, error: &(impl std::fmt::Display + ?Sized)) {
     provenant_records::warning::warn(
