@@ -45,6 +45,7 @@ mod reader;
 mod verification;
 pub use verification::VerificationResolution;
 mod retention;
+mod scratch_proof;
 mod service;
 #[cfg(test)]
 mod service_tests;

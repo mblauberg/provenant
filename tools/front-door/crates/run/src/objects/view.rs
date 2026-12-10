@@ -669,19 +669,43 @@ pub(crate) fn view_holds_only(attempt: &Directory, head: GitOid) -> Result<bool>
         .and_then(|name| name.trim().strip_prefix("ref: "))
         .ok_or_else(invalid)?;
     let tip = provenant_os::git::private_branch_tip(&refs, branch).map_err(|_| invalid())?;
-    Ok(tip == head && index_holds_only(attempt, &refs, &objects, head)?)
+    Ok(tip == head && index_holds_only(&refs, &objects, head)?)
+}
+
+/// An owner-only directory outside every attempt, removed when dropped. A
+/// kill leaves it in the system temporary directory, which the operating system
+/// empties; nothing under the run store or an attempt ever holds it.
+struct PrivateTemporary(std::path::PathBuf);
+
+impl PrivateTemporary {
+    fn new() -> Result<Self> {
+        use std::os::unix::fs::DirBuilderExt as _;
+        let parent = std::env::temp_dir().canonicalize().map_err(RunError::Io)?;
+        for _ in 0..8 {
+            let name = provenant_os::fs::temporary_name()?;
+            let path = parent.join(format!("provenant-index{}", name.to_string_lossy()));
+            match std::fs::DirBuilder::new().mode(0o700).create(&path) {
+                Ok(()) => return Ok(Self(path)),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(RunError::Io(error)),
+            }
+        }
+        Err(invalid())
+    }
+}
+
+impl Drop for PrivateTemporary {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 /// Whether the view's index matches `head`. The lane can write everything in the
 /// view, so Git reads a copy of the index from a throwaway repository that loads
 /// none of the lane's configuration. The worktree and project can be long gone;
-/// the view's object store names the host objects itself.
-fn index_holds_only(
-    attempt: &Directory,
-    refs: &Directory,
-    objects: &Directory,
-    head: GitOid,
-) -> Result<bool> {
+/// the view's object store names the host objects itself. The throwaway lives
+/// outside the attempt, so a preview of collection writes nothing to it.
+fn index_holds_only(refs: &Directory, objects: &Directory, head: GitOid) -> Result<bool> {
     let index = match refs.read_stable(OsStr::new("index"), 64 * 1024 * 1024) {
         Ok(index) => index,
         Err(error) if error.is_not_found() => return Ok(true),
@@ -689,60 +713,51 @@ fn index_holds_only(
     };
     let git = provenant_os::git::git_executable().ok_or(RunError::GitUnavailable)?;
     let head = head.to_string();
-    let name = OsString::from(format!(
-        "tmp-provenant-index-{}",
-        provenant_os::fs::temporary_name()?.to_string_lossy()
-    ));
-    attempt.mkdir(&name, 0o700)?;
-    let staged = (|| -> Result<Vec<u8>> {
-        let clean = attempt.open_verified_directory(&name)?;
-        let path = clean.current_path()?;
-        let format = if head.len() == 64 { "sha256" } else { "sha1" };
-        execute(
-            &git,
-            &path,
-            &path,
-            &args(&[
-                "init",
-                "--bare",
-                "--quiet",
-                "--template=",
-                &format!("--object-format={format}"),
-                path.to_str().ok_or_else(invalid)?,
-            ]),
-            None,
-        )?;
-        clean
-            .atomic_write(
-                OsStr::new("index"),
-                ".index-",
-                &index,
-                PublishMode::NoReplace,
-            )?
-            .require_durable()?;
-        execute_bounded(
-            &git,
-            &path,
-            &path,
-            &args(&[
-                "diff-index",
-                "--cached",
-                "--name-only",
-                "--no-renames",
-                "-z",
-                &head,
-                "--",
-            ]),
-            None,
-            Execution {
-                object_directory: Some(&objects.current_path()?),
-                ..Execution::default()
-            },
-        )
-    })();
-    let cleanup = crate::artifacts::remove_entry_tree(attempt, &name);
-    let staged = staged?;
-    cleanup?;
+    let temporary = PrivateTemporary::new()?;
+    let clean = Directory::open_anchor(&temporary.0)?;
+    let path = clean.current_path()?;
+    let format = if head.len() == 64 { "sha256" } else { "sha1" };
+    execute(
+        &git,
+        &path,
+        &path,
+        &args(&[
+            "init",
+            "--bare",
+            "--quiet",
+            "--template=",
+            &format!("--object-format={format}"),
+            path.to_str().ok_or_else(invalid)?,
+        ]),
+        None,
+    )?;
+    clean
+        .atomic_write(
+            OsStr::new("index"),
+            ".index-",
+            &index,
+            PublishMode::NoReplace,
+        )?
+        .require_durable()?;
+    let staged = execute_bounded(
+        &git,
+        &path,
+        &path,
+        &args(&[
+            "diff-index",
+            "--cached",
+            "--name-only",
+            "--no-renames",
+            "-z",
+            &head,
+            "--",
+        ]),
+        None,
+        Execution {
+            object_directory: Some(&objects.current_path()?),
+            ..Execution::default()
+        },
+    )?;
     Ok(staged.is_empty())
 }
 
