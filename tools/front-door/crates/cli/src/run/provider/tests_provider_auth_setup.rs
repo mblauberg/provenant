@@ -113,7 +113,9 @@ fn codex_auth_reprobe_uses_selected_home_and_trusts_status()
 #[test]
 fn cursor_auth_reprobe_accepts_only_selected_host_login() -> Result<(), Box<dyn std::error::Error>>
 {
-    use provenant_os::exec::{CapturedStream, ExecError, ExecOptions, ExecOutcome, Executor, Termination, };
+    use provenant_os::exec::{
+        CapturedStream, ExecError, ExecOptions, ExecOutcome, Executor, Termination,
+    };
     struct Fake;
     impl Executor for Fake {
         fn execute(&self, options: ExecOptions<'_>) -> Result<ExecOutcome, ExecError> {
@@ -217,11 +219,11 @@ fn writer_dependency_preparation_installs_skips_and_reports_failure()
     let disabled = super::prepare_writer_dependencies(&fresh, false, false, &locate, &cancel)?;
     assert_eq!(disabled["reason"], "disabled");
     assert_eq!(log(&fresh), "");
-    // A declared `build.prepare` is the one mechanism: the lockfile fallback
-    // never runs beside it.
-    let declared = super::prepare_writer_dependencies(&fresh, true, true, &locate, &cancel)?;
-    assert_eq!(declared["outcome"], "skipped");
-    assert_eq!(declared["reason"], "build_prepare_declared");
+    // A worktree the declared `build.prepare` prepared has that one mechanism:
+    // the lockfile fallback never runs beside it.
+    let prepared = super::prepare_writer_dependencies(&fresh, true, true, &locate, &cancel)?;
+    assert_eq!(prepared["outcome"], "skipped");
+    assert_eq!(prepared["reason"], "build_prepare_ran");
     assert_eq!(log(&fresh), "");
     let installed = super::prepare_writer_dependencies(&fresh, true, false, &locate, &cancel)?;
     assert_eq!(installed["outcome"], "installed");
@@ -236,7 +238,8 @@ fn writer_dependency_preparation_installs_skips_and_reports_failure()
             &cancel,
         )
     };
-    let installed = super::prepare_writer_dependencies(&fallback_tree, true, false, &fallback, &cancel)?;
+    let installed =
+        super::prepare_writer_dependencies(&fallback_tree, true, false, &fallback, &cancel)?;
     assert_eq!(installed["path_source"], "daemon_fallback");
     assert_eq!(log(&fallback_tree), "install --frozen-lockfile\n");
 
@@ -327,35 +330,61 @@ fn writer_preparation_uses_login_path_for_pnpm_and_node() -> Result<(), Box<dyn 
     Ok(())
 }
 
+/// The lockfile fallback stands aside only for a worktree the effective
+/// `build.prepare` declaration actually prepared: a declaration alone, a stale
+/// receipt, or a worktree the step never reached (one a person added with plain
+/// Git, or a failed step) takes the fallback, so no writer worktree is left
+/// with neither mechanism.
 #[test]
-fn build_prepare_declaration_comes_from_the_effective_port_table()
+fn build_prepare_counts_only_for_a_worktree_its_receipt_covers()
 -> Result<(), Box<dyn std::error::Error>> {
     let temp = tempfile::tempdir()?;
     let project = temp.path().join("project");
     let state = temp.path().join("state");
+    let worktree = temp.path().join("worktree");
     std::fs::create_dir_all(project.join(".provenant"))?;
     std::fs::create_dir_all(&state)?;
-    let declared = |project: Option<&Path>| super::build_prepare_declared(project, &state);
+    std::fs::create_dir_all(worktree.join(".git"))?;
+    let ran = |project: Option<&Path>| super::build_prepare_ran(&worktree, project, &state);
+    let receipt = |commands: &[Vec<String>]| {
+        std::fs::write(
+            worktree.join(".git/provenant-build-prepare-digest"),
+            provenant_run::build::prepare::digest(commands),
+        )
+    };
     let ports = |prepare: serde_json::Value| {
         serde_json::to_vec(&serde_json::json!({"build": {"prepare": prepare}}))
     };
-    let install = serde_json::json!([["node", "scripts/install.mjs"]]);
-    assert!(!declared(Some(&project)));
-    assert!(!declared(None));
+    let install = vec![vec!["node".to_owned(), "scripts/install.mjs".to_owned()]];
+    let other = vec![vec!["node".to_owned(), "scripts/other.mjs".to_owned()]];
+    // No declaration: nothing ran, even beside a receipt.
+    assert!(!ran(Some(&project)));
+    assert!(!ran(None));
+    receipt(&install)?;
+    assert!(!ran(Some(&project)));
     std::fs::write(
         project.join(provenant_config::PORTS_CONFIG),
         ports(serde_json::json!([]))?,
     )?;
-    assert!(!declared(Some(&project)));
+    assert!(!ran(Some(&project)));
+    // Declared but never run for this worktree: the fallback applies.
     std::fs::write(
         project.join(provenant_config::PORTS_CONFIG),
-        ports(install.clone())?,
+        ports(serde_json::json!(install))?,
     )?;
-    assert!(declared(Some(&project)));
+    std::fs::remove_file(worktree.join(".git/provenant-build-prepare-digest"))?;
+    assert!(!ran(Some(&project)));
+    // Declared and run: its receipt matches the effective declaration.
+    receipt(&install)?;
+    assert!(ran(Some(&project)));
+    // A receipt for an earlier declaration is stale.
+    receipt(&other)?;
+    assert!(!ran(Some(&project)));
     // The host layer declares it for every project that does not override it.
     std::fs::remove_file(project.join(provenant_config::PORTS_CONFIG))?;
-    std::fs::write(state.join("ports.json"), ports(install)?)?;
-    assert!(declared(None));
+    std::fs::write(state.join("ports.json"), ports(serde_json::json!(install))?)?;
+    receipt(&install)?;
+    assert!(ran(None));
     Ok(())
 }
 
@@ -510,7 +539,9 @@ fn publishing_canonicalises_symlinked_gh_and_ignores_missing_tools()
 #[test]
 fn version_probe_reports_outcomes_without_disclosing_output()
 -> Result<(), Box<dyn std::error::Error>> {
-    use provenant_os::exec::{CapturedStream, ExecError, ExecOptions, ExecOutcome, Executor, Termination, };
+    use provenant_os::exec::{
+        CapturedStream, ExecError, ExecOptions, ExecOutcome, Executor, Termination,
+    };
 
     struct VersionExecutor(ExecOutcome);
     impl Executor for VersionExecutor {
@@ -749,7 +780,9 @@ fn version_probe_reports_outcomes_without_disclosing_output()
 #[test]
 fn unregistered_agy_observes_on_its_local_login_without_an_identity_probe()
 -> Result<(), Box<dyn std::error::Error>> {
-    use provenant_os::exec::{CapturedStream, ExecError, ExecOptions, ExecOutcome, Executor, Termination, };
+    use provenant_os::exec::{
+        CapturedStream, ExecError, ExecOptions, ExecOutcome, Executor, Termination,
+    };
 
     #[derive(Default)]
     struct Agy(std::sync::Mutex<Vec<Vec<String>>>);
@@ -855,7 +888,9 @@ fn unregistered_agy_observes_on_its_local_login_without_an_identity_probe()
 #[test]
 fn agy_account_whose_isolated_keychain_vanished_is_refused()
 -> Result<(), Box<dyn std::error::Error>> {
-    use provenant_os::exec::{CapturedStream, ExecError, ExecOptions, ExecOutcome, Executor, Termination, };
+    use provenant_os::exec::{
+        CapturedStream, ExecError, ExecOptions, ExecOutcome, Executor, Termination,
+    };
 
     /// Signs in as one Google account per `HOME`, as a keychain-backed agy does.
     struct Agy {

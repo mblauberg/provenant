@@ -101,6 +101,16 @@ pub fn run_if_changed(
     Ok(true)
 }
 
+/// Whether `commands` already ran for the worktree whose private Git
+/// directory is `private_git`: the receipt [`run_if_changed`] leaves holds this
+/// declaration's digest. An empty declaration never ran, and a stale or missing
+/// receipt means the current declaration did not.
+pub fn has_run(private_git: &Path, commands: &[Vec<String>]) -> bool {
+    !commands.is_empty()
+        && std::fs::read(private_git.join(DIGEST_FILE))
+            .is_ok_and(|current| current == digest(commands).as_bytes())
+}
+
 /// The host-side environment needed by project preparation commands. Secrets
 /// and lane-specific Git variables are excluded by constructing it explicitly.
 pub fn lane_environment(home: &Path) -> Vec<(OsString, OsString)> {
