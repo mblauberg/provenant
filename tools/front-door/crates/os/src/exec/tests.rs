@@ -45,6 +45,15 @@ fn detached_receipt_tells_an_ended_worker_from_an_expired_wait()
 }
 
 #[test]
+fn giving_way_never_raises_priority() -> Result<(), Box<dyn std::error::Error>> {
+    // The harness process stays at the lower priority for its remaining tests.
+    let first = give_way()?;
+    assert!(first >= BACKGROUND_NICE);
+    assert_eq!(give_way()?, first);
+    Ok(())
+}
+
+#[test]
 fn detached_worker_refuses_to_relaunch_a_test_harness() -> Result<(), Box<dyn std::error::Error>> {
     let temp = tempfile::tempdir()?;
     let argv = [

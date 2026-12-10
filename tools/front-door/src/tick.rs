@@ -460,6 +460,9 @@ fn settle_gc_run(
 /// Detached daily collection uses the existing collector and its custody. Its
 /// durable result replaces discarded detached-process stdout and stderr.
 pub(crate) fn gc_worker(globals: &Globals, workers: &dyn WorkerObserver) -> u8 {
+    // Nothing waits for the daily sweep; lanes and builds share its host. A host
+    // that refuses still collects, at its usual priority.
+    let _ = provenant_os::exec::give_way();
     let result = (|| -> Result<(), Box<dyn std::error::Error>> {
         if provenant_cli::fabric::in_lane() {
             return Err("tick GC requires host custody".into());
