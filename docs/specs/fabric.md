@@ -399,7 +399,9 @@ and JSON output. The repair names the command that starts a new round on the
 same worktree (`provenant run implement --worktree ... --brief-file FILE`). A
 finished task is terminal for this rule: success never admits a follow-up
 attempt, even when the steering was queued while the writer was live; the note
-stays accepted and resolves as not-continued.
+stays accepted and resolves as not-continued. Status and wait say so in human output
+through the typed `STEER_NOT_CONTINUED` warning on the attempt, which names the cause in
+plain words and the remedy (start a new run with the note) and never shows the note.
 
 `--now` keeps the session-preserving restart. Once the text is durable, it
 requests a `Steered` stop through custody only when the running attempt holds a
@@ -709,7 +711,13 @@ that durable blobs reconstruct the same representation before publication. The
 strict decoder verifies both the envelope digest and the base plan digest, so
 publication and landing review reject the same corrupt state; the observation
 index uses the validated published value and recovery loads and validates the
-committed checkpoint independently. `graph::checkpoint_digest` and
+committed checkpoint independently. A save whose schema version, digest and envelope
+extensions equal the stored checkpoint's publishes nothing: no event, rewritten
+checkpoint or reservation, or observation, because a waiter watching those files would
+wake itself. It still makes the pending marker agree with the stored state and syncs
+the directory, so an interrupted publication converges and a repeated save claims no
+durability it lacks. A scheduling pass that only observes an accepted attempt opens no
+launch window, so it changes nothing to save. `graph::checkpoint_digest` and
 `graph::graph_plan_digest` own the identities; hand-built fixtures use
 `FileJournal::prepare_fixture_checkpoint`, and production saves never repair a
 supplied plan digest. An active expansion pause and the graph pause must agree:

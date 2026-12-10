@@ -134,6 +134,60 @@ fn selected_attempt<'a>(node: &Value, rows: &'a [Value]) -> Option<&'a Value> {
         .copied()
 }
 
+/// Whether a lane row needs the chair: a failed, blocked or attention state, a
+/// non-success outcome, an open ask, or a queued note that never reached its lane.
+pub(crate) fn needs_attention(node: &Value, attempt: Option<&Value>) -> bool {
+    let state = node["state"].as_str().unwrap_or("");
+    if super::unified::StateRank::of(state).needs_attention() {
+        return true;
+    }
+    if matches!(state, "complete" | "succeeded" | "terminal")
+        && node["outcome"].as_str().is_some_and(|o| o != "succeeded")
+    {
+        return true;
+    }
+    if let Some(att) = attempt {
+        // A queued note that never reached its lane needs a new run.
+        if att["steering"]["state"] == "not_continued" {
+            return true;
+        }
+        let att_state = att["state"].as_str().unwrap_or("");
+        if matches!(att_state, "failed" | "terminal")
+            && att["outcome"]
+                .as_str()
+                .is_some_and(|o| o != "succeeded" && o != "ok")
+        {
+            return true;
+        }
+    }
+    node["open_asks"].as_array().is_some_and(|a| !a.is_empty())
+}
+
+/// Attach the typed not-continued warning to an attempt row whose queued
+/// steering note never reached its lane. JSON already carries the state and
+/// cause; the warning is what the human digest line and wait read.
+pub(crate) fn project_steering_warning(row: &mut Value) {
+    let code = provenant_records::warning::STEER_NOT_CONTINUED.as_str();
+    if row["warnings"]
+        .as_array()
+        .is_some_and(|warnings| warnings.iter().any(|warning| warning["code"] == code))
+    {
+        return;
+    }
+    let Some(warning) =
+        serde_json::from_value::<provenant_records::run::SteeringStatus>(row["steering"].clone())
+            .ok()
+            .and_then(|steering| steering.not_continued_warning())
+            .and_then(|warning| serde_json::to_value(warning).ok())
+    else {
+        return;
+    };
+    match row["warnings"].as_array_mut() {
+        Some(warnings) => warnings.push(warning),
+        None => row["warnings"] = json!([warning]),
+    }
+}
+
 /// Select each node's current attempt once, or the explicitly selected older
 /// attempt. Node state owns settlement; a previous attempt cannot settle it.
 pub(crate) fn node_digests(rows: &[Value]) -> Vec<NodeDigest> {
@@ -261,6 +315,19 @@ pub(crate) fn node_digests(rows: &[Value]) -> Vec<NodeDigest> {
             };
             if let Some(reason) = note.as_deref() {
                 line.push_str(&format!(" note={reason}"));
+            }
+            // A steering note that never reached its lane follows the reason,
+            // ahead of the longer evidence fields the compact view may clip.
+            for message in attempt["warnings"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|warning| {
+                    warning["code"] == provenant_records::warning::STEER_NOT_CONTINUED.as_str()
+                })
+                .filter_map(|warning| text(&warning["message"], 512))
+            {
+                line.push_str(&format!(" warning={message}"));
             }
             line.push_str(&format!(
                 " cause={} branch={} pr={} ci={} result_path={}",
@@ -598,6 +665,61 @@ mod tests {
                     .contains(&format!("attempt_presence={presence}"))
             );
             assert!(!digest.settled);
+        }
+    }
+
+    #[test]
+    // Spec: docs/specs/fabric.md#session-ready-steering
+    fn an_undelivered_steering_note_is_named_in_the_digest_line_without_its_text() {
+        use super::{node_digests, project_steering_warning};
+        use provenant_core::ProjectId;
+        use provenant_records::WorkKey;
+        use serde_json::json;
+
+        let key = json!(WorkKey::new(ProjectId::from_bytes([10; 16]), "g", "n", 1).unwrap());
+        let rows_with = |steering: serde_json::Value| {
+            let mut attempt = json!({
+                "kind":"attempt","work_key":key,"state":"terminal","outcome":"succeeded",
+                "graph_state":"terminal","steering":steering,
+            });
+            // Projecting twice must not repeat the warning.
+            project_steering_warning(&mut attempt);
+            project_steering_warning(&mut attempt);
+            vec![
+                json!({"kind":"node","work_key":key,"state":"succeeded"}),
+                attempt,
+            ]
+        };
+        for (cause, why) in [
+            ("terminal_stop", "the lane had already ended"),
+            (
+                "session_unavailable",
+                "its provider session could not be resumed",
+            ),
+            ("continuation_refused", "the continuation was refused"),
+        ] {
+            let rows = rows_with(json!({
+                "state":"not_continued","operations":[],"successor":null,"cause":cause,
+            }));
+            assert_eq!(rows[1]["warnings"].as_array().map(Vec::len), Some(1));
+            assert_eq!(rows[1]["warnings"][0]["code"], "STEER_NOT_CONTINUED");
+            let digest = node_digests(&rows).remove(0);
+            assert!(digest.settled);
+            assert!(digest.line.contains(why), "{}", digest.line);
+            assert!(
+                digest.line.contains("start a new run with the note"),
+                "{}",
+                digest.line
+            );
+        }
+        for steering in [
+            json!({"state":"queued","operations":[],"successor":null}),
+            json!({"state":"resumed","operations":[],"successor":null}),
+            json!(null),
+        ] {
+            let rows = rows_with(steering);
+            assert!(rows[1]["warnings"].is_null());
+            assert!(!node_digests(&rows).remove(0).line.contains("not delivered"));
         }
     }
 
