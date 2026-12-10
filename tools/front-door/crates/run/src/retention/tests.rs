@@ -2884,7 +2884,7 @@ fn a_pending_continuation_keeps_its_source_and_expired_resume_spends_nothing() -
         .create(scratch_root_of(&attempt).join("tmp"))?;
     fs::write(scratch_root_of(&attempt).join("tmp/payload"), "disposable")?;
     let report = sweep(&store, &context, 1, DAY_MICROS, false, &call)?;
-    assert_eq!(report.kept.len(), 1);
+    assert_eq!(report.kept.len(), 1, "{:?}", report.kept);
     assert!(report.attempt_tmp.is_empty());
     assert!(
         scratch_root_of(&attempt).join("tmp/payload").exists(),
@@ -3755,7 +3755,10 @@ fn a_pruned_lane_worktree_does_not_hide_the_host_that_holds_the_work() -> TestRe
     let collected = collect_scratch(&store, &context, 0, now, &call)?;
     assert_eq!(collected.attempt_tmp.len(), 1, "{collected:?}");
     assert_eq!(survivors(&attempt)?, only_private_git(), "{collected:?}");
+    // The trim dropped the marker; a later reconciliation sets it again and frees
+    // the rest once the host holds the object.
     fs::remove_file(&lost)?;
+    store.set_temporary_retained(input.attempt_id, true, &call)?;
     let collected = collect_scratch(&store, &context, 0, now, &call)?;
     assert_eq!(collected.attempt_tmp.len(), 1, "{collected:?}");
     assert!(survivors(&attempt)?.is_empty());
@@ -3815,6 +3818,7 @@ fn a_trim_and_a_full_free_leave_the_lanes_worktree_as_it_was() -> TestResult {
     assert_eq!(survivors(&attempt)?, only_private_git(), "{trimmed:?}");
     assert_eq!(lane_work(&worktree)?, before, "a trim touched the worktree");
     fs::remove_file(&lost)?;
+    store.set_temporary_retained(input.attempt_id, true, &call)?;
     let freed = collect_scratch(&store, &context, 0, now, &call)?;
     assert!(survivors(&attempt)?.is_empty(), "{freed:?}");
     assert_eq!(
@@ -3935,26 +3939,28 @@ fn no_age_collects_a_launched_writers_unimported_git() -> TestResult {
     );
     fs::remove_file(&unreadable)?;
     // A view that cannot be read proves nothing, so all of tmp is kept: a missing
-    // index, with an object the host lacks beside it, frees nothing.
+    // index frees nothing.
     let view = scratch_root_of(&attempt).join("tmp/candidate-0/git-common");
-    let lost = private_object(&attempt)?;
     fs::rename(view.join("index"), view.join("index.aside"))?;
     let kept = collect_scratch(&store, &context, 0, now, &call)?;
     assert!(kept.attempt_tmp.is_empty(), "no index: {kept:?}");
     assert!(scratch_root_of(&attempt).join("tmp/payload-0").is_file());
     fs::rename(view.join("index.aside"), view.join("index"))?;
     // Settled, and the view's own Git holds an object the host lacks: whatever
-    // else tmp holds goes, the private Git stays, and a second pass changes
-    // nothing.
+    // else tmp holds goes and the private Git stays. The trim drops the marker, so
+    // a pass reads the attempt again only once something sets it.
+    let lost = private_object(&attempt)?;
     let collected = collect_scratch(&store, &context, 0, now, &call)?;
     assert_eq!(collected.attempt_tmp.len(), 1, "{collected:?}");
     assert_eq!(survivors(&attempt)?, only_private_git(), "{collected:?}");
+    store.set_temporary_retained(input.attempt_id, true, &call)?;
     let again = collect_scratch(&store, &context, 0, now, &call)?;
     assert!(again.attempt_tmp.is_empty(), "{again:?}");
     assert_eq!(survivors(&attempt)?, only_private_git(), "{again:?}");
     assert!(lost.is_file());
     // Once the host holds it, nothing is owed: all of tmp goes.
     fs::remove_file(&lost)?;
+    store.set_temporary_retained(input.attempt_id, true, &call)?;
     let collected = collect_scratch(&store, &context, 0, now, &call)?;
     assert_eq!(collected.attempt_tmp.len(), 1, "{collected:?}");
     assert!(survivors(&attempt)?.is_empty());

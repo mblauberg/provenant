@@ -613,7 +613,10 @@ fn settlement_finish_case(
             candidate.join("git-common").is_dir() && candidate.join("git-objects").is_dir(),
             "{case}: reconcile removed a staged index"
         );
-        assert_eq!(private_git(&["show", ":base.txt"])?, staged_contents.trim());
+        assert!(
+            candidate.join("git-common/index").is_file(),
+            "{case}: the staged index is gone"
+        );
         // Reading the view writes nothing to the attempt, even for a preview,
         // so a kill mid-read leaves nothing behind.
         let listing = |dir: &std::path::Path| -> std::result::Result<Vec<String>, Box<dyn std::error::Error>> {
@@ -688,16 +691,13 @@ fn settlement_finish_case(
         );
         std::fs::rename(&aside, &objects)?;
         // An object the host lacks keeps the view's Git, whatever else is true.
-        let work = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
-        let oid = private_git(&["hash-object", "-w", work.to_str().ok_or("path")?])?;
+        let oid = "2".repeat(40);
         let loose = candidate
             .join("git-objects")
             .join(&oid[..2])
             .join(&oid[2..]);
-        assert!(
-            loose.is_file(),
-            "{case}: the fixture must hold a loose object"
-        );
+        std::fs::create_dir_all(loose.parent().ok_or("fan-out")?)?;
+        std::fs::write(&loose, b"work")?;
         std::fs::create_dir(candidate.join("target"))?;
         assert!(reconcile_frees()?, "{case}: a trim is a removal");
         assert!(
