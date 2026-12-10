@@ -4209,8 +4209,8 @@ mod terminal;
 #[path = "writer_uncommitted_tests.rs"]
 mod uncommitted_tests;
 pub(crate) use terminal::{
-    HostWork, WRITER_SETTLED, WriterTerminal, host_work, pushed_head, retained_marker,
-    terminal_head,
+    Settlement, WRITER_SETTLED, WriterTerminal, host_checkout, pushed_head, retained_marker,
+    sealed_writer, settlement, terminal_head,
 };
 #[derive(serde::Serialize)]
 struct WriterManifest {

@@ -509,7 +509,15 @@ fn read_cursors(directory: &Directory, store: &str) -> CursorStore {
     {
         return empty_cursor_store(store);
     }
-    crate::decode_record::<CursorStore>(&bytes, CURSOR_CAP)
+    // The writer checks only the byte cap, so the reader must accept any member
+    // count that fits in it. The default of 100,000 members rejected a store of
+    // about nine thousand transcripts, so every run began at zero.
+    let limits = provenant_records::Limits {
+        max_bytes: CURSOR_CAP,
+        max_members: CURSOR_CAP as usize,
+        ..provenant_records::Limits::default()
+    };
+    provenant_records::decode::<CursorStore, _>(bytes.as_slice(), limits)
         .ok()
         .filter(|cursor| cursor.schema_version == 2 && cursor.store_digest == store)
         .unwrap_or_else(|| empty_cursor_store(store))
@@ -1061,7 +1069,7 @@ pub fn ingest_with_clock(
         added.sort_by(|a, b| {
             (&a.timestamp, &a.session, &a.message).cmp(&(&b.timestamp, &b.session, &b.message))
         });
-        if segment.full {
+        if segment.full || (added.is_empty() && !segment.changed) {
             continue;
         }
         let mut out = segment.encode()?;

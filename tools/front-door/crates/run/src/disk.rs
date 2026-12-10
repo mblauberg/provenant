@@ -252,7 +252,7 @@ fn scan_scratch(
         };
         let is_terminal = name.to_str().and_then(|name| terminal.get(name)).copied();
         for part in entries(&attempt, &attempt_path, report) {
-            if part != OsStr::new("tmp") {
+            if part != OsStr::new("tmp") && part != OsStr::new(crate::artifacts::FREED) {
                 continue;
             }
             let part_path = attempt_path.join(&part);
