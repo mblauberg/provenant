@@ -35,7 +35,7 @@ impl AdvisoryBudget {
         let spent = || clock.mono_now().as_micros().saturating_sub(started);
         let expired = CancelToken::new();
         let finished = CancelToken::new();
-        let value = std::thread::scope(|scope| {
+        let (value, used) = std::thread::scope(|scope| {
             scope.spawn(|| {
                 while !finished.is_cancelled() {
                     let left = allowed.saturating_sub(spent());
@@ -47,11 +47,14 @@ impl AdvisoryBudget {
                 }
             });
             let value = read(&expired);
+            let used = spent();
             finished.cancel();
-            value
+            (value, used)
         });
-        self.remaining = allowed.saturating_sub(spent());
-        (Some(value), !expired.is_cancelled())
+        self.remaining = allowed.saturating_sub(used);
+        // The watcher may wake after the allowance ended, so the time decides too.
+        let complete = self.remaining > 0 && !expired.is_cancelled();
+        (Some(value), complete)
     }
 }
 

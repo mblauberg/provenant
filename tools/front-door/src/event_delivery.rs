@@ -1155,6 +1155,15 @@ fn normalise_webhook(repository: &str, payload: Value) -> Option<(ObservationKin
     ))
 }
 
+/// Where a project's cursor goes after one page of its own events. Every project
+/// shares one sequence, so a short page also moves past the other projects'
+/// events, or a quiet project rescans them all on every tick. `end` is the
+/// sequence's end read before the page, so an event that came later is kept.
+fn lifecycle_cursor(cursor: u64, end: u64, read: Option<u64>, short: bool) -> u64 {
+    let read = read.unwrap_or(cursor);
+    if short { read.max(end) } else { read }
+}
+
 pub(crate) fn ingest_lifecycle(
     roots: &Roots,
     project: ProjectId,
@@ -1181,17 +1190,15 @@ pub(crate) fn ingest_lifecycle(
     let mut cursor: u64 = read(&dir, "lifecycle-cursor.json")?;
     // Bounded catch-up per tick; source records and cursor remain replayable.
     for _ in 0..16 {
-        // Every project shares one event sequence. After a short page, move past
-        // the other projects' events too, or a quiet project rescans them all
-        // on every tick. The end is read first, so no later event is skipped.
+        // Read the end before the page: see `lifecycle_cursor`.
         let end = runs.last_sequence(&run_request)?;
         let events = runs.events(cursor, 64, None, &run_request)?;
         let short = events.len() < 64;
         if !events.is_empty() {
             store.ingest_run_events(project, host, &events, &request)?;
         }
-        let read = events.last().map_or(cursor, |event| event.sequence);
-        let next = if short { read.max(end) } else { read };
+        let read = events.last().map(|event| event.sequence);
+        let next = lifecycle_cursor(cursor, end, read, short);
         if next != cursor {
             cursor = next;
             save(&dir, "lifecycle-cursor.json", &cursor)?;

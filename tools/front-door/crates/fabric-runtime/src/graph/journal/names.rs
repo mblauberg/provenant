@@ -90,10 +90,11 @@ impl FileJournal {
     }
 
     /// The last `k` of the run `BASE-first`, `BASE-(first+1)`, ... whose names are
-    /// reserved, or `None` when `BASE-first` is free. `BASE-(k+1)` is free, unless
-    /// it is the largest suffix.
+    /// reserved, or `None` when `BASE-first` is free. `BASE-(k+1)` is always free.
     /// The naming rule takes suffixes in order, so doubling and then bisecting
-    /// finds the end of the run in logarithmically many probes.
+    /// finds the end of the run in logarithmically many probes. Names chosen by
+    /// hand can look like a run past `PROBED_SUFFIX`; the names present then
+    /// decide, so `k` passes that suffix only when as many graphs exist.
     pub fn last_graph_suffix(
         root: &StateRoot,
         project: ProjectId,
@@ -105,21 +106,26 @@ impl FileJournal {
             Err(error) if error.is_not_found() => return Ok(None),
             Err(error) => return Err(error.into()),
         };
-        // The largest suffix has no successor, so it always ends the search.
-        let taken = |k: u64| -> Result<bool, JournalError> {
-            Ok(k != u64::MAX && id_reserved(&directory, &format!("{base}-{k}"))?)
-        };
+        let taken = |k: u64| id_reserved(&directory, &format!("{base}-{k}"));
         if !taken(first)? {
             return Ok(None);
         }
         let (mut last, mut step) = (first, 1_u64);
         let mut free = loop {
-            let next = last.saturating_add(step);
+            let next = last + step;
+            if next > PROBED_SUFFIX {
+                let names = Self::reserved_graph_ids(root, project)?;
+                let mut last = first;
+                while names.binary_search(&format!("{base}-{}", last + 1)).is_ok() {
+                    last += 1;
+                }
+                return Ok(Some(last));
+            }
             if !taken(next)? {
                 break next;
             }
             last = next;
-            step = step.saturating_mul(2);
+            step *= 2;
         };
         while free - last > 1 {
             let middle = last + (free - last) / 2;
@@ -157,6 +163,9 @@ impl FileJournal {
         Ok(ids)
     }
 }
+
+/// The largest suffix found by probing alone.
+const PROBED_SUFFIX: u64 = 1 << 16;
 
 /// The graph a directory entry names: its checkpoint, event log or reservation.
 fn named_graph(entry: &str) -> Option<&str> {

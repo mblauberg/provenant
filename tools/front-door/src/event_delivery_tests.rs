@@ -735,6 +735,18 @@ mod tests {
 
     // Spec: docs/specs/lane-contracts.md#observation-events
     #[test]
+    fn a_lifecycle_cursor_passes_other_projects_but_no_unread_event_of_its_own() {
+        // A quiet project moves past everything the others wrote.
+        assert_eq!(lifecycle_cursor(10, 500, None, true), 500);
+        // A full page may be followed by more of its own events before the end.
+        assert_eq!(lifecycle_cursor(10, 500, Some(90), false), 90);
+        // An event read after the end was taken is not read again, and one that
+        // arrived after the page lies beyond the cursor.
+        assert_eq!(lifecycle_cursor(10, 500, Some(501), true), 501);
+        assert_eq!(lifecycle_cursor(500, 500, None, true), 500);
+    }
+
+    #[test]
     fn a_clock_that_stepped_back_re_indexes_every_graph() {
         let hour = 3_600_000_000;
         let since = index_graphs_since(hour, 2 * hour);

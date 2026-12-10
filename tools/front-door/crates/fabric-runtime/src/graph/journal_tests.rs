@@ -1226,12 +1226,14 @@ fn name_probes_agree_with_the_directory_listing() {
         FileJournal::last_graph_suffix(&root, project, "absent", 2).unwrap(),
         None
     );
-    // Names taken at every doubling step still leave the search an end.
+    // Names taken at every doubling step are not a run: only 2 and 3 are.
     for k in (0..64).map(|bit| (1_u64 << bit) + 1).chain([u64::MAX]) {
         write(format!("graph-steps-{k}.reserved"));
     }
-    let last = FileJournal::last_graph_suffix(&root, project, "steps", 2).unwrap();
-    assert!(last.is_some_and(|last| last < u64::MAX), "{last:?}");
+    assert_eq!(
+        FileJournal::last_graph_suffix(&root, project, "steps", 2).unwrap(),
+        Some(3)
+    );
 }
 
 #[test]
