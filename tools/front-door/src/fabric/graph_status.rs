@@ -134,6 +134,35 @@ fn selected_attempt<'a>(node: &Value, rows: &'a [Value]) -> Option<&'a Value> {
         .copied()
 }
 
+/// Whether a lane row needs the chair: a failed, blocked or attention state, a
+/// non-success outcome, an open ask, or a queued note that never reached its lane.
+pub(crate) fn needs_attention(node: &Value, attempt: Option<&Value>) -> bool {
+    let state = node["state"].as_str().unwrap_or("");
+    if super::unified::StateRank::of(state).needs_attention() {
+        return true;
+    }
+    if matches!(state, "complete" | "succeeded" | "terminal")
+        && node["outcome"].as_str().is_some_and(|o| o != "succeeded")
+    {
+        return true;
+    }
+    if let Some(att) = attempt {
+        // A queued note that never reached its lane needs a new run.
+        if att["steering"]["state"] == "not_continued" {
+            return true;
+        }
+        let att_state = att["state"].as_str().unwrap_or("");
+        if matches!(att_state, "failed" | "terminal")
+            && att["outcome"]
+                .as_str()
+                .is_some_and(|o| o != "succeeded" && o != "ok")
+        {
+            return true;
+        }
+    }
+    node["open_asks"].as_array().is_some_and(|a| !a.is_empty())
+}
+
 /// Attach the typed not-continued warning to an attempt row whose queued
 /// steering note never reached its lane. JSON already carries the state and
 /// cause; the warning is what the human digest line and wait read.

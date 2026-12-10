@@ -1029,33 +1029,6 @@ pub(crate) fn status_summary(rows: &[Value]) -> provenant_cli::Summary {
         tally
     };
 
-    let is_failed_attention_blocked = |node: &Value, attempt: Option<&Value>| -> bool {
-        let state = node["state"].as_str().unwrap_or("");
-        if StateRank::of(state).needs_attention() {
-            return true;
-        }
-        if matches!(state, "complete" | "succeeded" | "terminal")
-            && node["outcome"].as_str().is_some_and(|o| o != "succeeded")
-        {
-            return true;
-        }
-        if let Some(att) = attempt {
-            // A queued note that never reached its lane needs a new run.
-            if att["steering"]["state"] == "not_continued" {
-                return true;
-            }
-            let att_state = att["state"].as_str().unwrap_or("");
-            if matches!(att_state, "failed" | "terminal")
-                && att["outcome"]
-                    .as_str()
-                    .is_some_and(|o| o != "succeeded" && o != "ok")
-            {
-                return true;
-            }
-        }
-        node["open_asks"].as_array().is_some_and(|a| !a.is_empty())
-    };
-
     let is_live = |node: &Value, attempt: Option<&Value>| -> bool {
         let state = super::graph_status::lane_state(
             node["state"].as_str().unwrap_or(""),
@@ -1085,7 +1058,7 @@ pub(crate) fn status_summary(rows: &[Value]) -> provenant_cli::Summary {
 
     // 1) Every failed, attention or blocked row in full
     for (i, (node, attempt)) in lines.iter().enumerate() {
-        if is_failed_attention_blocked(node, *attempt) {
+        if super::graph_status::needs_attention(node, *attempt) {
             summary_rows.push(format_row(node, *attempt));
             shown_indices.insert(i);
         }
