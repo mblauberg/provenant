@@ -5072,7 +5072,7 @@ impl RunStore {
                     launched: record.provider_launched,
                     // Settlement only takes what it can see at once; GC walks
                     // the rest under its sweep budget.
-                    allowance: Some(std::time::Duration::from_millis(500)),
+                    allowance: Some(crate::retention::SCRATCH_GLANCE),
                 },
                 call.clock
                     .wall_now()

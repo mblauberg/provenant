@@ -76,13 +76,16 @@ attempts are never collected by a cap.
 - Why: a single large settled attempt must not hold the volume hostage until
   its idle age passes, while uncertain measurement must never authorise removal.
 
-The import receipt decides whether a writer's private Git is still needed; the
-binding that names the private view is permanent and proves nothing. A writer
-whose import completed follows `gc.idle` like any other attempt. Private Git of
-a launched writer whose import did not complete can hold the only copy of its
-commits, so no age, cap or grace collects it, and the report names why.
+The sealed settlement disposition decides whether a writer's private Git is
+still needed: `WRITER_SETTLED` is sealed only once the host branch contains the
+lane's verified head. The binding that names the private view is permanent, and
+the import receipt also completes for a writer cancelled before its import or
+whose worktree was removed, so neither proves anything. A writer whose work the
+host holds follows `gc.idle` like any other attempt. Any other launched writer's
+private Git can be the only copy of its commits, so no age, cap or grace
+collects it, and the report names why.
 - Why: reading the binding as unimported work kept every finished writer's
-  scratch, while a grace that ignored the receipt could delete real commits.
+  scratch, while a grace that ignored the disposition could delete real commits.
 
 Any other settled attempt whose run record cannot be read or cannot prove custody is
 not kept forever. `gc.scratch_grace` (default `1d`, overridable, with its source

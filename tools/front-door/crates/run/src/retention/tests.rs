@@ -3398,9 +3398,25 @@ fn collect_scratch(
     )
 }
 
+/// Seal how settlement disposed of the writer's work.
+fn set_disposition(attempt: &Path, disposition: &str) -> TestResult {
+    let archive = attempt.join("quarantine");
+    let _ = fs::remove_dir_all(&archive);
+    fs::DirBuilder::new().mode(0o700).create(&archive)?;
+    crate::artifacts::seal(
+        &Directory::open_anchor(&archive)?,
+        "manifest.json",
+        &crate::db::bytes(&serde_json::json!({
+            "schema_version": 1, "disposition": disposition,
+        }))?,
+        crate::RECORD_LIMIT,
+    )?;
+    Ok(())
+}
+
 #[test]
 // Spec: docs/specs/disk.md#scratch-and-cache-custody
-fn a_completed_import_frees_writer_scratch_without_the_grace() -> TestResult {
+fn work_the_host_holds_frees_writer_scratch_without_the_grace() -> TestResult {
     use provenant_core::Clock;
     let (_temp, context, store, input, attempt) = seeded()?;
     let (clock, cancel) = (clock(), CancelToken::new());
@@ -3410,9 +3426,7 @@ fn a_completed_import_frees_writer_scratch_without_the_grace() -> TestResult {
     writer_scratch(&attempt, 1, now)?;
     let kept = collect_scratch(&store, &context, 7, now, &call)?;
     assert!(kept.attempt_tmp.is_empty(), "{kept:?}");
-    set_receipts(&store, input.attempt_id, &call, |receipts| {
-        receipts.git_import = provenant_records::run::EffectDisposition::Done;
-    })?;
+    set_disposition(&attempt, crate::writer::WRITER_SETTLED)?;
     let collected = collect_scratch(&store, &context, 7, now, &call)?;
     assert_eq!(collected.attempt_tmp.len(), 1, "{collected:?}");
     Ok(())
@@ -3422,7 +3436,6 @@ fn a_completed_import_frees_writer_scratch_without_the_grace() -> TestResult {
 // Spec: docs/specs/disk.md#scratch-and-cache-custody
 fn no_age_collects_a_launched_writers_unimported_git() -> TestResult {
     use provenant_core::Clock;
-    use provenant_records::run::EffectDisposition;
     let (_temp, context, store, input, attempt) = seeded()?;
     let (clock, cancel) = (clock(), CancelToken::new());
     let call = call(&clock, &cancel);
@@ -3435,39 +3448,31 @@ fn no_age_collects_a_launched_writers_unimported_git() -> TestResult {
         "UPDATE attempts SET record=?1 WHERE id=?2",
         rusqlite::params![serde_json::to_vec(&record)?, input.attempt_id.to_string()],
     )?;
+    // A writer cancelled before its import also has a completed receipt.
+    let receipts = provenant_records::run::SettlementReceipts {
+        git_import: provenant_records::run::EffectDisposition::Done,
+        ..Default::default()
+    };
+    store.db.execute(
+        "UPDATE settlement_receipts SET record=?1 WHERE attempt=?2",
+        rusqlite::params![crate::db::bytes(&receipts)?, input.attempt_id.to_string()],
+    )?;
     let now = provenant_os::clock::SystemClock.wall_now()?;
     writer_scratch(&attempt, 1, now)?;
-    let reason = || "import did not finish".to_owned();
-    let set = |disposition: EffectDisposition| -> TestResult {
-        let mut receipts = provenant_records::run::SettlementReceipts::default();
-        receipts.git_import = disposition;
-        store.db.execute(
-            "UPDATE settlement_receipts SET record=?1 WHERE attempt=?2",
-            rusqlite::params![crate::db::bytes(&receipts)?, input.attempt_id.to_string()],
-        )?;
-        Ok(())
-    };
-    for unfinished in [
-        EffectDisposition::Pending,
-        EffectDisposition::Cancelled {
-            reason: reason(),
-            retryable: false,
-        },
-        EffectDisposition::Failed {
-            reason: reason(),
-            retryable: true,
-        },
-        EffectDisposition::Failed {
-            reason: reason(),
-            retryable: false,
-        },
+    for disposition in [
+        None,
+        Some("cancelled"),
+        Some("worktree_removed"),
+        Some("import_refused"),
     ] {
-        set(unfinished.clone())?;
+        if let Some(disposition) = disposition {
+            set_disposition(&attempt, disposition)?;
+        }
         let kept = collect_scratch(&store, &context, 0, now, &call)?;
-        assert!(kept.attempt_tmp.is_empty(), "{unfinished:?}: {kept:?}");
+        assert!(kept.attempt_tmp.is_empty(), "{disposition:?}: {kept:?}");
         assert!(scratch_root_of(&attempt).join("tmp/payload-0").is_file());
     }
-    set(EffectDisposition::Done)?;
+    set_disposition(&attempt, crate::writer::WRITER_SETTLED)?;
     let collected = collect_scratch(&store, &context, 1, now, &call)?;
     assert_eq!(collected.attempt_tmp.len(), 1, "{collected:?}");
     Ok(())
@@ -3481,8 +3486,7 @@ fn one_large_tree_leaves_the_rest_of_the_pass_decidable() -> TestResult {
     let (clock, cancel) = (clock(), CancelToken::new());
     let call = call(&clock, &cancel);
     let now = provenant_os::clock::SystemClock.wall_now()?;
-    // Larger than the allowance the advisory size reads share across a pass.
-    writer_scratch(&pair.older, 10_001, now)?;
+    writer_scratch(&pair.older, ADVISORY_ENTRIES + 1, now)?;
     writer_scratch(&pair.newer, 1, now)?;
     let collected = collect_scratch(&pair.store, &pair.context, 1, now, &call)?;
     assert_eq!(collected.attempt_tmp.len(), 2, "{:?}", collected.kept);

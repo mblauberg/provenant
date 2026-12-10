@@ -30,9 +30,9 @@ provenant --project /absolute/path/to/repo gc --apply --json
   is collected without waiting out `gc.idle`; the effective value and source
   appear as `attempt scratch cap` in text and `attempt_scratch_max_bytes`/
   `attempt_scratch_max_source` in JSON. An unmeasurable tree stays.
-- A writer's scratch follows `gc.idle` once its Git import completed. If the
-  import was refused or never finished, its private commits are kept at any age:
-  recover them with `provenant reconcile LANE`.
+- A writer's scratch follows `gc.idle` once the host branch contains its work.
+  If its import was refused, cancelled or never finished, its private Git is kept
+  at any age; `provenant reconcile LANE` retries an unfinished import.
 - Any other settled attempt whose record is unreadable or cannot prove custody is kept
   only for `gc.scratch_grace` (default `1d`, source shown by `provenant gc`),
   measured from the scratch tree's newest write. Fresh locks and no live

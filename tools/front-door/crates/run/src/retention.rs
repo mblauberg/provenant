@@ -496,8 +496,8 @@ impl RunStore {
         let mut temporary_sizes = provenant_os::disk::DiskReport::with_walk_budget(
             self.context.state_root.as_path().into(),
             0,
-            10_000,
-            std::time::Duration::from_millis(500),
+            ADVISORY_ENTRIES,
+            SCRATCH_GLANCE,
         )
         .with_cancellation(call.cancel.clone());
         #[allow(clippy::disallowed_methods)] // Bound read-only maintenance in real time.
@@ -535,8 +535,8 @@ impl RunStore {
                 let mut sizes = provenant_os::disk::DiskReport::with_walk_budget(
                     self.context.state_root.as_path().into(),
                     0,
-                    10_000,
-                    std::time::Duration::from_millis(500),
+                    ADVISORY_ENTRIES,
+                    SCRATCH_GLANCE,
                 )
                 .with_cancellation(call.cancel.clone());
                 let mut ranked = Vec::with_capacity(rows.len());
@@ -769,7 +769,7 @@ impl RunStore {
                                         record.attempt_id,
                                     )
                                     .join("tmp"),
-                                    allowance(),
+                                    Some(allowance().map_or(SCRATCH_GLANCE, |left| left.min(SCRATCH_GLANCE))),
                                     keep_going,
                                 )
                                 .is_some_and(|seen| seen.bytes > policy.scratch_cap_bytes)
@@ -1142,27 +1142,9 @@ impl RunStore {
         }))
     }
 
-    /// Whether the attempt's payload holds anything custody still needs. Callers
-    /// hold the attempt's locks.
-    fn payload_pinned(&self, attempt: &Directory, record: &AttemptRecord) -> Result<bool> {
-        let uncertain_loss = matches!(
-            record.state,
-            AttemptState::Terminal {
-                outcome: Outcome::Lost,
-                exit_code: None,
-                ..
-            }
-        ) && record.exit_evidence.is_none();
-        Ok(uncertain_loss
-            || (private_git(attempt)?
-                && self.current_receipts(record)?.is_none_or(|receipts| {
-                    receipts.git_import != provenant_records::run::EffectDisposition::Done
-                })))
-    }
-
     /// Collect scratch for a settled attempt whose record cannot prove custody.
-    /// Private Git of a launched writer is never collected here: with no
-    /// completed import it can hold the only copy of the lane's commits.
+    /// Private Git of a launched writer is never collected here unless the host
+    /// holds its work: it can be the only copy of the lane's commits.
     /// The grace is measured from the newest observed write in the scratch tree
     /// and its private-Git marker, so a live writer keeps its own lifetime.
     /// Fresh publication, writer and continuation checks still gate removal.
@@ -1211,13 +1193,12 @@ impl RunStore {
         let cause = unproven.cause;
         if let Some(run) = attempt.as_ref()
             && unproven.launched != Some(false)
-            && private_git(run)?
-            && !self.import_completed(id)?
+            && unimported_git(run)?
         {
             report.kept.push(ProviderStateIssue {
                 path: temporary,
                 reason: format!(
-                    "custody proof unavailable ({cause}); its Git import never completed, so its private commits are kept for recovery"
+                    "custody proof unavailable ({cause}); its Git import never completed, so its private Git is kept for recovery"
                 ),
             });
             return Ok(());
@@ -1340,22 +1321,6 @@ impl RunStore {
             })?;
         }
         Ok(())
-    }
-
-    /// Whether the newest receipt of an attempt says its Git import completed.
-    /// Reads by id because the attempt's own record may not decode.
-    fn import_completed(&self, id: &str) -> Result<bool> {
-        let raw: Option<Vec<u8>> = rusqlite::OptionalExtension::optional(self.db.query_row(
-            "SELECT record FROM settlement_receipts WHERE attempt=?1 ORDER BY generation DESC LIMIT 1",
-            [id],
-            |row| row.get(0),
-        ))?;
-        // Receipts that do not decode prove nothing.
-        Ok(raw.is_some_and(|raw| {
-            crate::db::decode_column::<provenant_records::run::SettlementReceipts>(&raw).is_ok_and(
-                |receipts| receipts.git_import == provenant_records::run::EffectDisposition::Done,
-            )
-        }))
     }
 
     fn retention_after(&self, start: Option<AttemptId>) -> Result<i64> {
@@ -1579,7 +1544,7 @@ impl RunStore {
         // Age cannot grant custody of private, unimported Git objects or an
         // attempt whose loss has not been proven. Apply this to every payload
         // collector, including temporary cleanup and log retention.
-        if self.payload_pinned(&attempt, record)? {
+        if pinned_payload(&attempt, record)? {
             return Err(RunError::Validation(
                 "payload retained: custody proof unavailable",
             ));
@@ -1732,20 +1697,44 @@ fn issue(report: &mut PayloadReport, path: PathBuf, error: &RunError) {
     }
 }
 
-/// Whether the attempt's scratch still holds a writer's private Git view. The
-/// binding is permanent, so this alone does not mean the work is unimported.
-fn private_git(attempt: &Directory) -> Result<bool> {
+/// Whether the attempt's payload holds anything custody still needs. Callers
+/// hold the attempt's locks.
+fn pinned_payload(attempt: &Directory, record: &AttemptRecord) -> Result<bool> {
+    let uncertain_loss = matches!(
+        record.state,
+        AttemptState::Terminal {
+            outcome: Outcome::Lost,
+            exit_code: None,
+            ..
+        }
+    ) && record.exit_evidence.is_none();
+    Ok(uncertain_loss || unimported_git(attempt)?)
+}
+
+/// Whether scratch holds a writer's private Git view that the host repository
+/// is not proven to contain. The binding is permanent, so its presence alone
+/// says nothing about the work in the view.
+fn unimported_git(attempt: &Directory) -> Result<bool> {
     // Private Git objects live in the sibling scratch's `tmp` (#3947). The old
     // attempt-record path is never probed. Check the binding first: without one
     // there is nothing to pin, and a linked or loose-mode tmp must stay
     // collectable so GC can report the refusal at its own path instead of
     // aborting the whole census.
     match attempt.metadata_at(OsStr::new("writer-objects.json"), false) {
-        Ok(_) => crate::plan::temporary_exists(attempt),
+        Ok(_) => Ok(
+            crate::plan::temporary_exists(attempt)? && !crate::writer::host_holds_work(attempt)?
+        ),
         Err(error) if error.is_not_found() => Ok(false),
         Err(error) => Err(error.into()),
     }
 }
+
+/// Entries and time the advisory size reads (ranking, deferred bytes) share.
+/// No decision depends on them.
+const ADVISORY_ENTRIES: usize = 10_000;
+
+/// A quick look at one scratch tree, for a decision a later pass can still make.
+pub(crate) const SCRATCH_GLANCE: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// Why a settled attempt's custody is unproven, and how long one walk of its
 /// scratch may take.
@@ -2072,8 +2061,7 @@ impl RunStore {
                     }
                     let (held, pinned) = match self.hold_attempt(&record, call) {
                         Ok(Some(held)) => {
-                            let pinned =
-                                held.continuing || self.payload_pinned(&held.attempt, &record)?;
+                            let pinned = held.continuing || pinned_payload(&held.attempt, &record)?;
                             (Some(held), pinned)
                         }
                         Ok(None) => (None, true),
@@ -2161,7 +2149,7 @@ impl RunStore {
         let Some(held) = self.hold_attempt(&record, call)? else {
             return Ok(false);
         };
-        if held.continuing || self.payload_pinned(&held.attempt, &record)? {
+        if held.continuing || pinned_payload(&held.attempt, &record)? {
             return Ok(false);
         }
         let attempt = &held.attempt;
