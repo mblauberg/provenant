@@ -567,10 +567,7 @@ fn invoke(
     let announce =
         |document: &provenant_fabric_runtime::graph::GraphDocument,
          checkpoint: &provenant_fabric_runtime::graph::GraphCheckpoint| {
-            let requested = input["name"]
-                .as_str()
-                .or_else(|| input["document"]["graph_id"].as_str())
-                .or_else(|| input["graph_id"].as_str());
+            let requested = requested_name(&input);
             let line = match requested.filter(|name| *name != checkpoint.graph_id) {
                 Some(superseded) => format!(
                     "started {} ({} exists with a different input)\n",
@@ -810,20 +807,32 @@ pub(crate) fn respond(
     }
 }
 
+/// The handle a launch asked for, which a changed input may suffix.
+fn requested_name(input: &Value) -> Option<&str> {
+    input["name"]
+        .as_str()
+        .or_else(|| input["document"]["graph_id"].as_str())
+        .or_else(|| input["graph_id"].as_str())
+}
+
 /// The result of a handle launch whose graph is saved and whose lanes are still
 /// being prepared.
 pub(crate) fn admitted(
+    document: &provenant_fabric_runtime::graph::GraphDocument,
     checkpoint: &provenant_fabric_runtime::graph::GraphCheckpoint,
     input: &Value,
     globals: &Globals,
 ) -> (CommandResult<Value>, String) {
     let mut data = fabric::admitted_launch(checkpoint);
-    let requested = input["name"].as_str();
+    let requested = requested_name(input);
     data["named"] = json!({
         "requested": requested, "graph": checkpoint.graph_id, "replayed": false,
         "superseded": requested.filter(|name| *name != checkpoint.graph_id),
     });
-    let (human, next) = run_human(&data, input, false);
+    // The headline names the compiled document's route.
+    let mut compiled = input.clone();
+    compiled["document"] = serde_json::to_value(document).unwrap_or_default();
+    let (human, next) = run_human(&data, &compiled, false);
     let human = if globals.full {
         serde_json::to_string_pretty(&data).unwrap_or_default() + "\n"
     } else {

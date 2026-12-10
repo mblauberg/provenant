@@ -3,27 +3,30 @@
 //! Binding a worktree, building a source view and preparing a provider take from
 //! seconds to minutes. A caller that asked for a handle should neither wait for
 //! that nor, by dying, interrupt it. The command passes its input to a detached
-//! worker, which runs the ordinary launch path. The worker's one receipt is the
-//! launch's own result when it finishes quickly, and otherwise the saved graph.
+//! worker, which runs the ordinary launch path. The worker reports the graph as
+//! soon as it is saved and the launch's own result when that is known; the
+//! command returns the last report it had time for.
 //! Spec: docs/specs/run-launch.md#handle-launches
 use crate::graph_interface;
 use provenant_cli::Globals;
 use provenant_confinement::worktrees::{self, WorkerObserver};
-use provenant_core::CancelToken;
 use provenant_fabric_runtime::graph::{FileJournal, GraphCheckpoint, GraphDocument};
-use provenant_records::{CommandError, CommandResult, Outcome, warning::warn};
+use provenant_records::warning::{Dedup, Warning, warn};
+use provenant_records::{CommandError, CommandResult, Outcome};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::io::{Read, Write};
 use std::sync::Mutex;
 use std::time::Duration;
 
-/// How long a saved launch may take to finish before its handle is returned. Most
-/// launch refusals arrive within it, so a caller usually still reads them here.
-const SETTLE_MICROS: u64 = 5_000_000;
-/// A receipt carries one graph's checkpoint; a request carries one launch input.
+/// How long the command waits for a saved launch to finish. Most launch refusals
+/// arrive within it, so a caller usually still reads them here.
+const SETTLE: Duration = Duration::from_secs(5);
+/// A report carries one graph's checkpoint; a request carries one launch input.
 const MESSAGE_LIMIT: usize = 32 * 1024 * 1024;
 const COMMAND: &str = "internal graph-launch";
+
+type Response = (CommandResult<Value>, String);
 
 /// What the worker cannot observe for itself once its caller has gone.
 #[derive(Serialize, Deserialize)]
@@ -34,23 +37,29 @@ struct Request {
 }
 
 #[derive(Serialize, Deserialize)]
-struct Receipt {
+struct Report {
     result: CommandResult<Value>,
     human: String,
+    /// Raised since the previous report, each with whether it is shown once per
+    /// change, which a warning's own wire form omits.
+    warnings: Vec<(Warning, bool)>,
+    /// The launch has finished, so no further report follows.
+    finished: bool,
 }
 
-/// Hand a handle launch to a worker and report its receipt. `None` leaves the
-/// launch to this process: it wants an inline result, belongs to another host or
-/// a lane's relay, or no worker could be started.
+/// Hand a handle launch to a worker and report its answer. `None` leaves the
+/// launch to this process: it wants an inline result or a queue's receipt,
+/// belongs to another host or a lane's relay, or no worker could be started.
 #[allow(
     clippy::disallowed_methods,
-    reason = "a lane's launches go through its relay, which the environment marks"
+    reason = "the worker is this executable, started in the caller's directory"
 )]
 pub(crate) fn run(input: &Value, globals: &Globals) -> Option<u8> {
     if input["launch_mode"] != "handle"
         || input["explain"] == true
         || !input["host"].is_null()
-        || std::env::var_os(provenant_core::consumer_env::PARENT_ATTEMPT_ID).is_some()
+        || !input["over"].is_null()
+        || provenant_cli::fabric::in_lane()
     {
         return None;
     }
@@ -75,81 +84,102 @@ pub(crate) fn run(input: &Value, globals: &Globals) -> Option<u8> {
         invoker: worktrees::invoking_processes(),
     })
     .ok()?;
-    let wait = Duration::from_secs(input["timeout_seconds"].as_u64().unwrap_or(0).max(1));
-    let receipt = provenant_os::exec::detached_exchange(
+    let mut reports = Reports::default();
+    let expired = provenant_os::exec::detached_exchange(
         &argv,
         &std::env::current_dir().ok()?,
-        Some(&request),
-        wait,
+        &request,
+        Duration::from_secs(input["timeout_seconds"].as_u64().unwrap_or(0).max(1)),
         MESSAGE_LIMIT,
+        |line| reports.receive(line),
     )
     .ok()?;
-    let Receipt { mut result, human } = match receipt {
-        Some(receipt) => serde_json::from_slice(&receipt).unwrap_or_else(|error| {
-            unresolved(
-                input,
-                Outcome::Error,
-                provenant_run::ErrorKind::LaunchUnknown.code(),
-                &format!("the launch process ended without a readable receipt: {error}"),
-            )
-        }),
-        None => unresolved(
-            input,
-            Outcome::Timeout,
-            "TIMEOUT",
-            "the launch had not reported a saved graph when --timeout ended; check for it before launching again",
-        ),
-    };
-    for warning in std::mem::take(&mut result.warnings) {
-        warn(warning);
+    for (warning, once) in std::mem::take(&mut reports.warnings) {
+        warn(if once {
+            warning.once_per_change()
+        } else {
+            warning
+        });
     }
+    let (result, human) = reports.conclude(input, expired);
     Some(crate::emit(&result, globals, &human, false))
+}
+
+/// What the command has heard from its worker.
+#[derive(Default)]
+struct Reports {
+    latest: Option<Response>,
+    warnings: Vec<(Warning, bool)>,
+}
+
+impl Reports {
+    /// Keep one report and say how much longer another is worth waiting for.
+    fn receive(&mut self, line: &[u8]) -> Option<Duration> {
+        let report: Report = serde_json::from_slice(line).ok()?;
+        self.latest = Some((report.result, report.human));
+        self.warnings.extend(report.warnings);
+        (!report.finished).then_some(SETTLE)
+    }
+
+    /// A reported graph is the answer however the wait ended.
+    fn conclude(self, input: &Value, expired: bool) -> Response {
+        self.latest.unwrap_or_else(|| {
+            if expired {
+                unresolved(
+                    input,
+                    Outcome::Timeout,
+                    "TIMEOUT",
+                    "the launch had not saved its graph when --timeout ended and may still do so; check for it before launching again",
+                )
+            } else {
+                unresolved(
+                    input,
+                    Outcome::Error,
+                    provenant_run::ErrorKind::LaunchUnknown.code(),
+                    "the launch process ended without a readable report",
+                )
+            }
+        })
+    }
 }
 
 /// The launch may or may not have saved its graph. Repeating the same named
 /// command is safe: the same input replays the graph it already started.
-fn unresolved(input: &Value, outcome: Outcome, code: &str, message: &str) -> Receipt {
+fn unresolved(input: &Value, outcome: Outcome, code: &str, message: &str) -> Response {
     let repair = match input["name"].as_str() {
         Some(name) => format!("provenant status {name}"),
         None => "provenant status --mine".to_owned(),
     };
     let mut result = CommandResult::new("run", outcome, Value::Null);
     result.error = Some(CommandError::new(code, message, None, &repair));
-    Receipt {
+    (result, String::new())
+}
+
+/// Send one report. A caller that has gone cannot read it; the launch continues
+/// and the graph keeps its outcome.
+fn send(mut writer: impl Write, (result, human): Response, warnings: Vec<Warning>, finished: bool) {
+    let report = Report {
         result,
-        human: String::new(),
-    }
-}
-
-/// The one receipt a worker sends, whichever of its two senders is first.
-struct Delivery<W> {
-    writer: Mutex<Option<W>>,
-}
-
-impl<W: Write> Delivery<W> {
-    /// Whether this receipt was the one sent. A caller that has gone cannot read
-    /// it; the launch continues and the graph keeps its outcome.
-    fn send(&self, (mut result, human): (CommandResult<Value>, String)) -> bool {
-        let mut writer = self
-            .writer
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(mut writer) = writer.take() else {
-            return false;
-        };
-        result.warnings = crate::output::take_warnings();
-        if let Ok(mut line) = serde_json::to_vec(&Receipt { result, human }) {
-            line.push(b'\n');
-            let _ = writer.write_all(&line).and_then(|()| writer.flush());
-        }
-        true
+        human,
+        warnings: warnings
+            .into_iter()
+            .map(|warning| {
+                let once = warning.dedup == Dedup::PerChange;
+                (warning, once)
+            })
+            .collect(),
+        finished,
+    };
+    if let Ok(mut line) = serde_json::to_vec(&report) {
+        line.push(b'\n');
+        let _ = writer.write_all(&line).and_then(|()| writer.flush());
     }
 }
 
 /// The worker: run the launch its caller passed on stdin.
 #[allow(
     clippy::disallowed_methods,
-    reason = "this worker's stdout is the private receipt pipe its caller reads, not command output"
+    reason = "this worker's stdout is the private pipe its caller reads, not command output"
 )]
 pub(crate) fn work(globals: &Globals, workers: &'static dyn WorkerObserver) -> u8 {
     let mut bytes = Vec::new();
@@ -175,27 +205,20 @@ pub(crate) fn work(globals: &Globals, workers: &'static dyn WorkerObserver) -> u
     provenant_cli::fabric::adopt_chair_process(request.chair);
     worktrees::adopt_invoker(request.invoker);
     let input = request.input;
-    let clock = provenant_os::clock::SystemClock::new();
-    let finished = CancelToken::new();
-    let delivery = Delivery {
-        writer: Mutex::new(Some(std::io::stdout())),
-    };
     let saved = Mutex::new(None);
     let (result, human) = std::thread::scope(|scope| {
-        let announce = |_: &GraphDocument, checkpoint: &GraphCheckpoint| {
+        let announce = |document: &GraphDocument, checkpoint: &GraphCheckpoint| {
             *saved
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) =
                 Some(checkpoint.graph_id.clone());
-            let receipt = graph_interface::admitted(checkpoint, &input, globals);
-            let (clock, finished, delivery) = (&clock, &finished, &delivery);
-            scope.spawn(move || {
-                if crate::advisory::elapses_before(clock, SETTLE_MICROS, finished) {
-                    delivery.send(receipt);
-                }
-            });
+            let admitted = graph_interface::admitted(document, checkpoint, &input, globals);
+            let warnings = crate::output::take_warnings();
+            // A suspended caller can leave the pipe full. The launch goes on;
+            // the scope keeps this report ahead of the final one.
+            scope.spawn(move || send(std::io::stdout(), admitted, warnings, false));
         };
-        let response = graph_interface::respond(
+        graph_interface::respond(
             "run",
             &input,
             globals,
@@ -203,23 +226,24 @@ pub(crate) fn work(globals: &Globals, workers: &'static dyn WorkerObserver) -> u
             input["timeout_seconds"].as_u64(),
             Some(&announce),
             &|| false,
-        );
-        finished.cancel();
-        response
+        )
     });
-    let failure = result.error.as_ref().map(|error| error.message.clone());
-    let status = result.status;
-    if !delivery.send((result, human))
-        && status != Outcome::Ok
-        && let Some(failure) = failure
+    // The caller may already have returned the saved graph, so the graph carries
+    // the failure that the command would have reported.
+    if result.status != Outcome::Ok
+        && let Some(error) = &result.error
         && let Some(graph) = saved
             .into_inner()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     {
-        // The caller already has its handle, so the graph carries the failure
-        // that the command would have reported.
-        record_failure(globals, &graph, &failure);
+        record_failure(globals, &graph, &error.message);
     }
+    send(
+        std::io::stdout(),
+        (result, human),
+        crate::output::take_warnings(),
+        true,
+    );
     0
 }
 
@@ -247,56 +271,92 @@ fn record_failure(globals: &Globals, graph: &str, failure: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use provenant_records::warning::{NAME_ALIAS_USED, detected_source};
     use serde_json::json;
 
-    fn receipt(graph: &str) -> (CommandResult<Value>, String) {
-        (
-            CommandResult::new("run", Outcome::Ok, json!({"graph": graph})),
-            format!("{graph}\n"),
-        )
+    fn line(graph: &str, warnings: Vec<Warning>, finished: bool) -> Vec<u8> {
+        let result = CommandResult::new("run", Outcome::Ok, json!({"graph": graph}));
+        let mut line = Vec::new();
+        send(
+            &mut line,
+            (result, format!("{graph}\n")),
+            warnings,
+            finished,
+        );
+        line
     }
 
+    // Spec: docs/specs/run-launch.md#handle-launches
     #[test]
-    fn only_the_first_receipt_reaches_the_caller() {
-        let mut written = Vec::new();
-        {
-            let delivery = Delivery {
-                writer: Mutex::new(Some(&mut written)),
-            };
-            assert!(delivery.send(receipt("first")));
-            assert!(!delivery.send(receipt("second")));
+    fn a_saved_graph_is_the_answer_however_the_wait_ends() {
+        for expired in [true, false] {
+            let mut reports = Reports::default();
+            assert_eq!(
+                reports.receive(&line("saved", Vec::new(), false)),
+                Some(SETTLE)
+            );
+            let (result, human) = reports.conclude(&json!({}), expired);
+            assert_eq!(result.status, Outcome::Ok);
+            assert_eq!(result.data["graph"], "saved");
+            assert_eq!(human, "saved\n");
         }
-        let lines: Vec<_> = written.split_inclusive(|byte| *byte == b'\n').collect();
-        assert_eq!(lines.len(), 1);
-        let read: Receipt = serde_json::from_slice(lines[0]).unwrap();
-        assert_eq!(read.result.data["graph"], "first");
-        assert_eq!(read.human, "first\n");
     }
 
     #[test]
-    fn inline_remote_and_explained_launches_stay_in_this_process() {
+    fn the_finished_report_replaces_the_saved_one_and_keeps_its_warnings() {
+        let warning = || {
+            Warning::new(
+                NAME_ALIAS_USED,
+                "early".to_owned(),
+                detected_source(NAME_ALIAS_USED),
+            )
+        };
+        let mut reports = Reports::default();
+        reports.receive(&line("saved", vec![warning().once_per_change()], false));
+        assert_eq!(
+            reports.receive(&line("finished", vec![warning()], true)),
+            None
+        );
+        let once: Vec<_> = reports.warnings.iter().map(|(_, once)| *once).collect();
+        assert_eq!(once, [true, false]);
+        let (result, _) = reports.conclude(&json!({}), false);
+        assert_eq!(result.data["graph"], "finished");
+    }
+
+    #[test]
+    fn a_launch_without_a_report_names_the_graph_to_read() {
+        for (expired, outcome) in [(true, Outcome::Timeout), (false, Outcome::Error)] {
+            let (result, _) = Reports::default().conclude(&json!({"name": "lane"}), expired);
+            assert_eq!(result.status, outcome);
+            let error = serde_json::to_string(&result.error).unwrap();
+            assert!(error.contains("\"lane\""), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_truncated_request_is_refused() {
+        let request = serde_json::to_vec(&Request {
+            input: json!({"name": "lane"}),
+            chair: None,
+            invoker: worktrees::invoking_processes(),
+        })
+        .unwrap();
+        assert!(serde_json::from_slice::<Request>(&request).is_ok());
+        for end in 0..request.len() {
+            assert!(serde_json::from_slice::<Request>(&request[..end]).is_err());
+        }
+    }
+
+    #[test]
+    fn inline_remote_queue_and_explained_launches_stay_in_this_process() {
         let globals = Globals::default();
         for input in [
             json!({"launch_mode": "inline"}),
             json!({"launch_mode": "handle", "host": "peer"}),
+            json!({"launch_mode": "handle", "over": ["1"]}),
             json!({"launch_mode": "handle", "explain": true}),
         ] {
             assert_eq!(run(&input, &globals), None, "{input}");
         }
-    }
-
-    #[test]
-    fn an_unresolved_launch_names_the_graph_to_read() {
-        let named = unresolved(
-            &json!({"name": "lane"}),
-            Outcome::Timeout,
-            "TIMEOUT",
-            "late",
-        );
-        let error = serde_json::to_string(&named.result.error).unwrap();
-        assert!(
-            error.contains("late") && error.contains("\"lane\""),
-            "{error}"
-        );
     }
 }

@@ -18,20 +18,6 @@ impl Default for AdvisoryBudget {
     }
 }
 
-/// Wait for `micros`, or for `stop`. Returns whether the time elapsed first.
-pub(crate) fn elapses_before(clock: &dyn Clock, micros: u64, stop: &CancelToken) -> bool {
-    let started = clock.mono_now().as_micros();
-    while !stop.is_cancelled() {
-        let spent = clock.mono_now().as_micros().saturating_sub(started);
-        let left = micros.saturating_sub(spent);
-        if left == 0 {
-            return true;
-        }
-        ThreadPause.wait(DurationMicros::from_micros(left), stop);
-    }
-    false
-}
-
 impl AdvisoryBudget {
     /// Run one advisory read, cancelling its token when the allowance ends.
     /// Returns the read's value, if any allowance was left to start it, and
@@ -51,8 +37,13 @@ impl AdvisoryBudget {
         let finished = CancelToken::new();
         let value = std::thread::scope(|scope| {
             scope.spawn(|| {
-                if elapses_before(clock, allowed, &finished) {
-                    expired.cancel();
+                while !finished.is_cancelled() {
+                    let left = allowed.saturating_sub(spent());
+                    if left == 0 {
+                        expired.cancel();
+                        break;
+                    }
+                    ThreadPause.wait(DurationMicros::from_micros(left), &finished);
                 }
             });
             let value = read(&expired);

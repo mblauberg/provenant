@@ -84,6 +84,21 @@ pub fn adopt_invoker(chain: Vec<provenant_supervisor::census::ProcessIdentity>) 
     let _ = INVOKER.set(chain);
 }
 
+/// The adopted processes a census may skip: the command itself and, under the
+/// ancestor policy, its ancestors, each only while that same process is present.
+pub(super) fn excused<'a>(
+    chain: &'a [provenant_supervisor::census::ProcessIdentity],
+    ancestors: bool,
+    present: impl Fn(&provenant_supervisor::census::ProcessIdentity) -> bool + 'a,
+) -> impl Iterator<Item = provenant_supervisor::census::ProcessIdentity> + 'a {
+    let adopted = if ancestors { chain.len() } else { 1 };
+    chain
+        .iter()
+        .take(adopted)
+        .filter(move |identity| present(identity))
+        .cloned()
+}
+
 /// Whether a process the listing could not name may be named in a held
 /// report. This applies the same caller-session and verified-ancestor
 /// exclusion as the named paths: an ancestor is excluded by pid even when the
@@ -1694,10 +1709,9 @@ pub(super) fn observe_worker_holders_while(
     // hides nothing.
     let mut excluded = BTreeSet::from([current.identity.clone()]);
     if let Some(invoker) = INVOKER.get() {
-        let adopted = if ancestors { invoker.len() } else { 1 };
-        excluded.extend(invoker.iter().take(adopted).filter(|identity| {
-            matches!(census.process(identity.pid), ProcessLookup::Present(fact) if fact.identity == **identity)
-        }).cloned());
+        excluded.extend(excused(invoker, ancestors, |identity| {
+            matches!(census.process(identity.pid), ProcessLookup::Present(fact) if fact.identity == *identity)
+        }));
     }
     if ancestors {
         let mut child = current;

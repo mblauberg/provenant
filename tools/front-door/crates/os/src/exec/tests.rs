@@ -9,7 +9,6 @@ fn detached_receipt_deadline_does_not_treat_a_running_worker_as_finished() {
     let reads = std::cell::Cell::new(0);
     let result = receipt_until(
         3,
-        DETACHED_RECEIPT_LIMIT,
         || {
             let tick = ticks.get();
             ticks.set(tick + 1);
@@ -54,17 +53,50 @@ fn detached_exchange_passes_a_request_larger_than_a_pipe() -> Result<(), Box<dyn
         OsString::from("-c"),
         OsString::from("wc -c"),
     ];
-    let request = vec![b'x'; 300_000];
-    let receipt = detached_exchange(
+    let mut counted = Vec::new();
+    let expired = detached_exchange(
         &argv,
         temp.path(),
-        Some(&request),
+        &vec![b'x'; 300_000],
         Duration::from_secs(60),
         DETACHED_RECEIPT_LIMIT,
-    )?
-    .ok_or("the worker outlived its deadline")?;
-    assert_eq!(String::from_utf8(receipt)?.trim(), "300000");
+        |line| {
+            counted.extend_from_slice(line);
+            None
+        },
+    )?;
+    assert!(!expired);
+    assert_eq!(String::from_utf8(counted)?.trim(), "300000");
     Ok(())
+}
+
+#[test]
+fn a_line_is_delivered_however_little_of_the_timeout_remains() {
+    for timeout in [2, 5, 600] {
+        let seconds = std::cell::Cell::new(0);
+        let mut chunks = vec![&b"saved\npart"[..]];
+        let mut lines = Vec::new();
+        let expired = lines_until(
+            Duration::from_secs(timeout),
+            DETACHED_RECEIPT_LIMIT,
+            || Duration::from_secs(seconds.get()),
+            |buffer| {
+                seconds.set(seconds.get() + 1);
+                let Some(chunk) = chunks.pop() else {
+                    return ReceiptStep::Pending;
+                };
+                buffer[..chunk.len()].copy_from_slice(chunk);
+                ReceiptStep::Bytes(chunk.len())
+            },
+            |line| {
+                lines.push(line.to_vec());
+                Some(Duration::from_secs(5))
+            },
+        );
+        assert!(expired);
+        assert_eq!(lines, [b"saved\n"]);
+        assert!(seconds.get() <= timeout.min(6), "{timeout}");
+    }
 }
 
 #[test]

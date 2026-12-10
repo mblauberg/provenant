@@ -159,15 +159,19 @@ superseded and print the newer handle as the next step; they never redirect sile
 
 ## Handle launches
 
-A local launch that returns a handle (`--no-wait`, or a composite or queue template) runs in its own
-detached process. The command passes its input on a private pipe and returns the launch's result if
-that arrives within five seconds of the graph being saved. Otherwise it returns the saved graph with
-`launching: true`; worktree binding, the source view and provider preparation continue without it. A
-refusal before the graph is saved always reaches the caller. A later one is on the graph, where
-`status` and `wait` report it. The worker acts for its caller: it records the caller's harness as
+A local launch that returns a handle (`--no-wait`, or a composite template) runs in its own detached
+process. The command passes its input on a private pipe, and the process reports the graph as soon as
+it is saved. The command returns the launch's full result if that follows within five seconds and
+`--timeout`. Otherwise it returns the saved graph with `launching: true`; worktree binding, the source
+view and provider preparation continue without it, and warnings raised after that are not shown. A
+saved graph is always returned as a handle, however short `--timeout` was. If `--timeout` ends before
+the save, the command reports `TIMEOUT` and the launch may still follow. A failure after the save is
+also recorded on the graph, where `status` and `wait` report it. The worker acts for its caller: it records the caller's harness as
 chair, and the process census excludes the same processes as for a launch run in place. Ending the
-command neither stops nor repeats the launch, and the same named input replays its graph. Inline
-launches, launches to another host and launches from a lane stay in the calling process.
+command neither stops nor repeats the launch, and the same named input replays its graph. The
+process keeps the caller's working directory until preparation ends, so a worktree that a launch was
+started from reads as occupied until then. Inline launches, queue submissions (`--over`), launches to
+another host and launches from a lane stay in the calling process.
 - Why: preparation can take minutes on a busy host, and a caller with its own timeout must not be
   able to strand a half-prepared attempt.
 - Owner: `src/launch_handoff.rs`
