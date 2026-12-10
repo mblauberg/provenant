@@ -78,30 +78,41 @@ in `<state>/attempts/<attempt>` names the cause when settlement recorded one. A 
 or side branch has no such record, so look at the view itself.
 
 An unreadable view (a Git timeout, an unmounted repository) keeps its marker and is
-tried again by the next pass; fix the cause and let it run. Look at a kept view with
-plain, read-only Git:
+tried again by the next pass; fix the cause and let it run.
+
+To release kept scratch, copy the private Git somewhere durable first. The copy holds
+everything the view had, including older stash entries, a detached HEAD, conflicted
+paths and an open merge or rebase, and it is usually a few megabytes:
 
 ```sh
 V=<state>/attempt-scratch/<attempt>/tmp/<candidate>
-view() { GIT_DIR=$V/git-common GIT_COMMON_DIR=$V/git-common GIT_OBJECT_DIRECTORY=$V/git-objects git "$@"; }
-view for-each-ref                       # branches, tags, stash
-view stash list
-view diff --cached --name-status HEAD   # staged paths
-view log --oneline --branches --not <host-head-oid>
+KEPT=<durable-directory>/<attempt>
+mkdir -p "$KEPT" && cp -Rp "$V/git-common" "$V/git-objects" "$KEPT/"
+diff -r "$V/git-common" "$KEPT/git-common" && diff -r "$V/git-objects" "$KEPT/git-objects" && echo identical
 ```
 
-Recover it into the host repository, then keep the copy there:
+Only after `identical`, remove that one attempt's `tmp` directory
+(`<state>/attempt-scratch/<attempt>/tmp`); change nothing else under the state root.
+There is no command for this: `provenant gc` never removes work the host lacks. The
+copy reads the host repository's objects through `git-objects/info/alternates`, so it
+needs that repository to stay where it is, and objects no host ref reaches can be
+pruned there: recover the work soon.
+
+Put the copy's objects where plain Git expects them, look at the work, and fetch what
+you want to keep into the host by object ID:
 
 ```sh
-view bundle create /tmp/rescue.bundle --all
-git -C <host-checkout> fetch /tmp/rescue.bundle 'refs/heads/*:refs/rescued/*' refs/stash:refs/rescued/stash
-view diff --cached --binary HEAD > /tmp/staged.patch   # later: git apply --index
+rmdir "$KEPT/git-common/objects" && mv "$KEPT/git-objects" "$KEPT/git-common/objects"
+K=$KEPT/git-common
+git --git-dir="$K" for-each-ref                      # branches, tags, newest stash
+git --git-dir="$K" stash list --format='%gd %H'      # every stash entry
+cat "$K/HEAD" "$K"/worktrees/*/HEAD                  # a detached HEAD names a commit
+git --git-dir="$K" diff --cached --name-status HEAD  # staged paths
+git -C <host-checkout> fetch "$K" <object-id>:refs/rescued/<name>
 ```
 
-Release the scratch afterwards by removing that one attempt's `tmp` directory
-(`<state>/attempt-scratch/<attempt>/tmp`); nothing else under the state root
-changes. There is no command for this: `provenant gc` never removes work the host
-lacks.
+Staged paths, conflicts and an open merge or rebase live only in the copy. Keep it until
+that work is finished or known to be superseded.
 
 ## What is removed and when
 
