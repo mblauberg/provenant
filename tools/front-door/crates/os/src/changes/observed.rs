@@ -1,8 +1,8 @@
 //! Observation wake files. Appending an observation touches `all`, which a follower
 //! of every observation (`events --follow`) watches. One that concerns a lane attempt
-//! or pull request also touches `runs`, which run and pull-request waiters watch, so
-//! the far more frequent graph checkpoints leave them asleep. A spurious wake only
-//! costs a reread; the observation log stays the truth.
+//! or pull request, and an attempt's terminal commit, also touch `runs`, which run and
+//! pull-request waiters watch, so the far more frequent graph checkpoints leave them
+//! asleep. A spurious wake only costs a reread; the observation log stays the truth.
 use std::fs::OpenOptions;
 use std::io;
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
@@ -77,8 +77,8 @@ mod tests {
     fn a_graph_observation_wakes_a_follower_and_a_run_one_wakes_run_waiters_too() {
         let state = tempfile::tempdir().unwrap();
         let (all, runs) = (all(state.path()), runs(state.path()));
-        assert!(woken(state.path(), &[all.clone()], false));
-        assert!(!woken(state.path(), &[runs.clone()], false));
-        assert!(woken(state.path(), &[runs], true));
+        assert!(woken(state.path(), std::slice::from_ref(&all), false));
+        assert!(!woken(state.path(), std::slice::from_ref(&runs), false));
+        assert!(woken(state.path(), std::slice::from_ref(&runs), true));
     }
 }

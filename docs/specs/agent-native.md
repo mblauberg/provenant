@@ -60,9 +60,11 @@ Scopes used below: H host, P project, R route, T template, L launch, O owning la
 
 ## 3. Per-item design
 
-### 3.1 Progress without tick
+### 3.1 Who advances a graph
 
 Issues: #4104 residue, #4105–#4107.
+
+A graph advances without the tick when something touches it. The holder that settles a lane advances its graph, `--no-wait` included. A `wait` or inline `run` advances it on every wake-up. A read (`result`, a named `status`, `output`) advances it only when its recorded state shows it is behind. A graph whose holder has died, and that nobody waits on or reads, waits for the tick, which visits it at most every five minutes after a failed visit. The `wake` below is the one routine all of these share.
 
 **Wake.** The signature is `progress::wake(subject: WakeSubject, reason: WakeReason, deadline: Deadline) -> WakeOutcome`.
 - `WakeSubject` is `Graph{project,id}` or `QueueItem{project,queue,item}`.

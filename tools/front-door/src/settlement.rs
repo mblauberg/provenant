@@ -368,15 +368,6 @@ fn react(
     roots: &Roots,
 ) -> Result<(), Error> {
     let mut first: Option<Error> = None;
-    // First, so a run waiter hears the terminal commit at once, not after the graph advance.
-    if !reaction.observation_done {
-        match append_observation(reaction, roots) {
-            Ok(()) => reaction.observation_done = true,
-            Err(error) => {
-                first.get_or_insert(error);
-            }
-        }
-    }
     if !reaction.resolved {
         let outcome = (effects.resolve)(reaction).and_then(|()| save(reaction));
         if let Err(error) = outcome {
@@ -425,6 +416,14 @@ fn react(
     if !reaction.ledger_done {
         match (effects.ledger)(reaction) {
             Ok(()) => reaction.ledger_done = true,
+            Err(error) => {
+                first.get_or_insert(error);
+            }
+        }
+    }
+    if !reaction.observation_done {
+        match append_observation(reaction, roots) {
+            Ok(()) => reaction.observation_done = true,
             Err(error) => {
                 first.get_or_insert(error);
             }

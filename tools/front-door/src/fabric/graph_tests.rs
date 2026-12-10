@@ -413,7 +413,7 @@ mod graph_writer_admission_tests {
         Ok(())
     }
 
-    // Spec: docs/specs/agent-native.md#31-progress-without-tick
+    // Spec: docs/specs/agent-native.md#31-who-advances-a-graph
     #[test]
     fn a_read_verb_advances_a_graph_only_when_its_recorded_state_is_behind()
     -> Result<(), Box<dyn std::error::Error>> {

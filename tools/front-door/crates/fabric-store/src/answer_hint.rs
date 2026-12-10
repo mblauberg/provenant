@@ -61,14 +61,19 @@ pub fn read(root: &StateRoot, session: &str) -> Hint {
 /// Record that `session` may have an answer waiting. A failure only loses the
 /// fast path for one hook, so it is ignored.
 pub fn mark(root: &StateRoot, session: &str) {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_nanos());
+    use provenant_core::Clock as _;
+    static MARKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    // Unique across processes by pid and within one by the counter; the time only
+    // keeps a reused pid from repeating an old token.
+    let micros = provenant_os::clock::SystemClock::new()
+        .wall_now()
+        .map_or(0, |now| now.as_micros());
+    let mark = MARKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     write_token(
         root,
         "pending",
         session,
-        &format!("{nanos}-{}", std::process::id()),
+        &format!("{micros}-{}-{mark}", std::process::id()),
     );
 }
 
