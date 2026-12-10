@@ -3436,6 +3436,7 @@ fn a_sealed_marker_outranks_a_never_launched_record() -> TestResult {
 const MISSING_OBJECT: &str = "2222222222222222222222222222222222222222";
 
 /// Run Git in `dir`, with `index` as its index when given.
+#[allow(clippy::disallowed_methods)] // Builds fixture repositories with real Git.
 fn git_in(dir: &Path, args: &[&str], index: Option<&Path>) -> String {
     let mut command = std::process::Command::new(provenant_os::git::git_executable().unwrap());
     command

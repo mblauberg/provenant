@@ -703,6 +703,9 @@ fn settlement_finish_case(
     }
     Ok(())
 }
+
+type Fallible<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
 /// The host's own object store decides whether a finished view holds work, never
 /// the lane's: each change below is work the host lacks (or a view that cannot be
 /// trusted), and each is undone, so the view must be freed again at the end.
@@ -710,8 +713,8 @@ fn host_store_decides(
     attempt: &Directory,
     candidate: &std::path::Path,
     fixture: &crate::delivery_tests::PrepareFixture,
-    private_git: &dyn Fn(&[&str]) -> std::result::Result<String, Box<dyn std::error::Error>>,
-) -> std::result::Result<(), Box<dyn std::error::Error>> {
+    private_git: &dyn Fn(&[&str]) -> Fallible<String>,
+) -> Fallible<()> {
     use crate::writer::{HostWork, host_work};
     let common = candidate.join("git-common");
     let head = private_git(&["rev-parse", "HEAD"])?;
