@@ -523,6 +523,12 @@ fn settlement_finish_case(
                 .ok_or("staged index marker")?;
         let retained_index: serde_json::Value = serde_json::from_slice(&retained_index)?;
         assert_eq!(retained_index["paths"], serde_json::json!(["base.txt"]));
+        // A guardian settles without that marker, so the index itself decides.
+        let marker = attempt.current_path()?.join("retained-index.json");
+        let aside = marker.with_extension("aside");
+        std::fs::rename(&marker, &aside)?;
+        assert!(!crate::writer::host_holds_work(&attempt)?);
+        std::fs::rename(&aside, &marker)?;
         assert_eq!(private_git(&["show", ":base.txt"])?, staged_contents.trim());
         assert_eq!(std::fs::read_to_string(&staged_file)?, base_contents);
         // Pressure collection measures evictable provider state, while
@@ -560,6 +566,7 @@ fn settlement_finish_case(
             retained,
             "unfinished clean work retains scratch after release"
         );
+        assert!(crate::writer::host_holds_work(&attempt)?);
     }
     assert!(
         native_status()?.is_empty(),

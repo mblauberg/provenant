@@ -65,8 +65,19 @@ pub(crate) fn host_holds_work(attempt: &Directory) -> Result<bool> {
     if manifest["disposition"] != WRITER_SETTLED {
         return Ok(false);
     }
+    let Ok(scope) =
+        serde_json::from_value::<provenant_records::custody::Scope>(manifest["scope"].clone())
+    else {
+        return Ok(false);
+    };
+    // The disposition is sealed before settlement ends, so a crash can leave it
+    // beside a settlement that still has to read the view.
+    if !crate::settlement::is_complete(attempt, scope)? {
+        return Ok(false);
+    }
     // Staged paths and an unfinished merge are never imported: settlement keeps
-    // them in the private view for a person to resume.
+    // them in the private view for a person to resume. Only recovery records
+    // them, so their absence proves nothing and the index is read below.
     for retained in ["retained-index.json", "private-merge-retained.json"] {
         if crate::artifacts::read_sealed(attempt, retained, crate::RECORD_LIMIT)?.is_some() {
             return Ok(false);
@@ -76,5 +87,5 @@ pub(crate) fn host_holds_work(attempt: &Directory) -> Result<bool> {
         return Ok(false);
     };
     // A view that cannot be read proves nothing, so it is kept.
-    Ok(crate::objects::view_ends_at(attempt, head).unwrap_or(false))
+    Ok(crate::objects::view_holds_only(attempt, head).unwrap_or(false))
 }

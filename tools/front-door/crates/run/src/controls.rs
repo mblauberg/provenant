@@ -5069,10 +5069,10 @@ impl RunStore {
                 &id.to_string(),
                 &crate::retention::Unproven {
                     cause: &"attempt custody is not released",
-                    launched: record.provider_launched,
+                    record: Some(record),
                     // Settlement only takes what it can see at once; GC walks
                     // the rest under its sweep budget.
-                    allowance: Some(crate::retention::SCRATCH_GLANCE),
+                    allowance: crate::retention::SCRATCH_GLANCE,
                 },
                 call.clock
                     .wall_now()

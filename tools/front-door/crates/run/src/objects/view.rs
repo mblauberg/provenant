@@ -641,11 +641,12 @@ pub(crate) fn bound_source(attempt: &Directory) -> Result<Option<ObjectSource>> 
     Ok(Some(ObjectSource { objects, refs }))
 }
 
-/// Whether the private view still ends at `head`, the commit settlement
-/// published. A process that outlived the provider can commit after that. A view
-/// whose object store is gone holds no work. The identities in the binding guard
-/// an import; this only reads, so it does not need them.
-pub(crate) fn view_ends_at(attempt: &Directory, head: GitOid) -> Result<bool> {
+/// Whether the private view holds nothing beyond `head`, the commit settlement
+/// published: its branch still ends there and its index stages nothing else. A
+/// process that outlived the provider can commit or stage after settlement. A
+/// view whose object store is gone holds no work. The identities in the binding
+/// guard an import; this only reads, so it does not need them.
+pub(crate) fn view_holds_only(attempt: &Directory, head: GitOid) -> Result<bool> {
     let Some(binding) = object_binding(attempt)? else {
         return Ok(true);
     };
@@ -653,11 +654,11 @@ pub(crate) fn view_ends_at(attempt: &Directory, head: GitOid) -> Result<bool> {
     let opened = temporary
         .open_verified_directory(OsStr::new(&binding.candidate))
         .and_then(|scratch| {
-            scratch.open_verified_directory(OsStr::new("git-objects"))?;
-            Ok(scratch)
+            let objects = scratch.open_verified_directory(OsStr::new("git-objects"))?;
+            Ok((scratch, objects))
         });
-    let scratch = match opened {
-        Ok(scratch) => scratch,
+    let (scratch, objects) = match opened {
+        Ok(opened) => opened,
         Err(error) if error.is_not_found() => return Ok(true),
         Err(error) => return Err(error.into()),
     };
@@ -668,7 +669,81 @@ pub(crate) fn view_ends_at(attempt: &Directory, head: GitOid) -> Result<bool> {
         .and_then(|name| name.trim().strip_prefix("ref: "))
         .ok_or_else(invalid)?;
     let tip = provenant_os::git::private_branch_tip(&refs, branch).map_err(|_| invalid())?;
-    Ok(tip == head)
+    Ok(tip == head && index_holds_only(attempt, &refs, &objects, head)?)
+}
+
+/// Whether the view's index matches `head`. The lane can write everything in the
+/// view, so Git reads a copy of the index from a throwaway repository that loads
+/// none of the lane's configuration. The worktree and project can be long gone;
+/// the view's object store names the host objects itself.
+fn index_holds_only(
+    attempt: &Directory,
+    refs: &Directory,
+    objects: &Directory,
+    head: GitOid,
+) -> Result<bool> {
+    let index = match refs.read_stable(OsStr::new("index"), 64 * 1024 * 1024) {
+        Ok(index) => index,
+        Err(error) if error.is_not_found() => return Ok(true),
+        Err(error) => return Err(error.into()),
+    };
+    let git = provenant_os::git::git_executable().ok_or(RunError::GitUnavailable)?;
+    let head = head.to_string();
+    let name = OsString::from(format!(
+        "tmp-provenant-index-{}",
+        provenant_os::fs::temporary_name()?.to_string_lossy()
+    ));
+    attempt.mkdir(&name, 0o700)?;
+    let staged = (|| -> Result<Vec<u8>> {
+        let clean = attempt.open_verified_directory(&name)?;
+        let path = clean.current_path()?;
+        let format = if head.len() == 64 { "sha256" } else { "sha1" };
+        execute(
+            &git,
+            &path,
+            &path,
+            &args(&[
+                "init",
+                "--bare",
+                "--quiet",
+                "--template=",
+                &format!("--object-format={format}"),
+                path.to_str().ok_or_else(invalid)?,
+            ]),
+            None,
+        )?;
+        clean
+            .atomic_write(
+                OsStr::new("index"),
+                ".index-",
+                &index,
+                PublishMode::NoReplace,
+            )?
+            .require_durable()?;
+        execute_bounded(
+            &git,
+            &path,
+            &path,
+            &args(&[
+                "diff-index",
+                "--cached",
+                "--name-only",
+                "--no-renames",
+                "-z",
+                &head,
+                "--",
+            ]),
+            None,
+            Execution {
+                object_directory: Some(&objects.current_path()?),
+                ..Execution::default()
+            },
+        )
+    })();
+    let cleanup = crate::artifacts::remove_entry_tree(attempt, &name);
+    let staged = staged?;
+    cleanup?;
+    Ok(staged.is_empty())
 }
 
 const NATIVE_INDEX_RECORD: &str = "provenant-native-index.json";

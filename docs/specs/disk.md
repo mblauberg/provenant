@@ -78,13 +78,17 @@ attempts are never collected by a cap.
 
 The sealed settlement disposition decides whether a writer's private Git is
 still needed: `WRITER_SETTLED` is sealed only once the host branch contains the
-lane's verified head. The private branch must still end at that head, and
-settlement must have retained no staged paths or unfinished merge. The binding that names the private view is permanent, and
-the import receipt also completes for a writer cancelled before its import or
-whose worktree was removed, so neither proves anything. A writer whose work the
+lane's verified head. Settlement must also have completed, and the private view
+must hold nothing more: its branch still ends at that head, its index matches it
+and no unfinished merge was retained. GC reads the branch and index when it
+decides, because a process can commit or stage after settlement. The binding
+that names the private view is permanent, and the import receipt also completes
+for a writer cancelled before its import or whose worktree was removed, so
+neither proves anything. A writer whose work the
 host holds follows `gc.idle` like any other attempt. Any other launched writer's
-private Git can be the only copy of its commits, so no age, cap or grace
-collects it, and the report names why.
+private Git can be the only copy of its work, so no age, cap or grace collects
+it, and the report names why. The same holds when the attempt directory that
+would prove it is missing.
 - Why: reading the binding as unimported work kept every finished writer's
   scratch, while a grace that ignored the disposition could delete real commits.
 
@@ -207,8 +211,9 @@ sequence cursor still advances past the whole page, so a stop resumes without
 repeating work. The candidates are the attempts with a scratch root on disk, not
 the rows that carry the retained marker, which also drives Git cleanup retries
 and outlives the directory. A measurement that decides a candidate has its own
-allowance (the sweep deadline, or what is left of the preview budget), so one
-large tree never leaves the rest undecided. After collecting, an applied pass
+allowance (half of `gc.sweep_budget`, or what is left of the preview budget), so
+one large tree never leaves the rest undecided: a walk that outlasts it keeps the
+tree, reports it and moves on. After collecting, an applied pass
 clears the marker of attempts whose scratch is gone and whose settlement owes
 nothing more. Each run-store class preview (attempt scratch, provider state,
 payload cap) stops at the overridable `gc.preview_budget` (default `1s`,

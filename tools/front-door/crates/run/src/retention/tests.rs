@@ -3433,7 +3433,11 @@ fn collect_scratch(
 }
 
 /// Seal how settlement disposed of the writer's work.
-fn set_disposition(attempt: &Path, disposition: &str) -> TestResult {
+fn set_disposition(
+    attempt: &Path,
+    scope: provenant_records::custody::Scope,
+    disposition: &str,
+) -> TestResult {
     let archive = attempt.join("quarantine");
     let _ = fs::remove_dir_all(&archive);
     fs::DirBuilder::new().mode(0o700).create(&archive)?;
@@ -3441,7 +3445,7 @@ fn set_disposition(attempt: &Path, disposition: &str) -> TestResult {
         &Directory::open_anchor(&archive)?,
         "manifest.json",
         &crate::db::bytes(&serde_json::json!({
-            "schema_version": 1, "disposition": disposition,
+            "schema_version": 1, "scope": scope, "disposition": disposition,
         }))?,
         crate::RECORD_LIMIT,
     )?;
@@ -3455,12 +3459,13 @@ fn work_the_host_holds_frees_writer_scratch_without_the_grace() -> TestResult {
     let (_temp, context, store, input, attempt) = seeded()?;
     let (clock, cancel) = (clock(), CancelToken::new());
     let call = call(&clock, &cancel);
-    withdraw(&store, &input, &call)?;
+    let scope = RunStore::scope(&withdraw(&store, &input, &call)?);
     let now = provenant_os::clock::SystemClock.wall_now()?;
     writer_scratch(&attempt, 1, now)?;
     let kept = collect_scratch(&store, &context, 7, now, &call)?;
     assert!(kept.attempt_tmp.is_empty(), "{kept:?}");
-    set_disposition(&attempt, crate::writer::WRITER_SETTLED)?;
+    set_disposition(&attempt, scope, crate::writer::WRITER_SETTLED)?;
+    crate::settlement::complete(&Directory::open_anchor(&attempt)?, scope)?;
     let collected = collect_scratch(&store, &context, 7, now, &call)?;
     assert_eq!(collected.attempt_tmp.len(), 1, "{collected:?}");
     Ok(())
@@ -3473,7 +3478,9 @@ fn no_age_collects_a_launched_writers_unimported_git() -> TestResult {
     let (_temp, context, store, input, attempt) = seeded()?;
     let (clock, cancel) = (clock(), CancelToken::new());
     let call = call(&clock, &cancel);
-    let mut record = serde_json::to_value(withdraw(&store, &input, &call)?)?;
+    let record = withdraw(&store, &input, &call)?;
+    let scope = RunStore::scope(&record);
+    let mut record = serde_json::to_value(record)?;
     record["provider_launched"] = true.into();
     store
         .db
@@ -3500,13 +3507,20 @@ fn no_age_collects_a_launched_writers_unimported_git() -> TestResult {
         Some("import_refused"),
     ] {
         if let Some(disposition) = disposition {
-            set_disposition(&attempt, disposition)?;
+            set_disposition(&attempt, scope, disposition)?;
         }
         let kept = collect_scratch(&store, &context, 0, now, &call)?;
         assert!(kept.attempt_tmp.is_empty(), "{disposition:?}: {kept:?}");
         assert!(scratch_root_of(&attempt).join("tmp/payload-0").is_file());
     }
-    set_disposition(&attempt, crate::writer::WRITER_SETTLED)?;
+    set_disposition(&attempt, scope, crate::writer::WRITER_SETTLED)?;
+    // A crash after the disposition leaves a settlement that still needs the view.
+    let kept = collect_scratch(&store, &context, 0, now, &call)?;
+    assert!(
+        kept.attempt_tmp.is_empty(),
+        "unfinished settlement: {kept:?}"
+    );
+    crate::settlement::complete(&Directory::open_anchor(&attempt)?, scope)?;
     // Settled, but the view holds something settlement never published.
     for retained in ["retained-index.json", "private-merge-retained.json"] {
         crate::artifacts::seal(
@@ -3540,6 +3554,86 @@ fn one_large_tree_leaves_the_rest_of_the_pass_decidable() -> TestResult {
     writer_scratch(&pair.newer, 1, now)?;
     let collected = collect_scratch(&pair.store, &pair.context, 1, now, &call)?;
     assert_eq!(collected.attempt_tmp.len(), 2, "{:?}", collected.kept);
+    Ok(())
+}
+
+#[test]
+// Spec: docs/specs/disk.md#bounded-sweeps
+fn a_walk_over_its_budget_keeps_the_tree_and_finishes_the_pass() -> TestResult {
+    use provenant_core::Clock;
+    let pair = pair()?;
+    let (clock, cancel) = (clock(), CancelToken::new());
+    let call = call(&clock, &cancel);
+    let now = provenant_os::clock::SystemClock.wall_now()?;
+    writer_scratch(&pair.older, 1, now)?;
+    writer_scratch(&pair.newer, 1, now)?;
+    let report = pair.store.gc_temporary(
+        &Directory::open_anchor(pair.context.state_root.as_path())?,
+        &ScratchPolicy {
+            grace_seconds: 86_400,
+            ..ScratchPolicy::new(0)
+        },
+        now,
+        false,
+        &call,
+        &RetentionScan {
+            walk_budget: std::time::Duration::ZERO,
+            ..Default::default()
+        },
+    )?;
+    assert!(report.attempt_tmp.is_empty(), "{report:?}");
+    assert!(report.interrupted_at.is_none(), "{report:?}");
+    assert_eq!(report.kept.len(), 2, "{report:?}");
+    Ok(())
+}
+
+#[test]
+// Spec: docs/specs/disk.md#scratch-and-cache-custody
+fn scratch_that_may_be_a_launched_writers_needs_its_attempt_directory() -> TestResult {
+    use provenant_core::Clock;
+    let (_temp, context, store, input, attempt) = seeded()?;
+    let (clock, cancel) = (clock(), CancelToken::new());
+    let call = call(&clock, &cancel);
+    withdraw(&store, &input, &call)?;
+    let now = provenant_os::clock::SystemClock.wall_now()?;
+    writer_scratch(&attempt, 1, now)?;
+    store
+        .db
+        .execute_batch("DROP TRIGGER IF EXISTS immutable_terminal_update")?;
+    store.db.execute(
+        "UPDATE attempts SET record=?1 WHERE id=?2",
+        rusqlite::params![b"{}".as_slice(), input.attempt_id.to_string()],
+    )?;
+    fs::remove_dir_all(&attempt)?;
+    let kept = collect_scratch(&store, &context, 0, now, &call)?;
+    assert!(kept.attempt_tmp.is_empty(), "{kept:?}");
+    assert!(scratch_root_of(&attempt).join("tmp/payload-0").is_file());
+    Ok(())
+}
+
+#[test]
+// Spec: docs/specs/disk.md#bounded-sweeps
+fn scratch_kept_for_a_cargo_lock_keeps_its_marker() -> TestResult {
+    use provenant_core::Clock;
+    let (_temp, context, store, input, attempt) = seeded()?;
+    let (clock, cancel) = (clock(), CancelToken::new());
+    let call = call(&clock, &cancel);
+    withdraw(&store, &input, &call)?;
+    let now = provenant_os::clock::SystemClock.wall_now()?;
+    writer_scratch(&attempt, 1, now)?;
+    let target = scratch_root_of(&attempt).join("tmp/candidate-0/target");
+    fs::DirBuilder::new().mode(0o700).create(&target)?;
+    fs::write(target.join(".cargo-lock"), b"")?;
+    let held = Directory::open_anchor(&target)?
+        .try_flock_foreign(OsStr::new(".cargo-lock"), LockMode::Exclusive)?;
+    assert!(matches!(held, provenant_os::fs::ForeignLock::Acquired(_)));
+    let kept = collect_scratch(&store, &context, 0, now, &call)?;
+    assert!(kept.attempt_tmp.is_empty(), "{kept:?}");
+    assert!(store.temporary_retained(input.attempt_id, &call)?);
+    drop(held);
+    let collected = collect_scratch(&store, &context, 0, now, &call)?;
+    assert_eq!(collected.attempt_tmp.len(), 1, "{collected:?}");
+    assert!(!store.temporary_retained(input.attempt_id, &call)?);
     Ok(())
 }
 

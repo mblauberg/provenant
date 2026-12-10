@@ -137,6 +137,10 @@ pub struct RetentionScan<'a> {
     /// Wall time allowed for one read-only preview before it reports that the
     /// remaining attempts need an applied pass.
     pub preview_budget: std::time::Duration,
+    /// Longest an applied pass may walk one candidate to decide it. Keep it
+    /// below the sweep budget: a walk the sweep itself cuts off is not a
+    /// decision, so the next pass would resume at the same candidate.
+    pub walk_budget: std::time::Duration,
 }
 impl Default for RetentionScan<'_> {
     fn default() -> Self {
@@ -145,6 +149,7 @@ impl Default for RetentionScan<'_> {
             detail: None,
             keep_going: None,
             preview_budget: std::time::Duration::from_secs(1),
+            walk_budget: std::time::Duration::MAX,
         }
     }
 }
@@ -504,11 +509,15 @@ impl RunStore {
         let preview_started = std::time::Instant::now();
         let preview_budget = scan.preview_budget;
         // Each candidate that needs a measurement to be decided gets its own:
-        // one large tree must not leave the rest of the pass unobservable. An
-        // applied pass is bounded by its sweep deadline, a preview by what is
-        // left of its budget.
-        let allowance =
-            || dry_run.then(|| preview_budget.saturating_sub(preview_started.elapsed()));
+        // one large tree must not leave the rest of the pass undecided. A
+        // preview shares what is left of its budget.
+        let allowance = || {
+            if dry_run {
+                preview_budget.saturating_sub(preview_started.elapsed())
+            } else {
+                scan.walk_budget
+            }
+        };
         let on_disk = scratch
             .map(|policy| self.scratch_on_disk(policy.attempts))
             .transpose()?;
@@ -664,7 +673,7 @@ impl RunStore {
                             if let Some(policy) = scratch {
                                 return self.collect_grace_scratch(
                                     &id,
-                                    &Unproven { cause: &error, launched: None, allowance: allowance() },
+                                    &Unproven { cause: &error, record: None, allowance: allowance() },
                                     now,
                                     dry_run,
                                     policy,
@@ -681,7 +690,7 @@ impl RunStore {
                         if let Some(policy) = scratch {
                             return self.collect_grace_scratch(
                                 &id,
-                                &Unproven { cause: &error, launched: None, allowance: allowance() },
+                                &Unproven { cause: &error, record: None, allowance: allowance() },
                                 now,
                                 dry_run,
                                 policy,
@@ -719,7 +728,7 @@ impl RunStore {
                                     &id,
                                     &Unproven {
                                         cause: &error,
-                                        launched: record.provider_launched,
+                                        record: Some(&record),
                                         allowance: allowance(),
                                     },
                                     now,
@@ -769,7 +778,7 @@ impl RunStore {
                                         record.attempt_id,
                                     )
                                     .join("tmp"),
-                                    Some(allowance().map_or(SCRATCH_GLANCE, |left| left.min(SCRATCH_GLANCE))),
+                                    allowance().min(SCRATCH_GLANCE),
                                     keep_going,
                                 )
                                 .is_some_and(|seen| seen.bytes > policy.scratch_cap_bytes)
@@ -1180,21 +1189,14 @@ impl RunStore {
             .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
         {
             if !dry_run {
-                self.write(call, |tx| {
-                    tx.execute(
-                        "UPDATE attempts SET tmp_retained=0 WHERE id=?1 AND terminal=1",
-                        [id],
-                    )?;
-                    Ok(())
-                })?;
+                self.clear_grace_marker(id, attempt.as_ref(), unproven.record, call)?;
             }
             return Ok(());
         }
         let cause = unproven.cause;
-        if let Some(run) = attempt.as_ref()
-            && unproven.launched != Some(false)
-            && unimported_git(run)?
-        {
+        // Without the attempt directory nothing can show what the host holds.
+        let launched = unproven.record.and_then(|record| record.provider_launched);
+        if launched != Some(false) && attempt.as_ref().map_or(Ok(true), unimported_git)? {
             report.kept.push(ProviderStateIssue {
                 path: temporary,
                 reason: format!(
@@ -1311,16 +1313,44 @@ impl RunStore {
             record_issue(report, temporary, &error);
             return Ok(());
         }
-        if !dry_run {
-            self.write(call, |tx| {
-                tx.execute(
-                    "UPDATE attempts SET tmp_retained=0 WHERE id=?1 AND terminal=1",
-                    [id],
-                )?;
-                Ok(())
-            })?;
+        // A held Cargo lock keeps the tree without an error.
+        if !dry_run
+            && scratch
+                .metadata_at(OsStr::new("tmp"), false)
+                .is_err_and(|error| error.is_not_found())
+        {
+            self.clear_grace_marker(id, attempt.as_ref(), unproven.record, call)?;
         }
         Ok(())
+    }
+
+    /// Clear the retained marker of an attempt whose `tmp` is gone, unless it
+    /// still owes Git ref cleanup: the marker also drives those retries.
+    fn clear_grace_marker(
+        &self,
+        id: &str,
+        attempt: Option<&Directory>,
+        record: Option<&AttemptRecord>,
+        call: &Request<'_>,
+    ) -> Result<()> {
+        let owed = match (attempt, record) {
+            (Some(run), Some(record)) => self.writer_cleanup_pending(run, record)?,
+            (Some(run), None) => {
+                crate::artifacts::read_sealed(run, "writer-git-pins.json", crate::RECORD_LIMIT)?
+                    .is_some()
+            }
+            (None, _) => false,
+        };
+        if owed {
+            return Ok(());
+        }
+        self.write(call, |tx| {
+            tx.execute(
+                "UPDATE attempts SET tmp_retained=0 WHERE id=?1 AND terminal=1",
+                [id],
+            )?;
+            Ok(())
+        })
     }
 
     fn retention_after(&self, start: Option<AttemptId>) -> Result<i64> {
@@ -1748,10 +1778,9 @@ pub(crate) const SCRATCH_GLANCE: std::time::Duration = std::time::Duration::from
 /// scratch may take.
 pub(crate) struct Unproven<'a> {
     pub cause: &'a dyn std::fmt::Display,
-    /// `None` when the record cannot say; treated as launched.
-    pub launched: Option<bool>,
-    /// `None` leaves the sweep deadline as the only bound.
-    pub allowance: Option<std::time::Duration>,
+    /// `None` when the record is unreadable; treated as launched.
+    pub record: Option<&'a AttemptRecord>,
+    pub allowance: std::time::Duration,
 }
 
 /// One walk of a scratch tree. `bytes` is a lower bound unless `complete`.
@@ -1763,16 +1792,12 @@ struct ScratchSeen {
 
 fn observe_scratch(
     path: &std::path::Path,
-    allowance: Option<std::time::Duration>,
+    allowance: std::time::Duration,
     keep_going: &dyn Fn() -> bool,
 ) -> Option<ScratchSeen> {
     let parent = Directory::open_anchor(path.parent()?).ok()?;
-    let mut walk = provenant_os::disk::DiskReport::with_walk_budget(
-        path.into(),
-        0,
-        usize::MAX,
-        allowance.unwrap_or(std::time::Duration::MAX),
-    );
+    let mut walk =
+        provenant_os::disk::DiskReport::with_walk_budget(path.into(), 0, usize::MAX, allowance);
     let index =
         walk.measure_at_while("attempt_tmp", &parent, path.file_name()?, path, keep_going)?;
     Some(ScratchSeen {
