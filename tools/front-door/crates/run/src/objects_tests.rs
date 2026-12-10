@@ -1607,7 +1607,17 @@ fn no_configured_merge_driver_runs_in_the_host_merge_however_it_is_named() -> Te
         let marker = recording_driver(&fixture, "recorder")?;
         let (ancestor, lane) = divergence(&fixture, vector.committed_attributes())?;
         vector.wire(&fixture)?;
-        assert_driver_path_conflicts(&fixture, &marker, ancestor, lane, &format!("{vector:?}"))?;
+        let live =
+            assert_driver_never_runs(&fixture, &marker, ancestor, lane, &format!("{vector:?}"))?;
+        // Every Git reads these three, so none may pass by being ignored.
+        if matches!(
+            vector,
+            DriverVector::InfoAttributes
+                | DriverVector::AttributesFile
+                | DriverVector::MergeDefault
+        ) {
+            assert!(live, "{vector:?} must reach the driver in a plain merge");
+        }
     }
     Ok(())
 }
@@ -1617,11 +1627,14 @@ fn a_driver_name_holding_an_equals_sign_is_replaced_exactly() -> TestResult {
     let fixture = Fixture::new("sha1")?;
     let marker = recording_driver(&fixture, "odd=name")?;
     let (ancestor, lane) = divergence(&fixture, None)?;
+    fs::create_dir_all(fixture.project.join(".git/info"))?;
     fs::write(
-        fixture.project.join(".gitattributes"),
+        fixture.project.join(".git/info/attributes"),
         "shared merge=odd=name\n",
     )?;
-    assert_driver_path_conflicts(&fixture, &marker, ancestor, lane, "odd=name")
+    let live = assert_driver_never_runs(&fixture, &marker, ancestor, lane, "odd=name")?;
+    assert!(live, "the named driver must be reachable in a plain merge");
+    Ok(())
 }
 
 #[test]
@@ -1635,10 +1648,13 @@ fn renormalization_cannot_run_a_configured_filter_in_the_host_merge() -> TestRes
     )?;
     set_config(&fixture, "merge.renormalize", "true")?;
     let (ancestor, lane) = divergence(&fixture, None)?;
+    fs::create_dir_all(fixture.project.join(".git/info"))?;
     fs::write(
-        fixture.project.join(".gitattributes"),
+        fixture.project.join(".git/info/attributes"),
         "shared filter=recorder\n",
     )?;
+    // Git alone, merging this pair, applies the filter; the host merge must not.
+    plain_merge_runs_the_driver(&fixture, &marker, lane)?;
     let published = publish_diverged(&fixture, ancestor, lane)?;
     assert!(published.merged, "the divergence is clean without a filter");
     assert!(!marker.exists(), "no filter ran during the host merge");
@@ -1656,7 +1672,18 @@ fn a_real_conflict_is_unchanged_by_a_configured_merge_driver() -> TestResult {
         let tree = tree_with(&fixture, &[("shared", "L\n2\n3\n4\n5\n6\n7\n")])?;
         commit_of(&fixture, tree, Some(ancestor), "lane edits the host's line")?
     };
-    assert_driver_path_conflicts(&fixture, &marker, ancestor, conflicting, "same line")
+    let error = publish_diverged(&fixture, ancestor, conflicting)
+        .expect_err("the same line conflicts with or without a driver");
+    assert!(
+        matches!(
+            error,
+            crate::RunError::PublicationConflict { ref conflicting_files, .. }
+                if conflicting_files.iter().map(String::as_str).eq(["shared"])
+        ),
+        "{error}"
+    );
+    assert!(!marker.exists(), "a driver no path names never runs");
+    Ok(())
 }
 
 #[test]
@@ -2112,8 +2139,13 @@ fn a_driver_configured_outside_the_repository_config_file_is_replaced_too() -> T
             )?;
         }
         let (ancestor, lane) = divergence(&fixture, None)?;
-        fs::write(fixture.project.join(".gitattributes"), NAMES_DRIVER)?;
-        assert_driver_path_conflicts(&fixture, &marker, ancestor, lane, scope)?;
+        fs::create_dir_all(fixture.project.join(".git/info"))?;
+        fs::write(fixture.project.join(".git/info/attributes"), NAMES_DRIVER)?;
+        let live = assert_driver_never_runs(&fixture, &marker, ancestor, lane, scope)?;
+        assert!(
+            live,
+            "{scope}: the driver must be reachable in a plain merge"
+        );
     }
     Ok(())
 }
@@ -4028,32 +4060,64 @@ fn lane_branch(fixture: &Fixture) -> TestResult<GitOid> {
     )?)
 }
 
-/// The host merge of `lane` must end in the existing conflict outcome naming
-/// `shared`, leave the branch where it was and never run the recording driver.
-/// A clean text merge is the only other result this divergence can have, so the
-/// conflict is also the evidence that Git resolved the driver for the path.
-fn assert_driver_path_conflicts(
+/// Whether Git itself, merging this pair with nothing neutralised, runs the
+/// recording driver. Which attribute sources `git merge-tree` reads differs by
+/// Git version, so a vector is judged live by running it, not by assuming it.
+fn plain_merge_runs_the_driver(fixture: &Fixture, marker: &Path, lane: GitOid) -> TestResult<bool> {
+    let host = lane_branch(fixture)?;
+    git(
+        &fixture.git,
+        &fixture.home,
+        &fixture.project,
+        None,
+        &[
+            "merge-tree",
+            "--write-tree",
+            "--no-messages",
+            &host.to_string(),
+            &lane.to_string(),
+        ],
+    )?;
+    let ran = marker.exists();
+    if ran {
+        fs::remove_file(marker)?;
+    }
+    Ok(ran)
+}
+
+/// The host merge of `lane` never runs the recording driver. When Git would run
+/// it for this pair, the merge ends in the existing conflict outcome naming
+/// `shared` and leaves the branch where it was; when Git would not, the
+/// divergence merges cleanly. Returns whether the vector was live, so a caller
+/// can require that the sources every Git reads were.
+fn assert_driver_never_runs(
     fixture: &Fixture,
     marker: &Path,
     ancestor: GitOid,
     lane: GitOid,
     label: &str,
-) -> TestResult {
+) -> TestResult<bool> {
+    let live = plain_merge_runs_the_driver(fixture, marker, lane)?;
     let host = lane_branch(fixture)?;
-    let error = publish_diverged(fixture, ancestor, lane)
-        .expect_err("a path that names a driver conflicts instead of running it");
-    assert!(
-        matches!(
-            error,
-            crate::RunError::PublicationConflict { ref conflicting_files, ref setting }
-                if conflicting_files.iter().map(String::as_str).eq(["shared"])
-                    && setting.contains("lanes.history.rebase = allow")
-        ),
-        "{label}: {error}"
-    );
+    let outcome = publish_diverged(fixture, ancestor, lane);
     assert!(!marker.exists(), "{label}: the driver ran");
-    assert_eq!(lane_branch(fixture)?, host, "{label}: the branch moved");
-    Ok(())
+    if live {
+        let error =
+            outcome.expect_err("a path that names a driver conflicts instead of running it");
+        assert!(
+            matches!(
+                error,
+                crate::RunError::PublicationConflict { ref conflicting_files, ref setting }
+                    if conflicting_files.iter().map(String::as_str).eq(["shared"])
+                        && setting.contains("lanes.history.rebase = allow")
+            ),
+            "{label}: {error}"
+        );
+        assert_eq!(lane_branch(fixture)?, host, "{label}: the branch moved");
+    } else {
+        assert!(outcome?.merged, "{label}: an unnamed driver merges cleanly");
+    }
+    Ok(live)
 }
 
 fn update_ref(fixture: &Fixture, reference: &str, value: GitOid) -> TestResult {

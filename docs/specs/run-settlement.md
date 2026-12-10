@@ -164,8 +164,9 @@ The host merge executes nothing the host repository configures. It lists every `
 the effective scope (repository config, includes and worktree config) and runs `git merge-tree`
 with each replaced by a command that fails, passed as `GIT_CONFIG_*` pairs so a driver name holding
 `=` or a space is replaced exactly, and with `merge.renormalize` off, the only merge path that runs
-a `filter.*` command. Git still reads attributes as it does (checkout, index, `info/attributes`,
-`core.attributesFile` and `merge.default`), so no source of an attribute needs judging: whichever
+a `filter.*` command. Attributes are read by Git from whichever sources its version consults (the merged tree, the
+checkout, `info/attributes`, `core.attributesFile`) and `merge.default` names a driver for every
+path, so no source of an attribute needs judging: whichever
 file names a driver, and whoever wrote it, nothing configured runs. A configured driver therefore
 never refuses publication, and a repository with one settles a clean divergence like any other.
 What is lost: a path that names a driver and changed on both sides conflicts and retains the lane's
