@@ -67,12 +67,12 @@ fn one_pass_census_decides_many_candidates_and_keeps_the_undecided() {
     for (index, bytes) in [(0, 4096), (1, 8192)] {
         state.attempt_tmp.push(provenant_run::AttemptTmpRemoval {
             path: PathBuf::from(format!("/attempt-scratch/{index}/tmp")),
-            bytes,
+            bytes: Some(bytes),
         });
     }
     state.partial_tmp.push(provenant_run::AttemptTmpRemoval {
         path: PathBuf::from("/attempt-scratch/2/tmp"),
-        bytes: 1024,
+        bytes: Some(1024),
     });
     state.scratch_deferred.extend([
         provenant_run::DeferredScratch {
@@ -95,8 +95,19 @@ fn one_pass_census_decides_many_candidates_and_keeps_the_undecided() {
         progress.deferred, 2,
         "undecided candidates wait for the cursor"
     );
-    assert_eq!(progress.bytes, 13_312);
+    assert_eq!(progress.bytes, Some(13_312));
     assert_eq!(progress.deferred_bytes, None);
+    // A collected candidate whose size a preview could not measure leaves the
+    // reclaimed total unknown, never a smaller number.
+    state.attempt_tmp.push(provenant_run::AttemptTmpRemoval {
+        path: PathBuf::from("/attempt-scratch/3/tmp"),
+        bytes: None,
+    });
+    let unmeasured = candidate_progress(&state);
+    assert_eq!(unmeasured.collected, 3);
+    assert_eq!(unmeasured.bytes, None);
+    assert_eq!(state.temporary_bytes(), 13_312, "the known lower bound");
+    let _ = state.attempt_tmp.pop();
     let _ = state.scratch_deferred.pop();
     assert_eq!(candidate_progress(&state).deferred_bytes, Some(512));
     assert!(DwellerCensus::observe(&workers, &[], &expired).incomplete);
@@ -107,6 +118,8 @@ fn one_pass_census_decides_many_candidates_and_keeps_the_undecided() {
     let line = candidate_progress_line(&data);
     assert!(line.contains("would collect"));
     assert!(line.contains("unknown retained"));
+    data.candidate_progress = Some(unmeasured);
+    assert!(candidate_progress_line(&data).contains("(unknown bytes reclaimable)"));
 }
 
 #[test]
@@ -120,7 +133,7 @@ fn gc_known_total_includes_scratch_archives_and_cargo_reclamation() {
         .attempt_tmp
         .push(provenant_run::AttemptTmpRemoval {
             path: "/tmp/attempt".into(),
-            bytes: 19,
+            bytes: Some(19),
         });
     assert_eq!(gc_known_reclaimed_bytes(&data), 60);
     let summary = serde_json::to_value(gc_result_data(&data, false)).unwrap();
@@ -161,7 +174,7 @@ fn gc_reports_uncollected_candidates_with_reasons_sizes_and_floor_source() {
         .partial_tmp
         .push(provenant_run::AttemptTmpRemoval {
             path: PathBuf::from("/attempts/1/scratch"),
-            bytes: 2048,
+            bytes: Some(2048),
         });
     data.retention_errors
         .push(provenant_config::RetentionIssue {
@@ -540,11 +553,11 @@ fn gc_reports_every_retention_class_and_only_existing_byte_measurements() {
     data.provider_state.attempt_tmp.extend([
         provenant_run::AttemptTmpRemoval {
             path: "/state/attempt/a".into(),
-            bytes: 37,
+            bytes: Some(37),
         },
         provenant_run::AttemptTmpRemoval {
             path: "/state/attempt/b".into(),
-            bytes: 41,
+            bytes: Some(41),
         },
     ]);
 

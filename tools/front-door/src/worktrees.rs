@@ -693,14 +693,15 @@ struct GcCandidateProgress {
     decided: usize,
     collected: usize,
     deferred: usize,
-    /// Best-effort bytes reclaimed from collected candidates.
-    bytes: u64,
+    /// Best-effort bytes reclaimed from collected candidates; unknown when a
+    /// preview could not measure one of them.
+    bytes: Option<u64>,
     /// Retained bytes are unknown when any deferred tree was not fully measured.
     deferred_bytes: Option<u64>,
 }
 
 fn candidate_progress(state: &provenant_run::ProviderStateGc) -> GcCandidateProgress {
-    let bytes = state.temporary_bytes();
+    let bytes = state.temporary_bytes_exact();
     let collected = state.attempt_tmp.len();
     let deferred = state.scratch_deferred.len();
     GcCandidateProgress {
@@ -725,8 +726,11 @@ fn candidate_progress_line(data: &GcData) -> String {
     let retained = progress
         .deferred_bytes
         .map_or_else(|| "unknown".into(), |bytes| format!("{bytes} bytes"));
+    let reclaimed = progress
+        .bytes
+        .map_or_else(|| "unknown bytes".into(), |bytes| format!("{bytes} bytes"));
     format!(
-        "{} settled candidate(s) decided: {} {} ({} bytes {}), {} deferred ({} retained)\n",
+        "{} settled candidate(s) decided: {} {} ({} {}), {} deferred ({} retained)\n",
         progress.decided,
         progress.collected,
         if data.report.dry_run {
@@ -734,7 +738,7 @@ fn candidate_progress_line(data: &GcData) -> String {
         } else {
             "collected"
         },
-        progress.bytes,
+        reclaimed,
         if data.report.dry_run {
             "reclaimable"
         } else {
@@ -1960,21 +1964,24 @@ fn gc_data_summary(data: &GcData) -> String {
     }
     for temporary in &data.provider_state.attempt_tmp {
         human.push_str(&format!(
-            "{} attempt tmp {} ({} bytes)\n",
+            "{} attempt tmp {} ({})\n",
             if data.report.dry_run {
                 "would remove"
             } else {
                 "removed"
             },
             temporary.path.display(),
-            temporary.bytes,
+            temporary.bytes.map_or_else(
+                || "size not measured".into(),
+                |bytes| format!("{bytes} bytes")
+            ),
         ));
     }
     for temporary in &data.provider_state.partial_tmp {
         human.push_str(&format!(
             "partially collected attempt tmp {} ({} bytes); retry remains\n",
             temporary.path.display(),
-            temporary.bytes
+            temporary.bytes.unwrap_or_default()
         ));
     }
     let payload = &data.provider_state.payload;

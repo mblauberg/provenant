@@ -111,7 +111,7 @@ removal holds:
   as usual, as does a view kept whole, with its remainder. Reconcile finishes either
   as it removes. The retained marker and the scratch root go only once it is gone. A
   remainder that cannot be deleted is reported and keeps `tmp` and the marker. A
-  preview counts its bytes and writes nothing. Whatever a lane leaves under `tmp.free`
+  preview writes nothing and counts the bytes it can measure. Whatever a lane leaves under `tmp.free`
   is temporary by contract, and never changes how `tmp` is judged.
 - Otherwise trim: free everything in `tmp` except the bound candidate's
   `git-common` and `git-objects`, in place, so the sealed paths stay valid. The
@@ -294,7 +294,11 @@ A census cut short by its bound or the sweep deadline is reported incomplete;
 an undecided candidate is kept, never treated as free. The report names how
 many settled candidates the pass decided, collected and deferred, with the
 known bytes reclaimed and the bytes still retained, or unknown when retained
-bytes were not measured. Deferred paths and byte observations refer to
+bytes were not measured. A preview lists an attempt's scratch whenever its
+removal would delete anything, from a read of the tree and never from a
+measurement: where the preview's shared walk could not measure it, the entry
+stays listed with unknown bytes and the reclaimed total is unknown, not zero.
+A view already trimmed to its private Git is not listed. Deferred paths and byte observations refer to
 `attempt-scratch/<attempt-id>/tmp`; custody locks remain with the attempt record.
 A preview labels reclaimable bytes and candidates it
 would collect; a class not reached is reported as unmeasured. Partially removed
