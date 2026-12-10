@@ -2999,6 +2999,32 @@ pub struct SteeringStatus {
     pub cause: Option<SteeringCause>,
 }
 
+impl SteeringStatus {
+    /// The typed warning for a note that was accepted but never reached its
+    /// lane, naming why in plain words and the remedy. It never carries the
+    /// note's text. A queued or resumed note has none.
+    pub fn not_continued_warning(&self) -> Option<crate::warning::Warning> {
+        if self.state != SteeringState::NotContinued {
+            return None;
+        }
+        let why = match self.cause {
+            Some(SteeringCause::TerminalStop) => "the lane had already ended",
+            Some(SteeringCause::SessionUnavailable) => "its provider session could not be resumed",
+            Some(SteeringCause::SessionMismatch) => "its retained session did not match",
+            Some(SteeringCause::SessionProofIncomplete) => {
+                "its retained session could not be verified"
+            }
+            Some(SteeringCause::ContinuationRefused) => "the continuation was refused",
+            None => "the lane could not continue",
+        };
+        Some(crate::warning::Warning::new(
+            crate::warning::STEER_NOT_CONTINUED,
+            format!("queued note not delivered: {why}; start a new run with the note"),
+            crate::warning::detected_source(crate::warning::STEER_NOT_CONTINUED),
+        ))
+    }
+}
+
 /// Encode the public form of an attempt, retaining all public extra metadata.
 pub fn public_attempt_value(
     record: &AttemptRecord,

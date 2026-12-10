@@ -432,6 +432,8 @@ pub const PRIVATE_CACHE_RELEASE_FAILED: WarningCode = WarningCode("PRIVATE_CACHE
 pub const STEER_RESTART_STAGGERED: WarningCode = WarningCode("STEER_RESTART_STAGGERED");
 /// A steer will interrupt the running attempt and launch a successor.
 pub const STEER_INTERRUPTS_ATTEMPT: WarningCode = WarningCode("STEER_INTERRUPTS_ATTEMPT");
+/// A queued steering note was never delivered: its lane could not continue.
+pub const STEER_NOT_CONTINUED: WarningCode = WarningCode("STEER_NOT_CONTINUED");
 /// A repository worktree inventory could not be read.
 pub const WORKTREE_INVENTORY_UNAVAILABLE: WarningCode =
     WarningCode("WORKTREE_INVENTORY_UNAVAILABLE");

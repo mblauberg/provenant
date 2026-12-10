@@ -1040,6 +1040,10 @@ pub(crate) fn status_summary(rows: &[Value]) -> provenant_cli::Summary {
             return true;
         }
         if let Some(att) = attempt {
+            // A queued note that never reached its lane needs a new run.
+            if att["steering"]["state"] == "not_continued" {
+                return true;
+            }
             let att_state = att["state"].as_str().unwrap_or("");
             if matches!(att_state, "failed" | "terminal")
                 && att["outcome"]
@@ -1374,6 +1378,7 @@ fn enrich_status_rows_with_facts(
         }
         row["graph_state"] = graph_state;
         project_attempt_failure(row);
+        super::graph_status::project_steering_warning(row);
     }
     project_node_waits(rows);
     project_node_liveness(rows);
