@@ -207,13 +207,23 @@ fn collect(globals: &Globals) -> Result<DiskReport, Box<dyn std::error::Error>> 
         roots::Workspace::Checkout,
         roots::Product::Required,
     )?;
-    collect_resolved(&resolved.roots, &resolved.home, &resolved.project)
+    collect_resolved(
+        &resolved.roots,
+        &resolved.home,
+        &resolved.project,
+        COMMAND_WALK_BUDGET,
+    )
 }
+
+/// How long the command walks the state tree before it reports what it
+/// measured and says the rest was not reached.
+const COMMAND_WALK_BUDGET: Duration = Duration::from_secs(2);
 
 fn collect_resolved(
     roots: &provenant_core::Roots,
     home: &Path,
     project: &Path,
+    walk_budget: Duration,
 ) -> Result<DiskReport, Box<dyn std::error::Error>> {
     let state = roots.state.as_path();
     // A missing state directory is an empty inventory, not an invitation to
@@ -227,7 +237,7 @@ fn collect_resolved(
         volume_path.into(),
         volume.available_bytes()?,
         50_000,
-        Duration::from_secs(2),
+        walk_budget,
     );
     let clock = SystemClock;
     let cancel = CancelToken::new();
@@ -395,6 +405,10 @@ mod tests {
     #[allow(unused_imports)] // The worktree driver includes this module without libtest.
     use super::*;
 
+    /// A walk budget a loaded host cannot exhaust, so a test that asserts the
+    /// report has no errors measures the tree and not the machine's load.
+    const TEST_WALK_BUDGET: Duration = Duration::from_secs(3_600);
+
     #[test]
     fn human_report_prints_volume_and_totals_as_key_value_lines() {
         let text = human_report(serde_json::json!({
@@ -458,7 +472,7 @@ mod tests {
         inputs.state_dir = Some(state.clone());
         let roots = inputs.resolve(&provenant_os::fs::SystemPathResolver)?;
         let before = snapshot(&rig.root)?;
-        let report = collect_resolved(&roots, &rig.home, &rig.project)?;
+        let report = collect_resolved(&roots, &rig.home, &rig.project, TEST_WALK_BUDGET)?;
         assert!(report.errors.is_empty(), "{:?}", report.errors);
         assert!(!state.exists());
         let changed = changed_paths(&before, &snapshot(&rig.root)?);
@@ -508,7 +522,7 @@ mod tests {
         let location = provenant_config::ProjectLocation::new(rig.project.join(".git"))?;
         let _binding = provenant_config::bind_project(&roots, location)?;
         let before = snapshot(&rig.root)?;
-        let report = collect_resolved(&roots, &rig.home, &rig.project)?;
+        let report = collect_resolved(&roots, &rig.home, &rig.project, TEST_WALK_BUDGET)?;
         assert!(report.errors.is_empty(), "{:?}", report.errors);
         let changed = changed_paths(&before, &snapshot(&rig.root)?);
         assert!(changed.is_empty(), "report changed files: {changed:?}");
@@ -539,7 +553,7 @@ mod tests {
         // the other_state rollup over the same state root.
         let scratch_bytes = report.totals["attempt_tmp"].allocated_bytes;
         fs::remove_file(state.join("attempt-scratch/attempt/tmp/keep"))?;
-        let after = collect_resolved(&roots, &rig.home, &rig.project)?;
+        let after = collect_resolved(&roots, &rig.home, &rig.project, TEST_WALK_BUDGET)?;
         assert!(
             after.totals["attempt_tmp"].allocated_bytes < scratch_bytes,
             "removing scratch must shrink attempt_tmp"
