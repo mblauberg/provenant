@@ -146,10 +146,9 @@ one successor, and a writer is never replayed over its edits.
 
 A named launch treats its name as a handle for the launch input. The same input replays the
 existing graph and starts nothing; changed input starts the next free `NAME-k` and leaves earlier
-graphs alone. An unnamed launch takes the next `BASE-k` from 1 and never replays. The family is the
-unbroken run of suffixes: a launch probes those names and never lists the project's graphs, so a
-separate graph that happens to be called `NAME-40` is not part of it. The name
-grammar refuses with the normalised form (`--name Foo-` suggests `foo`); reserved names are in
+graphs alone. An unnamed launch takes the next `BASE-k` from 1 and never replays. A launch finds
+the last suffix by probing from `NAME-2` in doubling steps and never lists the project's graphs, so
+a separate graph far beyond the family, such as `NAME-40`, need not be counted. The name grammar refuses with the normalised form (`--name Foo-` suggests `foo`); reserved names are in
 [state](state.md#graph-names-retain-one-identity).
 A suffixed launch says so in its first output line, and `--json` carries the prior handle as
 `named.superseded`. `wait NAME` and `status NAME` keep reading the older graph but warn that it was
