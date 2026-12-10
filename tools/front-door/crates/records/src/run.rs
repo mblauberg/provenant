@@ -1100,6 +1100,8 @@ pub struct ProjectPathsReceipt {
     #[serde(default)]
     pub shared_paths: Vec<ProjectPathEntry>,
     #[serde(default)]
+    pub read_paths: Vec<ProjectPathEntry>,
+    #[serde(default)]
     pub exec_roots: Vec<ProjectPathEntry>,
     #[serde(default)]
     pub warnings: Vec<ProjectPathWarning>,
@@ -3666,7 +3668,7 @@ mod tests {
                 "project_paths",
                 serde_json::json!({
                     "shared_paths":[{"path":"./shared","source":"domains.lanes.projects.x.shared_paths[0]"}],
-                    "exec_roots":[],"warnings":[],"future_nested":{"kept":true}
+                    "read_paths":[],"exec_roots":[],"warnings":[],"future_nested":{"kept":true}
                 }),
             ),
             (

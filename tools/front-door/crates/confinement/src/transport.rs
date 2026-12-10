@@ -263,7 +263,7 @@ impl LaneRoots {
     fn layout_roots(root: &Path, ports: provenant_config::PortTable, project: bool) -> Self {
         let mut roots = ports.worktree_roots_under(root);
         if project {
-            roots.extend([".provenant", ".agent-run"].map(|name| root.join(name)));
+            roots.push(root.join(provenant_config::repository_files::DIRECTORY));
         }
         Self::new(roots)
     }
@@ -810,7 +810,9 @@ mod tests {
         let roots = LaneRoots::project(&root, &root)?;
         assert!(roots.contains(&root.join(".claude/worktrees/topic/helper")));
         assert!(roots.contains(&root.join(".provenant/state")));
-        assert!(roots.contains(&root.join(".agent-run/state")));
+        // Only the declared project directory is compiled in; any other
+        // lane-visible path is the repository's own declaration.
+        assert!(!roots.contains(&root.join("shared/state")));
         assert!(!roots.contains(&root.join(".worktrees/topic/helper")));
         Ok(())
     }
@@ -852,7 +854,6 @@ mod tests {
         assert!(with_host.contains(&common.join("host-managed/branch/config")));
         assert!(!with_host.contains(&common.join("project-only/branch/config")));
         assert!(!with_host.contains(&common.join(".provenant/state/config")));
-        assert!(!with_host.contains(&common.join(".agent-run/state/config")));
 
         // With no validated host state, only compiled host policy applies.
         let without_host =
@@ -862,7 +863,6 @@ mod tests {
         assert!(!without_host.contains(&common.join("host-managed/branch/config")));
         assert!(!without_host.contains(&common.join("project-only/branch/config")));
         assert!(!without_host.contains(&common.join(".provenant/state/config")));
-        assert!(!without_host.contains(&common.join(".agent-run/state/config")));
         Ok(())
     }
 

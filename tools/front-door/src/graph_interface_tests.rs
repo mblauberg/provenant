@@ -12,8 +12,8 @@ mod tests {
         use provenant_cli::{CommonArgs, HostArg};
         let mut common = CommonArgs::default();
         assert_eq!(smoke_host(&common), Ok(None));
-        common.host = vec![HostArg::Named("workshop".into())];
-        assert_eq!(smoke_host(&common), Ok(Some("workshop".into())));
+        common.host = vec![HostArg::Named("studio".into())];
+        assert_eq!(smoke_host(&common), Ok(Some("studio".into())));
         common.host.push(HostArg::Named("laptop".into()));
         assert!(smoke_host(&common).is_err());
         common.host = vec![HostArg::All];
@@ -250,7 +250,7 @@ mod tests {
                 "run",
                 "Inspect",
                 "--host",
-                "workshop",
+                "studio",
                 "--model",
                 "codex/gpt-6-luna",
                 "--effort",
@@ -274,7 +274,7 @@ mod tests {
             panic!("run command");
         };
         let input = run_input_fixture(*request).unwrap();
-        assert_eq!(input["host"], "workshop");
+        assert_eq!(input["host"], "studio");
         assert_eq!(input["model"], "codex/gpt-6-luna");
         assert_eq!(input["effort"], "high");
         assert_eq!(input["account"], "work");

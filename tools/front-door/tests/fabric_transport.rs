@@ -209,20 +209,20 @@ fn hosts_doctor_uses_the_configured_peer_transport() -> Result {
         rig.state.join("config.toml"),
         format!(
             "schema_version=1\n[gc]\nfree_floor='1B'\n[domains.fabric]\nssh_executable={:?}\n\
-             [domains.fabric.peers.workshop]\nhost='{}'\ndestination='workshop-fabric'\n\
+             [domains.fabric.peers.studio]\nhost='{}'\ndestination='studio-fabric'\n\
              remote_executable='/opt/provenant'\n",
             ssh.to_string_lossy(),
             host
         ),
     )?;
-    let (status, output) = json_command(&rig, &["hosts", "doctor", "workshop", "--json"])?;
+    let (status, output) = json_command(&rig, &["hosts", "doctor", "studio", "--json"])?;
     assert_eq!(status, 0, "{output}");
     assert_eq!(
         output["data"]["claude"][0]["label"], "default (~/.claude)",
         "{output}"
     );
     let args = std::fs::read_to_string(args)?;
-    assert!(args.lines().any(|arg| arg == "workshop-fabric"), "{args}");
+    assert!(args.lines().any(|arg| arg == "studio-fabric"), "{args}");
     assert!(
         args.lines().any(|arg| arg == "/opt/provenant fabric peer"),
         "{args}"
@@ -272,7 +272,7 @@ fn hosts_doctor_rejects_untrusted_peer_reports() -> Result {
         rig.state.join("config.toml"),
         format!(
             "schema_version=1\n[gc]\nfree_floor='1B'\n[domains.fabric]\nssh_executable={:?}\n
-             [domains.fabric.peers.workshop]\nhost='{}'\ndestination='workshop-fabric'\n",
+             [domains.fabric.peers.studio]\nhost='{}'\ndestination='studio-fabric'\n",
             ssh.to_string_lossy(),
             host
         ),
@@ -300,7 +300,7 @@ fn hosts_doctor_rejects_untrusted_peer_reports() -> Result {
             "version":1,"protocol":DOCTOR_PROTOCOL,"host":host,"project":key,"result":result
         });
         std::fs::write(&response_path, serde_json::to_vec(&envelope)?)?;
-        let (status, output) = json_command(&rig, &["hosts", "doctor", "workshop", "--json"])?;
+        let (status, output) = json_command(&rig, &["hosts", "doctor", "studio", "--json"])?;
         assert_ne!(status, 0, "{output}");
         assert!(
             output["data"].is_null(),
@@ -1216,7 +1216,7 @@ fn loopback_peer(rig: &mut TestRig) -> Result<provenant_core::HostId> {
         rig.state.join("config.toml"),
         format!(
             "schema_version=1\n[gc]\nfree_floor='1B'\n[domains.fabric]\nssh_executable={:?}\n\
-             [domains.fabric.peers.workshop]\nhost='{peer}'\ndestination='workshop'\n",
+             [domains.fabric.peers.studio]\nhost='{peer}'\ndestination='studio'\n",
             ssh.to_string_lossy(),
         ),
     )?;
@@ -1322,7 +1322,7 @@ fn peer_dispatch_recovers_receipt_when_the_submit_reply_is_lost() -> Result {
             "task",
             "fixture",
             "--host",
-            "workshop",
+            "studio",
             "--model",
             "codex/gpt-6-luna",
         ];
@@ -1450,7 +1450,7 @@ fn unresolved_peer_submits_are_replayed_until_the_peer_acknowledges_them() -> Re
             "task",
             "fixture",
             "--host",
-            "workshop",
+            "studio",
             "--model",
             "codex/gpt-6-luna",
             "--name",
@@ -1527,7 +1527,7 @@ fn peer_launch_is_acknowledged_when_its_first_observation_fails() -> Result {
             "task",
             "fixture",
             "--host",
-            "workshop",
+            "studio",
             "--model",
             "codex/gpt-6-luna",
             "--name",
@@ -1553,7 +1553,7 @@ fn peer_launch_is_acknowledged_when_its_first_observation_fails() -> Result {
             "task",
             "fixture",
             "--host",
-            "workshop",
+            "studio",
             "--model",
             "codex/gpt-6-luna",
         ],
@@ -1598,7 +1598,7 @@ fn a_lost_remote_result_read_is_retried_not_settled_as_a_failure() -> Result {
             "task",
             "fixture",
             "--host",
-            "workshop",
+            "studio",
             "--model",
             "codex/gpt-6-luna",
         ],
@@ -1643,7 +1643,7 @@ fn peer_dispatch_set_host_reaches_the_peer_attempt() -> Result {
             "task",
             "fixture",
             "--set",
-            "attempt.host=\"workshop\"",
+            "attempt.host=\"studio\"",
             "--model",
             "codex/gpt-6-luna",
         ],
@@ -1721,7 +1721,7 @@ fn a_placed_review_of_a_commit_only_the_peer_holds_is_sent_with_its_declared_bas
             "graph_id": "placed-review",
             "nodes": [{
                 "id": "review", "review_behaviour": "lens", "prompt": "Review subject",
-                "access": "read_only", "attempt": {"host": "workshop"},
+                "access": "read_only", "attempt": {"host": "studio"},
                 "route": {"adapter": "codex", "model": "gpt-6-luna", "effort": "low"},
                 "source": {"type": "commit", "commit": subject},
                 "review_base": base
@@ -1793,7 +1793,7 @@ fn peer_dispatch_refuses_an_oversized_frame_before_contact() -> Result {
                 "run",
                 "task",
                 "--host",
-                "workshop",
+                "studio",
                 "--model",
                 "agy/gemini-3.8-flash",
                 "--name",
@@ -1841,7 +1841,7 @@ fn peer_dispatch_refuses_misplaced_writers_and_unknown_hosts_before_contact() ->
             "task",
             "fixture",
             "--host",
-            "workshop",
+            "studio",
             "--mode",
             "worktree-write",
             "--worktree",
@@ -1907,7 +1907,7 @@ fn unanswered_peer_submission_is_recorded_as_launch_uncertainty() -> Result {
             "task",
             "fixture",
             "--host",
-            "workshop",
+            "studio",
             "--model",
             "codex/gpt-6-luna",
             "--name",
@@ -2066,7 +2066,7 @@ fn peer_dispatch_launches_a_large_argv_prompt() -> Result {
     let args = [
         "task",
         "--host",
-        "workshop",
+        "studio",
         "--model",
         "agy/gemini-3.8-flash",
         "--effort",
@@ -2183,7 +2183,7 @@ fn inbox_all_projects_reads_and_answers_through_peers() -> Result {
             .any(|item| item["id"] == id && item["owner_host"] == peer.to_string())
     );
     assert_eq!(data["peers"][0]["state"], "complete", "{listed}");
-    assert_eq!(data["peers"][0]["label"], "workshop");
+    assert_eq!(data["peers"][0]["label"], "studio");
     assert_eq!(data["peers"][0]["included"], 1);
     assert_eq!(data["items"].as_array().ok_or("items")?.len(), 2);
     let (status, unknown) = json_command(
@@ -2202,7 +2202,7 @@ fn inbox_all_projects_reads_and_answers_through_peers() -> Result {
                 "answer",
                 "--all-projects",
                 "--host",
-                "workshop",
+                "studio",
                 "--project-key",
                 key,
                 id,
@@ -2233,7 +2233,7 @@ fn inbox_all_projects_reads_and_answers_through_peers() -> Result {
             "close",
             "--all-projects",
             "--host",
-            "workshop",
+            "studio",
             id,
             "--state",
             "withdrawn",
@@ -2329,7 +2329,7 @@ fn inbox_hosts_flags_are_validated_and_cursor_pages_skip_peers() -> Result {
             "inbox",
             "--all-projects",
             "--host",
-            "workshop",
+            "studio",
             "--hosts",
             "all",
             "--json",
@@ -2352,7 +2352,7 @@ fn inbox_hosts_flags_are_validated_and_cursor_pages_skip_peers() -> Result {
             "inbox",
             "--all-projects",
             "--host",
-            "workshop",
+            "studio",
             "--project-key",
             &key,
             &format!("{bench}:{id}"),
@@ -2368,7 +2368,7 @@ fn inbox_hosts_flags_are_validated_and_cursor_pages_skip_peers() -> Result {
             "inbox",
             "--all-projects",
             "--host",
-            "workshop",
+            "studio",
             "--project-key",
             &key,
             &format!("{peer}:{id}"),
@@ -2570,7 +2570,7 @@ fn remote_inbox_owner() -> Result {
     let qualified = format!("{peer}:{id}");
     let (status, listed) = json_command(
         &rig,
-        &["inbox", "--host", "workshop", "--state", "all", "--json"],
+        &["inbox", "--host", "studio", "--state", "all", "--json"],
     )?;
     assert_eq!(status, 0, "{listed}");
     assert!(
@@ -2671,7 +2671,7 @@ fn remote_inbox_owner() -> Result {
             "close",
             &other,
             "--host",
-            "workshop",
+            "studio",
             "--state",
             "withdrawn",
             "--reason",
@@ -2720,7 +2720,7 @@ fn remote_inbox_owner() -> Result {
     assert_eq!(untouched["data"]["item"]["request"]["state"], "open");
     assert!(!rig.state.join("fabric").exists());
     std::fs::write(rig.root.join("ssh"), "#!/bin/sh\nexit 1\n")?;
-    let (status, offline) = json_command(&rig, &["inbox", "--host", "workshop", "--json"])?;
+    let (status, offline) = json_command(&rig, &["inbox", "--host", "studio", "--json"])?;
     assert_ne!(status, 0);
     assert_eq!(offline["error"]["code"], "owner_unavailable");
     assert!(!rig.state.join("fabric").exists());

@@ -2193,7 +2193,7 @@ mod tests {
             "--account",
             "work",
             "--host",
-            "workshop",
+            "studio",
         ]);
         invalid(&[
             "run",
@@ -3228,7 +3228,7 @@ mod tests {
             "session",
             "handoff",
             "--to",
-            "workshop",
+            "studio",
             "--account",
             "work",
         ]);
@@ -3237,7 +3237,7 @@ mod tests {
             "session",
             "handoff",
             "--to",
-            "workshop",
+            "studio",
             "--account",
             "work",
             "--note",
@@ -3257,7 +3257,7 @@ mod tests {
             "--session-id",
             "explicit",
         ]);
-        invalid(&["workflow", "session", "handoff", "--to", "workshop"]);
+        invalid(&["workflow", "session", "handoff", "--to", "studio"]);
         invalid(&[
             "workflow",
             "session",

@@ -91,7 +91,7 @@ fn peer_document_and_journal_withhold_sender_local_attempt_paths() -> TestResult
     };
     let attempt = provenant_fabric_runtime::graph::AttemptSpec {
         directory: Some(checkout.to_string_lossy().into_owned()),
-        host: Some("workshop".into()),
+        host: Some("studio".into()),
         confidential: true,
         policy_inputs: vec![brief.clone()],
         write_roots: vec![write_root.to_string_lossy().into_owned()],

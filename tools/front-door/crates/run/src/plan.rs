@@ -257,7 +257,7 @@ mod tests {
         let run = input();
         store.create(&run, &call)?;
         let id = run.attempt_id;
-        std::fs::create_dir_all(repo_path.join(".agent-run/locks"))?;
+        std::fs::create_dir_all(repo_path.join("shared/locks"))?;
         let policy_path = context
             .state_root
             .as_path()
@@ -299,7 +299,7 @@ mod tests {
                 .writable_paths()
                 .is_empty()
         );
-        std::fs::write(&policy_path, r#"{"readOnlyWritable":[".agent-run/locks"]}"#)?;
+        std::fs::write(&policy_path, r#"{"readOnlyWritable":["shared/locks"]}"#)?;
         let plan = store.read_only_plan(id, &repo, &binding, request(), &call)?;
         assert_eq!(
             plan.permissions()
@@ -307,7 +307,7 @@ mod tests {
                 .as_ref()
                 .ok_or("read-only grants")?
                 .writable_paths(),
-            [".agent-run/locks"]
+            ["shared/locks"]
         );
         let scratch_grant = &plan.permissions().scratch.path;
         assert_eq!(scratch_grant, &store.temporary_path(id, &call)?);
