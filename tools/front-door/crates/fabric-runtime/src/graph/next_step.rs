@@ -20,17 +20,26 @@ fn fenced(progress: &NodeProgress) -> bool {
 /// A writer whose last attempt projected a declared stop: settlement owes a
 /// restart or a chair pause, because a declared stop saved alone reads as
 /// settled work. The projected outcome is the one fact, not the display code.
+///
+/// A context handoff or lost lane token is the same stop when the provider's
+/// exit lowered its outcome to a failure: the sealed cause and the unfinished
+/// handoff the host kept name it. A token budget is not, because a hard budget
+/// stop seals the same facts and its failure stands.
 fn declared(progress: &NodeProgress) -> bool {
-    progress
-        .attempts
-        .last()
-        .and_then(|attempt| attempt.outcome)
-        .is_some_and(|outcome| {
-            matches!(
-                outcome,
-                GraphAttemptOutcome::DeclaredStop | GraphAttemptOutcome::StoppedNoWork
-            )
-        })
+    let Some(attempt) = progress.attempts.last() else {
+        return false;
+    };
+    match attempt.outcome {
+        Some(GraphAttemptOutcome::DeclaredStop | GraphAttemptOutcome::StoppedNoWork) => true,
+        Some(GraphAttemptOutcome::TaskFailed | GraphAttemptOutcome::OtherFailure) => {
+            progress.handoff.is_some()
+                && matches!(
+                    attempt.stop,
+                    Some(StopCause::ContextHandoff | StopCause::LaneTokenLost)
+                )
+        }
+        _ => false,
+    }
 }
 
 /// The stop a failed node's last launched attempt settled with. The owner's

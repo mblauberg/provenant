@@ -352,6 +352,11 @@ source) and by progress: after the first round each further round must add a com
 the handoff's `remaining[]`, else it pauses for the chair. A node `on_stop` entry wins over the
 fallback. Any other stop with no route, or with the budget spent, pauses for the chair.
 
+A `context_handoff` or `lane_token_lost` stop pauses the same way when the provider's exit made its
+attempt `failed` or `timed_out`, because the sealed cause and the kept handoff still name the stop. A
+`token_budget` or `blocked` stop whose exit did so does not pause: the graph cannot tell it from a
+hard budget stop or a plain failure, so the node fails and the chair reads its reason and handoff.
+
 A `blocked` stop is pinned to the chair, and its pause says which kind: only `owner_decision`
 and `capability` read as such, and a handoff with no `blocked_on` says the kind was not given.
 `blocked_environment` retries once on the same route in a fresh session, then pauses for the

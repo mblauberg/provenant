@@ -201,8 +201,10 @@ impl LaneRow {
                         (reason.is_some() || *outcome != crate::run::Outcome::Succeeded)
                             .then(|| outcome.diagnostic_reason().to_owned())
                     })
-                    // The note is Provenant's own fixed-form text (a retry
-                    // decision or a configured executable), never provider output.
+                    // The note is Provenant's own text (a retry decision, a
+                    // configured executable or the refusal an interrupted
+                    // publication sealed) or a blocked handoff's note, never
+                    // the provider's answer.
                     .map(|safe| match terminal_note.as_deref() {
                         Some(note) if detail && !note.is_empty() => {
                             format!("{safe}; {}", crate::diagnostic::safe_text(note))

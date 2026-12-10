@@ -1870,14 +1870,21 @@ impl RunStore {
         call: &Request<'_>,
     ) -> Result<Option<AttemptId>> {
         let record = self.record(id, call)?;
-        let is_budget = matches!(
-            &record.state,
+        // The budget stop may leave a signal exit, which settles as timed out.
+        // Only the soft stop synthesises a host handoff to wrap up from.
+        let is_budget = match &record.state {
             AttemptState::Terminal {
-                outcome: Outcome::ReviewRequired,
+                outcome,
                 cause: Some(CauseKind::TokenBudget),
                 ..
+            } => {
+                *outcome == Outcome::ReviewRequired
+                    || (*outcome == Outcome::TimedOut
+                        && record.declaration_source
+                            == Some(provenant_records::settlement::DeclarationSource::Host))
             }
-        );
+            _ => false,
+        };
         if !is_budget || !soft_budget_wrap_up(&record, &record.usage) {
             return Ok(None);
         }
@@ -3987,7 +3994,11 @@ impl RunStore {
             Some(sealed) => sealed,
             None => crate::evidence::seal_evidence(attempt, &evidence)?,
         };
-        let mut fact = provenant_records::settlement::classify::settle(&evidence);
+        // The exit is sealed beside the evidence and never changes, so the
+        // decider applies the exit rule here instead of leaving publication to
+        // refuse the same decision on every re-drive.
+        let mut fact =
+            provenant_records::settlement::classify::settle_exited(&evidence, sealed_exit(exit));
         // A writer's commit kept for review after a route mismatch needs a
         // complete sealed result even when the capture was empty.
         if fact.cause == Some(CauseKind::IdentityMismatch)
@@ -4152,6 +4163,22 @@ pub(crate) fn seal_manifest(
 ) -> Result<()> {
     crate::artifacts::seal(archive, "manifest-intended.json", bytes, limit)?;
     crate::artifacts::seal(archive, name, bytes, limit)
+}
+
+/// The sealed exit as the settlement decider reads it.
+fn sealed_exit(exit: &ExitObservation) -> provenant_records::settlement::SealedExit {
+    use provenant_records::settlement::SealedExit;
+    if exit.never_spawned {
+        return SealedExit::Unclean;
+    }
+    match (exit.termination, exit.stop_reason) {
+        (Some(Termination::Exit(0)), _) => SealedExit::Clean,
+        (
+            _,
+            Some(StopReason::WallDeadline | StopReason::TokenBudget | StopReason::ContextHandoff),
+        ) => SealedExit::HostLimit,
+        _ => SealedExit::Unclean,
+    }
 }
 
 /// The cause shown for a lane that ended without a final handoff.

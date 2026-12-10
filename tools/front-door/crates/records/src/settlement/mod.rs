@@ -182,11 +182,24 @@ pub enum CompletedStop {
     TokenBudget,
 }
 
-/// The one exit rule for an outcome that stands, applied when Run publishes a
-/// decision and whenever it reads one back: a success or a review needs a
-/// clean provider exit, a host stop that ended a completed lane, or a class
-/// whose rule settles as succeeded. A writer-validation veto of a completed
-/// stop therefore still publishes as review; an unexcused crash never does.
+/// How the sealed provider exit bears on an outcome.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SealedExit {
+    /// Exit code zero, whether or not a stop was requested.
+    Clean,
+    /// An unclean exit after the host's own deadline, token-budget or context
+    /// stop: the stop ended the provider, so the lane timed out.
+    HostLimit,
+    /// Any other signal, non-zero exit or missing process.
+    Unclean,
+}
+
+/// The one exit rule for an outcome that stands. [`classify::settle_exited`]
+/// decides by it; Run checks it again when it publishes a decision and whenever
+/// it reads one back. A success or a review needs a clean provider exit, a host
+/// stop that ended a completed lane, or a class whose rule settles as
+/// succeeded. A writer-validation veto of a completed stop therefore still
+/// publishes as review; an unexcused crash never does.
 pub fn exit_supports(
     outcome: Outcome,
     clean_exit: bool,

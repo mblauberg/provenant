@@ -1134,6 +1134,7 @@ fn a_stop_at_the_runtime_deadline_settles_as_a_typed_timeout() -> TestResult {
         ..Fake::default()
     };
     let record = store.finish(id, &dir, &observed, &fake, &call)?;
+    assert_eq!(store.stopped_at_deadline(&record), Some(true));
     let AttemptState::Terminal {
         outcome,
         reason,

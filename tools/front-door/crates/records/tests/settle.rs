@@ -18,10 +18,11 @@ use provenant_records::run::{CauseKind, Outcome, SettlementClass, SettlementSign
 use provenant_records::settlement::project::graph_outcome;
 use provenant_records::settlement::{
     CustodyFacts, DeclarationSource, GitEvidence, HeadProgress, HostFacts, IdentityEvidence,
-    IdentityPolicyEffect, LaneRole, PrimaryCheckout, SETTLEMENT_EVIDENCE_SCHEMA,
+    IdentityPolicyEffect, LaneRole, PrimaryCheckout, SETTLEMENT_EVIDENCE_SCHEMA, SealedExit,
     SettlementEvidence,
     classify::budget_completed,
     classify::settle,
+    classify::settle_exited,
     policy::{
         DeclarationAction, EmptyResultAction, NoWork, RouteSettlement, SettlementKey,
         SettlementPolicy, StrayAction, UncommittedAction,
@@ -544,6 +545,96 @@ fn one_exit_rule_supports_standing_outcomes() {
             "{outcome:?} clean={clean} {class:?} {stop:?}"
         );
     }
+}
+
+/// The decider never hands publication an outcome the exit rule refuses: such a
+/// decision would fail again on every re-drive of the same sealed facts.
+#[test]
+fn every_decision_over_a_sealed_exit_is_publishable() {
+    use provenant_records::settlement::exit_supports;
+    let mut evidence: Vec<_> = rows()
+        .into_iter()
+        .map(|row| (row.name.to_owned(), row.evidence))
+        .collect();
+    for cause in [
+        CauseKind::LaneTokenLost,
+        CauseKind::ContextHandoff,
+        CauseKind::TokenBudget,
+    ] {
+        evidence.push((
+            format!("host stop {cause:?}"),
+            host_stopped(cause, "Parser done; renderer next"),
+        ));
+    }
+    for (name, evidence) in evidence {
+        let unjudged = settle(&evidence);
+        assert_eq!(
+            settle_exited(&evidence, SealedExit::Clean),
+            unjudged,
+            "{name}: clean"
+        );
+        for (exit, lowered) in [
+            (SealedExit::HostLimit, Outcome::TimedOut),
+            (SealedExit::Unclean, Outcome::Failed),
+        ] {
+            let fact = settle_exited(&evidence, exit);
+            assert!(
+                exit_supports(
+                    fact.outcome,
+                    false,
+                    Some(fact.settlement_class),
+                    fact.completed_stop
+                ),
+                "{name}: {fact:?}"
+            );
+            if fact.outcome != unjudged.outcome {
+                assert_eq!(
+                    fact.outcome, lowered,
+                    "{name}: an unclean exit only lowers an outcome: {fact:?}"
+                );
+                assert!(!fact.delivery_eligible, "{name}");
+            }
+            assert_eq!(fact.cause, unjudged.cause, "{name}: cause");
+            assert_eq!(fact.handoff, unjudged.handoff, "{name}: handoff");
+            assert_eq!(fact.signals, unjudged.signals, "{name}: signals");
+            assert_eq!(fact.head_progress, unjudged.head_progress, "{name}: head");
+        }
+    }
+}
+
+/// A host stop that keeps the lane's handoff for a successor.
+fn host_stopped(cause: CauseKind, note: &str) -> SettlementEvidence {
+    let mut evidence = base(LaneRole::ModelWriter, Outcome::ReviewRequired, Some(cause));
+    evidence.git = git_at(Some(BASE), Some(HEAD));
+    evidence.host.host_handoff = Some(handoff(HandoffStatus::StoppedEarly, note));
+    evidence
+}
+
+/// A provider that exits non-zero after losing its lane token fails, but its
+/// stop still carries the cause and handoff the continuation needs (#4144).
+#[test]
+fn a_lost_lane_token_with_a_failed_exit_keeps_its_stop() -> Result<(), Box<dyn std::error::Error>> {
+    let evidence = host_stopped(CauseKind::LaneTokenLost, "Parser done; renderer next");
+    let fact = settle_exited(&evidence, SealedExit::Unclean);
+    assert_eq!(fact.outcome, Outcome::Failed);
+    assert_eq!(fact.settlement_class, SettlementClass::DeclaredStop);
+    assert_eq!(fact.release, provenant_records::run::DependantRelease::Hold);
+    let stop = fact.stop.as_ref().ok_or("sealed stop")?;
+    assert_eq!(stop.cause(), StopCause::LaneTokenLost);
+    assert_eq!(
+        stop.handoff().ok_or("stop handoff")?.note,
+        "Parser done; renderer next"
+    );
+    assert!(
+        fact.reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("provider exited unsuccessfully"))
+    );
+    assert_eq!(
+        graph_outcome(&terminal_record(&fact, true)?),
+        Some(GraphAttemptOutcome::TaskFailed)
+    );
+    Ok(())
 }
 
 /// The completed stop is a settled fact: the done-exit stop and the budget
