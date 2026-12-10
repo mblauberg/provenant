@@ -769,6 +769,7 @@ mod graph_execution;
 mod wake_queue;
 use graph_execution::*;
 pub(crate) use graph_execution::{Announce, tick_graphs};
+pub(crate) use queue_dispatch::is_queue_submission;
 
 /// A saved graph whose lanes are still being prepared, in the shape of a finished
 /// launch result. `launching` tells the two apart.

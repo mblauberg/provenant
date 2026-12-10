@@ -72,7 +72,8 @@ fn detached_exchange_passes_a_request_larger_than_a_pipe() -> Result<(), Box<dyn
 
 #[test]
 fn a_line_is_delivered_however_little_of_the_timeout_remains() {
-    for timeout in [2, 5, 600] {
+    // Zero is a wait that ended before the waiting line was read.
+    for timeout in [0, 2, 5, 600] {
         let seconds = std::cell::Cell::new(0);
         let mut chunks = vec![&b"saved\npart"[..]];
         let mut lines = Vec::new();
@@ -95,7 +96,7 @@ fn a_line_is_delivered_however_little_of_the_timeout_remains() {
         );
         assert!(expired);
         assert_eq!(lines, [b"saved\n"]);
-        assert!(seconds.get() <= timeout.min(6), "{timeout}");
+        assert!(seconds.get() <= timeout.min(6) + 2, "{timeout}");
     }
 }
 

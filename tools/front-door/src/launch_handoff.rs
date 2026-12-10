@@ -58,7 +58,7 @@ pub(crate) fn run(input: &Value, globals: &Globals) -> Option<u8> {
     if input["launch_mode"] != "handle"
         || input["explain"] == true
         || !input["host"].is_null()
-        || !input["over"].is_null()
+        || crate::fabric::is_queue_submission(input)
         || provenant_cli::fabric::in_lane()
     {
         return None;
@@ -218,7 +218,7 @@ pub(crate) fn work(globals: &Globals, workers: &'static dyn WorkerObserver) -> u
             // the scope keeps this report ahead of the final one.
             scope.spawn(move || send(std::io::stdout(), admitted, warnings, false));
         };
-        graph_interface::respond(
+        let (result, human) = graph_interface::respond(
             "run",
             &input,
             globals,
@@ -226,18 +226,21 @@ pub(crate) fn work(globals: &Globals, workers: &'static dyn WorkerObserver) -> u
             input["timeout_seconds"].as_u64(),
             Some(&announce),
             &|| false,
-        )
+        );
+        // The caller may already have returned the saved graph, so the graph
+        // carries the failure that the command would have reported. Record it
+        // before waiting for a caller that has stopped reading.
+        if result.status != Outcome::Ok
+            && let Some(error) = &result.error
+            && let Some(graph) = saved
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+        {
+            record_failure(globals, &graph, &error.message);
+        }
+        (result, human)
     });
-    // The caller may already have returned the saved graph, so the graph carries
-    // the failure that the command would have reported.
-    if result.status != Outcome::Ok
-        && let Some(error) = &result.error
-        && let Some(graph) = saved
-            .into_inner()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    {
-        record_failure(globals, &graph, &error.message);
-    }
     send(
         std::io::stdout(),
         (result, human),
@@ -353,7 +356,7 @@ mod tests {
         for input in [
             json!({"launch_mode": "inline"}),
             json!({"launch_mode": "handle", "host": "peer"}),
-            json!({"launch_mode": "handle", "over": ["1"]}),
+            json!({"launch_mode": "handle", "op": "run", "template": "deliver", "over": ["1"]}),
             json!({"launch_mode": "handle", "explain": true}),
         ] {
             assert_eq!(run(&input, &globals), None, "{input}");

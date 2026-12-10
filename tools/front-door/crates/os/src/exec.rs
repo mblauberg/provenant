@@ -522,8 +522,12 @@ fn lines_until(
     let mut until = timeout;
     let mut partial = Vec::new();
     let mut buffer = [0_u8; 4096];
-    while elapsed() < until {
+    loop {
+        // What has already arrived counts, even if this process was not running
+        // when the wait ended.
+        let late = elapsed() >= until;
         match next(&mut buffer) {
+            ReceiptStep::Pending | ReceiptStep::Retry if late => return true,
             ReceiptStep::Pending | ReceiptStep::Retry => {}
             ReceiptStep::End => return false,
             ReceiptStep::Expired => return true,
@@ -545,7 +549,6 @@ fn lines_until(
             }
         }
     }
-    true
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

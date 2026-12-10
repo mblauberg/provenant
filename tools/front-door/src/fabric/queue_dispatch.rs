@@ -14,7 +14,7 @@ const MAX_QUEUE_ITEMS: usize = 256;
 const MAX_TRACKER_QUERY_BYTES: usize = 1024;
 const MAX_ITEM_BODY_BYTES: usize = 512 * 1024;
 
-pub(super) fn is_queue_submission(input: &Value) -> bool {
+pub(crate) fn is_queue_submission(input: &Value) -> bool {
     input.get("queue_item").is_none()
         && input.get("template").and_then(Value::as_str) == Some("deliver")
         && input.get("over").is_some_and(|value| !value.is_null())

@@ -169,7 +169,7 @@ also recorded on the graph, where `status` and `wait` report it. The worker acts
 chair, and the process census excludes the same processes as for a launch run in place. Ending the
 command neither stops nor repeats the launch, and the same named input replays its graph. The
 process keeps the caller's working directory until preparation ends, so a worktree that a launch was
-started from reads as occupied until then. Inline launches, queue submissions (`--over`), launches to
+started from reads as occupied until then. Inline launches, queue submissions (`deliver --over`), launches to
 another host and launches from a lane stay in the calling process.
 - Why: preparation can take minutes on a busy host, and a caller with its own timeout must not be
   able to strand a half-prepared attempt.
