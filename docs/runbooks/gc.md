@@ -111,17 +111,14 @@ copy reads the host repository's objects through `git-objects/info/alternates`, 
 needs that repository to stay where it is, and objects no host ref reaches can be
 pruned there: recover the work soon.
 
-Put the copy's objects where plain Git expects them, look at the work, and fetch what
-you want to keep into the host by object ID:
-
-A newer view has a one-line `git-common/objects/info/alternates` naming the
-original `git-objects`; older views have an empty `git-common/objects`. Remove the
-pointer if there is one, then put the copied objects in its place:
+Point the copy's common directory at the copied objects, look at the work, and fetch
+what you want to keep into the host by object ID. `$KEPT` must be an absolute path. A
+newer view already has this pointer, but it names the original `git-objects`; rewriting
+it works for every view and removes nothing from the copy:
 
 ```sh
-rm -f "$KEPT/git-common/objects/info/alternates"
-[ ! -d "$KEPT/git-common/objects/info" ] || rmdir "$KEPT/git-common/objects/info"
-rmdir "$KEPT/git-common/objects" && mv "$KEPT/git-objects" "$KEPT/git-common/objects"
+mkdir -p "$KEPT/git-common/objects/info"
+printf '%s\n' "$KEPT/git-objects" > "$KEPT/git-common/objects/info/alternates"
 K=$KEPT/git-common
 git --git-dir="$K" for-each-ref                      # branches, tags, newest stash
 git --git-dir="$K" stash list --format='%gd %H'      # every stash entry

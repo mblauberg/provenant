@@ -458,11 +458,10 @@ Each writer owns an attempt-private Git view with separate refs, index, objects,
 configuration and credentials, using the repository object store as a read-only
 alternate. The view's common directory carries an `objects/info/alternates` that
 points at the view's object store, so a tool borrowing it finds every object its
-refs name. The sandbox denies lane writes to that path and to `http-alternates`
-beside it; the scratch proof does not rely on that and compares the pointer's
-bytes before it frees a view. The repository's refs, config, alternates, hooks and
-admin metadata stay read-only to lanes. The host imports verified objects and moves the branch
-by compare-and-swap ([launch custody](run-launch.md#admission-and-custody)). The
+refs name. A lane can write to that file in its own scratch, so the scratch proof
+compares its bytes before it frees a view. The repository's refs, config,
+alternates, hooks and admin metadata stay read-only to lanes. The host imports
+verified objects and moves the branch by compare-and-swap ([launch custody](run-launch.md#admission-and-custody)). The
 lane Git wrapper binds commands that implicitly target its worktree; commands
 with an explicit repository selector, other repositories and transport endpoints
 pass through unchanged. The bound private Git directory is a registration below
