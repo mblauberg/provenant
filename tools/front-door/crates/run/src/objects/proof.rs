@@ -252,6 +252,36 @@ fn is_hex(text: &str) -> bool {
     text.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
+/// Whether `git-common/objects` is empty or holds only the pointer to the view's
+/// own store that preparation writes, byte for byte. Anything else, a changed
+/// alternates file or any other entry included, is not held.
+fn only_pointer(store: &Directory, source: &ObjectSource) -> Result<bool> {
+    let names = store
+        .entries()?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let [info] = names.as_slice() else {
+        return Ok(names.is_empty());
+    };
+    let is_kind = |directory: &Directory, name: &OsStr, kind: FileKind| {
+        directory
+            .metadata_at(name, false)
+            .map(|metadata| metadata.kind == kind)
+    };
+    if info != OsStr::new("info") || !is_kind(store, info, FileKind::Directory)? {
+        return Ok(false);
+    }
+    let info = store.open_verified_directory(info)?;
+    let names = info
+        .entries()?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let alternates = OsStr::new("alternates");
+    if names != [alternates] || !is_kind(&info, alternates, FileKind::Regular)? {
+        return Ok(false);
+    }
+    let expected = super::view::common_alternates(&source.objects.current_path()?);
+    Ok(read_limited(&info, alternates)?.is_some_and(|bytes| bytes == expected))
+}
+
 /// The name of every object in the view's own store: loose ones by file name,
 /// packed ones from each pack's index. Never follows the view's alternates.
 /// `None` when the store cannot be listed completely (a pack without an index,
@@ -264,7 +294,7 @@ fn own_objects(
     let width = head.to_string().len();
     // A lane Git that ignored its object directory writes here instead.
     if let Some(stray) = child(&source.refs, "objects")?
-        && stray.entries()?.next().is_some()
+        && !only_pointer(&stray, source)?
     {
         return Ok(None);
     }

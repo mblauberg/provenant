@@ -797,6 +797,46 @@ fn host_store_decides(
     };
     freed("a view the host holds whole")?;
 
+    // git-common/objects may hold only the pointer preparation writes to the
+    // view's own store; a view made before it had an empty directory.
+    let store = common.join("objects");
+    let pointer = store.join("info/alternates");
+    let written = std::fs::read(&pointer)?;
+    assert!(String::from_utf8(written.clone())?.contains("git-objects"));
+    std::fs::remove_dir_all(store.join("info"))?;
+    freed("an empty objects directory, as 2.12.8 left it")?;
+    std::fs::create_dir(store.join("info"))?;
+    std::fs::write(&pointer, &written)?;
+    freed("the pointer as written")?;
+    std::fs::write(&pointer, [&written[..], b"\"/elsewhere\"\n"].concat())?;
+    trimmed("a changed pointer")?;
+    std::fs::write(&pointer, b"")?;
+    trimmed("an emptied pointer")?;
+    std::fs::remove_file(&pointer)?;
+    let copy = candidate.join("pointer-copy");
+    std::fs::write(&copy, &written)?;
+    std::os::unix::fs::symlink(&copy, &pointer)?;
+    trimmed("a link to a copy of the pointer")?;
+    std::fs::remove_file(&pointer)?;
+    std::fs::remove_file(&copy)?;
+    // The same bytes behind a linked directory are not the pointer either.
+    let linked = candidate.join("info-copy");
+    std::fs::create_dir(&linked)?;
+    std::fs::write(linked.join("alternates"), &written)?;
+    std::fs::remove_dir(store.join("info"))?;
+    std::os::unix::fs::symlink(&linked, store.join("info"))?;
+    trimmed("a link to a directory holding the pointer")?;
+    std::fs::remove_file(store.join("info"))?;
+    std::fs::remove_dir_all(&linked)?;
+    std::fs::create_dir(store.join("info"))?;
+    std::fs::write(&pointer, &written)?;
+    for stray in ["info/http-alternates", "info/exclude", "pack", "ab"] {
+        std::fs::write(store.join(stray), &written)?;
+        trimmed(stray)?;
+        std::fs::remove_file(store.join(stray))?;
+    }
+    freed("the strays removed")?;
+
     // Every kind of private work keeps the view's own Git, however it is named.
     let (oid, loose) = work()?;
     trimmed("a dropped commit no ref names")?;
