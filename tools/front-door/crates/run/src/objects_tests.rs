@@ -1622,18 +1622,23 @@ fn no_configured_merge_driver_runs_in_the_host_merge_however_it_is_named() -> Te
     Ok(())
 }
 
+/// Names a driver key can hold that a naive split or length check mishandles:
+/// `=` in the name, and the empty name (`[merge ""]`, selected by `merge=`).
 #[test]
-fn a_driver_name_holding_an_equals_sign_is_replaced_exactly() -> TestResult {
-    let fixture = Fixture::new("sha1")?;
-    let marker = recording_driver(&fixture, "odd=name")?;
-    let (ancestor, lane) = divergence(&fixture, None)?;
-    fs::create_dir_all(fixture.project.join(".git/info"))?;
-    fs::write(
-        fixture.project.join(".git/info/attributes"),
-        "shared merge=odd=name\n",
-    )?;
-    let live = assert_driver_never_runs(&fixture, &marker, ancestor, lane, "odd=name")?;
-    assert!(live, "the named driver must be reachable in a plain merge");
+fn an_unusually_named_driver_is_replaced_exactly() -> TestResult {
+    for name in ["odd=name", ""] {
+        let fixture = Fixture::new("sha1")?;
+        let marker = recording_driver(&fixture, name)?;
+        let (ancestor, lane) = divergence(&fixture, None)?;
+        fs::create_dir_all(fixture.project.join(".git/info"))?;
+        fs::write(
+            fixture.project.join(".git/info/attributes"),
+            format!("shared merge={name}\n"),
+        )?;
+        let label = format!("driver name {name:?}");
+        let live = assert_driver_never_runs(&fixture, &marker, ancestor, lane, &label)?;
+        assert!(live, "{label} must be reachable in a plain merge");
+    }
     Ok(())
 }
 

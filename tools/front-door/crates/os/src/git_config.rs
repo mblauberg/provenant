@@ -245,8 +245,11 @@ pub fn inert_merge_overrides(listing: &[u8]) -> Vec<(OsString, OsString)> {
     const SUFFIX: &[u8] = b".driver";
     let drivers = listing.split(|byte| *byte == 0).filter_map(|entry| {
         let key = entry.split(|byte| *byte == b'\n').next()?;
+        // `merge.<name>.driver` where `<name>` may be empty (`[merge ""]`, a
+        // `merge=` attribute): only the remainder after `merge.` must end in
+        // `.driver`, so `merge..driver` is a driver and `merge.driver` is not.
         let name = key.strip_prefix(b"merge.")?;
-        (name.len() > SUFFIX.len() && name.ends_with(SUFFIX)).then(|| {
+        name.ends_with(SUFFIX).then(|| {
             (
                 OsString::from_vec(key.to_vec()),
                 OsString::from(INERT_MERGE_DRIVER),
@@ -485,6 +488,8 @@ mod tests {
             "merge.odd=name.driver",
             "merge.with space.driver",
             "merge.dotted.name.driver",
+            // An empty driver name is a driver: `[merge ""]`, `merge=`.
+            "merge..driver",
         ];
         let mut listing = Vec::new();
         for key in keys {
@@ -506,6 +511,11 @@ mod tests {
         }
         // No driver configured leaves only the fixed settings.
         assert_eq!(inert_merge_overrides(&[]).len(), INERT_MERGE_SETTINGS.len());
+        // `merge.driver` has no driver name, so it is not a `merge.<name>.driver`.
+        assert_eq!(
+            inert_merge_overrides(b"merge.driver\nx\0").len(),
+            INERT_MERGE_SETTINGS.len()
+        );
         // A value that merely looks like a driver key is not one.
         let value_only = b"merge.real.driver\nmerge.fake.driver\0";
         assert_eq!(

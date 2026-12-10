@@ -163,7 +163,8 @@ stays retryable.
 The host merge executes nothing the host repository configures. It lists every `merge.*.driver` in
 the effective scope (repository config, includes and worktree config) and runs `git merge-tree`
 with each replaced by a command that fails, passed as `GIT_CONFIG_*` pairs so a driver name holding
-`=` or a space is replaced exactly, and with `merge.renormalize` off, the only merge path that runs
+`=` or a space is replaced exactly (a driver with an empty name, `[merge ""]`, which a `merge=`
+attribute selects, included), and with `merge.renormalize` off, the only merge path that runs
 a `filter.*` command. Attributes are read by Git from whichever sources its version consults (the merged tree, the
 checkout, `info/attributes`, `core.attributesFile`) and `merge.default` names a driver for every
 path, so no source of an attribute needs judging: whichever
