@@ -170,6 +170,17 @@ pub(crate) struct Withdrawal<'a> {
     pub failure: Option<provenant_records::run::PreparationFailure>,
 }
 
+/// The result text an interrupted publication already sealed. Every terminal
+/// path that can follow such a crash publishes these bytes; rendering its own
+/// text would conflict with the seal on every retry.
+fn sealed_result(dir: &provenant_os::fs::Directory) -> Result<Option<String>> {
+    read_settled(dir, AttemptFile::Result, RESULT_LIMIT)?
+        .map(|raw| {
+            String::from_utf8(raw).map_err(|_| RunError::Validation("sealed result is not UTF-8"))
+        })
+        .transpose()
+}
+
 fn decode_stored_v1<T: serde::de::DeserializeOwned>(
     bytes: &[u8],
     path: PathBuf,
@@ -595,12 +606,9 @@ impl RunStore {
         {
             return Err(RunError::TerminalRecoveryRequired);
         }
-        let raw =
-            read_settled(&dir, AttemptFile::Result, RESULT_LIMIT)?.ok_or(RunError::Nonterminal)?;
-        let text = std::str::from_utf8(&raw)
-            .map_err(|_| RunError::Validation("sealed result is not UTF-8"))?;
+        let text = sealed_result(&dir)?.ok_or(RunError::Nonterminal)?;
         let publication = TerminalPublication {
-            result: text,
+            result: &text,
             // Recovery cannot establish that the orphan was projected.
             redacted: false,
             ..facts.clone()
@@ -1268,7 +1276,8 @@ impl RunStore {
         let attempt_dir = self.attempt_dir(id, true)?;
         // An interrupted withdrawal resumes its own sealed facts, so a retry
         // never renders a second finished_at or reason.
-        let (outcome, finished_at, reason, preparation_failure, cause, terminal_note) =
+        let mut resumed = false;
+        let (outcome, finished_at, reason, preparation_failure, cause, mut terminal_note) =
             match read_sealed(
                 &attempt_dir,
                 AttemptFile::TerminalPending.name(),
@@ -1296,6 +1305,7 @@ impl RunStore {
                             && saved.provider_launched == Some(false)
                             && Some(saved.revision) == revision.checked_add(1) =>
                         {
+                            resumed = true;
                             (
                                 saved_outcome,
                                 finished_at,
@@ -1331,7 +1341,22 @@ impl RunStore {
         let raw_refusal = provenant_records::wire::lane::LaneRow::state_and_reason(&safe_state)
             .1
             .unwrap_or_default();
-        let refusal_result = provenant_core::bounded_line(&raw_refusal, 256);
+        let rendered = provenant_core::bounded_line(&raw_refusal, 256);
+        // A crash after the result seal but before the intent leaves only the
+        // first publisher's text. Keep it as the result and name it beside the
+        // facts this caller observed; its prose never becomes a typed cause.
+        let refusal_result = match sealed_result(&attempt_dir)? {
+            Some(sealed) => {
+                if !resumed && terminal_note.is_none() && sealed != rendered && !sealed.is_empty() {
+                    terminal_note = Some(provenant_core::bounded_line(
+                        &format!("an interrupted publication had recorded: {sealed}"),
+                        320,
+                    ));
+                }
+                sealed
+            }
+            None => rendered,
+        };
         use provenant_records::settlement::{
             CustodyFacts, HostFacts, SettlementEvidence, classify::settle,
         };
@@ -1939,6 +1964,8 @@ impl RunStore {
             },
         );
         let fact = settle(&evidence);
+        // Settlement may have sealed the provider's answer before it died.
+        let result = sealed_result(&attempt)?.unwrap_or_default();
         let publication = TerminalPublication {
             fact,
             evidence: None,
@@ -1948,7 +1975,7 @@ impl RunStore {
                 .map_err(|_| RunError::Validation("wall clock"))?,
             started_at: old.started_at,
             provider_ms: old.provider_ms,
-            result: "",
+            result: &result,
             redacted: false,
             resolved_route: old.resolved_route.clone(),
             applied_route: old.applied_route.clone(),

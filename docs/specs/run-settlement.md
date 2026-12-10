@@ -194,6 +194,24 @@ Delivery follows the published fact.
 - Owner: `crates/run/src/holder.rs`, `crates/records/src/settlement/classify.rs`,
   `crates/run/src/store.rs`
 
+The decider also reads the attempt's sealed provider exit and applies the one exit rule
+([supervisor](supervisor.md#custody)) itself. A success or review that exit does not support settles as
+`failed`, or as `timed_out` after the host's own budget or context stop. It keeps its cause, handoff,
+signals, head and result, so a lane that lost its token and exited non-zero still continues from its
+handoff and a signalled soft budget stop still gets its one wrap-up. The exit never raises an
+outcome. Publication repeats the check only as a guard.
+- Why: the sealed exit never changes, so a decision that publication refuses is refused on every
+  re-drive and holds a writer whose provider is proven gone (#4144).
+- Owner: `crates/records/src/settlement/classify.rs`, `crates/run/src/holder.rs`
+
+A publication seals `result.md`, then the terminal intent that names it, then commits. When only the
+result was sealed, the next terminal path that has its usual custody proof keeps those bytes as the
+result and records the outcome it observed. For an attempt that never launched, the terminal note
+carries the sealed text, which never becomes a typed cause.
+- Why: a second rendering conflicts with the seal on every retry, so an interrupted refusal could be
+  neither recovered nor stopped.
+- Owner: `crates/run/src/store.rs`
+
 The outcome references an immutable provider-exit snapshot. Cleanup may update its own
 process-exit observation but cannot rewrite the provider's stop reason, delivery ordering or
 decision, and a stop delivered only to descendants after exit does not cancel completed work.

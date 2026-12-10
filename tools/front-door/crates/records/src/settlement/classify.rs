@@ -19,7 +19,7 @@ use crate::settlement::policy::{
 };
 use crate::settlement::{
     CompletedStop, DeclarationSource, HeadProgress, IdentityPolicyEffect, LaneRole, OutcomeFact,
-    PrimaryCheckout, RouteIdentityFact, SettlementEvidence,
+    PrimaryCheckout, RouteIdentityFact, SettlementEvidence, exit_supports,
 };
 use crate::stop::{Stop, StopCause};
 
@@ -57,6 +57,7 @@ const IDENTITY_INCOMPLETE_REASON: &str =
     "provider identity evidence was incomplete; continuation refused by policy";
 const IDENTITY_EOF_REASON: &str =
     "provider ended with an incomplete final frame; continuation refused";
+const UNCLEAN_EXIT_REASON: &str = "provider exited unsuccessfully";
 
 fn append(reason: &mut Option<String>, note: impl Into<String>) {
     let note = note.into();
@@ -170,9 +171,22 @@ fn derived_reason(
     SettlementClass::Failed
 }
 
-/// Settle one launched attempt from a sealed evidence record. Pure: no I/O, no
-/// clock and no reads of remote refs, pushes or prose.
+/// Settle an attempt the host decided without judging a provider exit, from
+/// one evidence record. Pure: no I/O, no clock and no reads of remote refs,
+/// pushes or prose.
 pub fn settle(evidence: &SettlementEvidence) -> OutcomeFact {
+    decide(evidence, None)
+}
+
+/// Settle one launched attempt from its sealed evidence and its sealed provider
+/// exit. An outcome the exit rule cannot support is decided here as a failure,
+/// so publication never refuses the decision and a re-drive of the same sealed
+/// facts converges. The exit can only lower an outcome, never raise one.
+pub fn settle_exited(evidence: &SettlementEvidence, clean_exit: bool) -> OutcomeFact {
+    decide(evidence, Some(clean_exit))
+}
+
+fn decide(evidence: &SettlementEvidence, clean_exit: Option<bool>) -> OutcomeFact {
     let host = &evidence.host;
     let custody = &evidence.custody;
     let completed_stop = completed_stop(evidence);
@@ -672,16 +686,43 @@ pub fn settle(evidence: &SettlementEvidence) -> OutcomeFact {
         } else {
             declaration.clone()
         };
-    let settlement_class = derived_reason(
-        outcome,
-        &terminal_basis,
-        &class_signals,
-        class_cause,
-        &class_declaration,
-        custody.launched,
-        completed_stop,
-    );
-    let outcome = settlement_class.rule().terminal_outcome.apply(outcome);
+    let classify = |outcome: Outcome, signals: &[SettlementSignal]| {
+        let class = derived_reason(
+            outcome,
+            &terminal_basis,
+            signals,
+            class_cause,
+            &class_declaration,
+            custody.launched,
+            completed_stop,
+        );
+        (class, class.rule().terminal_outcome.apply(outcome))
+    };
+    let (mut settlement_class, mut outcome) = classify(outcome, &class_signals);
+
+    // 15a. A success or review the sealed exit does not support is a failure.
+    // The cause, handoff, signals and head stay on the fact, so the stop still
+    // names why the lane ended and what a successor continues from.
+    if let Some(clean_exit) = clean_exit
+        && !exit_supports(outcome, clean_exit, Some(settlement_class), completed_stop)
+    {
+        // The host's own budget and context stops are timeouts; their signal
+        // exit is the stop, not a provider fault.
+        let failed = match cause {
+            Some(CauseKind::TokenBudget | CauseKind::ContextHandoff) => Outcome::TimedOut,
+            _ => Outcome::Failed,
+        };
+        // As in step 5, a failure withholds its signals from the class unless
+        // the lane or host declared the stop.
+        let failed_signals: &[SettlementSignal] = if unfinished { &class_signals } else { &[] };
+        (settlement_class, outcome) = classify(failed, failed_signals);
+        // No class may turn the failure back into a standing outcome.
+        if !matches!(outcome, Outcome::Failed | Outcome::TimedOut) {
+            (settlement_class, outcome) = (SettlementClass::Failed, failed);
+        }
+        delivery_eligible = false;
+        append(&mut reason, UNCLEAN_EXIT_REASON);
+    }
     let stop =
         Stop::sealed(cause, outcome, settlement_class, declaration.clone()).unwrap_or_else(|_| {
             Stop::sealed(cause, outcome, settlement_class, Ok(None)).unwrap_or(None)

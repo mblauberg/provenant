@@ -2744,6 +2744,7 @@ fn publication_crashes_preserve_committed_records_and_allow_retry() -> TestResul
         "committed",
         "withdraw-sealed",
         "withdraw-auth-sealed",
+        "withdraw-auth-result",
     ] {
         let temp = tempfile::tempdir()?;
         let context = context(temp.path())?;
@@ -2825,6 +2826,12 @@ fn publication_crashes_preserve_committed_records_and_allow_retry() -> TestResul
             assert_eq!(admission_count(&store)?, 0);
         } else if phase.starts_with("withdraw-") {
             // The retry renders a new time and reason; the sealed intent wins.
+            // With only the result sealed there is no decision to resume: the
+            // retry's facts stand and the sealed bytes stay the result.
+            let result_only = phase == "withdraw-auth-result";
+            let dir = store.attempt_dir(id, false)?;
+            let sealed_result = super::artifacts::read_sealed(&dir, "result.md", RESULT_LIMIT)?
+                .ok_or("result sealed before the crash")?;
             let record = store
                 .withdraw(
                     id,
@@ -2837,7 +2844,11 @@ fn publication_crashes_preserve_committed_records_and_allow_retry() -> TestResul
                     &call,
                 )?
                 .ok_or("withdrawal was already terminal")?;
-            let sealed = WallTime::from_micros(150)?;
+            let sealed = WallTime::from_micros(if result_only { 900 } else { 150 })?;
+            assert_eq!(
+                record.result.as_ref().ok_or("result")?.digest,
+                CanonicalV1::file_digest(&sealed_result)
+            );
             assert!(matches!(
                 record.state,
                 AttemptState::Terminal { finished_at, .. } if finished_at == sealed

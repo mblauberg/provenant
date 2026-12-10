@@ -2084,134 +2084,142 @@ fn writer_token_budget_commit_leaves_an_apply_rebase_uncommitted()
 fn writer_context_handoff_stop_settles_as_a_declared_stop_with_its_handoff()
 -> std::result::Result<(), Box<dyn std::error::Error>> {
     use crate::delivery_tests::{PrepareFixture, registered_landed_writer_fixture};
-    let fixture = PrepareFixture::new()?;
-    let execution = registered_landed_writer_fixture(&fixture)?;
-    let (clock, cancel) = (clock(), CancelToken::new());
-    let call = call(&clock, &cancel);
-    let store = RunStore::open(&execution, &call)?;
-    let mut run = input();
-    run.request.task.writer = Some(fixture.writer.clone());
-    run.request.task.profile.write_scope = vec!["src".into()];
-    store.create(&run, &call)?;
-    let id = run.attempt_id;
-    store.mark_starting(
-        &store.record(id, &call)?,
-        &route(),
-        &[],
-        &Default::default(),
-        None,
-        &call,
-    )?;
-    let record = store.claim(id, &clock, &call)?.ok_or("not admitted")?;
-    let scope = RunStore::scope(&record);
-    let attempt = store.attempt_dir(id, false)?;
-    let mut launch = crate::prepare_writer(
-        &fixture.writer,
-        execution.state_root.as_path(),
-        execution.project_id,
-    )?;
-    launch.snapshot(
-        execution.state_root.as_path(),
-        &attempt,
-        scope,
-        &provenant_records::policy::Policy::default(),
-    )?;
-    let candidate = store.temporary_path(id, &call)?.join("candidate-0");
-    std::fs::create_dir_all(&candidate)?;
-    let git = provenant_os::git::git_executable().ok_or("Git unavailable")?;
-    crate::objects::prepare_bound(
-        &git,
-        launch.worktree.repo(),
-        &attempt,
-        &candidate,
-        launch.branch.as_str(),
-        launch.base,
-    )?;
-    let pin = crate::objects::import_pin(scope.attempt, launch.base);
-    fixture.git(&["update-ref", &pin, &launch.base.to_string()])?;
-    let (directory, binding) = launch.custody.take().ok_or("writer custody")?;
-    let lease = provenant_supervisor::fixture::acquire_writer_with_binding(
-        directory.try_clone()?,
-        scope,
-        binding,
-        call.lock_budget(),
-        &cancel,
-        &clock,
-    )?;
-    drop(provenant_supervisor::fixture::bind_writer_attempt(
-        lease, &attempt,
-    )?);
-    std::fs::write(
-        launch.worktree.repo().root_path().join("context-work.txt"),
-        "uncommitted work before the context handoff\n",
-    )?;
-    // The lane's latest progress handoff, as settlement snapshots it.
-    let progress = serde_json::json!({
-        "schema_version": 2,
-        "status": "stopped_early",
-        "note": "Parser done; renderer next",
-        "remaining": ["Finish renderer"],
-        "decisions": ["Keep parser API"],
-        "verify": [],
-    });
-    seal_progress_handoff(&attempt, &progress)?;
-    let mut observed = crate::tests::exit();
-    observed.scope = scope;
-    observed.stop_reason = Some(StopReason::ContextHandoff);
-    crate::dispatch_tests::seal_exit(&store, &observed)?;
-    crate::artifacts::seal(
-        &attempt,
-        "launch.json",
-        &crate::db::bytes(
-            &serde_json::json!({"schema_version":1,"scope":scope,"requester":execution.actor_id}),
-        )?,
-        RECORD_LIMIT,
-    )?;
-    // A stopped provider leaves no final answer.
-    let fake = crate::dispatch_tests::Fake::with_observed(Some(route()), Some(Outcome::Failed));
-    let finished = store.finish(id, &attempt, &observed, &fake, &call)?;
-    let AttemptState::Terminal {
-        cause,
-        outcome,
-        reason,
-        ..
-    } = &finished.state
-    else {
-        panic!("attempt must be terminal");
-    };
-    assert_eq!(*outcome, Outcome::ReviewRequired, "reason: {reason:?}");
-    assert_eq!(*cause, Some(CauseKind::ContextHandoff));
-    // Only a declared stop: the owner maps this to the graph's restart.
-    assert_eq!(
-        finished.signals,
-        vec![provenant_records::run::SettlementSignal::DeclaredStop]
-    );
-    let handoff = store.handoff(&finished)??.ok_or("sealed handoff")?;
-    assert_eq!(handoff.note, "Parser done; renderer next");
-    assert_eq!(handoff.remaining, vec!["Finish renderer".to_owned()]);
-    assert!(handoff.unfinished());
-    let Some(provenant_records::handoff::WriteScopeReport::Full {
-        code,
-        strength,
-        out_of_scope_paths: paths,
-        ..
-    }) = handoff.write_scope.as_ref()
-    else {
-        return Err("typed full scope report".into());
-    };
-    assert_eq!(code, "WRITE_SCOPE");
-    assert_eq!(*strength, provenant_records::policy::Strength::Warn);
-    assert!(
-        paths
-            .iter()
-            .any(|path| path.as_path_text() == Some("context-work.txt"))
-    );
-    // Nothing was committed for the lane; its edit stays for the restart.
-    assert!(read_sealed(&attempt, "budget-commit.json", RECORD_LIMIT)?.is_none());
-    assert_eq!(
-        std::fs::read_to_string(fixture.writer.worktree.join("context-work.txt"))?,
-        "uncommitted work before the context handoff\n"
-    );
+    // The stop ends most providers by signal; that exit supports no review, so
+    // the same stop settles as timed out instead of failing publication.
+    for (termination, expected) in [
+        (Termination::Exit(0), Outcome::ReviewRequired),
+        (Termination::Signal(15), Outcome::TimedOut),
+    ] {
+        let fixture = PrepareFixture::new()?;
+        let execution = registered_landed_writer_fixture(&fixture)?;
+        let (clock, cancel) = (clock(), CancelToken::new());
+        let call = call(&clock, &cancel);
+        let store = RunStore::open(&execution, &call)?;
+        let mut run = input();
+        run.request.task.writer = Some(fixture.writer.clone());
+        run.request.task.profile.write_scope = vec!["src".into()];
+        store.create(&run, &call)?;
+        let id = run.attempt_id;
+        store.mark_starting(
+            &store.record(id, &call)?,
+            &route(),
+            &[],
+            &Default::default(),
+            None,
+            &call,
+        )?;
+        let record = store.claim(id, &clock, &call)?.ok_or("not admitted")?;
+        let scope = RunStore::scope(&record);
+        let attempt = store.attempt_dir(id, false)?;
+        let mut launch = crate::prepare_writer(
+            &fixture.writer,
+            execution.state_root.as_path(),
+            execution.project_id,
+        )?;
+        launch.snapshot(
+            execution.state_root.as_path(),
+            &attempt,
+            scope,
+            &provenant_records::policy::Policy::default(),
+        )?;
+        let candidate = store.temporary_path(id, &call)?.join("candidate-0");
+        std::fs::create_dir_all(&candidate)?;
+        let git = provenant_os::git::git_executable().ok_or("Git unavailable")?;
+        crate::objects::prepare_bound(
+            &git,
+            launch.worktree.repo(),
+            &attempt,
+            &candidate,
+            launch.branch.as_str(),
+            launch.base,
+        )?;
+        let pin = crate::objects::import_pin(scope.attempt, launch.base);
+        fixture.git(&["update-ref", &pin, &launch.base.to_string()])?;
+        let (directory, binding) = launch.custody.take().ok_or("writer custody")?;
+        let lease = provenant_supervisor::fixture::acquire_writer_with_binding(
+            directory.try_clone()?,
+            scope,
+            binding,
+            call.lock_budget(),
+            &cancel,
+            &clock,
+        )?;
+        drop(provenant_supervisor::fixture::bind_writer_attempt(
+            lease, &attempt,
+        )?);
+        std::fs::write(
+            launch.worktree.repo().root_path().join("context-work.txt"),
+            "uncommitted work before the context handoff\n",
+        )?;
+        // The lane's latest progress handoff, as settlement snapshots it.
+        let progress = serde_json::json!({
+            "schema_version": 2,
+            "status": "stopped_early",
+            "note": "Parser done; renderer next",
+            "remaining": ["Finish renderer"],
+            "decisions": ["Keep parser API"],
+            "verify": [],
+        });
+        seal_progress_handoff(&attempt, &progress)?;
+        let mut observed = crate::tests::exit();
+        observed.scope = scope;
+        observed.stop_reason = Some(StopReason::ContextHandoff);
+        observed.termination = Some(termination);
+        crate::dispatch_tests::seal_exit(&store, &observed)?;
+        crate::artifacts::seal(
+            &attempt,
+            "launch.json",
+            &crate::db::bytes(
+                &serde_json::json!({"schema_version":1,"scope":scope,"requester":execution.actor_id}),
+            )?,
+            RECORD_LIMIT,
+        )?;
+        // A stopped provider leaves no final answer.
+        let fake = crate::dispatch_tests::Fake::with_observed(Some(route()), Some(Outcome::Failed));
+        let finished = store.finish(id, &attempt, &observed, &fake, &call)?;
+        let AttemptState::Terminal {
+            cause,
+            outcome,
+            reason,
+            ..
+        } = &finished.state
+        else {
+            panic!("attempt must be terminal");
+        };
+        assert_eq!(*outcome, expected, "reason: {reason:?}");
+        assert_eq!(*cause, Some(CauseKind::ContextHandoff));
+        // Only a declared stop: the owner maps this to the graph's restart.
+        assert_eq!(
+            finished.signals,
+            vec![provenant_records::run::SettlementSignal::DeclaredStop]
+        );
+        let handoff = store.handoff(&finished)??.ok_or("sealed handoff")?;
+        assert_eq!(handoff.note, "Parser done; renderer next");
+        assert_eq!(handoff.remaining, vec!["Finish renderer".to_owned()]);
+        assert!(handoff.unfinished());
+        let Some(provenant_records::handoff::WriteScopeReport::Full {
+            code,
+            strength,
+            out_of_scope_paths: paths,
+            ..
+        }) = handoff.write_scope.as_ref()
+        else {
+            return Err("typed full scope report".into());
+        };
+        assert_eq!(code, "WRITE_SCOPE");
+        assert_eq!(*strength, provenant_records::policy::Strength::Warn);
+        assert!(
+            paths
+                .iter()
+                .any(|path| path.as_path_text() == Some("context-work.txt"))
+        );
+        // Nothing was committed for the lane; its edit stays for the restart.
+        assert!(read_sealed(&attempt, "budget-commit.json", RECORD_LIMIT)?.is_none());
+        assert_eq!(
+            std::fs::read_to_string(fixture.writer.worktree.join("context-work.txt"))?,
+            "uncommitted work before the context handoff\n"
+        );
+    }
     Ok(())
 }
 
@@ -2228,7 +2236,14 @@ fn strict_write_scope_keeps_outside_budget_edits_uncommitted()
 #[test]
 fn writer_that_lost_its_lane_token_settles_on_its_handoff()
 -> std::result::Result<(), Box<dyn std::error::Error>> {
-    for host_outcome in [Outcome::AuthRequired, Outcome::Lost, Outcome::Unsettled] {
+    // A provider that loses its login reports it and exits non-zero. That exit
+    // supports no review, so the stop settles as failed with the same handoff.
+    for (host_outcome, termination) in [
+        (Outcome::AuthRequired, Termination::Exit(0)),
+        (Outcome::AuthRequired, Termination::Exit(1)),
+        (Outcome::Lost, Termination::Exit(0)),
+        (Outcome::Unsettled, Termination::Exit(0)),
+    ] {
         use crate::delivery_tests::{PrepareFixture, registered_landed_writer_fixture};
         let fixture = PrepareFixture::new()?;
         let execution = registered_landed_writer_fixture(&fixture)?;
@@ -2303,6 +2318,7 @@ fn writer_that_lost_its_lane_token_settles_on_its_handoff()
         crate::dispatch_tests::declare_handoff(&store, id, "lane-token-lost-progress", progress)?;
         let mut observed = crate::tests::exit();
         observed.scope = scope;
+        observed.termination = Some(termination);
         crate::dispatch_tests::seal_exit(&store, &observed)?;
         crate::artifacts::seal(
             &attempt,
@@ -2334,14 +2350,19 @@ fn writer_that_lost_its_lane_token_settles_on_its_handoff()
         else {
             panic!("attempt must be terminal");
         };
-        let expected_outcome = if host_outcome == Outcome::AuthRequired {
-            Outcome::ReviewRequired
-        } else {
-            host_outcome
+        let expected_outcome = match (host_outcome, termination) {
+            (Outcome::AuthRequired, Termination::Exit(0)) => Outcome::ReviewRequired,
+            (Outcome::AuthRequired, _) => Outcome::Failed,
+            _ => host_outcome,
         };
         assert_eq!(*outcome, expected_outcome, "reason: {reason:?}");
         if host_outcome == Outcome::AuthRequired {
             assert_eq!(*cause, Some(CauseKind::LaneTokenLost));
+            // The sealed evidence holds the host's facts whatever the exit, so
+            // evidence an earlier release sealed settles the same way.
+            let (evidence, _) =
+                crate::evidence::read_evidence(&attempt)?.ok_or("settlement evidence")?;
+            assert_eq!(evidence.host.outcome, Outcome::ReviewRequired);
         }
         let stop = stop.as_ref().ok_or("stop")?;
         let expected_stop = match host_outcome {
@@ -2380,6 +2401,7 @@ fn a_context_handoff_keeps_an_unfinished_handoff_and_never_reports_done() {
 fn budget_wrap_up_resumes_once_with_remaining_grace_and_natural_completion_wins()
 -> std::result::Result<(), Box<dyn std::error::Error>> {
     budget_stop_case(BudgetStopCase::WrapUp)?;
+    budget_stop_case(BudgetStopCase::WrapUpSignalled)?;
     budget_stop_case(BudgetStopCase::Natural)?;
     budget_stop_case(BudgetStopCase::Clean)?;
     budget_stop_case(BudgetStopCase::WrapUpRefused)?;
@@ -2393,6 +2415,8 @@ enum BudgetStopCase {
     InProgress(&'static str),
     Commit,
     WrapUp,
+    /// The budget stop ended the provider by signal.
+    WrapUpSignalled,
     WrapUpRefused,
     WrapUpBlocked,
     NativeStaged,
@@ -2432,6 +2456,7 @@ fn budget_stop_case(case: BudgetStopCase) -> std::result::Result<(), Box<dyn std
     let limits = if matches!(
         case,
         BudgetStopCase::WrapUp
+            | BudgetStopCase::WrapUpSignalled
             | BudgetStopCase::WrapUpRefused
             | BudgetStopCase::WrapUpBlocked
             | BudgetStopCase::Natural
@@ -2886,6 +2911,9 @@ fn budget_stop_case(case: BudgetStopCase) -> std::result::Result<(), Box<dyn std
     let mut observed = crate::tests::exit();
     observed.scope = scope;
     observed.stop_reason = Some(StopReason::TokenBudget);
+    if matches!(case, BudgetStopCase::WrapUpSignalled) {
+        observed.termination = Some(Termination::Signal(15));
+    }
     if matches!(case, BudgetStopCase::Clean) {
         crate::artifacts::seal(
             &attempt,
@@ -2934,6 +2962,7 @@ fn budget_stop_case(case: BudgetStopCase) -> std::result::Result<(), Box<dyn std
     if matches!(
         case,
         BudgetStopCase::WrapUp
+            | BudgetStopCase::WrapUpSignalled
             | BudgetStopCase::WrapUpRefused
             | BudgetStopCase::WrapUpBlocked
             | BudgetStopCase::Natural
@@ -2955,6 +2984,7 @@ fn budget_stop_case(case: BudgetStopCase) -> std::result::Result<(), Box<dyn std
     if matches!(
         case,
         BudgetStopCase::WrapUp
+            | BudgetStopCase::WrapUpSignalled
             | BudgetStopCase::WrapUpRefused
             | BudgetStopCase::WrapUpBlocked
             | BudgetStopCase::Natural
@@ -3007,13 +3037,16 @@ fn budget_stop_case(case: BudgetStopCase) -> std::result::Result<(), Box<dyn std
             );
             assert!(store.custody_released(&store.record(id, &call)?, &call)?);
         } else {
-            assert!(matches!(
-                finished.state,
-                AttemptState::Terminal {
-                    outcome: Outcome::ReviewRequired,
-                    ..
-                }
-            ));
+            let expected = if matches!(case, BudgetStopCase::WrapUpSignalled) {
+                Outcome::TimedOut
+            } else {
+                Outcome::ReviewRequired
+            };
+            assert!(
+                matches!(finished.state, AttemptState::Terminal { outcome, .. } if outcome == expected),
+                "{:?}",
+                finished.state
+            );
             let successor = store
                 .prepare_budget_wrap_up(id, &call)?
                 .ok_or("wrap-up successor")?;

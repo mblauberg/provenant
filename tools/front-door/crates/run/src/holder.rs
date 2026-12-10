@@ -1870,14 +1870,21 @@ impl RunStore {
         call: &Request<'_>,
     ) -> Result<Option<AttemptId>> {
         let record = self.record(id, call)?;
-        let is_budget = matches!(
-            &record.state,
+        // The budget stop may leave a signal exit, which settles as timed out.
+        // Only the soft stop synthesises a host handoff to wrap up from.
+        let is_budget = match &record.state {
             AttemptState::Terminal {
-                outcome: Outcome::ReviewRequired,
+                outcome,
                 cause: Some(CauseKind::TokenBudget),
                 ..
+            } => {
+                *outcome == Outcome::ReviewRequired
+                    || (*outcome == Outcome::TimedOut
+                        && record.declaration_source
+                            == Some(provenant_records::settlement::DeclarationSource::Host))
             }
-        );
+            _ => false,
+        };
         if !is_budget || !soft_budget_wrap_up(&record, &record.usage) {
             return Ok(None);
         }
@@ -3987,7 +3994,13 @@ impl RunStore {
             Some(sealed) => sealed,
             None => crate::evidence::seal_evidence(attempt, &evidence)?,
         };
-        let mut fact = provenant_records::settlement::classify::settle(&evidence);
+        // The exit is sealed beside the evidence and never changes, so the
+        // decider applies the exit rule here instead of leaving publication to
+        // refuse the same decision on every re-drive.
+        let mut fact = provenant_records::settlement::classify::settle_exited(
+            &evidence,
+            !exit.never_spawned && exit.termination == Some(Termination::Exit(0)),
+        );
         // A writer's commit kept for review after a route mismatch needs a
         // complete sealed result even when the capture was empty.
         if fact.cause == Some(CauseKind::IdentityMismatch)
