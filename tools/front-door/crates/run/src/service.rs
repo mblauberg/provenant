@@ -1008,7 +1008,6 @@ impl From<&RunError> for ErrorKind {
             RunError::PublicationDiverged { .. }
             | RunError::PublicationConflict { .. }
             | RunError::PublicationUnrelated { .. }
-            | RunError::PublicationMergeDriver { .. }
             | RunError::PublicationRewound { .. } => Self::Conflict,
             RunError::Validation(_)
             | RunError::InvalidSealedRemote(_)

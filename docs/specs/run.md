@@ -189,8 +189,9 @@ the lane head with a rewritten-history warning; the displaced tip is retained at
 `refs/provenant/recovery/<oid>` in the same ref transaction. This does not depend on a push or a
 remote-tracking ref. A host tip advanced during the lane takes the merge path regardless of those
 refs. A real
-conflict, unrelated histories, a configured merge driver, or `rebase = refuse` retains the lane's
-private Git and names the cause and the setting; a branch rewound behind the
+conflict, unrelated histories, or `rebase = refuse` retains the lane's
+private Git and names the cause and the setting; the host merge never runs a configured merge
+driver, so a path a driver would merge conflicts when both sides changed it; a branch rewound behind the
 pinned launch base is refused rather than fast-forwarded over, and is judged before the unrooted
 tip. `lanes.history.unrooted_tip` judges the lane head before any merge runs, so a merge cannot
 supply ancestry the head lacks; its `warn` and `off` values never override an unrelated-history

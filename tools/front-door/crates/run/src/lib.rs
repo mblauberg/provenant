@@ -700,9 +700,11 @@ pub enum RunError {
     )]
     PublicationDiverged { setting: String },
     /// A host merge of a diverged lane tip conflicted. The lane's commits stay
-    /// retained; the conflicting files and the setting are named.
+    /// retained; the conflicting files and the setting are named. The host merge
+    /// runs no configured merge driver, so a path a driver would have merged
+    /// conflicts here when both sides changed it.
     #[error(
-        "lane history diverged from the host branch and a host merge conflicts in {}; its commits are retained in the attempt's private Git for host recovery; {setting}",
+        "lane history diverged from the host branch and a host merge conflicts in {}; the host merge runs no configured merge driver, so a path a driver would merge conflicts when both sides changed it; its commits are retained in the attempt's private Git for host recovery; {setting}",
         .conflicting_files.join(", ")
     )]
     PublicationConflict {
@@ -715,12 +717,6 @@ pub enum RunError {
         "lane history shares no commit with the host branch, so a host merge would invent a common ancestor; its commits are retained in the attempt's private Git for host recovery; push the branch the lane was rebased onto, or set it to refuse to retain the lane's private history without attempting a merge; {setting}"
     )]
     PublicationUnrelated { setting: String },
-    /// The host repository configures a merge driver, which a host merge would
-    /// run under the lane's attributes.
-    #[error(
-        "the host repository configures Git merge drivers, which a host merge would run under the lane's attributes; its commits are retained in the attempt's private Git for host recovery; remove the merge.*.driver configuration to publish, or set it to refuse the merge instead; {setting}"
-    )]
-    PublicationMergeDriver { setting: String },
     /// The host branch was rewound behind the pinned launch base while the lane
     /// head was not already contained in it.
     #[error(
@@ -908,7 +904,6 @@ impl RunError {
                 | Self::PublicationDiverged { .. }
                 | Self::PublicationConflict { .. }
                 | Self::PublicationUnrelated { .. }
-                | Self::PublicationMergeDriver { .. }
                 | Self::PublicationRewound { .. }
         )
     }

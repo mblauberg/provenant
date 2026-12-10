@@ -182,8 +182,10 @@ the setting and its source.
   launch tip with a warning and retains it at `refs/provenant/recovery/<oid>`.
   Pushes and remote-tracking refs are not used as ownership evidence; a host tip
   advanced during the lane takes the merge path. A real conflict stays retained with
-  the files named; unrelated histories, a configured `merge.*.driver` and a
-  branch rewound behind its launch base are retained with their own typed cause.
+  the files named; unrelated histories and a branch rewound behind its launch base
+  are retained with their own typed cause. The merge never runs a configured
+  `merge.*.driver`, so a path a driver would merge conflicts when both sides
+  changed it.
   `refuse` retains the lane's private commits and refuses with the divergence
   cause.
 - `lanes.history.unrooted_tip` (`warn` default, `off`, `refuse`): a lane tip that

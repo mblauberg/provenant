@@ -2088,7 +2088,6 @@ fn safe_cause(error: &run::RunError) -> Option<String> {
             | E::PublicationDiverged { .. }
             | E::PublicationConflict { .. }
             | E::PublicationUnrelated { .. }
-            | E::PublicationMergeDriver { .. }
             | E::PublicationRewound { .. }
             | E::Version(_)
             | E::OperationConflict
