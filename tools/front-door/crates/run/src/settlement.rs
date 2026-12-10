@@ -3430,6 +3430,11 @@ pub(crate) fn complete(attempt: &Directory, scope: Scope) -> Result<()> {
     write(attempt, &journal)
 }
 
+/// Whether settlement finished. Until then it still reads the private view.
+pub(crate) fn is_complete(attempt: &Directory, scope: Scope) -> Result<bool> {
+    Ok(read(attempt, scope)?.phase == Phase::Complete)
+}
+
 pub(crate) fn settling(
     attempt: &Directory,
     scope: Scope,

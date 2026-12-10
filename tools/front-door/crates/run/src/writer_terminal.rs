@@ -48,33 +48,71 @@ pub(crate) fn pushed_head(attempt: &Directory) -> Result<Option<GitOid>> {
 /// Sealed only once the host branch contains the lane's verified head.
 pub(crate) const WRITER_SETTLED: &str = "writer_settled";
 
+/// Whether settlement sealed that it kept work in the private view for a person.
+pub(crate) fn retained_marker(attempt: &Directory) -> Result<bool> {
+    for retained in ["retained-index.json", "private-merge-retained.json"] {
+        if crate::artifacts::read_sealed(attempt, retained, crate::RECORD_LIMIT)?.is_some() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// What a writer's private view holds beyond the work settlement published.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum HostWork {
+    /// Settlement proved the host repository holds everything in the view.
+    Held,
+    /// Settlement has not finished with the view, so it decides nothing yet.
+    /// A later pass can.
+    Pending,
+    /// The view holds work the host does not, or settlement kept it for a
+    /// person. No later pass changes that.
+    Outstanding,
+    /// The view could not be read, which proves nothing.
+    Unreadable(String),
+}
+
 /// Whether settlement proved that the host repository holds the writer's work.
 /// The import receipt cannot say this: it is also `Done` for a writer cancelled
 /// before its import, or whose worktree was removed.
-pub(crate) fn host_holds_work(attempt: &Directory) -> Result<bool> {
+pub(crate) fn host_work(attempt: &Directory) -> Result<HostWork> {
     let archive = match crate::artifacts::subdir(attempt, OsStr::new("quarantine"), false) {
         Ok(archive) => archive,
-        Err(RunError::Filesystem(error)) if error.is_not_found() => return Ok(false),
+        Err(RunError::Filesystem(error)) if error.is_not_found() => return Ok(HostWork::Pending),
         Err(error) => return Err(error),
     };
     let Some(raw) = crate::artifacts::read_sealed(&archive, "manifest.json", crate::RECORD_LIMIT)?
     else {
-        return Ok(false);
+        return Ok(HostWork::Pending);
     };
     let manifest: serde_json::Value = crate::db::decode(&raw)?;
     if manifest["disposition"] != WRITER_SETTLED {
-        return Ok(false);
+        return Ok(HostWork::Outstanding);
+    }
+    let Ok(scope) =
+        serde_json::from_value::<provenant_records::custody::Scope>(manifest["scope"].clone())
+    else {
+        return Ok(HostWork::Outstanding);
+    };
+    // The disposition is sealed before settlement ends, so a crash can leave it
+    // beside a settlement that still has to read the view.
+    if !crate::settlement::is_complete(attempt, scope)? {
+        return Ok(HostWork::Pending);
     }
     // Staged paths and an unfinished merge are never imported: settlement keeps
-    // them in the private view for a person to resume.
-    for retained in ["retained-index.json", "private-merge-retained.json"] {
-        if crate::artifacts::read_sealed(attempt, retained, crate::RECORD_LIMIT)?.is_some() {
-            return Ok(false);
-        }
+    // them in the private view for a person to resume. Only recovery records
+    // them, so their absence proves nothing and the index is read below.
+    if retained_marker(attempt)? {
+        return Ok(HostWork::Outstanding);
     }
     let Some(head) = terminal_head(attempt)? else {
-        return Ok(false);
+        return Ok(HostWork::Pending);
     };
     // A view that cannot be read proves nothing, so it is kept.
-    Ok(crate::objects::view_ends_at(attempt, head).unwrap_or(false))
+    Ok(match crate::objects::view_holds_only(attempt, head) {
+        Ok(true) => HostWork::Held,
+        Ok(false) => HostWork::Outstanding,
+        Err(error) => HostWork::Unreadable(error.to_string()),
+    })
 }

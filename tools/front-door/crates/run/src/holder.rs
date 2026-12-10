@@ -1643,13 +1643,17 @@ impl RunStore {
                 .is_some();
         let already_retained =
             crate::artifacts::read_sealed(attempt, "retained-index.json", RECORD_LIMIT)?.is_some();
-        if !already_retained && (!staged_paths.is_empty() || merge_retained) {
+        // An index that cannot be read is kept like a staged one, and sealed so
+        // that nothing later collects the view on the strength of a clean read.
+        if !already_retained && (!staged_paths.is_empty() || merge_retained || unreadable) {
             crate::artifacts::seal(
                 attempt,
                 "retained-index.json",
                 &crate::db::bytes(&serde_json::json!({
                     "schema_version": 1, "scope": recovery.scope(), "paths": staged_paths,
-                    "operation": merge_retained.then_some("merge"),
+                    "operation": merge_retained
+                        .then_some("merge")
+                        .or(unreadable.then_some("unreadable")),
                 }))?,
                 RECORD_LIMIT,
             )?;

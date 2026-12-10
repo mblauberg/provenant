@@ -23,7 +23,10 @@ pub(crate) fn subdir(parent: &Directory, name: &OsStr, create: bool) -> Result<D
 /// It does not hold the worktree writer lock during deletion.
 /// The exception is rooted at the literal tmp entry of the per-attempt scratch
 /// root, never the attempt record directory (#3947).
+/// Every removal of an attempt's tmp comes through here, and the proof is the
+/// only way in: it shows the host holds the work in the writer's private view.
 pub(crate) fn remove_unreserved_terminal_temporary(
+    proof: &crate::scratch_proof::Disposable<'_>,
     scratch: &Directory,
     temporary: &std::path::Path,
     keep_going: &dyn Fn() -> bool,
@@ -34,8 +37,12 @@ pub(crate) fn remove_unreserved_terminal_temporary(
             path: temporary.to_owned(),
         });
     }
-    crate::short_temporary::remove(temporary);
     let name = OsStr::new("tmp");
+    // A proof covers one attempt's scratch, never another's.
+    if scratch.current_path()?.file_name() != Some(OsStr::new(&proof.id().to_string())) {
+        return Err(provenant_os::fs::FsError::PayloadMismatch { name: name.into() });
+    }
+    crate::short_temporary::remove(temporary);
     let metadata = match scratch.metadata_at(name, false) {
         Ok(metadata) => metadata,
         Err(error) if error.is_not_found() => return Ok(0),
