@@ -1,0 +1,3 @@
+## Behaviour changes
+### Lanes and settlement
+- Provenant no longer compiles `.agent-run` into lane access: writers read only the project scratch (`.provenant/scratch`), and the Git-transport lane-writable roots name only `.provenant`. A project that keeps lane-visible state in another directory must list it under `domains.lanes.projects.{project}.shared_paths` (read-write for that project's writers, empty by default, with its source shown in the launch receipt's `project_paths`); add the entry before upgrading. Provenant also stops treating a workspace `.agent-run` as a protected old state root (#4220).
