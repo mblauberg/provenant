@@ -1785,7 +1785,7 @@ fn unified_status_uses_one_row_contract_and_selects_attempts() {
     for row in rows.iter().filter(|row| row["kind"] == "attempt") {
         let target = provenant_cli::Target::parse(row["id"].as_str().unwrap()).unwrap();
         let resolved =
-            provenant_cli::target::resolve(&target, Want::Attempt { settled: false }, &[], |_| {
+            provenant_cli::target::resolve(&target, Want::Attempt { settled: false }, Vec::new, |_| {
                 Ok::<_, std::convert::Infallible>(Some(run.checkpoint.clone()))
             })
             .unwrap();
