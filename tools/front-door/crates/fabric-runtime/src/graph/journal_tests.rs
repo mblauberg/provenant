@@ -1241,7 +1241,7 @@ fn graphs_modified_since_skips_older_checkpoints_only() {
             .write(true)
             .open(&old)
             .unwrap()
-            .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(seconds))
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds))
             .unwrap();
     };
     let since = |micros| FileJournal::graph_ids_modified_since(&root, project, micros).unwrap();
