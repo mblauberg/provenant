@@ -1875,24 +1875,6 @@ pub(crate) fn run(
         }
         _ => Vec::new(),
     };
-    // Capture the shared journal cursor before initial reconciliation. Only
-    // values cross the worker boundary; SQLite connections remain thread local.
-    let graph_subscription = project.as_ref().ok().and_then(|(project, _)| {
-        crate::event_delivery::Journal::tip(&resolved.roots, *project)
-            .ok()
-            .map(|cursor| (resolved.roots.clone(), *project, cursor))
-    });
-    let event_paths = if graph_subscription.is_some() && !event_paths.is_empty() {
-        vec![
-            resolved
-                .roots
-                .state
-                .as_path()
-                .join(provenant_core::changes::FILE_NAME),
-        ]
-    } else {
-        event_paths
-    };
     let setup_fallback = project_error
         .or(pending_index_error)
         .or(observation_path_error);
@@ -2294,163 +2276,13 @@ pub(crate) fn run(
             std::thread::Builder::new()
                 .stack_size(provenant_fabric_runtime::graph::GRAPH_STACK_BYTES)
                 .spawn_scoped(scope, move || {
-                let mut journal = graph_subscription.and_then(|(roots, project, cursor)|
-                    crate::event_delivery::Journal::resume_graphs(roots, project, cursor).ok());
-                let mut last_graph_reconcile = Instant::now();
-                let mut session = None;
-                let mut observation_history = observation_history;
-                let mut pending = pending;
-                // Read once for rows that arrived after preflight or were not
-                // represented in its sample before waiting for an event.
-                for index in initial_reads {
-                    let Some((_, source)) = graph_sources
-                        .iter()
-                        .find(|(candidate, _)| *candidate == index)
-                    else {
-                        continue;
-                    };
-                    let reading = read(
-                        source,
-                        edge,
-                        &mut session,
-                        deadline,
-                        pr_read_timeout,
-                        &stop.cancel,
-                        workers,
-                    );
-                    observation_history.record(&reading, local_host.as_ref());
-                    sampled_readings.insert(index, reading.clone());
-                    let locally_represented =
-                        reading_locally_represented(&reading, local_host.as_ref());
-                    if locally_represented {
-                        remote_indices.remove(&index);
-                    } else {
-                        remote_indices.insert(index);
-                    }
-                    let finished = reading.done();
-                    if finished {
-                        remote_indices.remove(&index);
-                        pending.retain(|candidate| *candidate != index);
-                    }
-                    if let Ok(mut current) = observation.lock() {
-                        *current = observation_history.render(
-                            watcher.as_ref(),
-                            cadence,
-                            fallback_reason.as_deref(),
-                        );
-                    }
-                    if sender
-                        .send(Update {
-                            target: index,
-                            reading,
-                        })
-                        .is_err()
-                    {
-                        return;
-                    }
-                }
-                let mut next_remote_poll = Instant::now() + interval;
-                while !pending.is_empty() && !stop.cancel.is_cancelled() {
-                    let left = deadline.saturating_duration_since(Instant::now());
-                    if left.is_zero() {
-                        break;
-                    }
-                    let stall_after = pending
-                        .iter()
-                        .filter(|index| !remote_indices.contains(*index))
-                        .filter_map(|index| sampled_readings.get(index).cloned())
-                        .collect::<Vec<_>>();
-                    let stall_deadline = local_stall_wait(&stall_after, SystemTime::now())
-                        .map(|after| Instant::now() + after);
-                    let until_stall = stall_deadline
-                        .map(|due| due.saturating_duration_since(Instant::now()))
-                        .unwrap_or(left);
-                    let wake = if let Some(source) = watcher.as_mut() {
-                        let until_remote = if remote_indices.is_empty() {
-                            left
-                        } else {
-                            next_remote_poll.saturating_duration_since(Instant::now())
-                        };
-                        let wait_for = left
-                            .min(until_remote)
-                            .min(Duration::from_secs(60).saturating_sub(last_graph_reconcile.elapsed()))
-                            .min(until_stall);
-                        match source.wait(wait_for) {
-                            Ok(provenant_os::changes::watch::WaitOutcome::Changed) => {
-                                Some(GraphWake::Event)
-                            }
-                            Ok(provenant_os::changes::watch::WaitOutcome::TimedOut) => {
-                                if deadline.saturating_duration_since(Instant::now()).is_zero() {
-                                    break;
-                                }
-                                Some(timeout_wake(Instant::now(), stall_deadline))
-                            }
-                            Ok(provenant_os::changes::watch::WaitOutcome::Woken) => break,
-                            Err(error) => {
-                                watcher = None;
-                                fallback_reason = Some(format!("event source failed: {error}"));
-                                if let Ok(mut current) = observation.lock() {
-                                    *current = observation_history.render(
-                                        None,
-                                        cadence,
-                                        fallback_reason.as_deref(),
-                                    );
-                                }
-                                let left = deadline.saturating_duration_since(Instant::now());
-                                if !stop.pause(interval.min(left).min(until_stall)) {
-                                    break;
-                                }
-                                Some(if stall_deadline.is_some_and(|due| Instant::now() >= due) {
-                                    GraphWake::StallDeadline
-                                } else {
-                                    GraphWake::PacedFallback
-                                })
-                            }
-                        }
-                    } else {
-                        if !stop.pause(interval.min(left).min(until_stall)) {
-                            break;
-                        }
-                        Some(if stall_deadline.is_some_and(|due| Instant::now() >= due) {
-                            GraphWake::StallDeadline
-                        } else {
-                            GraphWake::PacedFallback
-                        })
-                    };
-                    let Some(wake) = wake else {
-                        continue;
-                    };
-                    // A local event may race with the remote cadence boundary.
-                    // Include remote targets whenever that absolute deadline has
-                    // elapsed, regardless of how often local events arrive.
-                    let remote_poll_due =
-                        !remote_indices.is_empty() && Instant::now() >= next_remote_poll;
-                    let mut reads = graph_reads_for_wake(&pending, &remote_indices, wake);
-                    let gap_due = last_graph_reconcile.elapsed() >= Duration::from_secs(60);
-                    if let Some(source) = journal.as_mut() {
-                        match source.drain_graphs() {
-                            Ok(graphs) if !gap_due => reads.retain(|index| {
-                                remote_indices.contains(index) || graph_sources.iter().any(|(candidate, source)|
-                                    candidate == index && matches!(source, Source::Graph(target) if graphs.contains(&target.name)))
-                            }),
-                            Ok(_) => { reads = pending.clone(); last_graph_reconcile = Instant::now(); }
-                            Err(_) => { journal = None; reads = pending.clone(); last_graph_reconcile = Instant::now(); }
-                        }
-                    } else if gap_due {
-                        reads = pending.clone();
-                        last_graph_reconcile = Instant::now();
-                    }
-                    include_due_remote_reads(
-                        &mut reads,
-                        &pending,
-                        &remote_indices,
-                        remote_poll_due,
-                    );
-                    let polled_remote = reads.iter().any(|index| remote_indices.contains(index));
-                    for index in reads {
-                        if stop.cancel.is_cancelled() {
-                            break;
-                        }
+                    let mut last_graph_reconcile = Instant::now();
+                    let mut session = None;
+                    let mut observation_history = observation_history;
+                    let mut pending = pending;
+                    // Read once for rows that arrived after preflight or were not
+                    // represented in its sample before waiting for an event.
+                    for index in initial_reads {
                         let Some((_, source)) = graph_sources
                             .iter()
                             .find(|(candidate, _)| *candidate == index)
@@ -2466,8 +2298,8 @@ pub(crate) fn run(
                             &stop.cancel,
                             workers,
                         );
-                        sampled_readings.insert(index, reading.clone());
                         observation_history.record(&reading, local_host.as_ref());
+                        sampled_readings.insert(index, reading.clone());
                         let locally_represented =
                             reading_locally_represented(&reading, local_host.as_ref());
                         if locally_represented {
@@ -2497,10 +2329,158 @@ pub(crate) fn run(
                             return;
                         }
                     }
-                    if polled_remote {
-                        next_remote_poll = Instant::now() + interval;
+                    let mut next_remote_poll = Instant::now() + interval;
+                    while !pending.is_empty() && !stop.cancel.is_cancelled() {
+                        let left = deadline.saturating_duration_since(Instant::now());
+                        if left.is_zero() {
+                            break;
+                        }
+                        let stall_after = pending
+                            .iter()
+                            .filter(|index| !remote_indices.contains(*index))
+                            .filter_map(|index| sampled_readings.get(index).cloned())
+                            .collect::<Vec<_>>();
+                        let stall_deadline = local_stall_wait(&stall_after, SystemTime::now())
+                            .map(|after| Instant::now() + after);
+                        let until_stall = stall_deadline
+                            .map(|due| due.saturating_duration_since(Instant::now()))
+                            .unwrap_or(left);
+                        let wake = if let Some(source) = watcher.as_mut() {
+                            let until_remote = if remote_indices.is_empty() {
+                                left
+                            } else {
+                                next_remote_poll.saturating_duration_since(Instant::now())
+                            };
+                            let wait_for = left
+                                .min(until_remote)
+                                .min(
+                                    Duration::from_secs(60)
+                                        .saturating_sub(last_graph_reconcile.elapsed()),
+                                )
+                                .min(until_stall);
+                            match source.wait(wait_for) {
+                                Ok(provenant_os::changes::watch::WaitOutcome::Changed) => {
+                                    Some(GraphWake::Event)
+                                }
+                                Ok(provenant_os::changes::watch::WaitOutcome::TimedOut) => {
+                                    if deadline.saturating_duration_since(Instant::now()).is_zero()
+                                    {
+                                        break;
+                                    }
+                                    Some(timeout_wake(Instant::now(), stall_deadline))
+                                }
+                                Ok(provenant_os::changes::watch::WaitOutcome::Woken) => break,
+                                Err(error) => {
+                                    watcher = None;
+                                    fallback_reason = Some(format!("event source failed: {error}"));
+                                    if let Ok(mut current) = observation.lock() {
+                                        *current = observation_history.render(
+                                            None,
+                                            cadence,
+                                            fallback_reason.as_deref(),
+                                        );
+                                    }
+                                    let left = deadline.saturating_duration_since(Instant::now());
+                                    if !stop.pause(interval.min(left).min(until_stall)) {
+                                        break;
+                                    }
+                                    Some(
+                                        if stall_deadline.is_some_and(|due| Instant::now() >= due) {
+                                            GraphWake::StallDeadline
+                                        } else {
+                                            GraphWake::PacedFallback
+                                        },
+                                    )
+                                }
+                            }
+                        } else {
+                            if !stop.pause(interval.min(left).min(until_stall)) {
+                                break;
+                            }
+                            Some(if stall_deadline.is_some_and(|due| Instant::now() >= due) {
+                                GraphWake::StallDeadline
+                            } else {
+                                GraphWake::PacedFallback
+                            })
+                        };
+                        let Some(wake) = wake else {
+                            continue;
+                        };
+                        // A local event may race with the remote cadence boundary.
+                        // Include remote targets whenever that absolute deadline has
+                        // elapsed, regardless of how often local events arrive.
+                        let remote_poll_due =
+                            !remote_indices.is_empty() && Instant::now() >= next_remote_poll;
+                        let mut reads = graph_reads_for_wake(&pending, &remote_indices, wake);
+                        let gap_due = last_graph_reconcile.elapsed() >= Duration::from_secs(60);
+                        // A graph's own files changed, so reread each named graph; the
+                        // observation log can trail its checkpoint and is not consulted.
+                        if gap_due {
+                            reads = pending.clone();
+                            last_graph_reconcile = Instant::now();
+                        }
+                        include_due_remote_reads(
+                            &mut reads,
+                            &pending,
+                            &remote_indices,
+                            remote_poll_due,
+                        );
+                        let polled_remote =
+                            reads.iter().any(|index| remote_indices.contains(index));
+                        for index in reads {
+                            if stop.cancel.is_cancelled() {
+                                break;
+                            }
+                            let Some((_, source)) = graph_sources
+                                .iter()
+                                .find(|(candidate, _)| *candidate == index)
+                            else {
+                                continue;
+                            };
+                            let reading = read(
+                                source,
+                                edge,
+                                &mut session,
+                                deadline,
+                                pr_read_timeout,
+                                &stop.cancel,
+                                workers,
+                            );
+                            sampled_readings.insert(index, reading.clone());
+                            observation_history.record(&reading, local_host.as_ref());
+                            let locally_represented =
+                                reading_locally_represented(&reading, local_host.as_ref());
+                            if locally_represented {
+                                remote_indices.remove(&index);
+                            } else {
+                                remote_indices.insert(index);
+                            }
+                            let finished = reading.done();
+                            if finished {
+                                remote_indices.remove(&index);
+                                pending.retain(|candidate| *candidate != index);
+                            }
+                            if let Ok(mut current) = observation.lock() {
+                                *current = observation_history.render(
+                                    watcher.as_ref(),
+                                    cadence,
+                                    fallback_reason.as_deref(),
+                                );
+                            }
+                            if sender
+                                .send(Update {
+                                    target: index,
+                                    reading,
+                                })
+                                .is_err()
+                            {
+                                return;
+                            }
+                        }
+                        if polled_remote {
+                            next_remote_poll = Instant::now() + interval;
+                        }
                     }
-                }
                 })
                 .map_err(graph_wait_spawn_error)?;
         }

@@ -102,6 +102,26 @@ pub(crate) fn append_observation(
     let dedup = format!("observation:{}", observation.id);
     append(tx, &record, Some(&dedup))
 }
+/// The graph, attempt and pull requests an observation concerns.
+pub(crate) fn observation_subjects(observation: &ObservationEvent) -> Vec<String> {
+    use provenant_os::changes::observed;
+    let detail = &observation.detail;
+    let mut subjects = Vec::new();
+    subjects.extend(observation.lineage.attempt.map(observed::attempt));
+    subjects.extend(detail["graph"].as_str().map(observed::graph));
+    if let Some(repository) = detail["repository"].as_str() {
+        let numbers = detail["number"].as_u64().into_iter().chain(
+            detail["pull_requests"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|number| number.as_u64()),
+        );
+        subjects.extend(numbers.map(|number| observed::pull_request(repository, number)));
+    }
+    subjects
+}
+
 impl Store {
     /// Index a source observation. The source supplies a stable identity and
     /// timestamp; the store assigns the project cursor on replay.
@@ -111,7 +131,17 @@ impl Store {
         at: WallTime,
         request: &Request<'_>,
     ) -> Result<i64> {
-        self.write(request, |tx| append_observation(tx, observation, at))
+        let seq = self.write(request, SILENT, |tx| {
+            append_observation(tx, observation, at)
+        })?;
+        self.observed(&[observation_subjects(observation)]);
+        Ok(seq)
+    }
+
+    /// Wake the waiters on each subject. Called after the commit that recorded
+    /// their observation, so a woken reader finds it.
+    pub(crate) fn observed(&self, subjects: &[Vec<String>]) {
+        provenant_os::changes::observed::touch(self.state_root.as_path(), &subjects.concat());
     }
 
     /// Latest project observation cursor, captured before a subscriber reconciles.
@@ -166,7 +196,7 @@ impl Store {
         if record.kind != EventKind::Note {
             return Err(Error::Invalid("note kind"));
         }
-        self.write(request, |tx| append(tx, record, dedup))
+        self.write(request, VISIBLE, |tx| append(tx, record, dedup))
     }
     /// Read-only replay. The final returned seq is the next `after` value.
     pub fn events(
@@ -225,7 +255,7 @@ impl Store {
         if seq < 0 {
             return Err(Error::Invalid("event cursor"));
         }
-        self.write(request,|tx| {
+        self.write(request, SILENT, |tx| {
             let highest:i64=tx.query_row("SELECT coalesce(max(seq),0) FROM events WHERE project=?",[project.to_string()],|r|r.get(0))?;
             if seq>highest { return Err(Error::Invalid("event cursor")); }
             tx.execute("INSERT INTO event_cursors (project, consumer, seq) VALUES(?,?,?) ON CONFLICT(project,consumer) DO UPDATE SET seq=max(seq,excluded.seq)",params![project.to_string(),consumer.to_string(),seq])?;

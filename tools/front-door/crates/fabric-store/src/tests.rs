@@ -66,6 +66,53 @@ fn fabric_commits_signal_inbox_and_board() {
     assert!(board.board > after.board);
 }
 
+// An observation is machine traffic: it wakes the waiters on its own subject and
+// never the inbox or board, which a person watches.
+#[test]
+fn an_observation_wakes_its_subject_and_not_the_inbox_or_board() {
+    use provenant_records::lane_contract::{
+        Coverage, ObservationCursor, ObservationEvent, ObservationKind, ObservationLineage,
+    };
+    let fixture = Fixture::new();
+    let store = fixture.open();
+    store
+        .send(&message(&fixture, 5), &fixture.request())
+        .unwrap();
+    let before = provenant_os::changes::read(fixture.root.as_path()).unwrap();
+    let observation = ObservationEvent {
+        header: RecordHeader::V1,
+        id: "graph-checkpoint-1".into(),
+        cursor: ObservationCursor {
+            project: project(),
+            seq: 0,
+        },
+        lineage: ObservationLineage {
+            attempt: None,
+            parent_attempt: None,
+            work: None,
+            extra: Default::default(),
+        },
+        kind: ObservationKind::CheckRun,
+        coverage: Coverage::Partial,
+        detail: serde_json::json!({"graph":"g1"}),
+        extra: Default::default(),
+    };
+    let subjects = [provenant_os::changes::observed::graph("g1")];
+    let mut watcher = provenant_os::changes::watch::Watcher::subscribe(
+        &provenant_os::changes::observed::watched(fixture.root.as_path(), &subjects),
+    )
+    .unwrap();
+    store
+        .append_observation(&observation, fixture.now(), &fixture.request())
+        .unwrap();
+    let after = provenant_os::changes::read(fixture.root.as_path()).unwrap();
+    assert_eq!((before.inbox, before.board), (after.inbox, after.board));
+    assert_eq!(
+        watcher.wait(std::time::Duration::from_secs(2)).unwrap(),
+        provenant_os::changes::watch::WaitOutcome::Changed
+    );
+}
+
 #[test]
 fn signal_failure_reports_a_committed_fabric_write() {
     let fixture = Fixture::new();

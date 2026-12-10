@@ -83,6 +83,14 @@ stored cursor that advances after each line is flushed, so it records delivery t
 consumer's processing, and a crash before the cursor write can redeliver a line.
 - Why: waiters and consumers need one replayable stream without a second source of truth.
 
+An append wakes only the waiters on its subject, through a small wake file per graph, attempt
+or pull request under `observed/` (hashed into 64 files, so a collision costs one reread), and
+`events --follow` through one file for all. It never bumps the inbox or board generations in
+`changes.json`, which people and apps watch: a store write must declare which scopes it touches
+(`VISIBLE` or `SILENT`). A graph wait watches its own graph files and rereads its named graphs.
+- Why: graph checkpoints append about once a second, and waking every reader for each one cost
+  a core.
+
 The host tick owns ingestion; chairs never own a listener. `domains.wait.forge_source` selects
 `auto`, `webhook` or `poll`, with its origin retained in diagnostics. `auto` and `webhook` try
 the official `gh-webhook` extension (repository admin permission) and warn and fall back to one

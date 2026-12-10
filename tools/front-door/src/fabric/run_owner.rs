@@ -2116,14 +2116,16 @@ impl BinaryRunOwner<'_> {
                 )
                 .ok();
                 let event_paths = if journal.is_some() {
-                    vec![
-                        self.factory
-                            .context
-                            .roots
-                            .state
-                            .as_path()
-                            .join(provenant_core::changes::FILE_NAME),
-                    ]
+                    // Each target's own wake file, so other lanes' observations stay quiet.
+                    provenant_os::changes::observed::watched(
+                        self.factory.context.roots.state.as_path(),
+                        &local_indices
+                            .iter()
+                            .map(|index| {
+                                provenant_os::changes::observed::attempt(targets[*index].attempt)
+                            })
+                            .collect::<Vec<_>>(),
+                    )
                 } else {
                     local_session
                         .as_ref()

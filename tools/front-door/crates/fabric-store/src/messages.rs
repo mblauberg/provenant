@@ -131,7 +131,9 @@ pub(crate) fn insert_message(tx: &rusqlite::Connection, message: &Message) -> Re
 impl Store {
     /// IDs and timestamps are frozen by the caller before any BUSY retry.
     pub fn send(&self, message: &Message, request: &Request<'_>) -> Result<()> {
-        self.write(request, |tx| insert_message(tx, message).map(|_| ()))
+        self.write(request, VISIBLE, |tx| {
+            insert_message(tx, message).map(|_| ())
+        })
     }
     pub fn mail_cursor(
         &self,
@@ -205,7 +207,7 @@ impl Store {
         if seq < 0 {
             return Err(Error::Invalid("mail cursor"));
         }
-        self.write(request,|tx| {
+        self.write(request, VISIBLE, |tx| {
             let at = request.clock.wall_now()?;
             let highest:i64=tx.query_row("SELECT coalesce(max(seq),0) FROM deliveries WHERE project=? AND recipient=?",params![project.to_string(),recipient.to_string()],|r|r.get(0))?;
             if seq>highest { return Err(Error::Invalid("mail cursor")); }
