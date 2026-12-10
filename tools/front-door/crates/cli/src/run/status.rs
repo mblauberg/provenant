@@ -117,7 +117,7 @@ pub fn project_retained_attempt_with_census(
     let cancel = CancelToken::new();
     let call = request(&clock, &cancel)?;
     let session = read_session(edge, &call)?;
-    let record = session.store.record(id, &call)?;
+    let record = session.store.record_observed(id, &call)?;
     Ok(project_lane_with_census(
         &record,
         &[],

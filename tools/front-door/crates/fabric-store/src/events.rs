@@ -102,6 +102,12 @@ pub(crate) fn append_observation(
     let dedup = format!("observation:{}", observation.id);
     append(tx, &record, Some(&dedup))
 }
+/// Whether an observation concerns a lane attempt or a pull request, as run and
+/// pull-request waiters need; graph checkpoints and the like do not.
+fn concerns_a_run(observation: &ObservationEvent) -> bool {
+    observation.lineage.attempt.is_some() || observation.detail["repository"].is_string()
+}
+
 impl Store {
     /// Index a source observation. The source supplies a stable identity and
     /// timestamp; the store assigns the project cursor on replay.
@@ -111,7 +117,17 @@ impl Store {
         at: WallTime,
         request: &Request<'_>,
     ) -> Result<i64> {
-        self.write(request, |tx| append_observation(tx, observation, at))
+        let seq = self.write(request, SILENT, |tx| {
+            append_observation(tx, observation, at)
+        })?;
+        self.observed(concerns_a_run(observation));
+        Ok(seq)
+    }
+
+    /// Wake the observation waiters. Called after the commit that recorded the
+    /// observation, so a woken reader finds it.
+    pub(crate) fn observed(&self, concerns_a_run: bool) {
+        provenant_os::changes::observed::touch(self.state_root.as_path(), concerns_a_run);
     }
 
     /// Latest project observation cursor, captured before a subscriber reconciles.
@@ -166,7 +182,7 @@ impl Store {
         if record.kind != EventKind::Note {
             return Err(Error::Invalid("note kind"));
         }
-        self.write(request, |tx| append(tx, record, dedup))
+        self.write(request, VISIBLE, |tx| append(tx, record, dedup))
     }
     /// Read-only replay. The final returned seq is the next `after` value.
     pub fn events(
@@ -225,7 +241,7 @@ impl Store {
         if seq < 0 {
             return Err(Error::Invalid("event cursor"));
         }
-        self.write(request,|tx| {
+        self.write(request, SILENT, |tx| {
             let highest:i64=tx.query_row("SELECT coalesce(max(seq),0) FROM events WHERE project=?",[project.to_string()],|r|r.get(0))?;
             if seq>highest { return Err(Error::Invalid("event cursor")); }
             tx.execute("INSERT INTO event_cursors (project, consumer, seq) VALUES(?,?,?) ON CONFLICT(project,consumer) DO UPDATE SET seq=max(seq,excluded.seq)",params![project.to_string(),consumer.to_string(),seq])?;

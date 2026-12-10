@@ -409,23 +409,20 @@ fn live(
     if let Some(error) = &launch_error {
         row.error_code = Some(error.code().to_owned());
     }
-    // Subscribe to committed host markers before the first authoritative read.
-    let mut journal = crate::event_delivery::Journal::for_project(
-        factory.context.roots.clone(),
-        factory.context.identity.project,
-    )
-    .ok();
+    // Subscribe to this graph's own files before the first authoritative read.
     let (mut watcher, setup_error) =
-        match provenant_os::changes::watch::Watcher::subscribe(&[factory
-            .context
-            .roots
-            .state
-            .as_path()
-            .join(provenant_core::changes::FILE_NAME)])
-        {
-            Ok(watcher) if journal.is_some() => (Some(watcher), None),
-            Ok(_) => (None, Some("shared event journal unavailable".to_owned())),
-            Err(error) => (None, Some(error.to_string())),
+        match provenant_fabric_runtime::graph::FileJournal::observation_paths(
+            &factory.context.roots.state,
+            factory.context.identity.project,
+            &name,
+        )
+        .map_err(|error| error.to_string())
+        .and_then(|paths| {
+            provenant_os::changes::watch::Watcher::subscribe(&paths)
+                .map_err(|error| error.to_string())
+        }) {
+            Ok(watcher) => (Some(watcher), None),
+            Err(error) => (None, Some(error)),
         };
     row.observation = Some(crate::status_wait::observation_text(
         watcher.as_ref(),
@@ -447,6 +444,11 @@ fn live(
             mark_settlement_wait_expired(row);
             return Ok(());
         }
+        let seen = crate::status_wait::checkpoint_stamp(
+            &factory.context.roots.state,
+            factory.context.identity.project,
+            &name,
+        );
         let run = factory.graph(
             GraphInput::Status {
                 extra: Default::default(),
@@ -474,14 +476,13 @@ fn live(
             if let Some(outcome) = native_wait {
                 match outcome {
                     Ok(provenant_os::changes::watch::WaitOutcome::Changed) => {
-                        refresh_status = match journal.as_mut().map(|source| source.drain_graphs())
-                        {
-                            Some(Ok(graphs)) => graphs.contains(&name),
-                            _ => {
-                                journal = None;
-                                true
-                            }
-                        };
+                        // Any graph's save wakes the project directory watch; reread
+                        // only when this graph's own checkpoint moved.
+                        refresh_status = crate::status_wait::checkpoint_stamp(
+                            &factory.context.roots.state,
+                            factory.context.identity.project,
+                            &name,
+                        ) != seen;
                     }
                     Ok(provenant_os::changes::watch::WaitOutcome::TimedOut) => {
                         refresh_status = factory

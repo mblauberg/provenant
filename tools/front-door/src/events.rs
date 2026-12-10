@@ -145,11 +145,9 @@ fn stream(
     // Subscribe before the first replay so an append cannot fall between the
     // initial read and registration. Hints are advisory; timeout rereads heal gaps.
     let mut watcher = if follow {
-        Some(Watcher::subscribe(&[resolved
-            .roots
-            .state
-            .as_path()
-            .join(provenant_core::changes::FILE_NAME)])?)
+        Some(Watcher::subscribe(&[
+            provenant_os::changes::observed::all(resolved.roots.state.as_path()),
+        ])?)
     } else {
         None
     };

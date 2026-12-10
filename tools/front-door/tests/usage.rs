@@ -53,6 +53,7 @@ fn cli_usage_records_exclude_arguments_prompts_and_results() -> Result {
                 "exit_code",
                 "outcome",
                 "duration_ms",
+                "cpu_ms",
                 "timestamp",
                 "account_identity",
             ]

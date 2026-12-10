@@ -722,11 +722,7 @@ impl RunStore {
     /// The record read for view paths. It reports the published checkpoint
     /// without syncing it, so status, lane listings and output paging do not
     /// pay a durable flush per history row.
-    pub(crate) fn record_observed(
-        &self,
-        id: AttemptId,
-        call: &Request<'_>,
-    ) -> Result<AttemptRecord> {
+    pub fn record_observed(&self, id: AttemptId, call: &Request<'_>) -> Result<AttemptRecord> {
         self.read_record(id, call, RecordRead::Observed)
     }
     /// Read an attempt record for recovery. A record whose bytes no longer

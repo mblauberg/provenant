@@ -39,6 +39,42 @@ final class OverviewModelTests: XCTestCase {
         model.stop()
     }
 
+    func testClosedMenuReadsAtMostEveryThirtySecondsAndOpeningReadsAtOnce() {
+        var reads: [(QuotaModel.OverviewResult) -> Void] = []
+        var scheduled: [(TimeInterval, () -> Void)] = []
+        var uptime: TimeInterval = 0
+        let model = QuotaModel(overviewReader: { _, completion in reads.append(completion) },
+                               schedule: { scheduled.append(($0, $1)) }, uptime: { uptime }, panelOpen: false)
+        let overview = ConsoleOverview(needsYou: [], lanes: [], counts: .init(needsYou: 0, running: 0, attention: 0),
+                                       coverage: .init(scope: "local", inbox: "complete", runs: "complete", nestedRuns: "unavailable"))
+        model.refreshLanes(force: true)
+        reads.removeFirst()((nil, .success(overview)))
+        // Activity while the menu is closed waits for the closed floor, measured from the last read.
+        uptime = 5
+        model.refreshLanes(force: true)
+        XCTAssertTrue(reads.isEmpty)
+        XCTAssertEqual(scheduled.map(\.0), [QuotaModel.closedReadInterval - 5])
+        // Opening the menu reads at once, and the deferred read it replaced does nothing.
+        model.overviewPanelOpened()
+        XCTAssertEqual(reads.count, 1)
+        reads.removeFirst()((nil, .success(overview)))
+        uptime = 30
+        scheduled.removeFirst().1()
+        XCTAssertTrue(reads.isEmpty)
+        // While open the short floor applies; closing it restores the long one.
+        model.refreshLanes(force: true)
+        reads.removeFirst()((nil, .success(overview)))
+        uptime = 31
+        model.refreshLanes(force: true)
+        XCTAssertEqual(scheduled.map(\.0), [QuotaModel.openReadInterval - 1])
+        model.panelClosed()
+        uptime = 32
+        scheduled.removeFirst().1()
+        XCTAssertTrue(reads.isEmpty)
+        XCTAssertEqual(scheduled.map(\.0), [QuotaModel.closedReadInterval - 2])
+        model.stop()
+    }
+
     func testShutdownDiscardsScheduledRerun() {
         var reads: [(QuotaModel.OverviewResult) -> Void] = []
         var scheduled: [(TimeInterval, () -> Void)] = []

@@ -2387,6 +2387,8 @@ impl RunStore {
             crate::tests::crash_at("transaction");
             Ok(())
         })?;
+        // Wake the run waiters at the terminal commit, not when its reactions finish.
+        provenant_os::changes::observed::touch(self.context.state_root.as_path(), true);
         // A stop accepted after the decision read cancel.json (but before this
         // commit became visible) is acknowledged here from the host-sealed,
         // scope- and requester-checked request, not from mutable lane state.

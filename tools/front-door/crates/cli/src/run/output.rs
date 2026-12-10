@@ -1287,7 +1287,7 @@ pub fn attempt_provider(
     let (_, store) = open_read_only(edge, &call)?;
     let record = store
         .ok_or(run::RunError::NotFound)?
-        .record(attempt, &call)?;
+        .record_observed(attempt, &call)?;
     Ok([&record.applied_route, &record.resolved_route]
         .into_iter()
         .flatten()

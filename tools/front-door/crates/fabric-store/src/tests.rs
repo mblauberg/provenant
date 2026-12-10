@@ -66,6 +66,53 @@ fn fabric_commits_signal_inbox_and_board() {
     assert!(board.board > after.board);
 }
 
+// An observation is machine traffic: it wakes the observation followers and never
+// the inbox or board, which a person watches.
+#[test]
+fn an_observation_wakes_its_followers_and_not_the_inbox_or_board() {
+    use provenant_records::lane_contract::{
+        Coverage, ObservationCursor, ObservationEvent, ObservationKind, ObservationLineage,
+    };
+    let fixture = Fixture::new();
+    let store = fixture.open();
+    store
+        .send(&message(&fixture, 5), &fixture.request())
+        .unwrap();
+    let before = provenant_os::changes::read(fixture.root.as_path()).unwrap();
+    let observation = ObservationEvent {
+        header: RecordHeader::V1,
+        id: "graph-checkpoint-1".into(),
+        cursor: ObservationCursor {
+            project: project(),
+            seq: 0,
+        },
+        lineage: ObservationLineage {
+            attempt: None,
+            parent_attempt: None,
+            work: None,
+            extra: Default::default(),
+        },
+        kind: ObservationKind::CheckRun,
+        coverage: Coverage::Partial,
+        detail: serde_json::json!({"graph":"g1"}),
+        extra: Default::default(),
+    };
+    let mut watcher =
+        provenant_os::changes::watch::Watcher::subscribe(&[provenant_os::changes::observed::all(
+            fixture.root.as_path(),
+        )])
+        .unwrap();
+    store
+        .append_observation(&observation, fixture.now(), &fixture.request())
+        .unwrap();
+    let after = provenant_os::changes::read(fixture.root.as_path()).unwrap();
+    assert_eq!((before.inbox, before.board), (after.inbox, after.board));
+    assert_eq!(
+        watcher.wait(std::time::Duration::from_secs(2)).unwrap(),
+        provenant_os::changes::watch::WaitOutcome::Changed
+    );
+}
+
 #[test]
 fn signal_failure_reports_a_committed_fabric_write() {
     let fixture = Fixture::new();
@@ -973,4 +1020,52 @@ fn custody_is_host_owned_and_does_not_read_lane_writable_rows() {
             .unwrap(),
         Some(record)
     );
+}
+
+// A mark lost to a crash or power cut leaves the settled record agreeing with the
+// pending token for good. The record's age, not a later mark, must end it.
+#[test]
+fn a_settled_answer_hint_expires_and_a_damaged_one_never_reads_clear() {
+    use crate::answer_hint::{CLEAR_MICROS, Hint, mark, read_at, settle, token};
+    let fixture = Fixture::new();
+    let root = &fixture.root;
+    let settled = root.as_path().join("hooks/answers/settled/chair");
+    mark(root, "chair");
+    settle(root, "chair", &token(root, "chair"));
+    let at: i64 = std::fs::read_to_string(&settled)
+        .unwrap()
+        .rsplit_once('\n')
+        .unwrap()
+        .1
+        .parse()
+        .unwrap();
+    assert_eq!(read_at(root, "chair", Some(at)), Hint::Clear);
+    assert_eq!(
+        read_at(root, "chair", Some(at + CLEAR_MICROS - 1)),
+        Hint::Clear
+    );
+    assert_eq!(
+        read_at(root, "chair", Some(at + CLEAR_MICROS)),
+        Hint::Unknown,
+        "expired"
+    );
+    assert_eq!(
+        read_at(root, "chair", Some(at - 1)),
+        Hint::Unknown,
+        "clock set back"
+    );
+    assert_eq!(read_at(root, "chair", None), Hint::Unknown, "no clock");
+    // Empty, torn, undated and misdated records are never trusted.
+    for damaged in [
+        "",
+        "
+",
+        &token(root, "chair"),
+        "1-2-3
+soon",
+        "1-2",
+    ] {
+        std::fs::write(&settled, damaged).unwrap();
+        assert_ne!(read_at(root, "chair", Some(at)), Hint::Clear, "{damaged:?}");
+    }
 }

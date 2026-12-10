@@ -1243,7 +1243,7 @@ fn enrich_status_rows_with_facts(
             let Some(store) = &facts.store else {
                 continue;
             };
-            match store.record(attempt, &facts.call) {
+            match store.record_observed(attempt, &facts.call) {
                 Ok(record) => {
                     let waits = store.lane_waits(std::slice::from_ref(&record), &facts.call);
                     (record, waits, None)

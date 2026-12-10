@@ -364,7 +364,8 @@ mod tests {
             progress.closed,
             "closed outcomes stop active polling without deleting subscriptions"
         );
-        let mut resumed = Journal::resume_graphs(roots.clone(), project, cursor).unwrap();
+        let mut resumed = Journal::for_project(roots.clone(), project).unwrap();
+        resumed.cursor = cursor;
         assert_eq!(
             resumed
                 .next_pr("owner/repo", 7, Duration::ZERO, &cancel)

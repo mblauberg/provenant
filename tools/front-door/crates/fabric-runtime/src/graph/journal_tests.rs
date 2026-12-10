@@ -725,7 +725,7 @@ fn terminal_checkpoint_with_superseded_header_is_retired() {
         .unwrap()
     );
     assert!(!path.exists());
-    // Spec: docs/specs/agent-native.md#31-progress-without-tick — a retired
+    // Spec: docs/specs/agent-native.md#31-who-advances-a-graph — a retired
     // graph is archived under the graph directory, never deleted.
     let retired = root
         .as_path()

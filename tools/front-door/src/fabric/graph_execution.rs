@@ -716,6 +716,8 @@ pub(crate) fn tick_graphs(
         }
     }
     let due: Vec<String> = subjects.iter().map(|(key, _, _)| key.clone()).collect();
+    cursor.forget_but(&due);
+    let mut rested = false;
     let order = cursor.order(&due);
     subjects.sort_by_key(|(key, _, _)| {
         order
@@ -727,8 +729,17 @@ pub(crate) fn tick_graphs(
         if deadline.is_expired(SystemClock::new().mono_now()) {
             break;
         }
+        // A graph that advanced nothing on its last visit waits, for `REST_SECONDS`, until
+        // its checkpoint changes. The pass spends its budget on the rest. The stamp is
+        // taken before the visit, so a save during it ends the rest.
+        let stamp = checkpoint_stamp(&resolved.roots.state, binding.project_id(), &id);
+        if cursor.skip_if_resting(&key, now, &stamp) {
+            rested = true;
+            continue;
+        }
         let subject_deadline = deadline.child(SystemClock::new().mono_now(), subject_budget);
         let retry_subject = std::cell::Cell::new(false);
+        let noted = std::cell::Cell::new(crate::tick::Visit::Nothing);
         macro_rules! skip_subject {
             () => {{
                 cursor.advance(&key, false);
@@ -898,12 +909,19 @@ pub(crate) fn tick_graphs(
                         )?;
                         report.warnings.push(reason);
                     }
+                    // Restoring the worktree does not change the checkpoint.
+                    noted.set(crate::tick::Visit::Transient);
                     return Ok(false);
                 }
                 Err(error) => return Err(error.into()),
                 Ok(_) => {}
             }
             if !due_at_start || !graph_wake_due(&checkpoint, clock.wall_now()?) {
+                // A cancelled graph with nothing left to settle has nothing to advance.
+                if checkpoint.cancelled {
+                    journal.clear_stale_pending()?;
+                    noted.set(crate::tick::Visit::Stuck);
+                }
                 return Ok(false);
             }
             drop(journal);
@@ -964,6 +982,12 @@ pub(crate) fn tick_graphs(
                 _ => Ok(false),
             }
         })();
+        let visit = match &result {
+            Ok(true) => crate::tick::Visit::Advanced,
+            Err(_) => crate::tick::Visit::Transient,
+            Ok(false) if retry_subject.get() => crate::tick::Visit::Busy,
+            Ok(false) => noted.get(),
+        };
         match result {
             Ok(true) => {
                 report.advanced += 1;
@@ -987,15 +1011,21 @@ pub(crate) fn tick_graphs(
                 report.errors.push(format!("{project}/{id}: {reason}"));
             }
         }
-        if subject_deadline.is_expired(SystemClock::new().mono_now()) {
-            retry_subject.set(true);
-        }
-        cursor.advance(&key, retry_subject.get());
+        // A graph that overran its budget with nothing to show rests, so it cannot take
+        // every pass from the others; one that advanced is retried first.
+        let overran = subject_deadline.is_expired(SystemClock::new().mono_now());
+        cursor.finish(&key, now, stamp, visit, overran);
         if let Err(error) =
             crate::tick::publish(&directory, "cursor-graphs.json", "tick-cursor", &cursor)
         {
             report.warnings.push(format!("cursor: {error}"));
         }
+    }
+    if rested
+        && let Err(error) =
+            crate::tick::publish(&directory, "cursor-graphs.json", "tick-cursor", &cursor)
+    {
+        report.warnings.push(format!("cursor: {error}"));
     }
     if deadline.is_expired(SystemClock::new().mono_now()) {
         return Ok(report);
@@ -1007,11 +1037,38 @@ pub(crate) fn tick_graphs(
     Ok(report)
 }
 
+/// Changes whenever the graph's checkpoint is saved, so any save ends a rest.
+fn checkpoint_stamp(
+    state: &provenant_core::StateRoot,
+    project: provenant_core::ProjectId,
+    id: &str,
+) -> String {
+    use provenant_fabric_runtime::graph::FileJournal;
+    use std::os::unix::fs::MetadataExt;
+    FileJournal::observation_paths(state, project, id)
+        .ok()
+        .and_then(|paths| std::fs::metadata(paths.get(1)?).ok())
+        .map_or_else(String::new, |meta| {
+            format!("{}:{}:{}", meta.len(), meta.mtime(), meta.mtime_nsec())
+        })
+}
+
+/// Work the checkpoint alone shows is due: a queued steer, or a timer that has run
+/// out. `wake_at` is the earliest of the graph's timers, launch-retry backoffs
+/// included. A cancelled graph has no timers.
+pub(super) fn graph_work_due(
+    checkpoint: &provenant_fabric_runtime::graph::GraphCheckpoint,
+    now: provenant_core::WallTime,
+) -> bool {
+    checkpoint.pending_steers.has_pending()
+        || (!checkpoint.cancelled && checkpoint.wake_at.is_some_and(|deadline| now >= deadline))
+}
+
 pub(super) fn graph_wake_due(
     checkpoint: &provenant_fabric_runtime::graph::GraphCheckpoint,
     now: provenant_core::WallTime,
 ) -> bool {
-    if checkpoint.pending_steers.has_pending() {
+    if graph_work_due(checkpoint, now) {
         return true;
     }
     if checkpoint.cancelled {

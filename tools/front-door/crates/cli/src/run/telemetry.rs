@@ -193,7 +193,7 @@ pub(super) fn stats_inner(
     let declarations = declaration_row(selected.iter().filter_map(|fact| {
         store
             .as_ref()
-            .and_then(|store| store.record(fact.attempt_id, &call).ok())
+            .and_then(|store| store.record_observed(fact.attempt_id, &call).ok())
             .map(|record| (record.declarations, record.declaration_source))
     }));
     let mut route_evidence = Vec::new();
@@ -201,12 +201,12 @@ pub(super) fn stats_inner(
     for fact in &selected {
         let record = store
             .as_ref()
-            .and_then(|store| store.record(fact.attempt_id, &call).ok());
+            .and_then(|store| store.record_observed(fact.attempt_id, &call).ok());
         let access = record.as_ref().and_then(|record| {
             let store = store.as_ref()?;
             let request = requests
                 .entry(record.attempt_id)
-                .or_insert_with(|| store.request(record.attempt_id, &call).ok());
+                .or_insert_with(|| store.request_observed(record.attempt_id, &call).ok());
             let task = &request.as_ref()?.task;
             Some(
                 if task.writer.is_some() {

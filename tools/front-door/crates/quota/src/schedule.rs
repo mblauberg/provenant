@@ -71,6 +71,32 @@ fn add(now: i64, seconds: u64) -> Result<i64, QuotaError> {
     now.checked_add(i64::try_from(seconds).map_err(|_| QuotaError::TimeRange)?)
         .ok_or(QuotaError::TimeRange)
 }
+/// The longest the timer waits for a spent account's reset. A reset that is far off, or
+/// wrong, then costs a probe an hour, never the account's probing for good.
+const SPENT_WAIT_CAP_SECONDS: i64 = RETRY_AFTER_CAP_SECONDS as i64;
+
+/// When a spent account's windows next reopen: the soonest reset, after `at`, of a window
+/// that is fully used. Only windows that bind count, as in routing: partial coverage never
+/// establishes exhaustion, and a reset that has passed binds nothing. The wait is capped.
+fn spent_until(record: &AccountRecord, at: i64) -> Option<i64> {
+    let snapshot = record.snapshot.as_ref()?;
+    if snapshot.status != QuotaStatus::Exhausted
+        || snapshot
+            .details
+            .as_ref()
+            .is_some_and(|details| details.coverage.as_deref() == Some("partial"))
+    {
+        return None;
+    }
+    snapshot
+        .windows
+        .iter()
+        .filter(|window| window.used_basis_points >= 10_000)
+        .filter_map(|window| window.resets_unix_seconds)
+        .filter(|reset| *reset > at)
+        .min()
+        .map(|reset| reset.min(at.saturating_add(SPENT_WAIT_CAP_SECONDS)))
+}
 pub fn next_due(
     policies: &[QuotaPolicy],
     record: &AccountRecord,
@@ -99,6 +125,16 @@ pub fn next_due(
         }
         _ => i64::MIN,
     };
+    // A spent account reads the same until its window resets, so the timer
+    // waits for the reset. The panel, a manual refresh, a wake or a login still
+    // probe at once, so a top-up or an early reset shows when someone looks.
+    if !event_auth_retry
+        && trigger == Trigger::Timer
+        && let Some(at) = record.last_attempt_unix_seconds
+        && let Some(reset) = spent_until(record, at)
+    {
+        due = due.max(reset);
+    }
     // A live free-pool refusal gets a cheap re-check before its provider reset
     // when the adapter registers a quota probe. It is still subject to the
     // backoff and claim bounds below, so a confirmed refusal is not re-probed
@@ -809,6 +845,92 @@ mod tests {
                 Some(115)
             );
         }
+    }
+    #[test]
+    fn a_spent_account_waits_for_its_reset_on_the_timer_only() {
+        let mut record = AccountRecord::empty(account());
+        record.last_attempt_unix_seconds = Some(100);
+        record.snapshot = Some(QuotaSnapshot::test_snapshot(
+            account(),
+            QuotaStatus::Exhausted,
+            100,
+            vec![QuotaWindow {
+                extra: Default::default(),
+                pool: "five_hour".into(),
+                window_seconds: None,
+                used_basis_points: 10_000,
+                resets_unix_seconds: Some(2_000),
+            }],
+        ));
+        let due = |record: &AccountRecord, trigger| {
+            next_due(
+                crate::source::TEST_POLICIES,
+                record,
+                trigger,
+                Power::Ac,
+                &crate::DEFAULT_FRESHNESS,
+            )
+            .unwrap()
+            .unwrap()
+        };
+        assert_eq!(due(&record, Trigger::Timer), 2_000);
+        for trigger in [Trigger::Panel, Trigger::Manual, Trigger::Wake] {
+            assert!(due(&record, trigger) < 2_000, "{trigger:?}");
+        }
+        // A reading below the limit is probed on the ordinary interval.
+        record.snapshot.as_mut().unwrap().status = QuotaStatus::Available;
+        assert!(due(&record, Trigger::Timer) < 2_000);
+    }
+    // A wrong or distant reset must not stop probing for good: the wait is capped, and
+    // only a window that binds counts.
+    #[test]
+    fn a_spent_account_waits_only_for_a_binding_reset_and_never_longer_than_the_cap() {
+        let window = |used, reset| QuotaWindow {
+            extra: Default::default(),
+            pool: "five_hour".into(),
+            window_seconds: None,
+            used_basis_points: used,
+            resets_unix_seconds: reset,
+        };
+        let timer_due = |windows: Vec<QuotaWindow>, partial: bool| {
+            let mut record = AccountRecord::empty(account());
+            record.last_attempt_unix_seconds = Some(100);
+            let mut snapshot =
+                QuotaSnapshot::test_snapshot(account(), QuotaStatus::Exhausted, 100, windows);
+            if partial {
+                snapshot.details = Some(QuotaDetails {
+                    coverage: Some("partial".into()),
+                    ..Default::default()
+                });
+            }
+            record.snapshot = Some(snapshot);
+            next_due(
+                crate::source::TEST_POLICIES,
+                &record,
+                Trigger::Timer,
+                Power::Ac,
+                &crate::DEFAULT_FRESHNESS,
+            )
+            .unwrap()
+            .unwrap()
+        };
+        let ordinary = timer_due(vec![], false);
+        assert!(ordinary < 3_700);
+        // A reset a week away waits one cap, not the week.
+        assert_eq!(timer_due(vec![window(10_000, Some(700_000))], false), 3_700);
+        // A window with room, or no stated reset, or a reset already past, binds nothing.
+        for windows in [
+            vec![window(9_999, Some(2_000))],
+            vec![window(10_000, None)],
+            vec![window(10_000, Some(50))],
+        ] {
+            assert_eq!(timer_due(windows, false), ordinary);
+        }
+        // The soonest binding reset wins over a later one.
+        let windows = vec![window(10_000, Some(900_000)), window(10_000, Some(2_000))];
+        assert_eq!(timer_due(windows, false), 2_000);
+        // Partial coverage never establishes exhaustion.
+        assert_eq!(timer_due(vec![window(10_000, Some(2_000))], true), ordinary);
     }
     #[test]
     fn missing_isolated_keychain_has_its_own_quota_status() {

@@ -2868,7 +2868,7 @@ mod panel_tests {
 mod wake_tests {
     use super::*;
 
-    // Spec: docs/specs/agent-native.md#31-progress-without-tick
+    // Spec: docs/specs/agent-native.md#31-who-advances-a-graph
     #[test]
     fn lane_wake_frame_is_read_class_and_carries_no_mutation_authority()
     -> Result<(), Box<dyn std::error::Error>> {

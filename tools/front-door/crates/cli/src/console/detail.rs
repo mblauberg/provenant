@@ -46,7 +46,7 @@ pub(super) fn read(roots: &Roots, id: &str) -> Result<Value, Error> {
         let Some(store) = RunStore::open_read_only(&context, &call)? else {
             continue;
         };
-        match store.record(attempt_id, &call) {
+        match store.record_observed(attempt_id, &call) {
             Ok(record) => {
                 found = Some(record);
                 break;
@@ -95,7 +95,7 @@ pub(super) fn read(roots: &Roots, id: &str) -> Result<Value, Error> {
                             read_prompts: false,
                         };
                         let store = RunStore::open_read_only(&context, &call).ok()??;
-                        let record = store.record(attempt_id, &call).ok()?;
+                        let record = store.record_observed(attempt_id, &call).ok()?;
                         state_path = path.into();
                         Some(record)
                     })

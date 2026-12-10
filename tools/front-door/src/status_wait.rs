@@ -1251,6 +1251,74 @@ impl LocalObservation {
     }
 }
 
+/// Length and modification time of a graph's checkpoint file, which changes on every save.
+pub(crate) fn checkpoint_stamp(
+    state: &provenant_core::StateRoot,
+    project: provenant_core::ProjectId,
+    graph: &str,
+) -> Option<(u64, Option<SystemTime>)> {
+    let paths = graph_observation_paths(state, project, graph).ok()?;
+    let meta = std::fs::metadata(paths.get(1)?).ok()?;
+    Some((meta.len(), meta.modified().ok()))
+}
+
+/// The stamps of the named graphs now: the baseline a later `moved_graphs` compares against.
+fn baseline_stamps(
+    state: &provenant_core::StateRoot,
+    project: Option<provenant_core::ProjectId>,
+    names: &[String],
+) -> std::collections::BTreeMap<String, Option<(u64, Option<SystemTime>)>> {
+    let Some(project) = project else {
+        return Default::default();
+    };
+    names
+        .iter()
+        .map(|name| (name.clone(), checkpoint_stamp(state, project, name)))
+        .collect()
+}
+
+/// The indices of `sources` whose graph was saved since `stamps` was taken, and `stamps`
+/// brought up to date. A graph the baseline never saw counts as moved.
+fn moved_graph_indices(
+    state: &provenant_core::StateRoot,
+    project: Option<provenant_core::ProjectId>,
+    sources: &[(usize, Source)],
+    stamps: &mut std::collections::BTreeMap<String, Option<(u64, Option<SystemTime>)>>,
+) -> Vec<usize> {
+    let moved = moved_graphs(state, project, sources, stamps);
+    sources
+        .iter()
+        .filter(
+            |(_, source)| matches!(source, Source::Graph(target) if moved.contains(&target.name)),
+        )
+        .map(|(index, _)| *index)
+        .collect()
+}
+
+/// The graphs among `sources` whose checkpoint file changed since `stamps` last saw it,
+/// by length and modification time. A graph `stamps` has no entry for counts as moved.
+fn moved_graphs(
+    state: &provenant_core::StateRoot,
+    project: Option<provenant_core::ProjectId>,
+    sources: &[(usize, Source)],
+    stamps: &mut std::collections::BTreeMap<String, Option<(u64, Option<SystemTime>)>>,
+) -> std::collections::BTreeSet<String> {
+    let mut moved = std::collections::BTreeSet::new();
+    let Some(project) = project else {
+        return moved;
+    };
+    for (_, source) in sources {
+        let Source::Graph(target) = source else {
+            continue;
+        };
+        let stamp = checkpoint_stamp(state, project, &target.name);
+        if stamps.insert(target.name.clone(), stamp) != Some(stamp) {
+            moved.insert(target.name.clone());
+        }
+    }
+    moved
+}
+
 fn graph_reads_for_wake(
     pending: &[usize],
     remote: &std::collections::BTreeSet<usize>,
@@ -1826,8 +1894,16 @@ pub(crate) fn run(
     let project_error = project.as_ref().err().cloned();
     let mut pending_index_error = None;
     let mut observation_path_error = None;
+    // The graphs a wake will compare against, stamped before the first status read so a
+    // checkpoint saved from here on is seen as moved.
+    let mut baseline_names: Vec<String> = Vec::new();
     let event_paths = match project {
         Ok((project, _)) if !command.targets.is_empty() => {
+            baseline_names = command
+                .targets
+                .iter()
+                .map(|target| target.name.clone())
+                .collect();
             let paths = command
                 .targets
                 .iter()
@@ -1854,6 +1930,7 @@ pub(crate) fn run(
                         .into_iter()
                         .take(settings.max_targets as usize)
                         .collect::<Vec<_>>();
+                    baseline_names.clone_from(&names);
                     match names
                         .iter()
                         .map(|name| graph_observation_paths(&resolved.roots.state, project, name))
@@ -1875,24 +1952,7 @@ pub(crate) fn run(
         }
         _ => Vec::new(),
     };
-    // Capture the shared journal cursor before initial reconciliation. Only
-    // values cross the worker boundary; SQLite connections remain thread local.
-    let graph_subscription = project.as_ref().ok().and_then(|(project, _)| {
-        crate::event_delivery::Journal::tip(&resolved.roots, *project)
-            .ok()
-            .map(|cursor| (resolved.roots.clone(), *project, cursor))
-    });
-    let event_paths = if graph_subscription.is_some() && !event_paths.is_empty() {
-        vec![
-            resolved
-                .roots
-                .state
-                .as_path()
-                .join(provenant_core::changes::FILE_NAME),
-        ]
-    } else {
-        event_paths
-    };
+    let baseline = baseline_stamps(&resolved.roots.state, project_id, &baseline_names);
     let setup_fallback = project_error
         .or(pending_index_error)
         .or(observation_path_error);
@@ -2290,12 +2350,21 @@ pub(crate) fn run(
                     fallback_reason.as_deref(),
                 );
             }
+            let state_root = resolved.roots.state.clone();
             // Graph reads can advance and launch nodes; use the shared graph stack.
             std::thread::Builder::new()
                 .stack_size(provenant_fabric_runtime::graph::GRAPH_STACK_BYTES)
                 .spawn_scoped(scope, move || {
-                let mut journal = graph_subscription.and_then(|(roots, project, cursor)|
-                    crate::event_delivery::Journal::resume_graphs(roots, project, cursor).ok());
+                // A wake rereads only graphs whose own checkpoint was saved. The baseline
+                // predates the preflight read and the PR lookups, so a save during them is
+                // read at once rather than at the next 60 s reconcile.
+                let mut stamps = baseline;
+                let mut initial_reads = initial_reads;
+                for index in moved_graph_indices(&state_root, project_id, &graph_sources, &mut stamps) {
+                    if pending.contains(&index) && !initial_reads.contains(&index) {
+                        initial_reads.push(index);
+                    }
+                }
                 let mut last_graph_reconcile = Instant::now();
                 let mut session = None;
                 let mut observation_history = observation_history;
@@ -2427,18 +2496,15 @@ pub(crate) fn run(
                         !remote_indices.is_empty() && Instant::now() >= next_remote_poll;
                     let mut reads = graph_reads_for_wake(&pending, &remote_indices, wake);
                     let gap_due = last_graph_reconcile.elapsed() >= Duration::from_secs(60);
-                    if let Some(source) = journal.as_mut() {
-                        match source.drain_graphs() {
-                            Ok(graphs) if !gap_due => reads.retain(|index| {
-                                remote_indices.contains(index) || graph_sources.iter().any(|(candidate, source)|
-                                    candidate == index && matches!(source, Source::Graph(target) if graphs.contains(&target.name)))
-                            }),
-                            Ok(_) => { reads = pending.clone(); last_graph_reconcile = Instant::now(); }
-                            Err(_) => { journal = None; reads = pending.clone(); last_graph_reconcile = Instant::now(); }
-                        }
-                    } else if gap_due {
+                    let moved = moved_graphs(&state_root, project_id, &graph_sources, &mut stamps);
+                    if gap_due {
                         reads = pending.clone();
                         last_graph_reconcile = Instant::now();
+                    } else {
+                        reads.retain(|index| {
+                            remote_indices.contains(index) || graph_sources.iter().any(|(candidate, source)|
+                                candidate == index && matches!(source, Source::Graph(target) if moved.contains(&target.name)))
+                        });
                     }
                     include_due_remote_reads(
                         &mut reads,

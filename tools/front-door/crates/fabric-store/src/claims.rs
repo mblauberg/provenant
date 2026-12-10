@@ -354,7 +354,7 @@ impl HostStore {
                 Err(Error::Conflict)
             };
         }
-        self.0.write(request, |tx| {
+        self.0.write(request, VISIBLE, |tx| {
             if let Some(existing) = read_retirement(tx, record.project, &record.id)? {
                 return if same_retirement_intent(&existing, record) {
                     Ok(existing)
@@ -401,7 +401,7 @@ impl HostStore {
         request: &Request<'_>,
     ) -> Result<RetirementRecord> {
         request.check()?;
-        self.0.write(request, |tx| {
+        self.0.write(request, VISIBLE, |tx| {
             let mut record = read_retirement(tx, project, id)?.ok_or(Error::NotFound)?;
             if record.revision != expected_revision {
                 return Err(Error::StaleFence);
@@ -485,7 +485,7 @@ impl HostStore {
         request: &Request<'_>,
     ) -> Result<CustodyRecord> {
         let subject = canonical(subject)?;
-        self.0.write(request, |tx| {
+        self.0.write(request, VISIBLE, |tx| {
             if let Some(existing) = read(tx, project, &subject)? {
                 return Ok(existing);
             }
@@ -528,7 +528,7 @@ impl HostStore {
         request: &Request<'_>,
     ) -> Result<CustodyChange> {
         let subject = canonical(subject)?;
-        self.0.write(request, |tx| {
+        self.0.write(request, VISIBLE, |tx| {
             let previous = read(tx, project, &subject)?;
             if previous
                 .as_ref()
@@ -571,7 +571,7 @@ impl HostStore {
         origin: Origin,
         request: &Request<'_>,
     ) -> Result<Vec<CustodyChange>> {
-        self.0.write(request, |_| {
+        self.0.write(request, VISIBLE, |_| {
             let changes = subjects
                 .iter()
                 .map(|subject| self.acquire_custody(project, subject, holder, origin, request))
@@ -587,7 +587,7 @@ impl HostStore {
         request: &Request<'_>,
     ) -> Result<()> {
         let subjects = subjects.iter().map(canonical).collect::<Result<Vec<_>>>()?;
-        self.0.write(request, |tx| {
+        self.0.write(request, VISIBLE, |tx| {
             for subject in &subjects {
                 let mut record = read(tx, project, subject)?.ok_or(Error::NotFound)?;
                 for link in &subjects {
@@ -608,7 +608,7 @@ impl HostStore {
         request: &Request<'_>,
     ) -> Result<()> {
         let subject = canonical(subject)?;
-        self.0.write(request, |tx| {
+        self.0.write(request, VISIBLE, |tx| {
             let mut record = read(tx, project, &subject)?.ok_or(Error::NotFound)?;
             if record.provenance.is_none() {
                 record.provenance = Some(digest);
@@ -626,7 +626,7 @@ impl HostStore {
         request: &Request<'_>,
     ) -> Result<CustodyRecord> {
         let subject = canonical(subject)?;
-        self.0.write(request, |tx| {
+        self.0.write(request, VISIBLE, |tx| {
             let mut record = read(tx, project, &subject)?.ok_or(Error::NotFound)?;
             if let CustodyState::Retired { retirement_id } = &state {
                 let retirement =
@@ -668,7 +668,7 @@ impl HostStore {
         request: &Request<'_>,
     ) -> Result<CustodyRecord> {
         let subject = canonical(subject)?;
-        self.0.write(request, |tx| {
+        self.0.write(request, VISIBLE, |tx| {
             let mut record = read(tx, project, &subject)?.ok_or(Error::NotFound)?;
             record.last_activity = request.clock.wall_now()?;
             changed(

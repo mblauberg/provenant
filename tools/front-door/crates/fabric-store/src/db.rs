@@ -1,5 +1,6 @@
 use crate::*;
 use provenant_core::{CancelToken, Clock, StateRoot};
+use provenant_os::changes::Scope;
 #[cfg(test)]
 use provenant_os::fs::Metadata;
 use provenant_os::fs::{Directory, FsError, LockMode};
@@ -52,9 +53,16 @@ pub struct Store {
     pub(crate) db: Connection,
     pub(crate) state_root: StateRoot,
     database_path: std::path::PathBuf,
+    /// Sessions whose answer hint is written once the enclosing commit lands.
+    pub(crate) answered: std::cell::RefCell<Vec<String>>,
     // SQLite supports movable connections, but Fabric requires worker ownership.
     _owner: PhantomData<Rc<()>>,
 }
+
+/// What a committed write tells change watchers. A writer must choose: a write
+/// a person or the board can see, or one only machinery reads.
+pub(crate) const VISIBLE: &[Scope] = &[Scope::Inbox, Scope::Board];
+pub(crate) const SILENT: &[Scope] = &[];
 impl Store {
     /// No creation, migration, journal changes or retries. WAL and shared memory
     /// are opened read-only too; an unavailable WAL index fails closed.
@@ -154,6 +162,7 @@ impl Store {
             db,
             state_root: root.clone(),
             database_path,
+            answered: Default::default(),
             _owner: PhantomData,
         };
         check_version(&store.db)?;
@@ -203,6 +212,7 @@ impl Store {
             db,
             state_root: root.clone(),
             database_path,
+            answered: Default::default(),
             _owner: PhantomData,
         })
     }
@@ -347,17 +357,21 @@ impl Store {
             db,
             state_root: root.clone(),
             database_path: db_path,
+            answered: Default::default(),
             _owner: PhantomData,
         })
     }
     /// Called after commit. The signal is a hint, so a failure never fails the write.
-    pub(crate) fn signal_changes(&self) {
-        use provenant_os::changes::{Scope, hint};
-        hint(self.state_root.as_path(), &[Scope::Inbox, Scope::Board]);
+    pub(crate) fn signal_changes(&self, scopes: &[Scope]) {
+        provenant_os::changes::hint(self.state_root.as_path(), scopes);
+        for session in self.answered.take() {
+            crate::answer_hint::mark(&self.state_root, &session);
+        }
     }
     pub(crate) fn write<T>(
         &self,
         request: &Request<'_>,
+        scopes: &[Scope],
         action: impl Fn(&Connection) -> Result<T>,
     ) -> Result<T> {
         if !self.db.is_autocommit() {
@@ -368,7 +382,7 @@ impl Store {
         let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
         let value = action(&tx)?;
         tx.commit()?;
-        self.signal_changes();
+        self.signal_changes(scopes);
         Ok(value)
     }
 }

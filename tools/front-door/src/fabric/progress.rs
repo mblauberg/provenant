@@ -29,6 +29,17 @@ pub(crate) enum WakeReason {
     Lane,
 }
 
+impl WakeReason {
+    /// A read verb. It reports state, so it advances a graph only when the
+    /// recorded state shows the graph is behind (`read_wake_scope`).
+    pub(crate) fn is_read(self) -> bool {
+        matches!(
+            self,
+            Self::Result | Self::Status | Self::Output | Self::Lane
+        )
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum WakeOutcome {

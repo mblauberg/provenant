@@ -1,6 +1,7 @@
 //! Project-scoped mail and events. One concrete connection per worker.
 #![forbid(unsafe_code)]
 
+pub mod answer_hint;
 mod chairs;
 mod claims;
 mod db;
@@ -14,6 +15,7 @@ mod operations;
 pub use chairs::*;
 pub use claims::CustodyRows;
 pub use db::{CURRENT_SCHEMA_VERSION, Request, Store};
+pub(crate) use db::{SILENT, VISIBLE};
 pub use events::*;
 pub use federation::*;
 pub use human_inbox::{

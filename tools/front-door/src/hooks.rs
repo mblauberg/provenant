@@ -6,7 +6,10 @@ use provenant_confinement::{
     push::{PushContext, PushUpdate},
 };
 use provenant_core::{CancelToken, Clock, GitOid, WaitBudget};
-use provenant_fabric_store::{Page, Store};
+use provenant_fabric_store::{
+    Page, Store,
+    answer_hint::{self, Hint},
+};
 use provenant_os::{clock::SystemClock, exec::SystemExecutor, sys::hook_io};
 use provenant_records::{
     Harness, HookAction, HookProtocol,
@@ -518,6 +521,12 @@ fn answer_delivery_reply(
             crate::roots::Workspace::At(&cwd),
             crate::roots::Product::Optional,
         )?;
+        // Nothing queued for this session: leave before config or SQLite. The
+        // hint can only delay an answer to the next scan; mail still carries it.
+        let root = &resolved.roots.state;
+        if answer_hint::read(root, &session) == Hint::Clear {
+            return Ok(None);
+        }
         let config = provenant_cli::config_reads::show_for(&resolved.roots, "hook")?
             .domains
             .fabric;
@@ -536,6 +545,9 @@ fn answer_delivery_reply(
         let commands = crate::output::command_prefix(&selected, &cwd);
         let at = SystemClock::new().wall_now()?;
         let mut oversized = Vec::new();
+        // The hint is settled only by a scan that finishes and finds nothing, and only
+        // if no answer was queued since this token was read.
+        let hint_token = answer_hint::token(root, &session);
         let page = {
             let Some(store) = Store::open_read_only(&resolved.roots.state, deadline)? else {
                 return Ok(None);
@@ -554,8 +566,13 @@ fn answer_delivery_reply(
         // snapshot before opening a writer, which otherwise inherits it read-only.
         mark_oversized_answers(&resolved.roots.state, &target, &oversized, deadline)?;
         if page.items.is_empty() {
+            if page_shows_nothing_waiting(&page) {
+                answer_hint::settle(root, &session, &hint_token);
+            }
             return Ok(None);
         }
+        // An offered answer repeats until acknowledged, so the hint stays.
+        answer_hint::mark(root, &session);
         let offered =
             Store::offer_human_answers_once(&resolved.roots.state, &target, page, at, deadline)?;
         Ok(answer_output(
@@ -707,6 +724,12 @@ fn select_answers(
         items: vec![],
         truncated,
     })
+}
+
+/// Whether an empty scan proves no answer is waiting. A truncated page hid an answer
+/// that did not fit this event's envelope, so it proves nothing.
+fn page_shows_nothing_waiting(page: &Page<AnswerOffer>) -> bool {
+    page.items.is_empty() && !page.truncated
 }
 
 fn mark_oversized_answers(
@@ -1893,6 +1916,75 @@ mod answer_delivery_tests {
         Ok(())
     }
 
+    // A session with nothing queued must leave before it reads configuration.
+    // A missing hint scans as before, so no answer waits on it.
+    #[test]
+    fn a_clear_answer_hint_skips_the_scan_and_a_missing_one_does_not() -> Result<(), Error> {
+        let temp = tempfile::tempdir()?;
+        let state_root = tempfile::tempdir()?;
+        std::fs::write(
+            state_root.path().join("config.toml"),
+            "schema_version=1\n[domains.run]\nreview_exempt=false\n",
+        )?;
+        let globals = Globals {
+            state_dir: Some(state_root.path().to_path_buf()),
+            ..Default::default()
+        };
+        let resolved = crate::roots::resolve(
+            &globals,
+            crate::roots::Workspace::At(temp.path()),
+            crate::roots::Product::Optional,
+        )?;
+        let failures = resolved
+            .roots
+            .state
+            .as_path()
+            .join("hooks/diagnostics/failures.jsonl");
+        let call = || {
+            let failure = Failure::new(
+                Some(resolved.roots.state.as_path()),
+                HookAction::PostToolUse.command(),
+                Some("PostToolUse"),
+                Instant::now(),
+            );
+            let event = serde_json::from_value(json!({
+                "hook_event_name":"PostToolUse", "tool_name":"Bash",
+                "tool_input":{"command":"git status"}, "cwd":temp.path(), "session_id":"chair"
+            }))
+            .unwrap();
+            answer_delivery_reply(
+                &globals,
+                event,
+                Instant::now() + test_budget(),
+                false,
+                Some(Harness::Claude),
+                &failure,
+            )
+        };
+        let state = &resolved.roots.state;
+        let settle = |session: &str| {
+            answer_hint::settle(state, session, &answer_hint::token(state, session))
+        };
+        // Settled for one session says nothing about another, or a never-settled one.
+        settle("other");
+        assert_eq!(answer_hint::read(state, "chair"), Hint::Unknown);
+        assert_eq!(call(), Ok(None));
+        assert!(failures.exists(), "a session never settled must scan");
+        std::fs::remove_file(&failures)?;
+        settle("chair");
+        assert_eq!(call(), Ok(None));
+        assert!(!failures.exists(), "a clear hint read the broken config");
+        // An answer queued after a scan began (its token taken) leaves the hint pending
+        // even when that scan then settles.
+        let started = answer_hint::token(state, "chair");
+        answer_hint::mark(state, "chair");
+        answer_hint::settle(state, "chair", &started);
+        assert_eq!(answer_hint::read(state, "chair"), Hint::Pending);
+        assert_eq!(call(), Ok(None));
+        assert!(failures.exists(), "a pending hint must scan");
+        Ok(())
+    }
+
     #[allow(dead_code)] // Also built by the worktree driver without unit tests.
     fn offer(text: &str, byte: u8) -> AnswerOffer {
         let answer = provenant_core::HumanAnswerId::from_bytes([byte; 16]);
@@ -2503,6 +2595,88 @@ mod answer_delivery_tests {
             Instant::now() + test_budget(),
         )?;
         assert!(committed.items.is_empty());
+        Ok(())
+    }
+
+    // An answer too big for this event's envelope is held back, not absent: the scan
+    // that skipped it must not settle the session as having nothing waiting.
+    #[test]
+    fn a_scan_that_skipped_an_oversized_answer_does_not_settle() -> Result<(), Error> {
+        use provenant_core::{ProjectId, RootInputs};
+        use provenant_fabric_store::Request;
+        use provenant_os::fs::SystemPathResolver;
+        let temp = tempfile::tempdir()?;
+        let base = temp.path().canonicalize()?;
+        let mut inputs = RootInputs::new(base.join("home"), base.join("assets"));
+        inputs.state_dir = Some(base.join("state"));
+        let root = inputs.resolve(&SystemPathResolver)?.state;
+        let clock = SystemClock::new();
+        let cancel = CancelToken::new();
+        let store = Store::open(
+            &root,
+            &Request {
+                clock: &clock,
+                cancel: &cancel,
+            },
+        )?;
+        let db = rusqlite::Connection::open(root.as_path().join("fabric/fabric.sqlite3"))?;
+        let target = AnswerTarget {
+            extra: Default::default(),
+            host: provenant_core::HostId::from_bytes([1; 16]),
+            project: ProjectId::from_bytes([4; 16]),
+            session: "chair".into(),
+            actor: provenant_core::ActorId::from_bytes([2; 16]),
+        };
+        let scan = |deadline| -> Result<Page<AnswerOffer>, Error> {
+            let reader = Store::open_read_only(&root, deadline)?.ok_or("missing test store")?;
+            select_answers(
+                &reader,
+                &target,
+                clock.wall_now()?,
+                "PostToolUse",
+                &CommandPrefix::default(),
+                deadline,
+                &mut Vec::new(),
+            )
+        };
+        let deadline = Instant::now() + std::time::Duration::from_secs(30);
+        assert!(
+            page_shows_nothing_waiting(&scan(deadline)?),
+            "an empty store"
+        );
+        let large = offer(&"\"".repeat(3500), 1);
+        db.execute(
+            "INSERT INTO human_requests (project, id, revision, session, state, record) VALUES(?1,?2,1,'chair','answered',?3)",
+            rusqlite::params![
+                target.project.to_string(),
+                large.answer.request_id.to_string(),
+                b"{}".as_slice()
+            ],
+        )?;
+        db.execute(
+            "INSERT INTO human_answers (project, id, request, record) VALUES(?1,?2,?3,?4)",
+            rusqlite::params![
+                target.project.to_string(),
+                large.answer.id.to_string(),
+                large.answer.request_id.to_string(),
+                serde_json::to_vec(&large.answer)?
+            ],
+        )?;
+        db.execute(
+            "INSERT INTO human_answer_outbox (project, answer, record) VALUES(?1,?2,?3)",
+            rusqlite::params![
+                target.project.to_string(),
+                large.answer.id.to_string(),
+                serde_json::to_vec(&large.delivery)?
+            ],
+        )?;
+        drop(store);
+        let page = scan(deadline)?;
+        assert!(page.items.is_empty(), "nothing fits this event");
+        assert!(
+            !page_shows_nothing_waiting(&page),
+            "yet an answer is waiting"
+        );
         Ok(())
     }
 

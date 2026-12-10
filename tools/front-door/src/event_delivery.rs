@@ -77,7 +77,6 @@ pub(crate) struct Journal {
     roots: Roots,
     project: ProjectId,
     store: Store,
-    watcher: Watcher,
     cursor: i64,
 }
 impl Journal {
@@ -91,10 +90,6 @@ impl Journal {
         Self::for_project(roots, context.identity.project)
     }
     pub(crate) fn for_project(roots: Roots, project: ProjectId) -> Result<Self> {
-        let watcher = Watcher::subscribe(&[roots
-            .state
-            .as_path()
-            .join(provenant_core::changes::FILE_NAME)])?;
         let clock = SystemClock;
         let cancel = CancelToken::new();
         let request = Request {
@@ -107,23 +102,8 @@ impl Journal {
             roots,
             project,
             store,
-            watcher,
             cursor,
         })
-    }
-    pub(crate) fn resume_graphs(roots: Roots, project: ProjectId, cursor: i64) -> Result<Self> {
-        let mut journal = Self::for_project(roots, project)?;
-        journal.cursor = cursor;
-        Ok(journal)
-    }
-    pub(crate) fn tip(roots: &Roots, project: ProjectId) -> Result<i64> {
-        let clock = SystemClock;
-        let cancel = CancelToken::new();
-        let request = Request {
-            clock: &clock,
-            cancel: &cancel,
-        };
-        Ok(Store::open(&roots.state, &request)?.observation_tip(project, &request)?)
     }
     pub(crate) fn register_pr(
         &self,
@@ -182,58 +162,6 @@ impl Journal {
             && progress.last_success_micros > 0
             && (0..=freshness).contains(&age))
     }
-    pub(crate) fn drain_attempts(
-        &mut self,
-    ) -> Result<std::collections::BTreeSet<provenant_core::AttemptId>> {
-        let clock = SystemClock;
-        let cancel = CancelToken::new();
-        let request = Request {
-            clock: &clock,
-            cancel: &cancel,
-        };
-        let mut attempts = std::collections::BTreeSet::new();
-        loop {
-            let page = self
-                .store
-                .observations(self.project, self.cursor, REPLAY_PAGE, &request)?;
-            let full = page.items.len() == REPLAY_PAGE as usize;
-            for event in page.items {
-                self.cursor = event.cursor.seq;
-                if let Some(attempt) = event.lineage.attempt {
-                    attempts.insert(attempt);
-                }
-            }
-            if !page.truncated && !full {
-                return Ok(attempts);
-            }
-        }
-    }
-    /// Consume checkpoint/lifecycle markers once. Reconcile reads are scoped
-    /// to affected graphs; a timeout heals a missing or coalesced host hint.
-    pub(crate) fn drain_graphs(&mut self) -> Result<std::collections::BTreeSet<String>> {
-        let clock = SystemClock;
-        let cancel = CancelToken::new();
-        let request = Request {
-            clock: &clock,
-            cancel: &cancel,
-        };
-        let mut graphs = std::collections::BTreeSet::new();
-        loop {
-            let page = self
-                .store
-                .observations(self.project, self.cursor, REPLAY_PAGE, &request)?;
-            let full = page.items.len() == REPLAY_PAGE as usize;
-            for event in page.items {
-                self.cursor = event.cursor.seq;
-                if let Some(graph) = event.detail["graph"].as_str() {
-                    graphs.insert(graph.into());
-                }
-            }
-            if !page.truncated && !full {
-                return Ok(graphs);
-            }
-        }
-    }
     /// Replays all intervening records before waiting. Hints never advance a cursor.
     /// None marks a gap/expiry: the caller reconciles its authoritative source.
     pub(crate) fn next_pr(
@@ -244,6 +172,10 @@ impl Journal {
         cancel: &CancelToken,
     ) -> Result<Option<Value>> {
         let deadline = Instant::now() + maximum;
+        // Subscribe before the first replay so an append cannot fall between them.
+        let mut watcher = Watcher::subscribe(&[provenant_os::changes::observed::runs(
+            self.roots.state.as_path(),
+        )])?;
         loop {
             if cancel.is_cancelled() {
                 return Ok(None);
@@ -295,7 +227,7 @@ impl Journal {
                 if left.is_zero() {
                     return Ok(None);
                 }
-                match self.watcher.wait(left.min(Duration::from_millis(250)))? {
+                match watcher.wait(left.min(Duration::from_millis(250)))? {
                     provenant_os::changes::watch::WaitOutcome::Changed => break,
                     provenant_os::changes::watch::WaitOutcome::Woken => break,
                     provenant_os::changes::watch::WaitOutcome::TimedOut => {}

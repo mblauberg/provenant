@@ -28,6 +28,24 @@ pub fn give_way(nice: i32) -> io::Result<i32> {
     Ok(read())
 }
 
+/// CPU milliseconds this process and its reaped children have used.
+pub fn cpu_millis() -> u64 {
+    let used = |who| {
+        let mut usage = std::mem::MaybeUninit::<libc::rusage>::zeroed();
+        // SAFETY: usage is writable storage for one rusage; getrusage keeps no pointer.
+        if unsafe { libc::getrusage(who, usage.as_mut_ptr()) } != 0 {
+            return 0;
+        }
+        // SAFETY: a successful getrusage filled the whole record, and zeroed is valid.
+        let usage = unsafe { usage.assume_init() };
+        let micros = |time: libc::timeval| {
+            (time.tv_sec.max(0) as u64) * 1_000_000 + time.tv_usec.max(0) as u64
+        };
+        micros(usage.ru_utime) + micros(usage.ru_stime)
+    };
+    (used(libc::RUSAGE_SELF) + used(libc::RUSAGE_CHILDREN)) / 1_000
+}
+
 /// Kernel memory pressure, where available.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MemoryPressure {

@@ -138,7 +138,7 @@ impl Store {
         request: &Request<'_>,
     ) -> Result<PeerOperation> {
         checked_payload(request_bytes, "peer request", false)?;
-        self.write(request, |tx| {
+        self.write(request, VISIBLE, |tx| {
             if let Some(existing) = load_peer(tx, project, actor, id)? {
                 if existing.digest != digest || existing.request.as_slice() != request_bytes {
                     return Err(Error::Conflict);
@@ -190,7 +190,7 @@ impl Store {
         id: &OperationId,
         request: &Request<'_>,
     ) -> Result<()> {
-        self.write(request, |tx| {
+        self.write(request, VISIBLE, |tx| {
             let operation = load_peer(tx, project, actor, id)?.ok_or(Error::NotFound)?;
             if operation.phase != PeerPhase::Sent {
                 return Err(Error::Conflict);
@@ -220,7 +220,7 @@ impl Store {
         if let PeerPhaseChange::Committed { response } = &change {
             checked_payload(response, "peer response", true)?;
         }
-        self.write(request, |tx| {
+        self.write(request, VISIBLE, |tx| {
             let mut operation = load_peer(tx, project, actor, id)?.ok_or(Error::NotFound)?;
             let (next, response) = match (&operation.phase, &change) {
                 (PeerPhase::Prepared, PeerPhaseChange::Sent) => (PeerPhase::Sent, None),
@@ -298,7 +298,7 @@ impl Store {
             i64::try_from(event.sequence).map_err(|_| Error::Invalid("run event sequence"))?;
             previous = event.sequence;
         }
-        self.write(request, |tx| {
+        let latest = self.write(request, VISIBLE, |tx| {
             let current: i64 = tx
                 .query_row(
                     "SELECT sequence FROM run_event_cursors WHERE project=?1 AND host=?2",
@@ -387,7 +387,12 @@ impl Store {
                 )?;
             }
             u64::try_from(latest).map_err(|_| Error::Invalid("stored run cursor"))
-        })
+        })?;
+        // Each event recorded an attempt observation; wake the run waiters and followers.
+        if !incoming.is_empty() {
+            self.observed(true);
+        }
+        Ok(latest)
     }
 }
 

@@ -88,7 +88,7 @@ impl Store {
         }
         before(deadline)?;
         tx.commit()?;
-        store.signal_changes();
+        store.signal_changes(VISIBLE);
         Ok(marked)
     }
 
@@ -162,7 +162,7 @@ impl Store {
         }
         before(deadline)?;
         tx.commit()?;
-        store.signal_changes();
+        store.signal_changes(VISIBLE);
         Ok(offered)
     }
 
@@ -287,7 +287,7 @@ impl Store {
         if !(64..=MAX_OFFER_BYTES).contains(&max_bytes) {
             return Err(Error::Invalid("offer byte limit"));
         }
-        self.write(request, |tx| {
+        self.write(request, VISIBLE, |tx| {
             let mut statement = tx.prepare(
                 "SELECT substr(o.record,1,?3),substr(a.record,1,?3)
                  FROM human_answer_outbox o
@@ -448,7 +448,7 @@ impl Store {
 
     /// Called inside coordination_operation so the effect and replay receipt commit together.
     pub fn create_human_request(&self, value: &HumanRequest, request: &Request<'_>) -> Result<()> {
-        self.write(request, |tx| {
+        self.write(request, VISIBLE, |tx| {
             if let Some(deadline) = value.request.deadline
                 && deadline <= request.clock.wall_now()?
             {
@@ -506,7 +506,12 @@ impl Store {
         message: &Message,
         request: &Request<'_>,
     ) -> Result<HumanRequest> {
-        self.write(request, |tx| {
+        // The hint is written after the commit that owns this write, which may be
+        // an enclosing operation's.
+        self.answered
+            .borrow_mut()
+            .push(delivery.target_session.clone());
+        self.write(request, VISIBLE, |tx| {
             let mut value = load(tx, message.project, answer.request_id)?;
             if value.revision != answer.request_revision
                 || value.state_at(request.clock.wall_now()?) != RequestState::Open
@@ -558,7 +563,7 @@ impl Store {
             reason,
             at,
         } = closure;
-        self.write(request, |tx| {
+        self.write(request, VISIBLE, |tx| {
             let mut value = load(tx, project, id)?;
             if value.revision != revision || value.chair_actor != actor {
                 return Err(Error::Conflict);
@@ -598,7 +603,7 @@ impl Store {
             session,
             at,
         } = acknowledgement;
-        self.write(request, |tx| {
+        self.write(request, VISIBLE, |tx| {
             let value = load(tx, project, id)?;
             if value.answer_id != Some(answer) {
                 return Err(Error::Conflict);

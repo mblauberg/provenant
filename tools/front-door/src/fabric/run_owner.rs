@@ -2108,28 +2108,12 @@ impl BinaryRunOwner<'_> {
                     Some(self.read_session(cancel)?)
                 };
                 let local_call = self.call(cancel);
-                // Subscribe once before the first target read. A settlement
-                // during registration or the first read remains observable.
-                let mut journal = crate::event_delivery::Journal::for_project(
-                    self.factory.context.roots.clone(),
-                    self.factory.context.identity.project,
-                )
-                .ok();
-                let event_paths = if journal.is_some() {
-                    vec![
-                        self.factory
-                            .context
-                            .roots
-                            .state
-                            .as_path()
-                            .join(provenant_core::changes::FILE_NAME),
-                    ]
-                } else {
-                    local_session
-                        .as_ref()
-                        .map(|session| session.store.observation_paths())
-                        .unwrap_or_default()
-                };
+                // Subscribe once before the first target read. A settlement during
+                // registration or the first read remains observable. Observations of
+                // attempts touch this one file; a wake rereads the targets' records.
+                let event_paths = vec![provenant_os::changes::observed::runs(
+                    self.factory.context.roots.state.as_path(),
+                )];
                 let mut last_local_reconcile = self.factory.clock.mono_now();
                 let mut observation =
                     crate::status_wait::LocalObservation::subscribe(&event_paths, cadence);
@@ -2308,16 +2292,7 @@ impl BinaryRunOwner<'_> {
                     match wake {
                         crate::status_wait::ObservationWake::Changed
                         | crate::status_wait::ObservationWake::Woken => {
-                            read_local = !local_indices.is_empty()
-                                && match journal.as_mut().map(|source| source.drain_attempts()) {
-                                    Some(Ok(changed)) => local_indices
-                                        .iter()
-                                        .any(|index| changed.contains(&targets[*index].attempt)),
-                                    _ => {
-                                        journal = None;
-                                        true
-                                    }
-                                };
+                            read_local = !local_indices.is_empty();
                         }
                         crate::status_wait::ObservationWake::PacedFallback => {
                             read_local = !local_indices.is_empty();

@@ -53,6 +53,7 @@ final class StatusMenu: NSObject, NSMenuDelegate {
     func menuDidClose(_ menu: NSMenu) {
         guard menu === self.menu else { return }
         isOpen = false
+        model.panelClosed()
         ticker?.invalidate()
         ticker = nil
     }
