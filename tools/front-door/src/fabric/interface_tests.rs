@@ -232,7 +232,7 @@ fn attempt_settings_typed_as_text_take_the_first_reading_the_schema_accepts() {
         ("build_heavy", "true", json!(true)),
         ("provider_timeout", "42", json!(42)),
         ("host", "'other'", json!("other")),
-        ("host", "workshop", json!("workshop")),
+        ("host", "studio", json!("studio")),
         ("host", "1", json!("1")),
     ] {
         assert_eq!(
@@ -2043,10 +2043,10 @@ fn cross_host_launch_document_round_trips_through_peer_decode() -> Result {
     let mut context = Context::open_inspection(roots, &rig.home, &rig.project)?;
     context.in_lane = false;
     context.config.peers.insert(
-        "workshop".into(),
+        "studio".into(),
         provenant_fabric_runtime::config::Peer {
             host: remote_host,
-            destination: "workshop".into(),
+            destination: "studio".into(),
             remote_executable: None,
             connect_timeout_seconds: 10,
         },
@@ -2073,7 +2073,7 @@ fn cross_host_launch_document_round_trips_through_peer_decode() -> Result {
     let launch = factory.graph_document(
         json!({
             "op":"run", "template":"explore", "brief":"Inspect the parser",
-            "host":"workshop", "explain":true,
+            "host":"studio", "explain":true,
             "set":{
                 "attempt.policy_inputs":[brief.clone()],
                 "attempt.confidential":true
@@ -4230,10 +4230,10 @@ fn peer_placed_writer_explain_is_proposed_on_the_peer() -> Result {
     let mut context = Context::open_inspection(roots, &rig.home, &rig.project)?;
     context.in_lane = false;
     context.config.peers.insert(
-        "workshop".into(),
+        "studio".into(),
         provenant_fabric_runtime::config::Peer {
             host: remote_host,
-            destination: "workshop".into(),
+            destination: "studio".into(),
             remote_executable: None,
             connect_timeout_seconds: 10,
         },
@@ -4252,7 +4252,7 @@ fn peer_placed_writer_explain_is_proposed_on_the_peer() -> Result {
     };
     let budget = WaitBudget::cli(factory.clock.mono_now(), 10)?;
     let preview = factory.graph_document(
-        json!({"op":"run","template":"smoke","host":"workshop",
+        json!({"op":"run","template":"smoke","host":"studio",
             "branch":"smoke/peer", "base":"HEAD", "explain":true}),
         budget,
         &CancelToken::new(),
@@ -4273,13 +4273,13 @@ fn peer_placed_writer_explain_is_proposed_on_the_peer() -> Result {
         })
         .ok_or("writer admission row")?;
     assert_eq!(writer["status"], json!("pending_registration"), "{preview}");
-    assert_eq!(writer["host"], json!("workshop"), "{preview}");
+    assert_eq!(writer["host"], json!("studio"), "{preview}");
     let path = writer["path"].as_str().ok_or("writer path")?;
     assert!(
         !path.contains(&rig.project.to_string_lossy().to_string()),
         "a caller path reached the peer writer admission: {path}"
     );
-    assert!(path.starts_with("workshop/"), "{path}");
+    assert!(path.starts_with("studio/"), "{path}");
     assert!(
         path.contains("smoke"),
         "the peer writer's branch must name its provisioned worktree: {path}"
@@ -4298,10 +4298,10 @@ fn explain_plans_peer_writer_on_peer() -> Result {
     let mut context = Context::open_inspection(roots, &rig.home, &rig.project)?;
     context.in_lane = false;
     context.config.peers.insert(
-        "workshop".into(),
+        "studio".into(),
         provenant_fabric_runtime::config::Peer {
             host: remote_host,
-            destination: "workshop".into(),
+            destination: "studio".into(),
             remote_executable: None,
             connect_timeout_seconds: 10,
         },
@@ -4320,7 +4320,7 @@ fn explain_plans_peer_writer_on_peer() -> Result {
     };
     let budget = WaitBudget::cli(factory.clock.mono_now(), 10)?;
     let preview = factory.graph_document(
-        json!({"op":"run","template":"smoke","host":"workshop",
+        json!({"op":"run","template":"smoke","host":"studio",
             "branch":"smoke/peer", "base":"HEAD", "explain":true}),
         budget,
         &CancelToken::new(),
@@ -4341,7 +4341,7 @@ fn explain_plans_peer_writer_on_peer() -> Result {
         })
         .ok_or("writer admission row")?;
     assert_eq!(writer["status"], json!("pending_registration"), "{preview}");
-    assert_eq!(writer["host"], json!("workshop"), "{preview}");
+    assert_eq!(writer["host"], json!("studio"), "{preview}");
     assert_eq!(
         writer["credential_admission"],
         json!("pending_route"),
@@ -4354,7 +4354,7 @@ fn explain_plans_peer_writer_on_peer() -> Result {
         .port_table
         .managed_writer_path("smoke/peer")
         .map_err(|error| format!("managed writer path: {error}"))?;
-    let planned = PathBuf::from("workshop").join(relative);
+    let planned = PathBuf::from("studio").join(relative);
     assert_eq!(writer["path"], json!(planned), "{preview}");
     assert!(
         !writer["path"]

@@ -326,8 +326,8 @@ mod tests {
             &admin,
             &cwd,
             &primary.join(".claude"),
-            &primary.join(".agent-run/locks"),
-            &primary.join(".local-tools"),
+            &primary.join("shared/locks"),
+            &primary.join("vendor-tools"),
             &primary.join(".ssh"),
             &primary.join("protected"),
             &home.join(".ssh"),
@@ -367,15 +367,15 @@ mod tests {
         let settings = crate::domains::ProjectLanesConfig {
             shared_paths: vec![
                 ".claude".into(),
-                ".agent-run/locks".into(),
+                "shared/locks".into(),
                 "~/shared".into(),
                 ".git".into(),
                 "~/.ssh".into(),
                 "missing".into(),
-                ".local-tools".into(),
+                "vendor-tools".into(),
             ],
             exec_roots: vec![
-                ".local-tools".into(),
+                "vendor-tools".into(),
                 "../home".into(),
                 home.clone(),
                 "escape".into(),
@@ -434,13 +434,13 @@ mod tests {
             assert_eq!(
                 profile.spec.tool_exec_roots,
                 [
-                    grant(primary.join(".local-tools")),
+                    grant(primary.join("vendor-tools")),
                     grant(primary.join(".ssh"))
                 ]
             );
             assert_eq!(
                 record["exec_roots"][0]["path"],
-                primary.join(".local-tools").to_string_lossy().as_ref()
+                primary.join("vendor-tools").to_string_lossy().as_ref()
             );
             assert_eq!(!profile.spec.tool_writes.is_empty(), writer);
             assert_eq!(
@@ -567,14 +567,14 @@ mod tests {
                 profile
                     .spec
                     .runtime_reads
-                    .contains(&grant(primary.join(".local-tools")))
+                    .contains(&grant(primary.join("vendor-tools")))
             );
             assert!(
                 profile
                     .spec
                     .tool_writes
                     .iter()
-                    .all(|write| !overlaps(&write.path, &primary.join(".local-tools")))
+                    .all(|write| !overlaps(&write.path, &primary.join("vendor-tools")))
             );
             for warning in warnings {
                 assert!(
@@ -652,7 +652,7 @@ mod tests {
         let primary = root.join("repo");
         let home = root.join("home");
         let common = primary.join(".git");
-        let tool = primary.join(".local-tools");
+        let tool = primary.join("vendor-tools");
         for dir in [&home, &common, &tool] {
             std::fs::create_dir_all(dir)?;
         }
@@ -685,7 +685,7 @@ mod tests {
             },
         })?;
         let settings = crate::domains::ProjectLanesConfig {
-            exec_roots: vec![".local-tools".into(), "file".into()],
+            exec_roots: vec!["vendor-tools".into(), "file".into()],
             ..Default::default()
         };
         for writer in [false, true] {
@@ -850,7 +850,7 @@ mod tests {
         let primary = root.join("repo");
         let home = root.join("home");
         let common = primary.join(".git");
-        let tools = primary.join(".local-tools");
+        let tools = primary.join("vendor-tools");
         let scratch = root.join("scratch");
         for path in [&home, &common, &tools, &scratch] {
             std::fs::create_dir_all(path)?;
@@ -875,7 +875,7 @@ mod tests {
             scope: PathScope::Subtree,
         };
         let settings = crate::domains::ProjectLanesConfig {
-            exec_roots: vec![".local-tools".into()],
+            exec_roots: vec!["vendor-tools".into()],
             ..Default::default()
         };
         let state = root.join("state");
@@ -1010,7 +1010,7 @@ mod tests {
         let common = primary.join(".git");
         let admin = common.join("worktrees/writer");
         let cwd = root.join("writer");
-        let shared = primary.join(".agent-run/locks");
+        let shared = primary.join("shared/locks");
         let scratch = root.join("scratch");
         let state = root.join("state");
         for path in [&home, &admin, &cwd, &shared, &scratch, &state] {
@@ -1036,7 +1036,7 @@ mod tests {
         let roots = roots.resolve(&provenant_os::fs::SystemPathResolver)?;
         std::fs::write(
             state.join("config.toml"),
-            "schema_version = 1\n[domains.lanes.projects.example]\nshared_paths = ['.agent-run/locks']\n",
+            "schema_version = 1\n[domains.lanes.projects.example]\nshared_paths = ['shared/locks']\n",
         )?;
         let config = crate::config_reads::read_for(&roots, "run")?;
         let settings = config

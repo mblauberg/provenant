@@ -121,24 +121,27 @@ pub(super) fn host_indexes_protected(
     })
 }
 
-/// Read access to the primary checkout's project scratch (`.provenant/scratch`, or
-/// `.agent-run`), where briefs and graph documents live. Git excludes it, so a
-/// writer's linked worktree does not hold it. Final-component links are refused;
-/// parent links may only resolve within the canonical primary checkout.
+/// Read access to the primary checkout's project scratch
+/// (`repository_files::SCRATCH`), where briefs and graph documents live. Git
+/// excludes it, so a writer's linked worktree does not hold it. It is the only
+/// repository path compiled in: any other directory a lane must see is declared
+/// in `domains.lanes.projects.<id>.shared_paths`. Final-component links are
+/// refused; parent links may only resolve within the canonical primary checkout.
 pub(super) fn project_scratch_reads(project: &Path) -> Vec<PathGrant> {
     let Ok(project) = std::fs::canonicalize(project) else {
         return Vec::new();
     };
-    [provenant_config::repository_files::SCRATCH, ".agent-run"]
-        .map(|name| project.join(name))
-        .into_iter()
-        .filter(|path| std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir()))
-        .filter_map(|path| std::fs::canonicalize(path).ok())
+    let scratch = project.join(provenant_config::repository_files::SCRATCH);
+    std::fs::symlink_metadata(&scratch)
+        .ok()
+        .filter(|meta| meta.is_dir())
+        .and_then(|_| std::fs::canonicalize(&scratch).ok())
         .filter(|path| path.starts_with(&project))
         .map(|path| PathGrant {
             path,
             scope: PathScope::Subtree,
         })
+        .into_iter()
         .collect()
 }
 

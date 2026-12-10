@@ -218,7 +218,7 @@ fn peer_bound_attempt_withholds_sender_paths_and_keeps_sealed_policy() {
     );
     let attempt = crate::graph::AttemptSpec {
         directory: Some(root.join("checkout").to_string_lossy().into_owned()),
-        host: Some("workshop".into()),
+        host: Some("studio".into()),
         confidential: true,
         budget_sources: [("token_budget".into(), provenant_records::Layer::Launch)].into(),
         token_budget: Some(500),
@@ -254,7 +254,7 @@ fn peer_bound_attempt_withholds_sender_paths_and_keeps_sealed_policy() {
             "{path} reached the peer: {encoded}"
         );
     }
-    assert!(!encoded.contains("\"workshop\""));
+    assert!(!encoded.contains("\"studio\""));
     assert!(projected.directory.is_none());
     assert!(projected.policy_inputs.is_empty());
     assert!(projected.write_roots.is_empty());
@@ -1704,7 +1704,7 @@ fn protocol_mismatch_names_both_versions_without_decoding_payload() {
             };
             let peer = Peer {
                 host,
-                destination: "workshop".into(),
+                destination: "studio".into(),
                 remote_executable: None,
                 connect_timeout_seconds: 10,
             };
@@ -1720,7 +1720,7 @@ fn protocol_mismatch_names_both_versions_without_decoding_payload() {
             assert_eq!(
                 error.to_string(),
                 format!(
-                    "peer workshop speaks protocol {remote}, this host expects protocol {requested}; upgrade both"
+                    "peer studio speaks protocol {remote}, this host expects protocol {requested}; upgrade both"
                 )
             );
             assert!(executor.0.lock().unwrap().is_none());
@@ -1760,7 +1760,7 @@ fn peer_readiness_reads_protocol_mismatch_and_unreachable_peers_as_unknown() {
     let unknown = |reason: &str| (PeerReadinessState::Unknown, Some(reason.to_owned()));
     // A protocol mismatch remains distinct from a transport failure.
     let mismatch = Err(PeerError::ProtocolMismatch {
-        peer: "workshop".into(),
+        peer: "studio".into(),
         remote: PROTOCOL - 1,
         expected: PROTOCOL,
     });

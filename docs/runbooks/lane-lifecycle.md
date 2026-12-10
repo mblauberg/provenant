@@ -104,10 +104,10 @@ uncertain or reset a worktree with edits.
   dispatched, run `provenant reconcile --abandon NAME/NODE#N --reason TEXT`; it
   refuses attempts with process evidence, a fence or worktree custody.
 - A lane whose guardian dies before publishing an exit can leave its recorded
-  process tree holding a heavy lock. `provenant reconcile TARGET` ends the
-  recorded provider and descendants under writer exclusion after proving the
-  guardian gone, then settles the attempt. When the guardian publishes a cleanup
-  observation, `status` names the observed PIDs and custody writer-lock path;
+  process tree holding an admission slot or repository lock. `provenant reconcile
+  TARGET` ends the recorded provider and descendants under writer exclusion after
+  proving the guardian gone, then settles the attempt. When the guardian publishes
+  a cleanup observation, `status` names the observed PIDs and custody writer-lock path;
   an open descriptor alone leaves ownership unproven. Arbitrary repository
   locks and unrecorded detached processes may not be reported, especially if
   the guardian dies before publishing an exit. It never signals on a bare PID,

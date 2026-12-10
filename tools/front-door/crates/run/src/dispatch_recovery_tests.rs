@@ -810,7 +810,7 @@ fn read_only_exceptions_are_recorded_and_temporary_paths_are_private_per_attempt
     store.mark_starting(
         &store.record(first, &call)?,
         &route(),
-        &[".agent-run/locks".into()],
+        &["shared/locks".into()],
         &admission::AppliedWriteGrants {
             grants: write_grants.clone(),
             git_grants_digest: Some(provenant_core::Digest::from_bytes([7; 32])),
@@ -822,7 +822,7 @@ fn read_only_exceptions_are_recorded_and_temporary_paths_are_private_per_attempt
     let store = RunStore::open(&context, &call)?;
     assert_eq!(
         store.record(first, &call)?.read_only_writable,
-        [".agent-run/locks"]
+        ["shared/locks"]
     );
     assert!(store.record(second, &call)?.read_only_writable.is_empty());
     assert_eq!(store.record(first, &call)?.write_grants, write_grants);

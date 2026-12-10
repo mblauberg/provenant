@@ -808,9 +808,22 @@ fn dependency_setup_failure_warns_and_retains_reason() {
     );
 }
 
+/// Whether the project declares `build.prepare`. That port is the one
+/// dependency mechanism for a project that declares it: it already runs in every
+/// worktree Provenant provisions, so the lockfile-detected install below stands
+/// aside rather than run a second, differently configured installer.
+pub(super) fn build_prepare_declared(project_root: Option<&Path>, state_root: &Path) -> bool {
+    provenant_config::PortTable::read_for(project_root, state_root)
+        .is_ok_and(|ports| !ports.build.prepare.is_empty())
+}
+
+/// The fallback for a project that declares no `build.prepare`: a worktree with
+/// a pnpm lockfile and no completed install gets `pnpm install --frozen-lockfile`
+/// on the host, because a sandboxed lane has no network or store access to do it.
 pub(super) fn prepare_writer_dependencies(
     worktree: &Path,
     enabled: bool,
+    declared_port: bool,
     search_path: &dyn Fn() -> Result<(std::ffi::OsString, &'static str), String>,
     cancel: &provenant_core::CancelToken,
 ) -> Result<serde_json::Value, String> {
@@ -825,6 +838,9 @@ pub(super) fn prepare_writer_dependencies(
     };
     if !enabled {
         return Ok(skipped("disabled"));
+    }
+    if declared_port {
+        return Ok(skipped("build_prepare_declared"));
     }
     let lockfile = worktree.join("pnpm-lock.yaml");
     if !lockfile.is_file() {
@@ -904,12 +920,13 @@ pub(super) fn prepare_writer_dependencies(
 fn prepare_writer_dependencies_with_policy(
     worktree: &Path,
     enabled: bool,
+    declared_port: bool,
     search_path: &dyn Fn() -> Result<(std::ffi::OsString, &'static str), String>,
     cancel: &provenant_core::CancelToken,
     profile: &provenant_records::run::HarnessProfile,
     policy: &provenant_records::policy::Policy,
 ) -> Result<serde_json::Value, String> {
-    let result = prepare_writer_dependencies(worktree, enabled, search_path, cancel);
+    let result = prepare_writer_dependencies(worktree, enabled, declared_port, search_path, cancel);
     if let Err(error) = &result {
         let detail = provenant_core::bounded_line(
             &dependency_preparation_warning(error.clone(), enabled, profile),
@@ -5981,6 +5998,7 @@ pub(super) fn prepare_candidates_inner(
                 let result = prepare_writer_dependencies_with_policy(
                     writer.worktree.path(),
                     enabled,
+                    build_prepare_declared(project_root, state_root),
                     &|| host_dependency_path(cancel),
                     cancel,
                     &task.profile,

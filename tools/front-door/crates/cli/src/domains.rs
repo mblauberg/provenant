@@ -1590,9 +1590,9 @@ mod tests {
         let edited = edit(
             &roots,
             json!({
-                "domains.lanes.projects.example.shared_paths": [".agent-run/locks", "~/locks"],
+                "domains.lanes.projects.example.shared_paths": ["shared/locks", "~/locks"],
                 "domains.lanes.projects.example.grants": ["postgres"],
-                "domains.lanes.projects.example.exec_roots": [".local-tools"],
+                "domains.lanes.projects.example.exec_roots": ["vendor-tools"],
                 "domains.lanes.skill_stage_max_bytes": 1024,
             }),
         )
@@ -1600,9 +1600,9 @@ mod tests {
         let project = &edited.config.domains.lanes.projects["example"];
         assert_eq!(
             project.shared_paths,
-            [PathBuf::from(".agent-run/locks"), PathBuf::from("~/locks")]
+            [PathBuf::from("shared/locks"), PathBuf::from("~/locks")]
         );
-        assert_eq!(project.exec_roots, [PathBuf::from(".local-tools")]);
+        assert_eq!(project.exec_roots, [PathBuf::from("vendor-tools")]);
         assert_eq!(project.grants, ["postgres"]);
         assert_eq!(edited.config.domains.lanes.skill_stage_max_bytes, 1024);
         for key in [

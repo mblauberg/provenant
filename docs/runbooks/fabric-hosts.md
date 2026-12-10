@@ -14,9 +14,9 @@ Install the same release on both hosts, reachable by non-interactive SSH, and ru
 `<state>/config.toml` name the other:
 
 ```toml
-[domains.fabric.peers.workshop]
+[domains.fabric.peers.studio]
 host = "<peer host ID from fabric identity>"
-destination = "workshop"                     # SSH alias or user@alias, no options
+destination = "studio"                     # SSH alias or user@alias, no options
 remote_executable = "/opt/provenant/bin/provenant"   # optional, absolute
 connect_timeout_seconds = 10
 ```

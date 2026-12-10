@@ -214,10 +214,16 @@ fn writer_dependency_preparation_installs_skips_and_reports_failure()
     let log = |path: &Path| std::fs::read_to_string(path.join("pnpm.log")).unwrap_or_default();
 
     let fresh = worktree("fresh")?;
-    let disabled = super::prepare_writer_dependencies(&fresh, false, &locate, &cancel)?;
+    let disabled = super::prepare_writer_dependencies(&fresh, false, false, &locate, &cancel)?;
     assert_eq!(disabled["reason"], "disabled");
     assert_eq!(log(&fresh), "");
-    let installed = super::prepare_writer_dependencies(&fresh, true, &locate, &cancel)?;
+    // A declared `build.prepare` is the one mechanism: the lockfile fallback
+    // never runs beside it.
+    let declared = super::prepare_writer_dependencies(&fresh, true, true, &locate, &cancel)?;
+    assert_eq!(declared["outcome"], "skipped");
+    assert_eq!(declared["reason"], "build_prepare_declared");
+    assert_eq!(log(&fresh), "");
+    let installed = super::prepare_writer_dependencies(&fresh, true, false, &locate, &cancel)?;
     assert_eq!(installed["outcome"], "installed");
     assert_eq!(installed["command"], "pnpm install --frozen-lockfile");
     assert_eq!(log(&fresh), "install --frozen-lockfile\n");
@@ -230,24 +236,24 @@ fn writer_dependency_preparation_installs_skips_and_reports_failure()
             &cancel,
         )
     };
-    let installed = super::prepare_writer_dependencies(&fallback_tree, true, &fallback, &cancel)?;
+    let installed = super::prepare_writer_dependencies(&fallback_tree, true, false, &fallback, &cancel)?;
     assert_eq!(installed["path_source"], "daemon_fallback");
     assert_eq!(log(&fallback_tree), "install --frozen-lockfile\n");
 
     // The completion marker marks an installed tree, so a second call skips.
-    let skipped = super::prepare_writer_dependencies(&fresh, true, &locate, &cancel)?;
+    let skipped = super::prepare_writer_dependencies(&fresh, true, false, &locate, &cancel)?;
     assert_eq!(skipped["reason"], "already_installed");
     assert_eq!(log(&fresh), "install --frozen-lockfile\n");
 
     // A `node_modules` without the marker is a partial install and is repaired.
     let partial = worktree("partial")?;
     std::fs::create_dir_all(partial.join("node_modules"))?;
-    let repaired = super::prepare_writer_dependencies(&partial, true, &locate, &cancel)?;
+    let repaired = super::prepare_writer_dependencies(&partial, true, false, &locate, &cancel)?;
     assert_eq!(repaired["outcome"], "installed");
     assert!(partial.join("node_modules/.modules.yaml").is_file());
 
     let failing = worktree("failing")?;
-    let error = super::prepare_writer_dependencies(&failing, true, &locate, &cancel)
+    let error = super::prepare_writer_dependencies(&failing, true, false, &locate, &cancel)
         .expect_err("fake pnpm failure is refused");
     assert!(error.contains("pnpm install --frozen-lockfile"));
     assert!(error.contains("exited with status 7"));
@@ -303,7 +309,7 @@ fn writer_preparation_uses_login_path_for_pnpm_and_node() -> Result<(), Box<dyn 
         || super::login_dependency_path(&shell, &root, &cancel).map(|path| (path, "login_shell"));
     assert_eq!(search_path()?.0, path);
     std::fs::write(root.join("pnpm-lock.yaml"), "lockfileVersion: '9.0'\n")?;
-    let installed = super::prepare_writer_dependencies(&root, true, &search_path, &cancel)?;
+    let installed = super::prepare_writer_dependencies(&root, true, false, &search_path, &cancel)?;
     assert_eq!(installed["outcome"], "installed");
     assert_eq!(installed["path_source"], "login_shell");
     assert_eq!(
@@ -318,6 +324,38 @@ fn writer_preparation_uses_login_path_for_pnpm_and_node() -> Result<(), Box<dyn 
             .expect_err("cancelled probe")
             .contains("cancelled")
     );
+    Ok(())
+}
+
+#[test]
+fn build_prepare_declaration_comes_from_the_effective_port_table()
+-> Result<(), Box<dyn std::error::Error>> {
+    let temp = tempfile::tempdir()?;
+    let project = temp.path().join("project");
+    let state = temp.path().join("state");
+    std::fs::create_dir_all(project.join(".provenant"))?;
+    std::fs::create_dir_all(&state)?;
+    let declared = |project: Option<&Path>| super::build_prepare_declared(project, &state);
+    let ports = |prepare: serde_json::Value| {
+        serde_json::to_vec(&serde_json::json!({"build": {"prepare": prepare}}))
+    };
+    let install = serde_json::json!([["node", "scripts/install.mjs"]]);
+    assert!(!declared(Some(&project)));
+    assert!(!declared(None));
+    std::fs::write(
+        project.join(provenant_config::PORTS_CONFIG),
+        ports(serde_json::json!([]))?,
+    )?;
+    assert!(!declared(Some(&project)));
+    std::fs::write(
+        project.join(provenant_config::PORTS_CONFIG),
+        ports(install.clone())?,
+    )?;
+    assert!(declared(Some(&project)));
+    // The host layer declares it for every project that does not override it.
+    std::fs::remove_file(project.join(provenant_config::PORTS_CONFIG))?;
+    std::fs::write(state.join("ports.json"), ports(install)?)?;
+    assert!(declared(None));
     Ok(())
 }
 
@@ -354,6 +392,7 @@ fn writer_preparation_missing_pnpm_names_searched_path() -> Result<(), Box<dyn s
     let error = super::prepare_writer_dependencies(
         temp.path(),
         true,
+        false,
         &|| Ok((path.clone(), "fixture")),
         &cancel,
     )

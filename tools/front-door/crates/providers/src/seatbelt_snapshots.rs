@@ -251,7 +251,7 @@ fn cases() -> Result<Vec<Case>, ProviderError> {
         |plan| {
             plan.read_only = Some(ReadOnlyGrants::for_test(
                 "/fixture/project".into(),
-                vec![grant("/fixture/project/.agent-run", PathScope::Subtree)],
+                vec![grant("/fixture/project/shared", PathScope::Subtree)],
             ));
             plan.read_roots = vec![grant("/fixture/reference", PathScope::Subtree)];
             plan.protected_roots = vec![grant("/fixture/project/AGENTS.md", PathScope::Exact)];
@@ -282,7 +282,7 @@ fn cases() -> Result<Vec<Case>, ProviderError> {
         |plan| {
             plan.protected_roots = vec![grant("/fixture/project/AGENTS.md", PathScope::Exact)];
             plan.secret_roots = vec![grant("/fixture/project/secrets", PathScope::Subtree)];
-            plan.write_roots = vec![grant("/fixture/project/.agent-run", PathScope::Subtree)];
+            plan.write_roots = vec![grant("/fixture/project/shared", PathScope::Subtree)];
         },
     )?);
     for (name, access, network) in [

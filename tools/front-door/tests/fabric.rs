@@ -406,7 +406,7 @@ fn domain_config_accepts_typed_peers_and_only_lower_limits() -> Result {
     std::fs::set_permissions(&rig.state, std::fs::Permissions::from_mode(0o700))?;
     std::fs::write(
         rig.state.join("config.toml"),
-        "schema_version=1\n[domains.fabric.peers.workshop]\nhost='00000000000000000000000000000001'\ndestination='user@workshop'\n",
+        "schema_version=1\n[domains.fabric.peers.studio]\nhost='00000000000000000000000000000001'\ndestination='user@studio'\n",
     )?;
     call(&rig, &["fabric", "identity"], 0)?;
     std::fs::write(
