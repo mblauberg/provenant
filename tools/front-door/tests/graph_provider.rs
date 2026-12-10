@@ -6361,7 +6361,7 @@ fn graph_node_reads_full_upstream_result_from_its_inputs_directory() -> Result {
         .ok_or("ledger items")?
         .iter()
         .find(|item| item["holder"]["kind"] == "attempt" && item["subject"]["kind"] == "attempt")
-        .and_then(|item| item["subject"]["id"].as_str())
+        .and_then(|item| item["holder"]["attempt"].as_str())
         .ok_or("attempt custody")?;
     let verified = rig.command(&[
         "fabric",

@@ -230,16 +230,19 @@ pub fn edge_diagnostic(error: &EdgeError) -> Option<provenant_records::diagnosti
     }
 }
 
-/// The run state of the attempt a claim names. The ledger keeps a settled
-/// attempt as holder until another takes over, so the name alone does not say
-/// that it still runs. `unknown` is an attempt this host and project cannot
-/// read; a chair-held subject has no attempt and no state.
+/// What the attempt a claim names is doing. The ledger keeps a settled attempt
+/// as holder until another takes over, so the name alone does not say that it
+/// still runs. A running attempt reports its observed process presence, because
+/// its recorded state outlives a crash; any other reports its recorded state.
+/// `unknown` is an attempt this host and project cannot read or observe; a
+/// chair-held subject has no attempt and no state.
 fn holder_state(
     ctx: &Context,
     holder: &Value,
     clock: &dyn Clock,
     cancel: &CancelToken,
 ) -> Option<Value> {
+    use provenant_run::AttemptPresence;
     let attempt = holder["attempt"].as_str()?;
     let read = || {
         let id = provenant_core::AttemptId::parse(attempt).ok()?;
@@ -253,8 +256,14 @@ fn holder_state(
         let busy = std::time::Duration::from_secs(2);
         let store =
             provenant_run::RunStore::open_read_only_within(&context, &call, busy).ok()??;
-        let state = serde_json::to_value(store.record(id, &call).ok()?.state).ok()?;
-        Some(state["state"].clone())
+        let record = store.record(id, &call).ok()?;
+        match provenant_run::attempt_presence(ctx.roots.state.as_path(), &record) {
+            Some(AttemptPresence::Live) => Some("live".into()),
+            Some(AttemptPresence::Unattended) => Some("unattended".into()),
+            Some(AttemptPresence::Settling) => Some("settling".into()),
+            Some(AttemptPresence::Unknown) => None,
+            None => Some(serde_json::to_value(record.state).ok()?["state"].clone()),
+        }
     };
     Some(read().unwrap_or_else(|| "unknown".into()))
 }
