@@ -125,7 +125,7 @@ struct Rest {
 /// How long a subject that advanced nothing is left alone, and the shorter wait after a
 /// failure that may clear with no change to its record (a missing worktree restored).
 pub(crate) const REST_SECONDS: u64 = 300;
-pub(crate) const TRANSIENT_REST_SECONDS: u64 = 60;
+pub(crate) const TRANSIENT_REST_SECONDS: u64 = 120;
 
 /// What a visit to a subject came to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -501,7 +501,7 @@ mod tests {
                 room -= 1;
                 *visits.entry(key.clone()).or_default() += 1;
                 let visit = if key == "0" {
-                    Visit::Transient
+                    Visit::Stuck
                 } else {
                     Visit::Advanced
                 };

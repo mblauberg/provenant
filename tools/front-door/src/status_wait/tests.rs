@@ -1429,6 +1429,7 @@ fn a_graph_saved_after_the_baseline_is_reread_at_once() {
     let base = temp.path().canonicalize().unwrap();
     let mut inputs = RootInputs::new(base.join("home"), base.join("assets"));
     inputs.state_dir = Some(base.join("state"));
+    std::fs::create_dir_all(base.join("state")).unwrap();
     let state = inputs.resolve(&SystemPathResolver).unwrap().state;
     let project = ProjectId::from_bytes([4; 16]);
     let save = |name: &str, bytes: &[u8]| {
