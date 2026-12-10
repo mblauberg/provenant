@@ -1429,9 +1429,18 @@ fn a_graph_saved_after_the_baseline_is_reread_at_once() {
     let base = temp.path().canonicalize().unwrap();
     let mut inputs = RootInputs::new(base.join("home"), base.join("assets"));
     inputs.state_dir = Some(base.join("state"));
-    std::fs::create_dir_all(base.join("state")).unwrap();
-    let state = inputs.resolve(&SystemPathResolver).unwrap().state;
     let project = ProjectId::from_bytes([4; 16]);
+    let mut directory = base.join("state");
+    for part in ["", "fabric", "graphs", project.to_string().as_str()] {
+        directory = directory.join(part);
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::set_permissions(
+            &directory,
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )
+        .unwrap();
+    }
+    let state = inputs.resolve(&SystemPathResolver).unwrap().state;
     let save = |name: &str, bytes: &[u8]| {
         let path = FileJournal::observation_paths(&state, project, name).unwrap()[1].clone();
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
