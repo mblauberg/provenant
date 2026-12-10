@@ -117,7 +117,7 @@ impl Reports {
     /// Keep one report and say how much longer another is worth waiting for.
     fn receive(&mut self, line: &[u8]) -> Option<Duration> {
         let Ok(report) = serde_json::from_slice::<Report>(line) else {
-            // A worker that could not start the launch prints its refusal.
+            // A worker that refuses its request prints an ordinary envelope.
             self.refusal = Some(String::from_utf8_lossy(line).trim().to_owned());
             return None;
         };
@@ -143,7 +143,7 @@ impl Reports {
                     provenant_run::ErrorKind::LaunchUnknown.code(),
                     &match self.refusal {
                         Some(refusal) => format!(
-                            "the launch process did not start the launch: {}",
+                            "the launch process gave no readable report: {}",
                             provenant_core::bounded_line(&refusal, 512)
                         ),
                         None => "the launch process ended without a report".to_owned(),
@@ -209,7 +209,13 @@ pub(crate) fn work(globals: &Globals, workers: &'static dyn WorkerObserver) -> u
                 "LAUNCH_REQUEST",
                 &error,
                 "run `provenant run`; this command serves it",
-                globals,
+                // Only a JSON refusal goes to stdout, which the caller reads.
+                &Globals {
+                    json: true,
+                    full: globals.full,
+                    state_dir: globals.state_dir.clone(),
+                    project: globals.project.clone(),
+                },
             );
         }
     };
