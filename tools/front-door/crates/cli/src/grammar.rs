@@ -1373,6 +1373,8 @@ pub enum Internal {
         #[arg(long)]
         provider_lease_wait: Option<u64>,
     },
+    /// Run the handle launch a `run` command passes on stdin.
+    GraphLaunch,
     Settle {
         /// Private durable-settlement resume request from the host.
         request: String,

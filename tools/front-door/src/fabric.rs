@@ -769,6 +769,20 @@ mod graph_execution;
 mod wake_queue;
 use graph_execution::*;
 pub(crate) use graph_execution::{Announce, tick_graphs};
+pub(crate) use queue_dispatch::is_queue_submission;
+
+/// A saved graph whose lanes are still being prepared, in the shape of a finished
+/// launch result. `launching` tells the two apart.
+pub(crate) fn admitted_launch(
+    checkpoint: &provenant_fabric_runtime::graph::GraphCheckpoint,
+) -> serde_json::Value {
+    let mut data =
+        serde_json::to_value(graph_status::graph_snapshot(checkpoint.clone())).unwrap_or_default();
+    data["replayed"] = serde_json::json!(false);
+    data["timed_out"] = serde_json::json!(true);
+    data["launching"] = serde_json::json!(true);
+    data
+}
 
 #[cfg(test)]
 #[allow(

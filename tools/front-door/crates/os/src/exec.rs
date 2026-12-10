@@ -399,6 +399,17 @@ pub fn detached_receipt(
     cwd: &Path,
     timeout: Duration,
 ) -> Result<Option<Vec<u8>>, ExecError> {
+    let deadline = Instant::now()
+        .checked_add(timeout)
+        .ok_or(ExecError::DurationOutOfRange)?;
+    let mut child = spawn_reporting(argv, cwd, false)?;
+    let mut output = child.stdout.take().ok_or(ExecError::EmptyArgv)?;
+    Ok(receipt_until(deadline, Instant::now, |buffer, expired| {
+        receipt_step(&child, &mut output, buffer, expired)
+    }))
+}
+
+fn spawn_reporting(argv: &[OsString], cwd: &Path, input: bool) -> Result<RawChild, ExecError> {
     if argv
         .first()
         .is_some_and(|program| is_test_harness(Path::new(program)))
@@ -407,18 +418,15 @@ pub fn detached_receipt(
     }
     check_process_budget(crate::sys::resources::process_budget())?;
     crate::sys::raw_exec::verify_child_wait_policy().map_err(ExecError::ChildWaitPolicy)?;
-    let deadline = Instant::now()
-        .checked_add(timeout)
-        .ok_or(ExecError::DurationOutOfRange)?;
     let reaper = Reaper::new(1).map_err(io_error("start reaper"))?;
     let permit = reaper.reserve().ok_or(ExecError::Busy)?;
-    let mut child = RawChild::spawn(
+    RawChild::spawn(
         permit,
         crate::sys::raw_exec::SpawnSpec {
             argv,
             env: None,
             cwd,
-            input: false,
+            input,
             secret_input: None,
             inherited_lease: None,
             inherited_profile: None,
@@ -428,31 +436,119 @@ pub fn detached_receipt(
             capture_stderr: false,
         },
     )
-    .map_err(io_error("spawn detached worker"))?;
+    .map_err(io_error("spawn detached worker"))
+}
+
+fn receipt_step(
+    child: &RawChild,
+    output: &mut std::process::ChildStdout,
+    buffer: &mut [u8],
+    expired: &mut dyn FnMut() -> bool,
+) -> ReceiptStep {
+    match child.ready(Some(&*output), None, None) {
+        Ok(true) => {}
+        Ok(false) => return ReceiptStep::Pending,
+        Err(_) => return ReceiptStep::End,
+    }
+    if expired() {
+        return ReceiptStep::Expired;
+    }
+    match output.read(buffer) {
+        Ok(0) => ReceiptStep::End,
+        Ok(count) => ReceiptStep::Bytes(count),
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+            ) =>
+        {
+            ReceiptStep::Retry
+        }
+        Err(_) => ReceiptStep::End,
+    }
+}
+
+/// Start a detached worker as [`detached_receipt`] does, send `request` to its
+/// stdin and give `line` each complete line it writes. `line` returns how much
+/// longer to wait for another, never past `timeout`, or `None` to stop. Returns
+/// whether the wait expired. An error means no worker received the request; a
+/// caller that dies while sending leaves a truncated one, which the worker must
+/// refuse.
+#[allow(clippy::disallowed_methods)] // This is a real process deadline.
+pub fn detached_exchange(
+    argv: &[OsString],
+    cwd: &Path,
+    request: &[u8],
+    timeout: Duration,
+    limit: usize,
+    line: impl FnMut(&[u8]) -> Option<Duration>,
+) -> Result<bool, ExecError> {
+    let started = Instant::now();
+    let mut child = spawn_reporting(argv, cwd, true)?;
+    let mut input = child.stdin.take().ok_or(ExecError::EmptyArgv)?;
     let mut output = child.stdout.take().ok_or(ExecError::EmptyArgv)?;
-    Ok(receipt_until(deadline, Instant::now, |buffer, expired| {
-        match child.ready(Some(&output), None, None) {
-            Ok(true) => {}
-            Ok(false) => return ReceiptStep::Pending,
-            Err(_) => return ReceiptStep::End,
-        }
-        if expired() {
-            return ReceiptStep::Expired;
-        }
-        match output.read(buffer) {
-            Ok(0) => ReceiptStep::End,
-            Ok(count) => ReceiptStep::Bytes(count),
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-                ) =>
-            {
-                ReceiptStep::Retry
+    let mut rest = request;
+    while !rest.is_empty() && started.elapsed() < timeout {
+        match input.write(rest) {
+            Ok(0) => break,
+            Ok(count) => rest = &rest[count..],
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                if child.ready(None, None, Some(&input)).is_err() {
+                    break;
+                }
             }
-            Err(_) => ReceiptStep::End,
+            // A worker that ended early reports through its output.
+            Err(_) => break,
         }
-    }))
+    }
+    drop(input);
+    Ok(lines_until(
+        timeout,
+        limit,
+        || started.elapsed(),
+        |buffer| receipt_step(&child, &mut output, buffer, &mut || false),
+        line,
+    ))
+}
+
+fn lines_until(
+    timeout: Duration,
+    limit: usize,
+    mut elapsed: impl FnMut() -> Duration,
+    mut next: impl FnMut(&mut [u8]) -> ReceiptStep,
+    mut line: impl FnMut(&[u8]) -> Option<Duration>,
+) -> bool {
+    let mut until = timeout;
+    let mut partial = Vec::new();
+    let mut buffer = [0_u8; 4096];
+    loop {
+        // What has already arrived counts, even if this process was not running
+        // when the wait ended.
+        let late = elapsed() >= until;
+        match next(&mut buffer) {
+            ReceiptStep::Pending | ReceiptStep::Retry if late => return true,
+            ReceiptStep::Pending | ReceiptStep::Retry => {}
+            ReceiptStep::End => return false,
+            ReceiptStep::Expired => return true,
+            ReceiptStep::Bytes(count) => {
+                for piece in buffer[..count].split_inclusive(|byte| *byte == b'\n') {
+                    partial.extend_from_slice(piece);
+                    if piece.last() != Some(&b'\n') {
+                        continue;
+                    }
+                    let Some(more) = line(&partial) else {
+                        return false;
+                    };
+                    until = timeout.min(elapsed().saturating_add(more));
+                    partial.clear();
+                }
+                if partial.len() > limit {
+                    return false;
+                }
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

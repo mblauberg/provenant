@@ -2022,6 +2022,7 @@ fn usage_verbs_keep_their_persisted_spelling() {
         "init",
         "install",
         "internal event-listen",
+        "internal graph-launch",
         "internal lane-cleanup",
         "internal launch",
         "internal provider-updates",

@@ -13,6 +13,11 @@ pub static DOMAIN: Domain = Domain {
             run,
         },
         Verb {
+            path: &["internal", "graph-launch"],
+            stability: Stability::Internal,
+            run,
+        },
+        Verb {
             path: &["internal", "lane-cleanup"],
             stability: Stability::Internal,
             run,
@@ -118,6 +123,9 @@ fn run(inv: &Call) -> Result<Outcome, CommandError> {
         }
         Command::Internal(provenant_cli::Internal::EventListen { repository }) => {
             crate::event_delivery::listen(&repository, globals)
+        }
+        Command::Internal(provenant_cli::Internal::GraphLaunch) => {
+            crate::launch_handoff::work(globals, process.workers())
         }
         Command::Internal(provenant_cli::Internal::Launch {
             attempt,

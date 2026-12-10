@@ -1321,7 +1321,7 @@ fn import_pin_gc_eligible(store: &RunStore, id: AttemptId, call: &Request<'_>) -
 }
 
 /// GC backstop: remove the import-extra pins of every settled or missing
-/// attempt in one batched `update-ref --stdin` transaction. Live attempts and
+/// attempt, one batched `update-ref --stdin` transaction per attempt. Live attempts and
 /// refused imports keep their pins until settlement releases them. A preview
 /// reports what it would remove without touching the ref store.
 pub fn gc_import_pins(
@@ -1331,21 +1331,29 @@ pub fn gc_import_pins(
     call: &Request<'_>,
     dry_run: bool,
 ) -> Result<usize> {
-    let mut eligible = Vec::new();
+    // One attempt can pin thousands of objects. Settlement is a fact about the
+    // attempt, so it is decided once per attempt, not once per ref.
+    let mut pins = std::collections::BTreeMap::<AttemptId, Vec<String>>::new();
     for reference in crate::objects::all_import_extra_refs(git, repo)? {
-        call.check()?;
-        let Some(id) = import_pin_attempt(&reference) else {
-            continue;
-        };
-        // An unreadable attempt is not proof of settlement: keep its pins.
-        if let Ok(true) = import_pin_gc_eligible(store, id, call) {
-            eligible.push(reference);
+        if let Some(id) = import_pin_attempt(&reference) {
+            pins.entry(id).or_default().push(reference);
         }
     }
-    if !dry_run {
-        crate::objects::delete_refs(git, repo, &eligible)?;
+    let mut collected = 0;
+    for (id, references) in pins {
+        call.check()?;
+        // An unreadable attempt is not proof of settlement: keep its pins.
+        if !matches!(import_pin_gc_eligible(store, id, call), Ok(true)) {
+            continue;
+        }
+        // Each attempt's pins go before the next is judged, so a pass that
+        // reaches its deadline keeps what it already collected.
+        if !dry_run {
+            crate::objects::delete_refs(git, repo, &references)?;
+        }
+        collected += references.len();
     }
-    Ok(eligible.len())
+    Ok(collected)
 }
 
 #[cfg(test)]

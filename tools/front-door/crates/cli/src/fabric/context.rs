@@ -317,8 +317,21 @@ pub fn current_session() -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
+/// The harness a detached launch worker acts for. The worker's own parent is the
+/// short-lived command that started it.
+static ADOPTED_CHAIR: std::sync::OnceLock<Option<provenant_records::custody::HolderProcess>> =
+    std::sync::OnceLock::new();
+
+/// Act for the harness that the command starting this worker observed.
+pub fn adopt_chair_process(process: Option<provenant_records::custody::HolderProcess>) {
+    let _ = ADOPTED_CHAIR.set(process);
+}
+
 /// Observe the invoking harness rather than the short-lived command process.
 pub fn chair_process() -> Option<provenant_records::custody::HolderProcess> {
+    if let Some(adopted) = ADOPTED_CHAIR.get() {
+        return adopted.clone();
+    }
     use provenant_supervisor::census::{
         ProcessObservation, ProcessObserver, SystemProcessObserver, current_process,
     };

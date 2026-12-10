@@ -803,6 +803,19 @@ fn last_record(output: &Output) -> Result<Value> {
     Ok(serde_json::from_str(line)?)
 }
 
+/// Wait for the fixture provider to start in `checkout`. A launch command may
+/// return the saved graph while its worktree is still being prepared.
+fn await_fixture_start(checkout: &Path) -> Result {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !checkout.join("fixture-started").is_file() {
+        if std::time::Instant::now() >= deadline {
+            return Err(format!("no fixture provider started in {}", checkout.display()).into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    Ok(())
+}
+
 /// A launch must admit the graph its explanation admitted. Where native
 /// provider custody exists the process must also start. Elsewhere the attempt
 /// ends at that platform boundary after the host bound and provisioned its
@@ -835,8 +848,10 @@ fn assert_launch_admitted(launch: &Output, launched: &Value) -> Result {
         launched["data"]["checkpoint"]["graph_id"].is_string(),
         "launch admitted no graph: {launched}"
     );
+    // A launch still preparing has no outcome yet. Each caller then waits for the
+    // graph and checks what the host provisioned.
     assert!(
-        rendered.contains("unsupported_platform"),
+        launched["data"]["launching"] == true || rendered.contains("unsupported_platform"),
         "launch did not reach the provider-custody boundary after admission: {launched}"
     );
     Ok(())
@@ -1538,6 +1553,7 @@ fn silent_provider_is_visible_in_status_and_ends_wait() -> Result {
     let graph = launched["data"]["checkpoint"]["graph_id"]
         .as_str()
         .ok_or("graph id")?;
+    await_fixture_start(&rig.project.join(".worktrees/silent-provider-writer"))?;
     let output = rig
         .command()
         .args(["wait", graph, "--timeout", "8s"])
@@ -1626,9 +1642,11 @@ fn batch_launch_provisions_planned_slice_worktrees_and_explains_same_admission()
         // The fake providers hold each lane open until released, so the launch
         // returns while both slices are running rather than after they settle.
         for slice in ["alpha", "beta"] {
-            let release = rig.project.join(format!(
-                ".worktrees/batch-provision-task--slices--{slice}/fixture-release"
-            ));
+            let checkout = rig
+                .project
+                .join(format!(".worktrees/batch-provision-task--slices--{slice}"));
+            await_fixture_start(&checkout)?;
+            let release = checkout.join("fixture-release");
             std::fs::write(&release, b"release")
                 .map_err(|error| format!("release fixture slice {}: {error}", release.display()))?;
         }
@@ -1861,6 +1879,7 @@ fn explain_previews_a_new_writer_without_creating_its_checkout() -> Result {
     if PROVIDER_CUSTODY {
         // The fake provider holds the lane open until released, so the launch
         // returns with the writer running rather than already settled.
+        await_fixture_start(&checkout)?;
         std::fs::write(checkout.join("fixture-release"), b"release")?;
     }
     let wait_output = rig

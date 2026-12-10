@@ -1,6 +1,7 @@
 use super::*;
 
 mod migration;
+mod names;
 pub use migration::{migrate, migrate_store};
 mod guidance;
 pub use guidance::{
@@ -872,85 +873,6 @@ impl FileJournal {
             .as_ref()
             .and_then(|execution| execution.bases)
             .and_then(|bases| bases.integration)
-    }
-
-    /// Discover journals without creating directories. Each is read separately
-    /// so a corrupt graph need not prevent another graph from advancing.
-    pub fn graph_ids(root: &StateRoot, project: ProjectId) -> Result<Vec<String>, JournalError> {
-        let directory = match graph_directory(root, project) {
-            Ok(directory) => directory,
-            Err(error) if error.is_not_found() => return Ok(Vec::new()),
-            Err(error) => return Err(error.into()),
-        };
-        let mut ids = Vec::new();
-        for entry in directory.entries()? {
-            let name = entry?;
-            if let Some(id) = name
-                .to_str()
-                .and_then(|name| name.strip_prefix("graph-"))
-                .and_then(|name| name.strip_suffix(".json"))
-                && valid_identifier(id)
-            {
-                ids.push(id.to_owned());
-            }
-        }
-        ids.sort();
-        Ok(ids)
-    }
-
-    /// Names that have identified a graph generation, including collected
-    /// checkpoints. Reservations are never released because retained attempt,
-    /// chair and event stores continue to identify the graph by this name.
-    pub fn reserved_graph_ids(
-        root: &StateRoot,
-        project: ProjectId,
-    ) -> Result<Vec<String>, JournalError> {
-        let directory = match graph_directory(root, project) {
-            Ok(directory) => directory,
-            Err(error) if error.is_not_found() => return Ok(Vec::new()),
-            Err(error) => return Err(error.into()),
-        };
-        let mut ids = Self::graph_ids(root, project)?
-            .into_iter()
-            .collect::<std::collections::BTreeSet<_>>();
-        ids.extend(Self::event_graph_ids(root, project)?);
-        for entry in directory.entries()? {
-            let name = entry?;
-            if let Some(id) = name
-                .to_str()
-                .and_then(|name| name.strip_prefix("graph-"))
-                .and_then(|name| name.strip_suffix(".reserved"))
-                && valid_identifier(id)
-            {
-                ids.insert(id.to_owned());
-            }
-        }
-        Ok(ids.into_iter().collect())
-    }
-
-    /// Discover retained event logs, including graphs whose checkpoints were collected.
-    pub fn event_graph_ids(
-        root: &StateRoot,
-        project: ProjectId,
-    ) -> Result<Vec<String>, JournalError> {
-        let directory = match graph_directory(root, project) {
-            Ok(directory) => directory,
-            Err(error) if error.is_not_found() => return Ok(Vec::new()),
-            Err(error) => return Err(error.into()),
-        };
-        let mut ids = Vec::new();
-        for entry in directory.entries()? {
-            let name = entry?;
-            if let Some(id) = name
-                .to_str()
-                .and_then(|name| name.strip_suffix(".events.jsonl"))
-                && valid_identifier(id)
-            {
-                ids.push(id.to_owned());
-            }
-        }
-        ids.sort();
-        Ok(ids)
     }
 
     /// Discover the derived pending set, rebuilding it when its sentinel is absent.

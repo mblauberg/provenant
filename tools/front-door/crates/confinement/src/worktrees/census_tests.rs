@@ -5567,3 +5567,14 @@ fn worktree_owner_for_path_matches_removed_checkout_by_directory_identity()
     );
     Ok(())
 }
+
+// Spec: docs/specs/run-launch.md#handle-launches
+#[test]
+fn an_adopted_command_excuses_only_processes_that_are_still_the_same() {
+    let chain = super::census::invoking_processes();
+    assert_eq!(chain[0].pid, i64::from(std::process::id()));
+    let all = |ancestors| super::census::excused(&chain, ancestors, |_| true).count();
+    assert_eq!((all(true), all(false)), (chain.len(), 1));
+    // A reused PID has another start, so the census does not confirm it.
+    assert_eq!(super::census::excused(&chain, true, |_| false).count(), 0);
+}

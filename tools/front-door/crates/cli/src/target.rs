@@ -379,12 +379,13 @@ fn output_roots(
 
 /// Resolve `target` by reading only its own graph's checkpoint: `read` is
 /// called once, with the target's name, so no other graph is ever opened.
-/// `graph_names` is the caller-supplied catalogue of graph names used only to
-/// rank close matches when that one read finds nothing.
+/// `graph_names` lists the project's graph names and runs only when that one
+/// read finds nothing, to rank close matches: a hit never pays for the size of
+/// the project's history.
 pub fn resolve<E>(
     target: &Target,
     want: Want,
-    graph_names: &[String],
+    graph_names: impl FnOnce() -> Vec<String>,
     read: impl FnOnce(&str) -> Result<Option<provenant_fabric_runtime::graph::GraphCheckpoint>, E>,
 ) -> Result<Resolved, ResolveError<E>> {
     resolve_inner(target, want, graph_names, |name| {
@@ -399,7 +400,7 @@ pub fn resolve<E>(
 pub fn resolve_with_document<E>(
     target: &Target,
     want: Want,
-    graph_names: &[String],
+    graph_names: impl FnOnce() -> Vec<String>,
     read: impl FnOnce(
         &str,
     ) -> Result<
@@ -418,7 +419,7 @@ pub fn resolve_with_document<E>(
 fn resolve_inner<E>(
     target: &Target,
     want: Want,
-    graph_names: &[String],
+    graph_names: impl FnOnce() -> Vec<String>,
     read: impl FnOnce(
         &str,
     ) -> Result<
@@ -437,7 +438,7 @@ fn resolve_inner<E>(
                 ResolveError::not_found(
                     target.name.clone(),
                     &target.name,
-                    graph_names.iter().map(String::as_str),
+                    graph_names().iter().map(String::as_str),
                 )
             })?;
     let node = match (&target.node, want) {
@@ -564,6 +565,32 @@ mod continuation_invariants;
 mod tests {
     use super::*;
     use provenant_records::warning::{NAME_CASE_FOLDED, capture};
+
+    /// The name catalogue grows with a project's whole history, so only a miss
+    /// may read it.
+    #[test]
+    fn a_found_graph_never_lists_the_catalogue() {
+        let graph = checkpoint("fix", &[("review", &["terminal"])]);
+        let listed = std::cell::Cell::new(0);
+        let names = || {
+            listed.set(listed.get() + 1);
+            vec!["fix".to_owned()]
+        };
+        for (spelling, want, lists) in [
+            ("fix", Want::Work, 0),
+            ("fix", Want::Output, 0),
+            ("fix/review#1", Want::Attempt { settled: true }, 0),
+            ("fix/absent", Want::Work, 0),
+            ("fx", Want::Work, 1),
+        ] {
+            listed.set(0);
+            let target = Target::parse(spelling).unwrap();
+            let _ = resolve(&target, want, names, |name| {
+                Ok::<_, std::convert::Infallible>((name == "fix").then(|| graph.clone()))
+            });
+            assert_eq!(listed.get(), lists, "{spelling}");
+        }
+    }
 
     #[test]
     // Spec: docs/specs/cli.md#every-name-refusal-lists-close-matches
@@ -824,7 +851,7 @@ mod tests {
             ("fix", Want::Attempt { settled: false }),
         ] {
             let target = Target::parse(spelling).unwrap();
-            let resolved = resolve(&target, want, &[], read).unwrap();
+            let resolved = resolve(&target, want, Vec::new, read).unwrap();
             assert_eq!(resolved.graph, "fix", "{spelling}");
         }
     }
@@ -840,11 +867,11 @@ mod tests {
         );
         for number in 1..=3u32 {
             let target = Target::parse(&format!("fix/review#{number}")).unwrap();
-            let steer = resolve(&target, Want::Attempt { settled: false }, &[], |_| {
+            let steer = resolve(&target, Want::Attempt { settled: false }, Vec::new, |_| {
                 Ok::<_, std::convert::Infallible>(Some(graph.clone()))
             })
             .unwrap();
-            let output = resolve(&target, Want::Attempt { settled: true }, &[], |_| {
+            let output = resolve(&target, Want::Attempt { settled: true }, Vec::new, |_| {
                 Ok::<_, std::convert::Infallible>(Some(graph.clone()))
             })
             .unwrap();
@@ -861,17 +888,17 @@ mod tests {
     fn a_node_reads_its_newest_attempt_and_output_its_newest_settled_one() {
         let graph = checkpoint("fix", &[("review", &["terminal", "running"])]);
         let node = Target::parse("fix/review").unwrap();
-        let newest = resolve(&node, Want::Attempt { settled: false }, &[], |_| {
+        let newest = resolve(&node, Want::Attempt { settled: false }, Vec::new, |_| {
             Ok::<_, std::convert::Infallible>(Some(graph.clone()))
         })
         .unwrap();
         assert_eq!(newest.number, NonZeroU32::new(2));
-        let settled = resolve(&node, Want::Attempt { settled: true }, &[], |_| {
+        let settled = resolve(&node, Want::Attempt { settled: true }, Vec::new, |_| {
             Ok::<_, std::convert::Infallible>(Some(graph.clone()))
         })
         .unwrap();
         assert_eq!(settled.number, NonZeroU32::new(1));
-        let work = resolve(&node, Want::Work, &[], |_| {
+        let work = resolve(&node, Want::Work, Vec::new, |_| {
             Ok::<_, std::convert::Infallible>(Some(graph.clone()))
         })
         .unwrap();
@@ -882,13 +909,13 @@ mod tests {
     fn a_bare_name_is_one_attempt_only_in_a_one_node_graph() {
         let one = checkpoint("fix", &[("task", &["terminal"])]);
         let bare = Target::parse("fix").unwrap();
-        let resolved = resolve(&bare, Want::Attempt { settled: true }, &[], |_| {
+        let resolved = resolve(&bare, Want::Attempt { settled: true }, Vec::new, |_| {
             Ok::<_, std::convert::Infallible>(Some(one))
         })
         .unwrap();
         assert_eq!(resolved.node.as_deref(), Some("task"));
         let two = checkpoint("fix", &[("plan", &["terminal"]), ("build", &[])]);
-        match resolve(&bare, Want::Attempt { settled: true }, &[], |_| {
+        match resolve(&bare, Want::Attempt { settled: true }, Vec::new, |_| {
             Ok::<_, std::convert::Infallible>(Some(two.clone()))
         }) {
             Err(ResolveError::Ambiguous { candidates, .. }) => {
@@ -897,12 +924,10 @@ mod tests {
             other => panic!("expected ambiguity, got {other:?}"),
         }
         assert_eq!(
-            resolve(
-                &bare,
-                Want::Work,
-                &[],
-                |_| Ok::<_, std::convert::Infallible>(Some(two))
-            )
+            resolve(&bare, Want::Work, Vec::new, |_| Ok::<
+                _,
+                std::convert::Infallible,
+            >(Some(two)))
             .unwrap()
             .node,
             None
@@ -915,7 +940,7 @@ mod tests {
         graph.nodes[0].children = vec!["task--review".into()];
         for spelling in ["panel", "panel/task"] {
             let target = Target::parse(spelling).unwrap();
-            let resolved = resolve(&target, Want::Output, &[], |_| {
+            let resolved = resolve(&target, Want::Output, Vec::new, |_| {
                 Ok::<_, std::convert::Infallible>(Some(graph.clone()))
             })
             .unwrap();
@@ -937,7 +962,7 @@ mod tests {
         );
         graph.nodes[0].children = vec!["task--review".into()];
         let target = Target::parse("panel").unwrap();
-        match resolve(&target, Want::Output, &[], |_| {
+        match resolve(&target, Want::Output, Vec::new, |_| {
             Ok::<_, std::convert::Infallible>(Some(graph))
         }) {
             Err(ResolveError::Ambiguous { candidates, .. }) => {
@@ -973,7 +998,7 @@ mod tests {
                 }),
             ],
         );
-        let resolved = resolve_with_document(&target, Want::Output, &[], |_| {
+        let resolved = resolve_with_document(&target, Want::Output, Vec::new, |_| {
             Ok::<_, std::convert::Infallible>(Some((doc, graph)))
         })
         .unwrap();
@@ -1004,7 +1029,7 @@ mod tests {
                 serde_json::json!({"id":"verify", "access":"read_only", "prompt":"verify"}),
             ],
         );
-        match resolve_with_document(&target, Want::Output, &[], |_| {
+        match resolve_with_document(&target, Want::Output, Vec::new, |_| {
             Ok::<_, std::convert::Infallible>(Some((doc, graph)))
         }) {
             Err(ResolveError::Ambiguous { candidates, .. }) => {
@@ -1021,7 +1046,7 @@ mod tests {
     fn output_keeps_the_newest_settled_attempt_for_a_leaf_root() {
         let graph = checkpoint("single", &[("review", &["terminal", "running"])]);
         let target = Target::parse("single").unwrap();
-        let resolved = resolve(&target, Want::Output, &[], |_| {
+        let resolved = resolve(&target, Want::Output, Vec::new, |_| {
             Ok::<_, std::convert::Infallible>(Some(graph))
         })
         .unwrap();
@@ -1040,7 +1065,8 @@ mod tests {
 
         // A one-edit typo of the graph name ranks the real graph first.
         let target = Target::parse("fx").unwrap();
-        let error = resolve(&target, Want::Work, &graphs, read).expect_err("unknown graph");
+        let error =
+            resolve(&target, Want::Work, || graphs.to_vec(), read).expect_err("unknown graph");
         assert_eq!(error.candidates(), ["fix".to_owned()].as_slice());
         assert!(
             error
@@ -1050,18 +1076,24 @@ mod tests {
 
         // A one-edit typo of the node name ranks the real node first.
         let target = Target::parse("fix/reveiw").unwrap();
-        let error = resolve(&target, Want::Work, &graphs, |_| {
-            Ok::<_, std::convert::Infallible>(Some(graph.clone()))
-        })
+        let error = resolve(
+            &target,
+            Want::Work,
+            || graphs.to_vec(),
+            |_| Ok::<_, std::convert::Infallible>(Some(graph.clone())),
+        )
         .expect_err("unknown node");
         assert_eq!(error.candidates(), ["review".to_owned()].as_slice());
         assert!(error.to_string().contains("close matches: review"));
 
         // An unknown attempt lists the attempts the node actually recorded.
         let target = Target::parse("fix/review#2").unwrap();
-        let error = resolve(&target, Want::Work, &graphs, |_| {
-            Ok::<_, std::convert::Infallible>(Some(graph.clone()))
-        })
+        let error = resolve(
+            &target,
+            Want::Work,
+            || graphs.to_vec(),
+            |_| Ok::<_, std::convert::Infallible>(Some(graph.clone())),
+        )
         .expect_err("unknown attempt");
         assert_eq!(error.candidates(), ["1".to_owned()].as_slice());
         assert!(error.to_string().contains("close matches: 1"));

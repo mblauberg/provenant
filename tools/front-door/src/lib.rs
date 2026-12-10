@@ -4,6 +4,7 @@ mod graph_support;
 // `main.rs` parses and calls `dispatch`; the fixture-gated worktree driver
 // links this library and dispatches with its fixture seams.
 mod admit;
+mod advisory;
 mod apps;
 mod build_cmd;
 mod chair;
@@ -39,6 +40,7 @@ mod hooks;
 mod hosts;
 mod install;
 mod lane_cleanup;
+mod launch_handoff;
 pub mod local_answers;
 mod overflow;
 mod port_receipt_retention;

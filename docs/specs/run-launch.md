@@ -146,14 +146,34 @@ one successor, and a writer is never replayed over its edits.
 
 A named launch treats its name as a handle for the launch input. The same input replays the
 existing graph and starts nothing; changed input starts the next free `NAME-k` and leaves earlier
-graphs alone. An unnamed launch takes the next `BASE-k` from 1 and never replays. The name
-grammar refuses with the normalised form (`--name Foo-` suggests `foo`); reserved names are in
+graphs alone. An unnamed launch takes the next `BASE-k` from 1 and never replays. A launch finds
+the last suffix by probing from `NAME-2` in doubling steps and never lists the project's graphs, so
+a separate graph far beyond the family, such as `NAME-40`, need not be counted. The name grammar refuses with the normalised form (`--name Foo-` suggests `foo`); reserved names are in
 [state](state.md#graph-names-retain-one-identity).
 A suffixed launch says so in its first output line, and `--json` carries the prior handle as
 `named.superseded`. `wait NAME` and `status NAME` keep reading the older graph but warn that it was
 superseded and print the newer handle as the next step; they never redirect silently.
 - Why: a reused name must not silently attach a different brief to old work, and the operator must
   see the new handle without losing the old graph.
+
+## Handle launches
+
+A local launch that returns a handle (`--no-wait`, or a composite template) runs in its own detached
+process. The command passes its input on a private pipe, and the process reports the graph as soon as
+it is saved. The command returns the launch's full result if that follows within five seconds and
+`--timeout`. Otherwise it returns the saved graph with `launching: true`; worktree binding, the source
+view and provider preparation continue without it, and warnings raised after that are not shown. A
+saved graph is always returned as a handle, however short `--timeout` was. If `--timeout` ends before
+the save, the command reports `TIMEOUT` and the launch may still follow. A failure after the save is
+also recorded on the graph, where `status` and `wait` report it. The worker acts for its caller: it records the caller's harness as
+chair, and the process census excludes the same processes as for a launch run in place. Ending the
+command neither stops nor repeats the launch, and the same named input replays its graph. The
+process keeps the caller's working directory until preparation ends, so a worktree that a launch was
+started from reads as occupied until then. Inline launches, queue submissions (`deliver --over`), launches to
+another host and launches from a lane stay in the calling process.
+- Why: preparation can take minutes on a busy host, and a caller with its own timeout must not be
+  able to strand a half-prepared attempt.
+- Owner: `src/launch_handoff.rs`
 
 ## Writer binding
 
