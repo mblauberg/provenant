@@ -61,10 +61,11 @@ for refs and the index, `git-objects` for objects) is kept at any age while it m
 hold work the host repository lacks: an object in the view's own store the host
 does not have (a commit on a side branch, a tag, a stash entry, a detached HEAD, a
 dropped commit no ref names, a packed object), staged paths in an index, an unfinished
-Git operation or a leftover `index.lock`, a split index, or a refused import. Only
-that Git is kept: the rest of `tmp`, which is almost all of it, is already gone, and
-what remains is a few megabytes per attempt. A view that could not be read is kept
-whole and tried again. Once reconcile decides a view is kept for a person it drops
+Git operation or a leftover `index.lock`, or a split index. Only that Git is kept: the
+rest of `tmp`, which is almost all of it, is freed, and what remains is a few megabytes
+per attempt. All of `tmp` is kept when settlement refused or never finished the import,
+or recorded staged paths or an unfinished merge (the files named below). A view that
+could not be read is also kept whole, and tried again. Once reconcile decides a view is kept for a person it drops
 the attempt's retained marker, so the attempt leaves later `provenant gc` reports.
 Find it by the private Git still on disk: a finished writer that is still listed
 well after `gc.idle` was kept.
