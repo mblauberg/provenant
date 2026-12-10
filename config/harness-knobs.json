@@ -663,6 +663,12 @@
         "default": [],
         "effect": "Existing paths shared read-write with this project's writers. Absolute, ~/ and primary-checkout-relative paths are accepted. Git, credential, protected and executable paths are omitted with a warning. Read-only lanes receive no additional writes."
       },
+      "projects.{project}.read_paths": {
+        "type": "string_list",
+        "allowed": "existing absolute, ~/ or checkout-relative paths",
+        "default": [],
+        "effect": "Existing paths this project's writers may read but not write: the replacement for a repository directory that earlier releases compiled in as a read grant. Absolute, ~/ and primary-checkout-relative paths are accepted. A symlinked entry, and Git, credential, protected and executable paths, are omitted with a warning. An entry that shared_paths already covers resolves to the shared_paths grant. Host configuration only; read-only lanes receive no additional reads."
+      },
       "projects.{project}.exec_roots": {
         "type": "string_list",
         "allowed": "directory paths relative to the primary checkout",

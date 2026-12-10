@@ -1566,7 +1566,7 @@ fn writers_read_the_primary_checkouts_untracked_scratch() -> Result<(), Box<dyn 
     let scratch = root.join(provenant_config::repository_files::SCRATCH);
     std::fs::create_dir_all(&scratch)?;
     // A directory the repository merely names grants nothing: declaring one
-    // is the `shared_paths` setting's job, not a compiled-in name.
+    // is the `read_paths` setting's job, not a compiled-in name.
     std::fs::create_dir(root.join("shared"))?;
     std::fs::create_dir(root.join(".provenant/other"))?;
     let paths = |grants: Vec<PathGrant>| -> Vec<PathBuf> {

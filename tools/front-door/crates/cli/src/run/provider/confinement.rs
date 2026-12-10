@@ -125,8 +125,9 @@ pub(super) fn host_indexes_protected(
 /// (`repository_files::SCRATCH`), where briefs and graph documents live. Git
 /// excludes it, so a writer's linked worktree does not hold it. It is the only
 /// repository path compiled in: any other directory a lane must see is declared
-/// in `domains.lanes.projects.<id>.shared_paths`. Final-component links are
-/// refused; parent links may only resolve within the canonical primary checkout.
+/// in `domains.lanes.projects.<id>.read_paths` (read-only) or `.shared_paths`
+/// (read-write). Final-component links are refused; parent links may only
+/// resolve within the canonical primary checkout.
 pub(super) fn project_scratch_reads(project: &Path) -> Vec<PathGrant> {
     let Ok(project) = std::fs::canonicalize(project) else {
         return Vec::new();

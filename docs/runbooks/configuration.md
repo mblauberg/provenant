@@ -162,7 +162,9 @@ Install renames a stored `capabilities` key to `grants` once; there is no alias.
 Provenant compiles in no repository directory beyond `.provenant/scratch`, which
 writers read. A project that keeps briefs, locks or other lane-visible state
 elsewhere (for example a directory a previous layout used) lists it under
-`shared_paths`. A project with `build.prepare` declared gets no
+`read_paths` when writers only read it, or under `shared_paths` when they
+also write it; both are host configuration, per project, and a symlinked
+`read_paths` entry is refused. A project with `build.prepare` declared gets no
 `lanes.prepare_deps` install; the port is its one dependency step.
 
 ## Lane verification

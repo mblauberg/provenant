@@ -17,6 +17,50 @@ pub(super) struct Context<'a> {
     pub policy: &'a provenant_records::policy::Policy,
 }
 
+/// The three declared project path lists, in the order they resolve: a read
+/// path that a shared path already covers resolves to the shared grant.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Exec,
+    Shared,
+    Read,
+}
+
+impl Kind {
+    fn field(self) -> &'static str {
+        match self {
+            Kind::Exec => "exec_roots",
+            Kind::Shared => "shared_paths",
+            Kind::Read => "read_paths",
+        }
+    }
+
+    fn ignored_code(self) -> &'static str {
+        match self {
+            Kind::Exec => "exec_root_ignored",
+            Kind::Shared => "shared_path_ignored",
+            Kind::Read => "read_path_ignored",
+        }
+    }
+}
+
+/// A read-only entry follows no link in its final component, and a
+/// checkout-relative entry's parent links must stay inside the checkout.
+fn refuse_links(entry: &Path, primary: &Path, home: &Path) -> Result<(), &'static str> {
+    let home_relative = entry.strip_prefix("~").ok();
+    let path = home_relative.map_or_else(|| primary.join(entry), |relative| home.join(relative));
+    if std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        return Err("symlink");
+    }
+    if home_relative.is_none()
+        && !entry.is_absolute()
+        && std::fs::canonicalize(&path).is_ok_and(|real| !real.starts_with(primary))
+    {
+        return Err("outside_primary_checkout");
+    }
+    Ok(())
+}
+
 fn overlaps(root: &Path, other: &Path) -> bool {
     root.starts_with(other) || other.starts_with(root)
 }
@@ -187,57 +231,65 @@ fn apply_to(
         });
     }
     let mut shared = Vec::new();
+    let mut read = Vec::new();
     let mut exec = Vec::new();
     let mut warnings = Vec::new();
     if let Some(settings) = context.settings {
         // Exec roots must remain read-only, even when two settings overlap.
-        for (is_exec, entries) in [
-            (true, &settings.exec_roots),
-            (false, &settings.shared_paths),
+        for (kind, entries) in [
+            (Kind::Exec, &settings.exec_roots),
+            (Kind::Shared, &settings.shared_paths),
+            (Kind::Read, &settings.read_paths),
         ] {
+            let is_exec = kind == Kind::Exec;
             if !is_exec && !context.writer {
                 continue;
             }
-            let field = if is_exec {
-                "exec_roots"
-            } else {
-                "shared_paths"
-            };
+            let field = kind.field();
             for (index, entry) in entries.iter().enumerate() {
                 let key = format!(
                     "domains.lanes.projects.{}.{field}[{index}]",
                     context.project
                 );
-                let result = resolve(entry, is_exec, primary, &context, plan).and_then(|grant| {
-                    if !is_exec {
-                        let write = provenant_confinement::permissions::WriteGrant {
-                            source: provenant_confinement::permissions::WriteSource::ToolWrite,
-                            path: grant.path.clone(),
-                            scope: grant.scope,
-                        };
-                        if !host_indexes_protected(context.state_root, std::slice::from_ref(&write))
-                        {
-                            return Err("host_state");
+                let linked = if kind == Kind::Read {
+                    refuse_links(entry, primary, context.home)
+                } else {
+                    Ok(())
+                };
+                let result = linked
+                    .and_then(|()| resolve(entry, is_exec, primary, &context, plan))
+                    .and_then(|grant| {
+                        if !is_exec {
+                            let write = provenant_confinement::permissions::WriteGrant {
+                                source: provenant_confinement::permissions::WriteSource::ToolWrite,
+                                path: grant.path.clone(),
+                                scope: grant.scope,
+                            };
+                            if !host_indexes_protected(
+                                context.state_root,
+                                std::slice::from_ref(&write),
+                            ) {
+                                return Err("host_state");
+                            }
                         }
-                    }
-                    if !is_exec
-                        && profile
-                            .spec
-                            .tool_exec_roots
-                            .iter()
-                            .any(|root| overlaps(&grant.path, &root.path))
-                    {
-                        return Err("executable_root");
-                    }
-                    if is_exec
-                        && provenant_confinement::write_grants(plan.permissions(), profile)
-                            .iter()
-                            .any(|root| overlaps(&grant.path, &root.path))
-                    {
-                        return Err("writable_root");
-                    }
-                    Ok(grant)
-                });
+                        if !is_exec
+                            && profile
+                                .spec
+                                .tool_exec_roots
+                                .iter()
+                                .any(|root| overlaps(&grant.path, &root.path))
+                        {
+                            return Err("executable_root");
+                        }
+                        if is_exec
+                            && provenant_confinement::write_grants(plan.permissions(), profile)
+                                .iter()
+                                .any(|root| overlaps(&grant.path, &root.path))
+                        {
+                            return Err("writable_root");
+                        }
+                        Ok(grant)
+                    });
                 match result {
                     Ok(grant) => {
                         let receipt = context.lane_access;
@@ -258,14 +310,31 @@ fn apply_to(
                                 "path": config.to_string_lossy(),
                             }));
                         }
-                        let record = json!({"path": grant.path.to_string_lossy(), "source": key});
-                        if is_exec {
-                            profile.spec.runtime_reads.push(grant.clone());
-                            profile.spec.tool_exec_roots.push(grant);
-                            exec.push(record);
-                        } else {
-                            profile.spec.tool_writes.push(grant);
-                            shared.push(record);
+                        let mut record =
+                            json!({"path": grant.path.to_string_lossy(), "source": key});
+                        match kind {
+                            Kind::Exec => {
+                                profile.spec.runtime_reads.push(grant.clone());
+                                profile.spec.tool_exec_roots.push(grant);
+                                exec.push(record);
+                            }
+                            Kind::Shared => {
+                                profile.spec.tool_writes.push(grant);
+                                shared.push(record);
+                            }
+                            Kind::Read => {
+                                // A path already writable is read through that grant.
+                                if profile.spec.tool_writes.iter().any(|write| {
+                                    write.path == grant.path
+                                        || (write.scope == PathScope::Subtree
+                                            && grant.path.starts_with(&write.path))
+                                }) {
+                                    record["covered_by"] = json!("shared_paths");
+                                } else {
+                                    profile.spec.runtime_reads.push(grant);
+                                }
+                                read.push(record);
+                            }
                         }
                     }
                     Err(reason) => {
@@ -278,7 +347,7 @@ fn apply_to(
                             )
                         {
                             warnings.push(json!({
-                                "code": if is_exec { "exec_root_ignored" } else { "shared_path_ignored" },
+                                "code": kind.ignored_code(),
                                 "policy_code": "PROJECT_PATHS_RESOLVE_NONE",
                                 "source": format!("{:?}", context.policy.rule("PROJECT_PATHS_RESOLVE_NONE").source),
                                 "key": key,
@@ -295,7 +364,7 @@ fn apply_to(
             }
         }
     }
-    json!({"shared_paths": shared, "exec_roots": exec, "warnings": warnings})
+    json!({"shared_paths": shared, "read_paths": read, "exec_roots": exec, "warnings": warnings})
 }
 
 #[cfg(test)]
@@ -830,6 +899,158 @@ mod tests {
             receipt["warnings"][0]["key"],
             "domains.lanes.projects.example.exec_roots[0]"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn read_paths_grant_writers_reads_only_and_refuse_links()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temporary = tempfile::tempdir()?;
+        let root = temporary.path().canonicalize()?;
+        let primary = root.join("repo");
+        let home = root.join("home");
+        let common = primary.join(".git");
+        let admin = common.join("worktrees/writer");
+        let cwd = primary.join(".worktrees/writer");
+        for path in [
+            &home,
+            &admin,
+            &cwd,
+            &primary.join("host-scripts"),
+            &primary.join("both"),
+            &root.join("outside"),
+        ] {
+            std::fs::create_dir_all(path)?;
+        }
+        // A final-component link is refused even inside the checkout, and a
+        // link out of it is refused the same way.
+        std::os::unix::fs::symlink(primary.join("host-scripts"), primary.join("linked"))?;
+        std::os::unix::fs::symlink(root.join("outside"), primary.join("escape"))?;
+        let credential_roots = provenant_core::CredentialRoots::for_home(&home);
+        let grant = |path: PathBuf| PathGrant {
+            path,
+            scope: PathScope::Subtree,
+        };
+        let settings = crate::domains::ProjectLanesConfig {
+            shared_paths: vec!["both".into()],
+            read_paths: vec![
+                "host-scripts".into(),
+                "both".into(),
+                "linked".into(),
+                "escape".into(),
+                "missing".into(),
+            ],
+            ..Default::default()
+        };
+        for writer in [false, true] {
+            let mode = if writer {
+                AccessMode::WorktreeWrite(Box::new(serde_json::from_value(json!({
+                    "git_grants_digest": vec![7_u8; 32], "publishing": false,
+                    "common_git_dir": common, "git_state": {"path": root.join("git-state"), "scope": "subtree"}
+                }))?))
+            } else {
+                AccessMode::ReadOnly
+            };
+            let plan = ConfinedPlan::new(PlanRequest {
+                policy: provenant_records::policy::Policy::default(),
+                scope: WorkScope::Project(ProjectId::from_bytes([3; 16])),
+                codex: CodexPolicy::Clean,
+                extensions: ExtensionPolicy::Deny,
+                agy_state: None,
+                permissions: PlanPermissions {
+                    credential_roots: credential_roots.clone(),
+                    policy: None,
+                    mode,
+                    read_only: None,
+                    scratch: grant(root.join("scratch")),
+                    private_state: Some(grant(root.join("private"))),
+                    read_roots: vec![grant(cwd.clone())],
+                    protected_roots: vec![],
+                    secret_roots: vec![],
+                    selected_authentication: None,
+                    include_continuation: false,
+                    write_roots: vec![],
+                    network: NetworkAccess::Provider,
+                    nested_confinement: false,
+                },
+            })?;
+            let mut profile = ProviderProfile {
+                spec: ProviderProfileSpec::default(),
+                observations: Default::default(),
+            };
+            let record = apply_to(
+                &mut Vec::new(),
+                &mut profile,
+                &plan,
+                Context {
+                    cwd: &cwd,
+                    home: &home,
+                    credential_roots: &credential_roots,
+                    lane_access: &provenant_records::LaneAccessReceipt {
+                        access: provenant_records::LaneAccess::Isolated,
+                        source: provenant_records::Layer::Default,
+                        key: "lanes.access".into(),
+                        extra: Default::default(),
+                    },
+                    state_root: &root.join("state"),
+                    common_git: Some(&common),
+                    worktree_gitdir: Some(&admin),
+                    writer,
+                    settings: Some(&settings),
+                    project: "example",
+                    policy: &provenant_records::policy::Policy::default(),
+                },
+            );
+            let scripts = grant(primary.join("host-scripts"));
+            if !writer {
+                // Read-only lanes receive no declared path of either kind.
+                assert!(!profile.spec.runtime_reads.contains(&scripts));
+                assert!(profile.spec.tool_writes.is_empty());
+                assert!(record["read_paths"].as_array().ok_or("array")?.is_empty());
+                continue;
+            }
+            // Readable, never writable.
+            assert!(profile.spec.runtime_reads.contains(&scripts));
+            assert!(
+                profile
+                    .spec
+                    .tool_writes
+                    .iter()
+                    .all(|write| !overlaps(&write.path, &scripts.path))
+            );
+            // An entry in both lists resolves to the shared_paths grant alone.
+            assert_eq!(profile.spec.tool_writes, [grant(primary.join("both"))]);
+            assert!(
+                !profile
+                    .spec
+                    .runtime_reads
+                    .contains(&grant(primary.join("both")))
+            );
+            let reads = record["read_paths"].as_array().ok_or("array")?;
+            assert_eq!(reads.len(), 2);
+            assert_eq!(
+                reads[0]["source"],
+                "domains.lanes.projects.example.read_paths[0]"
+            );
+            assert!(reads[0].get("covered_by").is_none());
+            assert_eq!(reads[1]["covered_by"], "shared_paths");
+            // Links and missing paths are omitted with a warning naming the key.
+            for (index, reason) in [(2, "symlink"), (3, "symlink"), (4, "missing_or_unreadable")] {
+                let key = format!("domains.lanes.projects.example.read_paths[{index}]");
+                assert!(
+                    record["warnings"]
+                        .as_array()
+                        .ok_or("array")?
+                        .iter()
+                        .any(|warning| {
+                            warning["key"] == key.as_str()
+                                && warning["code"] == "read_path_ignored"
+                                && warning["reason"] == reason
+                        }),
+                    "{key}: {record}"
+                );
+            }
+        }
         Ok(())
     }
 

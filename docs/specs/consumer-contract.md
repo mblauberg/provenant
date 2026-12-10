@@ -71,12 +71,17 @@ names. There are no new refusals and no multi-remote workflows.
 
 The one repository path compiled into lane access is `.provenant/scratch`, the
 primary checkout's untracked scratch, which writer lanes read. Every other
-repository directory a lane must see is the repository's own declaration:
-`domains.lanes.projects.{project}.shared_paths` (read-write for that project's
-writers, existing paths only, empty by default, each entry's key shown in the
-launch receipt's `project_paths`). A directory name that earlier layouts used,
-such as `.agent-run`, carries no grant and no Git-transport classification
-unless declared. For dependencies, `build.prepare` is the one mechanism when a
+repository directory a lane must see is the repository's own host-scope declaration,
+per project and empty by default: `domains.lanes.projects.{project}.read_paths`
+(read-only for that project's writers) or
+`domains.lanes.projects.{project}.shared_paths` (read-write for them).
+Both take existing paths only, refuse Git, credential, protected and executable
+paths, and show each entry's key in the launch receipt's `project_paths`;
+`read_paths` also refuses a symlinked entry, and an entry that `shared_paths`
+already covers resolves to the shared grant. A directory name that earlier
+layouts used, such as `.agent-run`, carries no grant and no Git-transport
+classification unless declared; `read_paths` is the replacement for its old
+read grant. For dependencies, `build.prepare` is the one mechanism when a
 project declares it. Only a project with no `build.prepare` gets the fallback:
 a writer worktree with a pnpm lockfile and no completed install receives
 `pnpm install --frozen-lockfile` on the host before its provider starts
