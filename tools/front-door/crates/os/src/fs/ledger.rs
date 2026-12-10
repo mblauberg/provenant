@@ -1,7 +1,7 @@
 //! JSONL storage shared by telemetry and quota history. Appends use O_APPEND
 //! and exactly one write per record. Rotation renames whole files; open
 //! appenders retain their descriptor into the renamed tail.
-use super::{Directory, FsError};
+use super::{Directory, FileHandle, FsError};
 use std::{
     ffi::OsStr,
     io::{self, Write},
@@ -20,6 +20,17 @@ impl<'a> Ledger<'a> {
     /// `line` must contain one complete JSON record, including its newline.
     /// A leading newline may isolate a fragment left by a crashed writer.
     pub fn append(&self, line: &[u8]) -> Result<(), FsError> {
+        let file = self.write(line)?;
+        file.sync()?;
+        self.directory.sync()
+    }
+
+    /// `append` without the syncs, for a log that may lose its tail in a crash.
+    pub fn append_lossy(&self, line: &[u8]) -> Result<(), FsError> {
+        self.write(line).map(drop)
+    }
+
+    fn write(&self, line: &[u8]) -> Result<FileHandle, FsError> {
         if !line.ends_with(b"\n") {
             return Err(self.io(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -35,8 +46,7 @@ impl<'a> Ledger<'a> {
                 "short ledger append",
             )));
         }
-        file.sync()?;
-        self.directory.sync()
+        Ok(file)
     }
 
     /// Keep `tail` renamed predecessors, newest first. No age-based deletion.

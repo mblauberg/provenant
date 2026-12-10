@@ -3,17 +3,16 @@
 //! must survive after the harness has moved on.
 use provenant_core::Clock;
 use provenant_os::clock::SystemClock;
+use provenant_os::fs::{Directory, ledger::Ledger};
 use provenant_records::diagnostic::safe_text;
 use serde::{Deserialize, Serialize};
-use std::{
-    fs::OpenOptions,
-    io::Write,
-    path::{Path, PathBuf},
-    time::Instant,
-};
+use std::{ffi::OsStr, io::Write, path::Path, time::Instant};
 
 static CLOCK: SystemClock = SystemClock;
 const RECORD_NAME: &str = "failures.jsonl";
+const RECORD_BACKUP: &str = "failures.jsonl.1";
+/// A hook that fails on every turn must not grow this file without bound.
+const RECORD_CAP: u64 = 1_000_000;
 /// How far back doctor looks for hook overruns.
 pub(crate) const DOCTOR_WINDOW: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
 
@@ -187,11 +186,12 @@ impl<'a> Failure<'a> {
             Err(_) => return,
         };
         bytes.push(b'\n');
-        let path: PathBuf = directory.join(RECORD_NAME);
-        let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) else {
+        let Ok(directory) = Directory::open_anchor(&directory) else {
             return;
         };
-        let _ = file.write_all(&bytes);
+        let ledger = Ledger::new(&directory, OsStr::new(RECORD_NAME));
+        let _ = ledger.rotate(RECORD_CAP, bytes.len() as u64, &[OsStr::new(RECORD_BACKUP)]);
+        let _ = ledger.append_lossy(&bytes);
     }
 }
 
@@ -229,6 +229,31 @@ mod tests {
         assert_eq!(line["cause"], "hook input unreadable");
         assert!(line["at"].is_string());
         assert!(line["duration_ms"].is_u64());
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)] // The hook edge samples monotonic time once.
+    fn the_failure_record_rotates_at_its_cap_instead_of_growing() {
+        let temp = tempfile::tempdir().unwrap();
+        let failure = Failure::new(
+            Some(temp.path()),
+            "session-start",
+            Some("session.context"),
+            Instant::now(),
+        );
+        let directory = temp.path().join("hooks/diagnostics");
+        let mut writes = 0;
+        while !directory.join(RECORD_BACKUP).exists() {
+            failure.note("checkpoint unavailable: invalid hook input");
+            writes += 1;
+            assert!(writes < 100_000, "the record never rotated");
+        }
+        assert!(
+            std::fs::metadata(directory.join(RECORD_NAME))
+                .unwrap()
+                .len()
+                <= RECORD_CAP
+        );
     }
 
     #[test]

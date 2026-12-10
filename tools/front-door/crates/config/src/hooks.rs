@@ -625,6 +625,11 @@ async function invoke(action: string, eventName: string, payload: any, timeoutSe
   }}
 }}
 
+// A host session ID is lowercase: state paths are case-insensitive on macOS. Encode each capital as a dot and its lowercase letter so two IDs never collide.
+function hostSession(id: string): string {{
+  return id.replace(/[A-Z]/g, (letter) => "." + letter.toLowerCase())
+}}
+
 async function sessionPayload(ctx: any, event: any, source?: string): Promise<any | undefined> {{
   const sessionID = event?.sessionID ?? event?.properties?.sessionID
   if (typeof sessionID !== "string") {{
@@ -638,7 +643,7 @@ async function sessionPayload(ctx: any, event: any, source?: string): Promise<an
       console.warn(`provenant OpenCode hook skipped: session ${{sessionID}} has no declared location`)
       return undefined
     }}
-    return {{ session_id: sessionID, cwd, ...(source ? {{ source }} : {{}}) }}
+    return {{ session_id: hostSession(sessionID), cwd, ...(source ? {{ source }} : {{}}) }}
   }} catch (error) {{
     console.warn(`provenant OpenCode hook could not resolve session location: ${{String(error)}}`)
     return undefined
@@ -686,22 +691,14 @@ export default Plugin.define({{
         if (needsStart || needsCompact) {{
           const payload = await sessionPayload(ctx, event)
           if (!payload) return
+          // One attempt per session: a failing or silent hook must not respawn on every turn.
           if (needsStart) {{
-            const output = await invoke(sessionStart.action, sessionStart.event, payload, sessionStart.timeout)
-            const context = contextOf(output)
-            if (context) {{
-              addSystem(event, context)
-              started.add(sessionID)
-            }}
+            started.add(sessionID)
+            addSystem(event, contextOf(await invoke(sessionStart.action, sessionStart.event, payload, sessionStart.timeout)))
           }}
           if (needsCompact) {{
-            const compactPayload = {{ ...payload, source: "compact" }}
-            const compactOutput = await invoke(compact.action, compact.event, compactPayload, compact.timeout)
-            const compactContext = contextOf(compactOutput)
-            if (compactContext) {{
-              addSystem(event, compactContext)
-              compacted.delete(sessionID)
-            }}
+            compacted.delete(sessionID)
+            addSystem(event, contextOf(await invoke(compact.action, compact.event, {{ ...payload, source: "compact" }}, compact.timeout)))
           }}
         }}
       }}))
@@ -921,5 +918,19 @@ mod tests {
                 .iter()
                 .any(|row| row.action == HookAction::PreToolUse && row.event == "PreToolUse")
         );
+    }
+
+    // OpenCode IDs carry capitals but a host session ID is lowercase, so the
+    // plugin must encode every ID it sends; a raw one made each hook fail.
+    #[test]
+    fn the_opencode_plugin_sends_encoded_session_ids_and_tries_each_start_once() {
+        let source = String::from_utf8(
+            hook_plugin_source(Path::new("/bin/provenant"), Path::new("/state")).unwrap(),
+        )
+        .unwrap();
+        assert!(source.contains("session_id: hostSession(sessionID)"));
+        assert!(!source.contains("session_id: sessionID"));
+        let start = source.find("started.add(sessionID)").unwrap();
+        assert!(start < source.find("await invoke(sessionStart.action").unwrap());
     }
 }
