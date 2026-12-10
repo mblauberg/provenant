@@ -358,6 +358,16 @@ attempt `failed` or `timed_out`, because the sealed cause and the kept handoff s
 `token_budget` or `blocked` stop whose exit did so does not pause: the graph cannot tell it from a
 hard budget stop or a plain failure, so the node fails and the chair reads its reason and handoff.
 
+A provider error that carries no kind and no status is split by what it says before it settles as
+`unclassified`. Wording of a dropped connection (a reset, a closed socket, a failed lookup; the
+markers live in `crates/core/src/retry.rs`, the one owner of transient text) settles as
+`provider_transport`: the provider's own, transient, one fresh same-route attempt on the retained
+worktree, then a new route. Wording of a failed provider-local store (a database statement, a full
+disk) settles as `provider_store_failed`: a host cause, never retried on the route, so a full disk
+is not repeated in a loop; it goes to the chair. Neither resumes the dropped provider
+session: a graph restart is always a fresh session (#4221). Whatever a node overrides or has left
+to retry, a stop whose custody is not proved released never starts another writer.
+
 A `blocked` stop is pinned to the chair, and its pause says which kind: only `owner_decision`
 and `capability` read as such, and a handoff with no `blocked_on` says the kind was not given.
 `blocked_environment` retries once on the same route in a fresh session, then pauses for the
@@ -365,7 +375,8 @@ chair as an environment problem; `blocked_dependency` pauses as a wait. Neither 
 - Why: the chair must see whether a restart resumes committed work, and a writer that stops
   early on its only route should continue, not wait for a manual relaunch.
 - Owner: `crates/records/src/stop.rs` (`STOP_TABLE`), `crates/fabric-runtime/src/graph/transitions.rs`,
-  `crates/fabric-runtime/src/graph/next_step.rs`
+  `crates/fabric-runtime/src/graph/next_step.rs`; the adapter split of an unkinded error is
+  `crates/providers/src/opencode.rs` (`unknown_error`)
 
 | Cause | Default | Pinned | Retries |
 | --- | --- | --- | --- |
@@ -417,6 +428,8 @@ chair as an environment problem; `blocked_dependency` pauses as a wait. Neither 
 | `quarantined` | `chair` | no | 0 |
 | `steered` | `chair` | yes | 0 |
 | `unclassified` | `new_route` | no | 1 |
+| `provider_transport` | `new_route` | no | 1 |
+| `provider_store_failed` | `chair` | no | 0 |
 
 `model_unavailable` is a route-level depletion, not an adapter failure. The
 typed outcome is preserved through settlement, and the stop moves to the next

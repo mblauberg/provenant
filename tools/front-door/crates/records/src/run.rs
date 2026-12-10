@@ -1686,6 +1686,12 @@ pub enum CauseKind {
     /// The lane's launch-time access token was revoked or expired mid-run
     /// while the account login stayed usable.
     LaneTokenLost,
+    /// The connection to the provider's service dropped mid-run (a reset or a
+    /// closed socket). Transient and the provider's own.
+    ProviderTransportLost,
+    /// The provider's own local store failed (a database statement or a full
+    /// disk). A host fault that a retry on the same route would repeat.
+    ProviderStoreFailed,
     /// The host interrupted this attempt to deliver a queued steering turn.
     Steered,
     /// A refused attempt whose record names no cause. The host states that
@@ -1739,6 +1745,8 @@ impl CauseKind {
             Self::ContextHandoff => "context handoff threshold; provenant output ID",
             Self::Blocked => "blocked; provenant output ID",
             Self::LaneTokenLost => "lane token lost; provenant output ID",
+            Self::ProviderTransportLost => "provider connection lost; provenant output ID",
+            Self::ProviderStoreFailed => "provider local store failed; provenant output ID",
             Self::Steered => "steering interruption; provenant output ID",
             Self::Unrecorded => "refused, cause not recorded; provenant output ID",
         }
@@ -1863,6 +1871,12 @@ impl CauseKind {
             }
             Self::LaneTokenLost => {
                 "the lane's access token was revoked or expired mid-run while the account login stayed usable; a writer continues from its handoff on a new token"
+            }
+            Self::ProviderTransportLost => {
+                "the connection to the provider dropped mid-run; the attempt is retried once on the same route, then on the next eligible route"
+            }
+            Self::ProviderStoreFailed => {
+                "the provider's local store failed (a database statement or a full disk); free disk space and check the provider's local state before relaunching; it is not retried on the same route"
             }
             Self::Steered => {
                 "the host interrupted this attempt for a queued steering turn; continuation requires the retained session for this provider, model and account"

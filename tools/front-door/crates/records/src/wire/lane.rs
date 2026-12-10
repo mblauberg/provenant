@@ -759,6 +759,8 @@ impl crate::run::CauseKind {
         Self::ContextHandoff,
         Self::Blocked,
         Self::LaneTokenLost,
+        Self::ProviderTransportLost,
+        Self::ProviderStoreFailed,
         Self::Steered,
         Self::Unrecorded,
     ];
@@ -807,6 +809,8 @@ mod terminal_cause_tests {
             | CauseKind::ContextHandoff
             | CauseKind::Blocked
             | CauseKind::LaneTokenLost
+            | CauseKind::ProviderTransportLost
+            | CauseKind::ProviderStoreFailed
             | CauseKind::Steered
             | CauseKind::Unrecorded => {}
         }
