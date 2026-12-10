@@ -3523,7 +3523,7 @@ fn no_age_collects_a_launched_writers_unimported_git() -> TestResult {
     let kept = collect_scratch(&store, &context, 0, now, &call)?;
     assert!(kept.attempt_tmp.is_empty(), "a later commit: {kept:?}");
     fs::write(private_branch(&attempt), SETTLED_HEAD)?;
-    let collected = collect_scratch(&store, &context, 1, now, &call)?;
+    let collected = collect_scratch(&store, &context, 0, now, &call)?;
     assert_eq!(collected.attempt_tmp.len(), 1, "{collected:?}");
     Ok(())
 }

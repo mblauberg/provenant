@@ -3,6 +3,7 @@
 use crate::{Result, RunError};
 use provenant_core::GitOid;
 use provenant_os::fs::Directory;
+use std::ffi::OsStr;
 
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct WriterTerminal {
@@ -42,4 +43,38 @@ pub(crate) fn terminal_head(attempt: &Directory) -> Result<Option<GitOid>> {
 /// never reads it, so a push can never change a settlement fact.
 pub(crate) fn pushed_head(attempt: &Directory) -> Result<Option<GitOid>> {
     Ok(read_terminal(attempt)?.and_then(|terminal| terminal.pushed_head))
+}
+
+/// Sealed only once the host branch contains the lane's verified head.
+pub(crate) const WRITER_SETTLED: &str = "writer_settled";
+
+/// Whether settlement proved that the host repository holds the writer's work.
+/// The import receipt cannot say this: it is also `Done` for a writer cancelled
+/// before its import, or whose worktree was removed.
+pub(crate) fn host_holds_work(attempt: &Directory) -> Result<bool> {
+    let archive = match crate::artifacts::subdir(attempt, OsStr::new("quarantine"), false) {
+        Ok(archive) => archive,
+        Err(RunError::Filesystem(error)) if error.is_not_found() => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    let Some(raw) = crate::artifacts::read_sealed(&archive, "manifest.json", crate::RECORD_LIMIT)?
+    else {
+        return Ok(false);
+    };
+    let manifest: serde_json::Value = crate::db::decode(&raw)?;
+    if manifest["disposition"] != WRITER_SETTLED {
+        return Ok(false);
+    }
+    // Staged paths and an unfinished merge are never imported: settlement keeps
+    // them in the private view for a person to resume.
+    for retained in ["retained-index.json", "private-merge-retained.json"] {
+        if crate::artifacts::read_sealed(attempt, retained, crate::RECORD_LIMIT)?.is_some() {
+            return Ok(false);
+        }
+    }
+    let Some(head) = terminal_head(attempt)? else {
+        return Ok(false);
+    };
+    // A view that cannot be read proves nothing, so it is kept.
+    Ok(crate::objects::view_ends_at(attempt, head).unwrap_or(false))
 }
