@@ -27,7 +27,7 @@ use std::{
 
 /// Most time one view's proof may take, whatever the pass has left.
 const VIEW_CEILING: Duration = Duration::from_secs(10);
-/// Most objects one view may name before the proof gives up.
+/// Most objects one view may name before it is not provably held.
 const OBJECT_LIMIT: usize = 1_000_000;
 /// Largest index or pack index read.
 const FILE_LIMIT: u64 = 64 * 1024 * 1024;
@@ -147,6 +147,15 @@ fn holds(
     git.remaining()?;
     reject_borrowed_store(&host, attempt)?;
     let registration = super::view::registered_directory(source)?;
+    // The lane's own registration is the only one read; any other one may hold
+    // an index, an operation or work this proof does not look at.
+    if let Some(registry) = child(&source.refs, provenant_core::LANE_GIT_WORKTREES_DIR)? {
+        for entry in registry.entries()? {
+            if entry? != OsStr::new(provenant_core::LANE_GIT_REGISTRATION) {
+                return Ok(false);
+            }
+        }
+    }
     let roots: Vec<&Directory> = std::iter::once(&source.refs)
         .chain(registration.as_ref())
         .collect();
@@ -266,14 +275,10 @@ fn own_objects(
         return Ok(None);
     }
     let mut names = Vec::new();
-    let mut add = |name: String| -> Result<()> {
+    // Past the object limit the view is readable but not provably held: not held.
+    let mut add = |name: String| {
         names.push(name);
-        if names.len() > OBJECT_LIMIT {
-            return Err(RunError::Validation(
-                "the view names more than 1000000 objects",
-            ));
-        }
-        Ok(())
+        names.len() <= OBJECT_LIMIT
     };
     for entry in source.objects.entries()? {
         let entry = entry?;
@@ -292,7 +297,9 @@ fn own_objects(
                 .to_str()
                 .filter(|rest| rest.len() == width - 2 && is_hex(rest))
             {
-                add(format!("{fan}{rest}"))?;
+                if !add(format!("{fan}{rest}")) {
+                    return Ok(None);
+                }
             }
         }
     }
@@ -315,14 +322,20 @@ fn own_objects(
             show.push("--object-format=sha256");
         }
         for stem in &indexes {
-            let bytes = pack.read_stable(OsStr::new(&format!("{stem}.idx")), FILE_LIMIT)?;
+            let bytes = match pack.read_stable(OsStr::new(&format!("{stem}.idx")), FILE_LIMIT) {
+                Ok(bytes) => bytes,
+                Err(provenant_os::fs::FsError::TooLarge { .. }) => return Ok(None),
+                Err(error) => return Err(error.into()),
+            };
             let listing = git.run(&show, Some(&bytes), None)?;
             for line in listing.split(|byte| *byte == b'\n') {
                 let line = std::str::from_utf8(line).map_err(|_| {
                     RunError::Validation("a pack index lists an object that is not text")
                 })?;
-                if let Some(name) = line.split_whitespace().nth(1) {
-                    add(name.to_owned())?;
+                if let Some(name) = line.split_whitespace().nth(1)
+                    && !add(name.to_owned())
+                {
+                    return Ok(None);
                 }
             }
         }

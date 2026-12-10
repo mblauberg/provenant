@@ -4042,6 +4042,127 @@ fn a_preview_of_a_trim_counts_what_it_would_free_and_writes_nothing() -> TestRes
     Ok(())
 }
 
+/// A writer's full free, authorised and begun, then stopped before it unlinked
+/// anything, as a crash or a cancelled pass leaves it.
+fn begun_free(
+    attempt: &Path,
+    id: AttemptId,
+) -> std::result::Result<(), Box<dyn std::error::Error>> {
+    use crate::scratch_proof::{Budget, Excluded, Provider, Removal, Verdict, prove};
+    let directory = Directory::open_anchor(attempt)?;
+    let lock = |name: &str| {
+        directory.try_lock(
+            std::ffi::OsStr::new(name),
+            provenant_os::fs::LockMode::Exclusive,
+        )
+    };
+    let (publication, writer) = (lock("publication.lock")?, lock("writer.lock")?);
+    let cancel = CancelToken::new();
+    let excluded = Excluded::new(&directory, &publication, Some(&writer));
+    let Verdict::Remove(Removal::Free(proof)) = prove(
+        id,
+        Some(excluded),
+        None,
+        Provider::Unknown,
+        &Budget::cancellable(&cancel),
+    )?
+    else {
+        return Err("the view must be held".into());
+    };
+    let steps = std::cell::Cell::new(0);
+    let stopped = crate::artifacts::remove_unreserved_terminal_temporary(
+        &proof,
+        &Directory::open_anchor(&scratch_root_of(attempt))?,
+        &scratch_root_of(attempt).join("tmp"),
+        &|| {
+            steps.set(steps.get() + 1);
+            steps.get() < 2
+        },
+        &mut 0,
+    );
+    assert!(stopped.is_err(), "the removal was not interrupted");
+    Ok(())
+}
+
+#[test]
+// Spec: docs/specs/disk.md#scratch-and-cache-custody
+fn an_interrupted_full_free_finishes_on_the_next_pass() -> TestResult {
+    use provenant_core::Clock;
+    for gone in ["git-common/index", "git-objects"] {
+        let (_temp, context, store, input, attempt) = seeded_writer()?;
+        let (clock, cancel) = (clock(), CancelToken::new());
+        let call = call(&clock, &cancel);
+        let scope = launched(&store, &input, &call)?;
+        let now = provenant_os::clock::SystemClock.wall_now()?;
+        writer_scratch(&attempt, 1, now)?;
+        set_disposition(&attempt, scope, crate::writer::WRITER_SETTLED)?;
+        crate::settlement::complete(&Directory::open_anchor(&attempt)?, scope)?;
+        begun_free(&attempt, input.attempt_id)?;
+        let record = attempt.join(provenant_records::AttemptFile::ScratchFree.name());
+        assert!(
+            record.is_file(),
+            "{gone}: the removal did not record itself"
+        );
+        // The unlinks that ran before the stop took a part of the view.
+        let tmp = scratch_root_of(&attempt).join("tmp/candidate-0");
+        match fs::remove_file(tmp.join(gone)) {
+            Ok(()) => {}
+            Err(_) => fs::remove_dir_all(tmp.join(gone))?,
+        }
+        store.set_temporary_retained(input.attempt_id, true, &call)?;
+        let collected = collect_scratch(&store, &context, 0, now, &call)?;
+        assert_eq!(collected.attempt_tmp.len(), 1, "{gone}: {collected:?}");
+        assert!(survivors(&attempt)?.is_empty(), "{gone}: {collected:?}");
+        assert!(
+            !store.temporary_retained(input.attempt_id, &call)?,
+            "{gone}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+// Spec: docs/specs/disk.md#scratch-and-cache-custody
+fn a_record_naming_another_head_does_not_free_a_view_that_cannot_be_read() -> TestResult {
+    use provenant_core::Clock;
+    let (_temp, context, store, input, attempt) = seeded_writer()?;
+    let (clock, cancel) = (clock(), CancelToken::new());
+    let call = call(&clock, &cancel);
+    let scope = launched(&store, &input, &call)?;
+    let now = provenant_os::clock::SystemClock.wall_now()?;
+    writer_scratch(&attempt, 1, now)?;
+    set_disposition(&attempt, scope, crate::writer::WRITER_SETTLED)?;
+    crate::settlement::complete(&Directory::open_anchor(&attempt)?, scope)?;
+    crate::artifacts::replace(
+        &Directory::open_anchor(&attempt)?,
+        provenant_records::AttemptFile::ScratchFree.name(),
+        &crate::db::bytes(&serde_json::json!({"schema_version": 1, "head": "3".repeat(40)}))?,
+        crate::RECORD_LIMIT,
+    )?;
+    let view = scratch_root_of(&attempt).join("tmp/candidate-0/git-common");
+    fs::remove_file(view.join("index"))?;
+    let kept = collect_scratch(&store, &context, 0, now, &call)?;
+    assert!(kept.attempt_tmp.is_empty(), "{kept:?}");
+    assert!(scratch_root_of(&attempt).join("tmp/payload-0").is_file());
+    // A retained-index marker outranks the record, whatever head it names.
+    crate::artifacts::replace(
+        &Directory::open_anchor(&attempt)?,
+        provenant_records::AttemptFile::ScratchFree.name(),
+        &crate::db::bytes(&serde_json::json!({"schema_version": 1, "head": settled_head()}))?,
+        crate::RECORD_LIMIT,
+    )?;
+    crate::artifacts::seal(
+        &Directory::open_anchor(&attempt)?,
+        "retained-index.json",
+        b"{}",
+        crate::RECORD_LIMIT,
+    )?;
+    let kept = collect_scratch(&store, &context, 0, now, &call)?;
+    assert!(kept.attempt_tmp.is_empty(), "{kept:?}");
+    assert!(scratch_root_of(&attempt).join("tmp/payload-0").is_file());
+    Ok(())
+}
+
 #[test]
 // Spec: docs/specs/disk.md#scratch-and-cache-custody
 fn a_trim_interrupted_half_way_finishes_on_the_next_pass() -> TestResult {

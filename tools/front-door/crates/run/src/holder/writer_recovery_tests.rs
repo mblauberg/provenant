@@ -827,6 +827,12 @@ fn host_store_decides(
         std::fs::remove_file(entry?.path())?;
     }
     freed("the packed work gone")?;
+    // A pack index over the read limit is readable but not provably held: trimmed.
+    let huge = pack.join("pack-huge.idx");
+    std::fs::File::create(&huge)?.set_len(64 * 1024 * 1024 + 1)?;
+    trimmed("a pack index over the limit")?;
+    std::fs::remove_file(&huge)?;
+    freed("the oversized index gone")?;
 
     // A host ref reaching a tip whose tree the host has lost, while the view has
     // it: the view's copy is the only one left.
@@ -872,10 +878,25 @@ fn host_store_decides(
     let staged = std::fs::read(common.join("index"))?;
     trimmed("a staged index")?;
     std::fs::write(common.join("index"), &original)?;
-    std::fs::write(registration.join("index"), staged)?;
+    std::fs::write(registration.join("index"), &staged)?;
     trimmed("a staged registration index")?;
     std::fs::remove_file(registration.join("index"))?;
     freed("no registration index")?;
+    // Any registration but the lane's own is work this proof does not read.
+    let linked = tempfile::tempdir()?;
+    let linked = linked.path().canonicalize()?.join("second");
+    private_git(&[
+        "worktree",
+        "add",
+        "--detach",
+        linked.to_str().ok_or("path")?,
+        &head,
+    ])?;
+    let other = common.join("worktrees/second");
+    std::fs::write(other.join("index"), &staged)?;
+    trimmed("a second registration with staged state")?;
+    std::fs::remove_dir_all(&other)?;
+    freed("no second registration")?;
     // A Git operation under way, or an index being written, is open work.
     for marker in ["CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_START"] {
         for directory in [&common, &registration] {

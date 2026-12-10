@@ -70,6 +70,10 @@ the attempt's retained marker, so the attempt leaves later `provenant gc` report
 Find it by the private Git still on disk: a finished writer that is still listed
 well after `gc.idle` was kept.
 
+Anything else a lane left in `tmp` goes in a trim as well as in a full free, including
+uncommitted files in a second worktree or a clone it made there. Commit or copy such
+work out of `tmp` before the attempt settles.
+
 ```sh
 S=<state>
 find "$S/attempt-scratch" -mindepth 2 -maxdepth 2 -type d -name tmp | while read -r tmp; do

@@ -2465,7 +2465,8 @@ fn collect_temporary(
             ),
             Removal::Trim(proof) => crate::artifacts::trim_terminal_temporary(
                 proof, scratch, path, keep_going, &mut bytes,
-            ),
+            )
+            .map_err(RunError::from),
         };
         if result.is_err() && bytes > 0 {
             report.partial_tmp.push(AttemptTmpRemoval {

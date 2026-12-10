@@ -51,10 +51,12 @@ pub enum AttemptFile {
     ProviderState,
     ProviderHistory,
     Quarantine,
+    /// Seals the settled head a removal of the attempt's `tmp` was proved at.
+    ScratchFree,
 }
 
 impl AttemptFile {
-    pub const ALL: [Self; 33] = [
+    pub const ALL: [Self; 34] = [
         Self::Prompt,
         Self::Result,
         Self::Stdout,
@@ -88,6 +90,7 @@ impl AttemptFile {
         Self::ProviderState,
         Self::ProviderHistory,
         Self::Quarantine,
+        Self::ScratchFree,
     ];
 
     /// The entry's name in the attempt directory.
@@ -126,6 +129,7 @@ impl AttemptFile {
             Self::ProviderState => "provider-state",
             Self::ProviderHistory => "provider-history",
             Self::Quarantine => "quarantine",
+            Self::ScratchFree => "scratch-free.json",
         }
     }
 

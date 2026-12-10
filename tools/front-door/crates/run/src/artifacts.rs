@@ -31,23 +31,29 @@ pub(crate) fn remove_unreserved_terminal_temporary(
     temporary: &std::path::Path,
     keep_going: &dyn Fn() -> bool,
     reclaimed: &mut u64,
-) -> provenant_os::fs::Result<u64> {
+) -> Result<u64> {
     if !keep_going() {
         return Err(provenant_os::fs::FsError::Cancelled {
             path: temporary.to_owned(),
-        });
+        }
+        .into());
     }
     let name = OsStr::new("tmp");
     // A proof covers one attempt's scratch, never another's.
     if scratch.current_path()?.file_name() != Some(OsStr::new(&proof.id().to_string())) {
-        return Err(provenant_os::fs::FsError::PayloadMismatch { name: name.into() });
+        return Err(provenant_os::fs::FsError::PayloadMismatch { name: name.into() }.into());
     }
-    crate::short_temporary::remove(temporary);
     let metadata = match scratch.metadata_at(name, false) {
         Ok(metadata) => metadata,
-        Err(error) if error.is_not_found() => return Ok(0),
-        Err(error) => return Err(error),
+        Err(error) if error.is_not_found() => {
+            crate::short_temporary::remove(temporary);
+            return Ok(0);
+        }
+        Err(error) => return Err(error.into()),
     };
+    // Once this record is sealed any later pass can finish the removal.
+    proof.begin()?;
+    crate::short_temporary::remove(temporary);
     if metadata.kind != FileKind::Directory {
         scratch.unlink(name)?;
         *reclaimed = reclaimed.saturating_add(metadata.allocated);
@@ -61,7 +67,7 @@ pub(crate) fn remove_unreserved_terminal_temporary(
         .saturating_add(remove_payload_contents(&tree, keep_going, reclaimed)?);
     drop(tree);
     if !scratch.metadata_at(name, false)?.same_identity(&metadata) {
-        return Err(provenant_os::fs::FsError::PayloadMismatch { name: name.into() });
+        return Err(provenant_os::fs::FsError::PayloadMismatch { name: name.into() }.into());
     }
     // tmp itself is not lock-named, so ordinary removal suffices.
     scratch.rmdir(name)?;

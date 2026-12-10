@@ -98,14 +98,21 @@ removal holds:
   `index.lock` counts as one). Every object in the view's own store, loose by name
   and packed from each pack's index, is in the host's store; the view's alternates
   are never read, and a pack without an index counts as not held. Each index equals
-  the settled head's tree and none is split. The host borrows no objects from the
-  run store, directly or through nested alternates.
+  the settled head's tree and none is split. The view has no registration but the
+  lane's own. The host borrows no objects from the run store, directly or through
+  nested alternates. Before its first unlink a full free seals `scratch-free.json`
+  naming the settled head. While settlement still ends at that head and no
+  retained-index or private-merge marker exists, a later pass frees the rest
+  without reading the view, so a free that stopped part way finishes. A trim
+  never writes it, and a record naming another head is ignored.
 - Otherwise trim: free everything in `tmp` except the bound candidate's
   `git-common` and `git-objects`, in place, so the sealed paths stay valid. The
   retained marker is dropped only once the trim is complete, and an interrupted trim
   is repeated by the next pass. A kept private Git has no age limit and no other
   release: it costs a few megabytes per view (about 4 MB measured), while the build
-  output beside it, which is almost all of `tmp`, is gone.
+  output beside it, which is almost all of `tmp`, is gone. A view that is readable
+  but not provably held is trimmed too: one with another registration, more than
+  1,000,000 objects, or a pack index over 64 MiB.
 
 A view that cannot be read is kept whole and tried again: a missing or swapped part,
 a missing host repository or index, a Git call that times out, a spent pass or
@@ -124,7 +131,11 @@ cancellation and what is left of its pass or preview budget, up to 10 seconds pe
 view.
 - Rejected: reachability from a host ref, because a squash merge deletes the branch
   and so would keep almost every finished writer; existence in the host store is the
-  rule, and scratch is not a backup of what the host later prunes. Deciding by the
+  rule, and scratch is not a backup of what the host later prunes. `WRITER_SETTLED`
+  is sealed only once the host branch contains the head, so losing that head later
+  needs someone to delete the branch in the host and Git to prune it. Keeping the
+  private Git for every such head would grow without limit in a repository that
+  squash-merges. Deciding by the
   refs, stashes and reflogs in the view, which name work but are not the work: any
   unnamed or packed object escaped them. Keeping all of `tmp` for a view with work
   the host lacks, which held about 2.5 GB of build output for 138 MB of Git.
