@@ -3333,3 +3333,197 @@ fn settled_scratch_without_custody_proof_is_collected_after_grace() -> TestResul
     assert!(!scratch.exists());
     Ok(())
 }
+
+/// Give a settled attempt private scratch and a writer's permanent Git binding,
+/// all last written three days before `now`.
+fn writer_scratch(attempt: &Path, files: usize, now: WallTime) -> TestResult {
+    let scratch = scratch_root_of(attempt).join("tmp");
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&scratch)?;
+    let binding = attempt.join("writer-objects.json");
+    fs::write(&binding, b"{}")?;
+    let mut paths = (0..files)
+        .map(|index| scratch.join(format!("payload-{index}")))
+        .collect::<Vec<_>>();
+    for path in &paths {
+        fs::write(path, b"payload")?;
+    }
+    paths.extend([scratch, binding]);
+    let old = std::time::UNIX_EPOCH
+        + std::time::Duration::from_micros(u64::try_from(now.as_micros() - 3 * DAY_MICROS)?);
+    for path in &paths {
+        fs::File::open(path)?.set_times(fs::FileTimes::new().set_modified(old))?;
+    }
+    Ok(())
+}
+
+fn set_receipts(
+    store: &RunStore,
+    id: AttemptId,
+    call: &Request<'_>,
+    change: impl FnOnce(&mut provenant_records::run::SettlementReceipts),
+) -> TestResult {
+    let mut receipts = store
+        .record(id, call)?
+        .settlement_receipts
+        .ok_or("missing receipts")?;
+    change(&mut receipts);
+    store.db.execute(
+        "UPDATE settlement_receipts SET record=?1 WHERE attempt=?2",
+        rusqlite::params![crate::db::bytes(&receipts)?, id.to_string()],
+    )?;
+    Ok(())
+}
+
+fn collect_scratch(
+    store: &RunStore,
+    context: &ExecutionContext,
+    grace_days: u64,
+    now: WallTime,
+    call: &Request<'_>,
+) -> crate::Result<ProviderStateGc> {
+    let policy = ScratchPolicy {
+        grace_seconds: grace_days * 86_400,
+        ..ScratchPolicy::new(0)
+    };
+    store.gc_temporary(
+        &Directory::open_anchor(context.state_root.as_path())?,
+        &policy,
+        now,
+        false,
+        call,
+        &RetentionScan::default(),
+    )
+}
+
+#[test]
+// Spec: docs/specs/disk.md#scratch-and-cache-custody
+fn a_completed_import_frees_writer_scratch_without_the_grace() -> TestResult {
+    use provenant_core::Clock;
+    let (_temp, context, store, input, attempt) = seeded()?;
+    let (clock, cancel) = (clock(), CancelToken::new());
+    let call = call(&clock, &cancel);
+    withdraw(&store, &input, &call)?;
+    let now = provenant_os::clock::SystemClock.wall_now()?;
+    writer_scratch(&attempt, 1, now)?;
+    let kept = collect_scratch(&store, &context, 7, now, &call)?;
+    assert!(kept.attempt_tmp.is_empty(), "{kept:?}");
+    set_receipts(&store, input.attempt_id, &call, |receipts| {
+        receipts.git_import = provenant_records::run::EffectDisposition::Done;
+    })?;
+    let collected = collect_scratch(&store, &context, 7, now, &call)?;
+    assert_eq!(collected.attempt_tmp.len(), 1, "{collected:?}");
+    Ok(())
+}
+
+#[test]
+// Spec: docs/specs/disk.md#scratch-and-cache-custody
+fn no_age_collects_a_launched_writers_unimported_git() -> TestResult {
+    use provenant_core::Clock;
+    use provenant_records::run::EffectDisposition;
+    let (_temp, context, store, input, attempt) = seeded()?;
+    let (clock, cancel) = (clock(), CancelToken::new());
+    let call = call(&clock, &cancel);
+    let mut record = serde_json::to_value(withdraw(&store, &input, &call)?)?;
+    record["provider_launched"] = true.into();
+    store
+        .db
+        .execute_batch("DROP TRIGGER IF EXISTS immutable_terminal_update")?;
+    store.db.execute(
+        "UPDATE attempts SET record=?1 WHERE id=?2",
+        rusqlite::params![serde_json::to_vec(&record)?, input.attempt_id.to_string()],
+    )?;
+    let now = provenant_os::clock::SystemClock.wall_now()?;
+    writer_scratch(&attempt, 1, now)?;
+    let reason = || "import did not finish".to_owned();
+    let set = |disposition: EffectDisposition| -> TestResult {
+        let mut receipts = provenant_records::run::SettlementReceipts::default();
+        receipts.git_import = disposition;
+        store.db.execute(
+            "UPDATE settlement_receipts SET record=?1 WHERE attempt=?2",
+            rusqlite::params![crate::db::bytes(&receipts)?, input.attempt_id.to_string()],
+        )?;
+        Ok(())
+    };
+    for unfinished in [
+        EffectDisposition::Pending,
+        EffectDisposition::Cancelled {
+            reason: reason(),
+            retryable: false,
+        },
+        EffectDisposition::Failed {
+            reason: reason(),
+            retryable: true,
+        },
+        EffectDisposition::Failed {
+            reason: reason(),
+            retryable: false,
+        },
+    ] {
+        set(unfinished.clone())?;
+        let kept = collect_scratch(&store, &context, 0, now, &call)?;
+        assert!(kept.attempt_tmp.is_empty(), "{unfinished:?}: {kept:?}");
+        assert!(scratch_root_of(&attempt).join("tmp/payload-0").is_file());
+    }
+    set(EffectDisposition::Done)?;
+    let collected = collect_scratch(&store, &context, 1, now, &call)?;
+    assert_eq!(collected.attempt_tmp.len(), 1, "{collected:?}");
+    Ok(())
+}
+
+#[test]
+// Spec: docs/specs/disk.md#bounded-sweeps
+fn one_large_tree_leaves_the_rest_of_the_pass_decidable() -> TestResult {
+    use provenant_core::Clock;
+    let pair = pair()?;
+    let (clock, cancel) = (clock(), CancelToken::new());
+    let call = call(&clock, &cancel);
+    let now = provenant_os::clock::SystemClock.wall_now()?;
+    // Larger than the allowance the advisory size reads share across a pass.
+    writer_scratch(&pair.older, 10_001, now)?;
+    writer_scratch(&pair.newer, 1, now)?;
+    let collected = collect_scratch(&pair.store, &pair.context, 1, now, &call)?;
+    assert_eq!(collected.attempt_tmp.len(), 2, "{:?}", collected.kept);
+    Ok(())
+}
+
+#[test]
+// Spec: docs/specs/disk.md#bounded-sweeps
+fn a_pass_clears_the_marker_only_when_nothing_is_owed() -> TestResult {
+    use provenant_records::run::EffectDisposition::Done;
+    let (_temp, context, store, input, attempt) = seeded()?;
+    let (clock, cancel) = (clock(), CancelToken::new());
+    let call = call(&clock, &cancel);
+    withdraw(&store, &input, &call)?;
+    fs::remove_dir_all(scratch_root_of(&attempt))?;
+    let now = WallTime::from_micros(200 + DAY_MICROS)?;
+    let retained = || -> std::result::Result<bool, Box<dyn std::error::Error>> {
+        collect_scratch(&store, &context, 1, now, &call)?;
+        Ok(store.db.query_row(
+            "SELECT tmp_retained FROM attempts WHERE id=?1",
+            [input.attempt_id.to_string()],
+            |row| row.get(0),
+        )?)
+    };
+    set_receipts(&store, input.attempt_id, &call, |receipts| {
+        receipts.git_import = Done;
+        receipts.manifest_conflict = Done;
+        receipts.delivery = Done;
+    })?;
+    assert!(retained()?, "custody release is still owed");
+    fs::write(attempt.join(AttemptFile::Release.name()), b"{}")?;
+    crate::artifacts::seal(
+        &Directory::open_anchor(&attempt)?,
+        "writer-git-pins.json",
+        b"{}",
+        crate::RECORD_LIMIT,
+    )?;
+    assert!(retained()?, "Git ref cleanup is still owed");
+    set_receipts(&store, input.attempt_id, &call, |receipts| {
+        receipts.cleanup_custody_release = Done;
+    })?;
+    assert!(!retained()?);
+    Ok(())
+}

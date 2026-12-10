@@ -70,21 +70,30 @@ budgets bulk payload across attempt directories, and `gc.attempt_scratch_max`
 (an overridable default whose value and source appear in GC output) caps one
 attempt's scratch. `0` disables the scratch cap. An attempt whose scratch is
 measured over that cap becomes collectible once settled, without waiting out
-`gc.idle`; a bounded observation that cannot measure the whole tree keeps the
-scratch rather than assuming it is over cap. Live, continuing and unsettled
+`gc.idle`. A partial measurement is a lower bound: it proves a tree over the cap
+and never one under it. Live, continuing and unsettled
 attempts are never collected by a cap.
 - Why: a single large settled attempt must not hold the volume hostage until
   its idle age passes, while uncertain measurement must never authorise removal.
 
-A settled attempt whose run record cannot be read or cannot prove custody is
+The import receipt decides whether a writer's private Git is still needed; the
+binding that names the private view is permanent and proves nothing. A writer
+whose import completed follows `gc.idle` like any other attempt. Private Git of
+a launched writer whose import did not complete can hold the only copy of its
+commits, so no age, cap or grace collects it, and the report names why.
+- Why: reading the binding as unimported work kept every finished writer's
+  scratch, while a grace that ignored the receipt could delete real commits.
+
+Any other settled attempt whose run record cannot be read or cannot prove custody is
 not kept forever. `gc.scratch_grace` (default `1d`, overridable, with its source
 reported by `provenant gc`) bounds how long such scratch is retained. The grace
 runs from the newest observed write in the scratch tree and its private-Git
 marker, so a live writer restarts it; when the grace has passed, collection
 still needs free publication and writer locks and no continuation. Settlement
 uses the same grace release, so an attempt that never produced a custody proof
-is reclaimed at settlement or by the next sweep. A preview that cannot observe
-the whole tree keeps it and reports the reason.
+is reclaimed at settlement or by the next sweep. A recent marker or one recent
+write decides it without a full walk; otherwise a tree that was not wholly
+observed is kept and reported with the reason.
 - Why: a crashed attempt with a missing receipt or an unreadable record would
   otherwise keep gigabytes of scratch on a full host indefinitely.
 
@@ -186,7 +195,13 @@ revisits that project next pass; a cancelled store call is cancellation, never a
 retirement-authority failure. Within each resume page, scratch
 candidates are ranked largest first by a bounded best-effort census; the
 sequence cursor still advances past the whole page, so a stop resumes without
-repeating work. Each run-store class preview (attempt scratch, provider state,
+repeating work. The candidates are the attempts with a scratch root on disk, not
+the rows that carry the retained marker, which also drives Git cleanup retries
+and outlives the directory. A measurement that decides a candidate has its own
+allowance (the sweep deadline, or what is left of the preview budget), so one
+large tree never leaves the rest undecided. After collecting, an applied pass
+clears the marker of attempts whose scratch is gone and whose settlement owes
+nothing more. Each run-store class preview (attempt scratch, provider state,
 payload cap) stops at the overridable `gc.preview_budget` (default `1s`,
 source reported) and the pass moves on; `gc.sweep_budget`, capped by
 `--timeout`, bounds every pass. A budget stop exits 0 with a `GC_BUDGET_STOP`
