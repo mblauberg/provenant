@@ -509,7 +509,16 @@ fn read_cursors(directory: &Directory, store: &str) -> CursorStore {
     {
         return empty_cursor_store(store);
     }
-    crate::decode_record::<CursorStore>(&bytes, CURSOR_CAP)
+    // The byte cap is the bound: a member takes at least four bytes, so no
+    // member count can pass it first. The default cap of 100,000 members
+    // rejected a store of about nine thousand transcripts, so every run began
+    // at zero.
+    let limits = provenant_records::Limits {
+        max_bytes: CURSOR_CAP,
+        max_members: (CURSOR_CAP / 4) as usize,
+        ..provenant_records::Limits::default()
+    };
+    provenant_records::decode::<CursorStore, _>(bytes.as_slice(), limits)
         .ok()
         .filter(|cursor| cursor.schema_version == 2 && cursor.store_digest == store)
         .unwrap_or_else(|| empty_cursor_store(store))
@@ -871,6 +880,8 @@ pub fn ingest_with_clock(
     });
     let mut seen_paths = BTreeSet::new();
     let mut transcripts = Vec::new();
+    // Whether every transcript was located, so a cursor with none is stale.
+    let mut scanned = request.since.is_none();
     for dir in request.dirs {
         if expired(request.deadline, clock) {
             report.deadline_reached = true;
@@ -883,8 +894,10 @@ pub fn ingest_with_clock(
         report.directories += 1;
         if locate(dir, request, cutoff, &mut transcripts).is_err() {
             report.unreadable_files += 1;
+            scanned = false;
         }
         if transcripts.len() > MAX_SESSIONS * 2 {
+            scanned = false;
             break;
         }
     }
@@ -910,6 +923,12 @@ pub fn ingest_with_clock(
             Ok(_) => {}
             Err(()) => report.unreadable_files += 1,
         }
+    }
+    if scanned && !report.deadline_reached {
+        // A deleted transcript keeps no cursor, so the store stays as small as
+        // the set of transcripts and never reaches its cap.
+        let live: BTreeSet<String> = transcripts.iter().map(cursor_key).collect();
+        cursors.retain(|key, _| live.contains(key));
     }
     report.messages = messages.len() as u64;
     for ((session, _), pending) in &mut messages {
@@ -1061,7 +1080,7 @@ pub fn ingest_with_clock(
         added.sort_by(|a, b| {
             (&a.timestamp, &a.session, &a.message).cmp(&(&b.timestamp, &b.session, &b.message))
         });
-        if segment.full {
+        if segment.full || (added.is_empty() && !segment.changed) {
             continue;
         }
         let mut out = segment.encode()?;
@@ -1106,6 +1125,22 @@ pub fn ingest_with_clock(
         }
     }
     Ok(report)
+}
+
+/// Whether an incremental run finished within `window`, judged by the cursor
+/// file's modification time. A missing file, or one dated in the future, is not
+/// recent.
+pub fn finished_within(roots: &Roots, window: std::time::Duration, clock: &dyn Clock) -> bool {
+    let Ok(modified) =
+        std::fs::metadata(roots.state.as_path().join(CURSORS)).and_then(|meta| meta.modified())
+    else {
+        return false;
+    };
+    let (Ok(now), Ok(at)) = (clock.wall_now(), jiff::Timestamp::try_from(modified)) else {
+        return false;
+    };
+    let age = now.as_timestamp().as_second() - at.as_second();
+    (0..window.as_secs() as i64).contains(&age)
 }
 
 /// Point a native sub-agent row at its attempt. True when the row changed.

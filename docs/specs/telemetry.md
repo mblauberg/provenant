@@ -126,7 +126,9 @@ or instructions.
 Ingest stores token counts without prompt, reply, tool or path text, and
 rerunning it adds nothing. The store is one segment per UTC day; a day that
 reaches its cap stops additions to that day visibly, and no reader loads the
-whole store.
+whole store. An incremental run keeps one cursor per transcript that still
+exists, bounded by the cursor file's byte cap alone, so an unchanged transcript
+is not read again.
 - Why: a guessed row hides who spent the tokens.
 
 ## Offline post-merge outcomes and suggestions
