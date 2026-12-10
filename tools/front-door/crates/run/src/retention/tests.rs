@@ -3334,22 +3334,56 @@ fn settled_scratch_without_custody_proof_is_collected_after_grace() -> TestResul
     Ok(())
 }
 
-/// Give a settled attempt private scratch and a writer's permanent Git binding,
-/// all last written three days before `now`.
+/// The head settlement published for every `writer_scratch` fixture.
+const SETTLED_HEAD: &str = "1111111111111111111111111111111111111111";
+
+fn private_branch(attempt: &Path) -> std::path::PathBuf {
+    scratch_root_of(attempt).join("tmp/candidate-0/git-common/refs/heads/lane")
+}
+
+/// Give a settled attempt private scratch and a writer's bound private Git view
+/// at `SETTLED_HEAD`, all last written three days before `now`.
 fn writer_scratch(attempt: &Path, files: usize, now: WallTime) -> TestResult {
     let scratch = scratch_root_of(attempt).join("tmp");
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
         .create(&scratch)?;
+    let held = Directory::open_anchor(attempt)?;
+    let view = scratch.join("candidate-0");
+    let mut tree = Vec::new();
+    for path in [
+        "",
+        "git-objects",
+        "git-common",
+        "git-common/refs",
+        "git-common/refs/heads",
+    ] {
+        fs::DirBuilder::new().mode(0o700).create(view.join(path))?;
+        tree.push(view.join(path));
+    }
+    let head = view.join("git-common/HEAD");
+    fs::write(&head, "ref: refs/heads/lane\n")?;
+    fs::write(private_branch(attempt), SETTLED_HEAD)?;
+    tree.extend([head, private_branch(attempt)]);
+    let candidate = crate::plan::temporary_dir(&held)?
+        .current_path()?
+        .join("candidate-0");
+    crate::objects::bind(&held, &candidate)?;
+    crate::artifacts::seal(
+        &held,
+        "writer-terminal.json",
+        &crate::db::bytes(&serde_json::json!({"schema_version": 1, "head": SETTLED_HEAD}))?,
+        crate::RECORD_LIMIT,
+    )?;
     let binding = attempt.join("writer-objects.json");
-    fs::write(&binding, b"{}")?;
     let mut paths = (0..files)
         .map(|index| scratch.join(format!("payload-{index}")))
         .collect::<Vec<_>>();
     for path in &paths {
         fs::write(path, b"payload")?;
     }
+    paths.extend(tree);
     paths.extend([scratch, binding]);
     let old = std::time::UNIX_EPOCH
         + std::time::Duration::from_micros(u64::try_from(now.as_micros() - 3 * DAY_MICROS)?);
@@ -3473,6 +3507,22 @@ fn no_age_collects_a_launched_writers_unimported_git() -> TestResult {
         assert!(scratch_root_of(&attempt).join("tmp/payload-0").is_file());
     }
     set_disposition(&attempt, crate::writer::WRITER_SETTLED)?;
+    // Settled, but the view holds something settlement never published.
+    for retained in ["retained-index.json", "private-merge-retained.json"] {
+        crate::artifacts::seal(
+            &Directory::open_anchor(&attempt)?,
+            retained,
+            b"{}",
+            crate::RECORD_LIMIT,
+        )?;
+        let kept = collect_scratch(&store, &context, 0, now, &call)?;
+        assert!(kept.attempt_tmp.is_empty(), "{retained}: {kept:?}");
+        fs::remove_file(attempt.join(retained))?;
+    }
+    fs::write(private_branch(&attempt), SETTLED_HEAD.replace('1', "2"))?;
+    let kept = collect_scratch(&store, &context, 0, now, &call)?;
+    assert!(kept.attempt_tmp.is_empty(), "a later commit: {kept:?}");
+    fs::write(private_branch(&attempt), SETTLED_HEAD)?;
     let collected = collect_scratch(&store, &context, 1, now, &call)?;
     assert_eq!(collected.attempt_tmp.len(), 1, "{collected:?}");
     Ok(())

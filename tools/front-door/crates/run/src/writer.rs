@@ -4236,7 +4236,11 @@ pub(crate) fn host_holds_work(attempt: &Directory) -> Result<bool> {
             return Ok(false);
         }
     }
-    Ok(true)
+    let Some(head) = terminal_head(attempt)? else {
+        return Ok(false);
+    };
+    // A view that cannot be read proves nothing, so it is kept.
+    Ok(crate::objects::view_ends_at(attempt, head).unwrap_or(false))
 }
 
 #[derive(serde::Serialize)]

@@ -641,6 +641,36 @@ pub(crate) fn bound_source(attempt: &Directory) -> Result<Option<ObjectSource>> 
     Ok(Some(ObjectSource { objects, refs }))
 }
 
+/// Whether the private view still ends at `head`, the commit settlement
+/// published. A process that outlived the provider can commit after that. A view
+/// whose object store is gone holds no work. The identities in the binding guard
+/// an import; this only reads, so it does not need them.
+pub(crate) fn view_ends_at(attempt: &Directory, head: GitOid) -> Result<bool> {
+    let Some(binding) = object_binding(attempt)? else {
+        return Ok(true);
+    };
+    let temporary = crate::plan::temporary_dir(attempt)?;
+    let opened = temporary
+        .open_verified_directory(OsStr::new(&binding.candidate))
+        .and_then(|scratch| {
+            scratch.open_verified_directory(OsStr::new("git-objects"))?;
+            Ok(scratch)
+        });
+    let scratch = match opened {
+        Ok(scratch) => scratch,
+        Err(error) if error.is_not_found() => return Ok(true),
+        Err(error) => return Err(error.into()),
+    };
+    let refs = scratch.open_verified_directory(OsStr::new("git-common"))?;
+    let name = refs.read_stable(OsStr::new("HEAD"), 1024)?;
+    let branch = std::str::from_utf8(&name)
+        .ok()
+        .and_then(|name| name.trim().strip_prefix("ref: "))
+        .ok_or_else(invalid)?;
+    let tip = provenant_os::git::private_branch_tip(&refs, branch).map_err(|_| invalid())?;
+    Ok(tip == head)
+}
+
 const NATIVE_INDEX_RECORD: &str = "provenant-native-index.json";
 /// Serialises native-index advances for one worktree. It lives beside the
 /// record in the worktree's private Git directory, so it never contends with

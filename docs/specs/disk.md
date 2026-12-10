@@ -78,7 +78,8 @@ attempts are never collected by a cap.
 
 The sealed settlement disposition decides whether a writer's private Git is
 still needed: `WRITER_SETTLED` is sealed only once the host branch contains the
-lane's verified head. The binding that names the private view is permanent, and
+lane's verified head. The private branch must still end at that head, and
+settlement must have retained no staged paths or unfinished merge. The binding that names the private view is permanent, and
 the import receipt also completes for a writer cancelled before its import or
 whose worktree was removed, so neither proves anything. A writer whose work the
 host holds follows `gc.idle` like any other attempt. Any other launched writer's

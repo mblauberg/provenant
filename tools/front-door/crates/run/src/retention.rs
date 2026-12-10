@@ -1198,7 +1198,7 @@ impl RunStore {
             report.kept.push(ProviderStateIssue {
                 path: temporary,
                 reason: format!(
-                    "custody proof unavailable ({cause}); its Git import never completed, so its private Git is kept for recovery"
+                    "custody proof unavailable ({cause}); the host is not proven to hold its work, so its private Git is kept for recovery"
                 ),
             });
             return Ok(());
