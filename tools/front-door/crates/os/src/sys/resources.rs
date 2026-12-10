@@ -20,15 +20,12 @@ pub struct MemorySample {
 pub fn give_way(nice: i32) -> io::Result<i32> {
     // SAFETY: getpriority reads this process and takes no pointers. A failure
     // reads as -1, which is below every caller's target.
-    let current = unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) };
-    if current >= nice {
-        return Ok(current);
-    }
+    let read = || unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) };
     // SAFETY: setpriority changes only this process and takes no pointers.
-    if unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, nice) } != 0 {
+    if read() < nice && unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, nice) } != 0 {
         return Err(io::Error::last_os_error());
     }
-    Ok(nice)
+    Ok(read())
 }
 
 /// Kernel memory pressure, where available.

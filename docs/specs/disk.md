@@ -158,9 +158,10 @@ ordinary dirty-work and custody guards still decide removal.
 
 ## Bounded sweeps
 
-`provenant gc --apply`, including each sweep that Provenant starts itself, runs at a lower
-CPU priority (nice 10), as do the Git commands it starts.
-- Why: reclaiming space can wait; live lanes and builds on the same host cannot.
+The daily sweep that `provenant tick` starts runs at a lower CPU priority (nice 10), as do the Git
+commands it starts. Sweeps for low space and `provenant gc` itself keep their priority.
+- Why: nothing waits for the daily sweep, while live lanes and builds share its host. Below the free
+  floor, space is what they are waiting for.
 
 Each sweep observes the overridable `gc.sweep_budget`, reports its value and
 source, and records where it stopped so a later sweep continues there. Its

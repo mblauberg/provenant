@@ -1,3 +1,3 @@
 ## Behaviour changes
 ### Lanes and settlement
-- `provenant gc --apply`, and the sweeps Provenant starts itself, now run at a lower CPU priority, so collection gives way to lanes and builds on a busy host (#4212).
+- The daily collection that `provenant tick` starts now runs at a lower CPU priority, so it gives way to lanes and builds on a busy host. Low-space sweeps and `provenant gc` keep their priority (#4212).
