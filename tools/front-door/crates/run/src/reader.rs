@@ -1562,6 +1562,16 @@ impl RunStore {
         };
         Ok(found.map_or(0, |sequence| sequence as u64))
     }
+    /// The newest event sequence in the store, whichever project wrote it.
+    pub fn last_sequence(&self, call: &Request<'_>) -> Result<u64> {
+        call.check()?;
+        let found: i64 =
+            self.db
+                .query_row("SELECT COALESCE(MAX(sequence),0) FROM events", [], |row| {
+                    row.get(0)
+                })?;
+        Ok(found as u64)
+    }
     /// Latest event sequence of each attempt, for acknowledging displayed rows.
     pub fn last_event_sequence(&self, id: AttemptId, call: &Request<'_>) -> Result<u64> {
         call.check()?;

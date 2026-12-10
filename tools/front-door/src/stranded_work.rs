@@ -133,9 +133,6 @@ pub(crate) fn survey_in_context(
     };
     let mut rows = Vec::new();
     for tree in trees {
-        if tree.primary || !unheld(&tree.occupancy) {
-            continue;
-        }
         // Custody classifies an in-progress Git operation separately from a
         // dirty tree, even when conflicts and edits are present. Both carry
         // work a chair may want to adopt before cleanup.
@@ -146,42 +143,72 @@ pub(crate) fn survey_in_context(
         ) {
             continue;
         }
-        // Git reports a fully-qualified ref, but the report names the short
-        // branch. A detached checkout names none and is labelled in the human
-        // report instead of being hidden.
-        let branch = tree.branch.as_deref().map(|branch| {
-            branch
-                .strip_prefix("refs/heads/")
-                .unwrap_or(branch)
-                .to_owned()
-        });
-        let Ok(stats) = worktrees::edit_stats(context, &tree.path, cancel) else {
-            continue;
-        };
-        if stats.files == 0 {
-            continue;
-        }
-        let operation = in_progress
-            .then(|| worktrees::in_progress_git_operation(context, &tree.path, cancel).ok())
-            .flatten()
-            .flatten()
-            .map(str::to_owned);
-        rows.push(StrandedWork {
-            issue: branch.as_deref().and_then(linked_reference),
-            age: stats.newest_edit_micros.map_or_else(
-                || "-".to_owned(),
-                |newest| age_text(now_micros.saturating_sub(newest)),
-            ),
-            path: tree.path,
-            branch,
-            operation,
-            files: stats.files,
-            lines: stats.lines,
-            newest_edit_micros: stats.newest_edit_micros,
-        });
+        rows.extend(stranded_row(context, tree, in_progress, cancel, now_micros));
     }
     rows.sort_by(|left, right| left.path.cmp(&right.path));
     rows
+}
+
+/// The same report from bounded reads: the census stops with `cancel`, and Git
+/// runs only in checkouts no process holds, one at a time, so a caller whose
+/// allowance ends keeps the rows already read.
+pub(crate) fn survey_bounded(
+    context: &WorktreeContext<'_>,
+    cancel: &CancelToken,
+    now_micros: i64,
+) -> Vec<StrandedWork> {
+    let mut rows = Vec::new();
+    for tree in worktrees::list_advisory(context, cancel, |_, _| true).unwrap_or_default() {
+        if cancel.is_cancelled() {
+            break;
+        }
+        rows.extend(stranded_row(context, tree, true, cancel, now_micros));
+    }
+    rows.sort_by(|left, right| left.path.cmp(&right.path));
+    rows
+}
+
+fn stranded_row(
+    context: &WorktreeContext<'_>,
+    tree: worktrees::WorktreeInfo,
+    in_progress: bool,
+    cancel: &CancelToken,
+    now_micros: i64,
+) -> Option<StrandedWork> {
+    if tree.primary || !unheld(&tree.occupancy) {
+        return None;
+    }
+    // Git reports a fully-qualified ref, but the report names the short
+    // branch. A detached checkout names none and is labelled in the human
+    // report instead of being hidden.
+    let branch = tree.branch.as_deref().map(|branch| {
+        branch
+            .strip_prefix("refs/heads/")
+            .unwrap_or(branch)
+            .to_owned()
+    });
+    let stats = worktrees::edit_stats(context, &tree.path, cancel).ok()?;
+    if stats.files == 0 {
+        return None;
+    }
+    let operation = in_progress
+        .then(|| worktrees::in_progress_git_operation(context, &tree.path, cancel).ok())
+        .flatten()
+        .flatten()
+        .map(str::to_owned);
+    Some(StrandedWork {
+        issue: branch.as_deref().and_then(linked_reference),
+        age: stats.newest_edit_micros.map_or_else(
+            || "-".to_owned(),
+            |newest| age_text(now_micros.saturating_sub(newest)),
+        ),
+        path: tree.path,
+        branch,
+        operation,
+        files: stats.files,
+        lines: stats.lines,
+        newest_edit_micros: stats.newest_edit_micros,
+    })
 }
 
 /// Survey one project's worktrees. A failed inventory is reported as no rows;

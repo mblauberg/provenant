@@ -632,7 +632,7 @@ fn invoke(
                             && node["advance_owner_code"] != "writer_lock_busy"
                     })
                 })
-            && let Some(action) = local_branch_action(&factory, branch)
+            && let Some(action) = local_branch_action(&factory, branch, &mut Default::default())
         {
             result["local_worktree_remedy"] = json!(action);
         }
@@ -789,19 +789,39 @@ fn invoke(
 
 /// Observe a local checkout only after graph admission has reported a writer
 /// binding failure. This advisory reading never changes replay or custody.
-pub(crate) fn local_branch_action(factory: &fabric::Factory, branch: &str) -> Option<String> {
-    use provenant_confinement::worktrees;
+/// It needs a host process census, so it spends the caller's advisory allowance
+/// and gives no hint once that ends.
+pub(crate) fn local_branch_action(
+    factory: &fabric::Factory,
+    branch: &str,
+    budget: &mut crate::advisory::AdvisoryBudget,
+) -> Option<String> {
     let reference = provenant_confinement::repo::GitRefName::branch(branch).ok()?;
-    let cancel = CancelToken::new();
-    let path = worktrees::with_context_using_workers(
+    let (path, _) = budget.run(&factory.clock, |cancel| {
+        unowned_checkout(factory, &reference, cancel)
+    });
+    provenant_run::RunError::Writer(
+        provenant_confinement::worktrees::WorktreeError::UnknownWriterAt { path: path?? },
+    )
+    .diagnostic(provenant_records::diagnostic::Destination::Local)
+    .next
+}
+
+fn unowned_checkout(
+    factory: &fabric::Factory,
+    reference: &provenant_confinement::repo::GitRefName,
+    cancel: &CancelToken,
+) -> Option<std::path::PathBuf> {
+    use provenant_confinement::worktrees;
+    worktrees::with_context_using_workers(
         &factory.context.roots,
         &factory.home,
         &factory.cwd,
         &factory.clock,
-        &cancel,
+        cancel,
         factory.workers,
         |context| {
-            let candidate = worktrees::list_for_gc_matching(context, &cancel, |_, branch| {
+            let candidate = worktrees::list_advisory(context, cancel, |_, branch| {
                 branch == Some(reference.as_str())
             })?
             .into_iter()
@@ -816,14 +836,11 @@ pub(crate) fn local_branch_action(factory: &fabric::Factory, branch: &str) -> Op
             let mut tree = provenant_confinement::verify_worktree(context.repo, &entry.path)?;
             let _guard = worktrees::cache_writer_guard(context.project_state, tree.path())
                 .map_err(worktrees::custody_refusal)?;
-            worktrees::require_clean_worktree(context, &mut tree, &cancel)?;
+            worktrees::require_clean_worktree(context, &mut tree, cancel)?;
             Ok(Some(entry.path))
         },
     )
-    .ok()??;
-    provenant_run::RunError::Writer(worktrees::WorktreeError::UnknownWriterAt { path })
-        .diagnostic(provenant_records::diagnostic::Destination::Local)
-        .next
+    .ok()?
 }
 #[allow(clippy::print_stderr)]
 pub(crate) fn run(

@@ -2536,8 +2536,21 @@ impl Factory {
             use provenant_fabric_runtime::graph::template::{NameDecision, decide_graph_name};
             let state = &self.context.roots.state;
             let project = self.context.identity.project;
-            let existing =
-                FileJournal::reserved_graph_ids(state, project).map_err(graph_journal_error)?;
+            // Probe this name's family only: listing every graph would make a
+            // launch cost grow with the project's whole history.
+            let first = if named { 2 } else { 1 };
+            let mut existing = Vec::new();
+            if FileJournal::graph_id_reserved(state, project, &base).map_err(graph_journal_error)? {
+                existing.push(base.clone());
+            }
+            if let Some(last) = FileJournal::last_graph_suffix(state, project, &base, first)
+                .map_err(graph_journal_error)?
+            {
+                // Replay compares every member's digest; an unnamed launch
+                // needs only the last one to count from.
+                let from = if named { first } else { last };
+                existing.extend((from..=last).map(|k| format!("{base}-{k}")));
+            }
             let stored = |id: &str| {
                 FileJournal::execution(state, project, id)
                     .ok()

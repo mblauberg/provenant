@@ -194,15 +194,11 @@ fn occupancy_with_retries_and_backoff(
     mut backoff: impl FnMut(std::time::Duration),
 ) -> crate::pid::OccupancyObservation {
     use crate::pid::OccupancyGap;
-    let mut paths: Vec<std::path::PathBuf> = Vec::new();
+    let mut paths = UniquePaths::default();
     let mut last = crate::pid::OccupancyObservation::default();
     for attempt_number in 0..OCCUPANCY_ATTEMPTS {
         last = attempt();
-        for path in &last.paths {
-            if !paths.contains(path) {
-                paths.push(path.clone());
-            }
-        }
+        paths.extend(std::mem::take(&mut last.paths));
         // A process in exit teardown can briefly report an unreadable table
         // before it is absent or a zombie; retrying lets the census see that.
         if !matches!(
@@ -216,8 +212,27 @@ fn occupancy_with_retries_and_backoff(
             backoff(OCCUPANCY_RETRY_BACKOFF);
         }
     }
-    last.paths = paths;
+    last.paths = paths.ordered;
     last
+}
+
+/// Paths in first-seen order without repeats. One process can hold thousands of
+/// descriptors, so membership is hashed: a linear search per path makes a host
+/// census quadratic.
+#[derive(Default)]
+struct UniquePaths {
+    ordered: Vec<std::path::PathBuf>,
+    seen: std::collections::HashSet<std::path::PathBuf>,
+}
+
+impl UniquePaths {
+    fn extend(&mut self, paths: impl IntoIterator<Item = std::path::PathBuf>) {
+        for path in paths {
+            if self.seen.insert(path.clone()) {
+                self.ordered.push(path);
+            }
+        }
+    }
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -235,14 +250,11 @@ fn merge_snapshots(
     .into_iter()
     .flatten()
     .reduce(OccupancyGap::worse);
-    let mut paths = first.paths;
-    for path in second.paths {
-        if !paths.contains(&path) {
-            paths.push(path);
-        }
-    }
+    let mut paths = UniquePaths::default();
+    paths.extend(first.paths);
+    paths.extend(second.paths);
     crate::pid::OccupancyObservation {
-        paths,
+        paths: paths.ordered,
         complete: gap.is_none(),
         gap,
     }

@@ -129,6 +129,34 @@ fn gc_preview_keeps_custody_unknown_when_census_times_out() -> Result<(), Box<dy
     Ok(())
 }
 
+// Spec: docs/specs/cli.md#status-selection
+#[test]
+fn an_advisory_listing_stops_with_its_allowance() -> Result<(), Box<dyn Error>> {
+    struct Expires(CancelToken);
+    impl WorkerObserver for Expires {
+        fn observe_roots(&self, _: &[PathBuf]) -> BTreeMap<PathBuf, Occupancy> {
+            panic!("an advisory listing must use the bounded census")
+        }
+        fn observe_roots_while(
+            &self,
+            _: &[PathBuf],
+            _: &dyn Fn() -> bool,
+        ) -> Option<WorkerObservations> {
+            self.0.cancel();
+            None
+        }
+    }
+    let fixture = Fixture::new()?;
+    let test = TestContext::new(&fixture)?;
+    let mut context = test.context();
+    gc_owned_lane(&test, &context, "advisory-expiry")?;
+    let token = cancel();
+    let workers = Expires(token.clone());
+    context.workers = &workers;
+    assert!(list_advisory(&context, &token, |_, _| true)?.is_empty());
+    Ok(())
+}
+
 #[test]
 fn gc_lazy_candidate_is_retained_when_its_git_probe_fails() -> Result<(), Box<dyn Error>> {
     use std::sync::atomic::{AtomicUsize, Ordering};

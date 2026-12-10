@@ -1155,6 +1155,15 @@ fn normalise_webhook(repository: &str, payload: Value) -> Option<(ObservationKin
     ))
 }
 
+/// Where a project's cursor goes after one page of its own events. Every project
+/// shares one sequence, so a short page also moves past the other projects'
+/// events, or a quiet project rescans them all on every tick. `end` is the
+/// sequence's end read before the page, so an event that came later is kept.
+fn lifecycle_cursor(cursor: u64, end: u64, read: Option<u64>, short: bool) -> u64 {
+    let read = read.unwrap_or(cursor);
+    if short { read.max(end) } else { read }
+}
+
 pub(crate) fn ingest_lifecycle(
     roots: &Roots,
     project: ProjectId,
@@ -1181,26 +1190,52 @@ pub(crate) fn ingest_lifecycle(
     let mut cursor: u64 = read(&dir, "lifecycle-cursor.json")?;
     // Bounded catch-up per tick; source records and cursor remain replayable.
     for _ in 0..16 {
+        // Read the end before the page: see `lifecycle_cursor`.
+        let end = runs.last_sequence(&run_request)?;
         let events = runs.events(cursor, 64, None, &run_request)?;
-        if events.is_empty() {
-            break;
+        let short = events.len() < 64;
+        if !events.is_empty() {
+            store.ingest_run_events(project, host, &events, &request)?;
         }
-        store.ingest_run_events(project, host, &events, &request)?;
-        cursor = events.last().ok_or("missing lifecycle page")?.sequence;
-        save(&dir, "lifecycle-cursor.json", &cursor)?;
-        if events.len() < 64 {
+        let read = events.last().map(|event| event.sequence);
+        let next = lifecycle_cursor(cursor, end, read, short);
+        if next != cursor {
+            cursor = next;
+            save(&dir, "lifecycle-cursor.json", &cursor)?;
+        }
+        if short {
             break;
         }
     }
     Ok(())
 }
 
+const GRAPH_INDEX: &str = "graphs-indexed-through.json";
+/// A checkpoint's file time can precede its publication by the length of a
+/// durable write, and wall clocks step. Re-indexing a graph is idempotent.
+const GRAPH_INDEX_OVERLAP_MICROS: i64 = 10 * 60 * 1_000_000;
+
+/// The oldest file time a pass must cover. A clock that stepped back makes the
+/// saved time meaningless, so that pass covers every graph.
+fn index_graphs_since(covered: i64, started: i64) -> i64 {
+    if covered > started {
+        return 0;
+    }
+    covered.saturating_sub(GRAPH_INDEX_OVERLAP_MICROS)
+}
+
 fn index_graphs(roots: &Roots, project: ProjectId) -> Result<()> {
     use provenant_fabric_runtime::graph::FileJournal;
-    for graph in FileJournal::graph_ids(&roots.state, project)? {
+    // Saving a checkpoint indexes it; this pass only repairs an index lost to a
+    // crash. A checkpoint unchanged since a completed pass was covered by it.
+    let dir = directory(roots, project)?;
+    let started = SystemClock.wall_now()?.as_micros();
+    let covered: i64 = read(&dir, GRAPH_INDEX)?;
+    let since = index_graphs_since(covered, started);
+    for graph in FileJournal::graph_ids_modified_since(&roots.state, project, since)? {
         FileJournal::index_observation(&roots.state, project, &graph)?;
     }
-    Ok(())
+    save(&dir, GRAPH_INDEX, &started)
 }
 
 /// Reconcile immutable note files into the shared stream. The source-local
