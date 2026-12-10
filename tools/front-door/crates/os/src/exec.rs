@@ -351,6 +351,16 @@ impl SystemExecutor {
     }
 }
 
+/// Run the rest of this process, and the commands it starts, behind other work
+/// on the host. Deferrable work calls this once, before it starts.
+pub fn give_way() -> io::Result<i32> {
+    crate::sys::resources::give_way(BACKGROUND_NICE)
+}
+
+/// Low enough to lose to lanes and builds, high enough that a sweep holding a
+/// lock still finishes on a busy host.
+const BACKGROUND_NICE: i32 = 10;
+
 /// Start a one-shot worker in its own session with no terminal or pipe handles.
 /// The process reaper owns its eventual exit while the caller remains alive.
 pub fn spawn_detached(argv: &[OsString], cwd: &Path) -> Result<(), ExecError> {

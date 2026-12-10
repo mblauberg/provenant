@@ -14,6 +14,23 @@ pub struct MemorySample {
     pub total_bytes: u64,
 }
 
+/// Give way to other work on this host: raise this process's nice value to at
+/// least `nice`. Children started later inherit it. It is never lowered, which
+/// would need privilege, and returns the resulting value.
+pub fn give_way(nice: i32) -> io::Result<i32> {
+    // SAFETY: getpriority reads this process and takes no pointers. A failure
+    // reads as -1, which is below every caller's target.
+    let current = unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) };
+    if current >= nice {
+        return Ok(current);
+    }
+    // SAFETY: setpriority changes only this process and takes no pointers.
+    if unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, nice) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(nice)
+}
+
 /// Kernel memory pressure, where available.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MemoryPressure {

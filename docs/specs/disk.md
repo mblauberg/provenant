@@ -158,6 +158,10 @@ ordinary dirty-work and custody guards still decide removal.
 
 ## Bounded sweeps
 
+`provenant gc --apply`, including each sweep that Provenant starts itself, runs at a lower
+CPU priority (nice 10), as do the Git commands it starts.
+- Why: reclaiming space can wait; live lanes and builds on the same host cannot.
+
 Each sweep observes the overridable `gc.sweep_budget`, reports its value and
 source, and records where it stopped so a later sweep continues there. Its
 single-flight guard is released on every exit, and a dead or over-budget holder
