@@ -118,8 +118,7 @@ bounded), cannot answer for itself, so the view is unreadable; an ordinary refer
 clone elsewhere does not. It costs one `git cat-file --batch-check`, one
 `git rev-list --objects --missing=error` over the tips, and one `git diff-index` per
 index. The `diff-index` runs in a minimal Git directory outside the attempt that holds
-only copies of the indexes (and the shared part of a split index, found by its
-validated name) and borrows the host's objects, never the lane's configuration or
+only copies of the indexes (and of any shared part a split index has) and borrows the host's objects, never the lane's configuration or
 objects, so a preview writes nothing to the attempt. A
 launched writer whose request names a writer but whose binding is missing is kept; a
 read-only attempt has none and frees its scratch.

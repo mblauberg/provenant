@@ -19,8 +19,8 @@ const REF_DEPTH_LIMIT: usize = 64;
 const PACKED_REFS_LIMIT: u64 = 64 * 1024 * 1024;
 const REFLOG_LIMIT: u64 = 16 * 1024 * 1024;
 const INDEX_LIMIT: u64 = 64 * 1024 * 1024;
-/// Shared index files copied for one index.
-const SHARED_LIMIT: usize = 8;
+/// Shared parts of split indexes copied from one view.
+const SHARED_LIMIT: usize = 16;
 
 /// The host repository's common Git directory, found from the project the
 /// sealed request names, never from the lane's view or its alternates.
@@ -57,6 +57,7 @@ pub(crate) fn view_holds_only(attempt: &Directory, head: GitOid, project: &Path)
     let registration = super::view::registered_directory(&source)?;
     let mut tips = vec![head.to_string()];
     let mut indexes = Vec::new();
+    let mut shared = Vec::new();
     let mut budget = REF_ENTRY_LIMIT;
     for (root, required) in std::iter::once((&source.refs, true)).chain(
         registration
@@ -75,12 +76,22 @@ pub(crate) fn view_holds_only(attempt: &Directory, head: GitOid, project: &Path)
             None => {}
         }
         match root.read_stable(OsStr::new("index"), INDEX_LIMIT) {
-            Ok(bytes) => indexes.push(ViewIndex {
-                directories: [root, &source.refs],
-                bytes,
-            }),
+            Ok(index) => indexes.push(index),
             Err(error) if error.is_not_found() && !required => {}
             Err(error) => return Err(error.into()),
+        }
+        for entry in root.entries()? {
+            let name = entry?;
+            if name
+                .to_str()
+                .is_some_and(|name| super::view::shared_index_name(name).is_ok())
+            {
+                if shared.len() == SHARED_LIMIT {
+                    return Err(invalid());
+                }
+                let bytes = root.read_stable(&name, INDEX_LIMIT)?;
+                shared.push((name, bytes));
+            }
         }
     }
     packed_tips(&source.refs, &mut tips)?;
@@ -92,19 +103,13 @@ pub(crate) fn view_holds_only(attempt: &Directory, head: GitOid, project: &Path)
         return Ok(false);
     }
     host_is_complete(&git, &host, project, &tips)?;
-    indexes_hold_only(&git, &host, project, &indexes, head)
-}
-
-/// An index of the view, and the directories its split part may live in: its own,
-/// then the common one.
-struct ViewIndex<'a> {
-    directories: [&'a Directory; 2],
-    bytes: Vec<u8>,
+    indexes_hold_only(&git, &host, project, &indexes, &shared, head)
 }
 
 /// Objects the host store reaches through its alternates, however nested, must
 /// not be the run store: the lane's own store would then answer for itself.
 fn reject_borrowed_store(host: &Path, attempt: &Directory) -> Result<()> {
+    use std::os::unix::ffi::OsStrExt as _;
     const DEPTH: usize = 8;
     const STORES: usize = 64;
     const ALTERNATES_LIMIT: u64 = 1024 * 1024;
@@ -141,50 +146,15 @@ fn reject_borrowed_store(host: &Path, attempt: &Directory) -> Result<()> {
             Err(error) => return Err(RunError::Io(error)),
         };
         for line in text.split(|byte| *byte == b'\n') {
-            let line = line.trim_ascii();
-            if line.is_empty() || line[0] == b'#' {
-                continue;
+            match line.first() {
+                None | Some(b'#') => {}
+                // Git also reads a C-quoted path but never writes one here.
+                Some(b'"') => return Err(invalid()),
+                Some(_) => pending.push((objects.join(OsStr::from_bytes(line)), depth + 1)),
             }
-            let entry = unquote(line)?;
-            pending.push((objects.join(entry), depth + 1));
         }
     }
     Ok(())
-}
-
-/// One alternates entry: a plain path, or the C-quoted form Git also reads.
-fn unquote(line: &[u8]) -> Result<std::ffi::OsString> {
-    use std::os::unix::ffi::OsStringExt as _;
-    let Some(inner) = line.strip_prefix(b"\"") else {
-        return Ok(std::ffi::OsString::from_vec(line.to_vec()));
-    };
-    let inner = inner.strip_suffix(b"\"").ok_or_else(invalid)?;
-    let mut bytes = Vec::with_capacity(inner.len());
-    let mut rest = inner.iter().copied();
-    while let Some(byte) = rest.next() {
-        if byte != b'\\' {
-            bytes.push(byte);
-            continue;
-        }
-        match rest.next().ok_or_else(invalid)? {
-            b'n' => bytes.push(b'\n'),
-            b't' => bytes.push(b'\t'),
-            escaped @ (b'\\' | b'"') => bytes.push(escaped),
-            digit @ b'0'..=b'3' => {
-                let mut value = u32::from(digit - b'0');
-                for _ in 0..2 {
-                    let digit = rest.next().ok_or_else(invalid)?;
-                    if !(b'0'..=b'7').contains(&digit) {
-                        return Err(invalid());
-                    }
-                    value = value * 8 + u32::from(digit - b'0');
-                }
-                bytes.push(u8::try_from(value).map_err(|_| invalid())?);
-            }
-            _ => return Err(invalid()),
-        }
-    }
-    Ok(std::ffi::OsString::from_vec(bytes))
 }
 
 /// Every tip's commits, trees and files are in the host, whether or not a host
@@ -324,30 +294,6 @@ fn host_has_all(git: &Path, host: &Path, cwd: &Path, tips: &[String]) -> Result<
     Ok(lines.iter().all(|line| !line.ends_with(b" missing")))
 }
 
-/// The shared parts a split index may name. Git reports the name only after it
-/// has read the shared part, so the `link` extension is read here instead: its
-/// signature, a size, then the object id of the shared index. A path that merely
-/// contains `link` yields a name no file has, which is skipped.
-fn shared_parts(index: &[u8], width: usize) -> Result<Vec<String>> {
-    const CANDIDATES: usize = 100_000;
-    let mut names = std::collections::BTreeSet::new();
-    for at in 0..index.len().saturating_sub(8 + width) {
-        if &index[at..at + 4] != b"link" {
-            continue;
-        }
-        let size = u32::from_be_bytes([index[at + 4], index[at + 5], index[at + 6], index[at + 7]]);
-        let end = at + 8 + width;
-        if usize::try_from(size).is_ok_and(|size| size >= width && at + 8 + size <= index.len()) {
-            let name = format!("sharedindex.{}", provenant_core::hex(&index[at + 8..end]));
-            names.insert(super::view::shared_index_name(&name)?.to_owned());
-        }
-        if names.len() > CANDIDATES {
-            return Err(invalid());
-        }
-    }
-    Ok(names.into_iter().collect())
-}
-
 /// An owner-only Git directory outside every attempt, removed when dropped. It
 /// holds nothing of the lane's but index copies, and borrows the host's objects,
 /// so Git can read a split index and compare it with the host's trees without
@@ -401,70 +347,35 @@ impl Drop for PrivateGit {
 
 /// Whether every index matches `head`. The lane can write an index, so Git
 /// reads a copy of it in a private Git directory whose objects are the host's,
-/// and compares object ids against the head's tree there. A split index brings
-/// its shared part along, under the name its `link` extension gives. The copies live
+/// and compares object ids against the head's tree there. Git finds the shared part
+/// of a split index in that directory, so every one the view has is copied. The copies live
 /// outside the attempt, so a preview of collection writes nothing to it.
 fn indexes_hold_only(
     git: &Path,
     host: &Path,
     cwd: &Path,
-    indexes: &[ViewIndex<'_>],
+    indexes: &[Vec<u8>],
+    shared: &[(OsString, Vec<u8>)],
     head: GitOid,
 ) -> Result<bool> {
     let private = PrivateGit::new(head)?;
     let anchor = Directory::open_anchor(&private.0)?;
     let objects = host.join("objects");
-    let run = |arguments: &[OsString], copy: &Path| {
-        execute_bounded(
-            git,
-            &private.0,
-            cwd,
-            arguments,
-            None,
-            Execution {
-                index_file: Some(copy),
-                alternate_directory: Some(&objects),
-                ..Execution::default()
-            },
-        )
-    };
+    for (name, bytes) in shared {
+        anchor
+            .atomic_write(name, ".index-", bytes, PublishMode::Replace)?
+            .require_durable()?;
+    }
     for (number, index) in indexes.iter().enumerate() {
         let name = format!("index-{number}");
         anchor
-            .atomic_write(
-                OsStr::new(&name),
-                ".index-",
-                &index.bytes,
-                PublishMode::NoReplace,
-            )?
+            .atomic_write(OsStr::new(&name), ".index-", index, PublishMode::NoReplace)?
             .require_durable()?;
         let copy = private.0.join(&name);
-        let mut present = 0;
-        for shared in shared_parts(&index.bytes, head.to_string().len() / 2)? {
-            for directory in index.directories {
-                match directory.read_stable(OsStr::new(&shared), INDEX_LIMIT) {
-                    Ok(bytes) => {
-                        present += 1;
-                        if present > SHARED_LIMIT {
-                            return Err(invalid());
-                        }
-                        anchor
-                            .atomic_write(
-                                OsStr::new(&shared),
-                                ".index-",
-                                &bytes,
-                                PublishMode::Replace,
-                            )?
-                            .require_durable()?;
-                        break;
-                    }
-                    // Not a split index after all, or Git refuses it below.
-                    Err(error) if error.is_not_found() => {}
-                    Err(error) => return Err(error.into()),
-                }
-            }
-        }
-        let staged = run(
+        let staged = execute_bounded(
+            git,
+            &private.0,
+            cwd,
             &args(&[
                 "diff-index",
                 "--cached",
@@ -474,7 +385,12 @@ fn indexes_hold_only(
                 &head.to_string(),
                 "--",
             ]),
-            &copy,
+            None,
+            Execution {
+                index_file: Some(&copy),
+                alternate_directory: Some(&objects),
+                ..Execution::default()
+            },
         )?;
         if !staged.is_empty() {
             return Ok(false);
