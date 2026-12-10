@@ -1264,6 +1264,54 @@ fn a_same_route_round_without_progress_pauses_for_the_chair() {
     }
 }
 
+/// Invariant: a host stop that kept the writer's handoff pauses with a reason
+/// when it cannot continue, also when the provider's exit made it a failure.
+#[test]
+fn a_lowered_host_stop_that_cannot_continue_pauses_for_the_chair() {
+    for (cause, outcome) in [
+        (StopCause::LaneTokenLost, GraphAttemptOutcome::TaskFailed),
+        (StopCause::ContextHandoff, GraphAttemptOutcome::OtherFailure),
+    ] {
+        let round = |reference: &str, remaining: &str| {
+            terminal(
+                reference,
+                outcome,
+                Some(cause),
+                Some(&stopped_early_handoff(&[remaining])),
+            )
+        };
+        for (observations, launches, reason) in [
+            // No commit and the same remaining work.
+            (
+                vec![round("a/1", "Finish"), round("a/2", "Finish")],
+                2,
+                "without progress",
+            ),
+            // Progress each round until the continuation budget is spent.
+            (
+                vec![round("a/1", "a"), round("a/2", "b"), round("a/3", "c")],
+                3,
+                "limits.continuations=2",
+            ),
+        ] {
+            let document = single_route_document(serde_json::Value::Null);
+            let mut owner = Owner {
+                observations: observations.into(),
+                ..Default::default()
+            };
+            let run = advance(&document, &mut owner, &mut journal(&document)).unwrap();
+            assert_eq!(adapters(&owner).len(), launches, "{cause:?}");
+            assert_eq!(
+                run.checkpoint.nodes[0].state,
+                NodeState::Failed,
+                "{cause:?}"
+            );
+            let pause = pause_reason(&run.checkpoint);
+            assert!(pause.contains(reason), "{cause:?}: {pause}");
+        }
+    }
+}
+
 /// Invariant: explicit graph policy beats the default.
 #[test]
 fn on_stop_chair_beats_the_single_route_continuation() {

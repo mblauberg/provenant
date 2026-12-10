@@ -19,7 +19,7 @@ use crate::settlement::policy::{
 };
 use crate::settlement::{
     CompletedStop, DeclarationSource, HeadProgress, IdentityPolicyEffect, LaneRole, OutcomeFact,
-    PrimaryCheckout, RouteIdentityFact, SettlementEvidence, exit_supports,
+    PrimaryCheckout, RouteIdentityFact, SealedExit, SettlementEvidence, exit_supports,
 };
 use crate::stop::{Stop, StopCause};
 
@@ -182,11 +182,11 @@ pub fn settle(evidence: &SettlementEvidence) -> OutcomeFact {
 /// exit. An outcome the exit rule cannot support is decided here as a failure,
 /// so publication never refuses the decision and a re-drive of the same sealed
 /// facts converges. The exit can only lower an outcome, never raise one.
-pub fn settle_exited(evidence: &SettlementEvidence, clean_exit: bool) -> OutcomeFact {
-    decide(evidence, Some(clean_exit))
+pub fn settle_exited(evidence: &SettlementEvidence, exit: SealedExit) -> OutcomeFact {
+    decide(evidence, Some(exit))
 }
 
-fn decide(evidence: &SettlementEvidence, clean_exit: Option<bool>) -> OutcomeFact {
+fn decide(evidence: &SettlementEvidence, exit: Option<SealedExit>) -> OutcomeFact {
     let host = &evidence.host;
     let custody = &evidence.custody;
     let completed_stop = completed_stop(evidence);
@@ -703,14 +703,19 @@ fn decide(evidence: &SettlementEvidence, clean_exit: Option<bool>) -> OutcomeFac
     // 15a. A success or review the sealed exit does not support is a failure.
     // The cause, handoff, signals and head stay on the fact, so the stop still
     // names why the lane ended and what a successor continues from.
-    if let Some(clean_exit) = clean_exit
-        && !exit_supports(outcome, clean_exit, Some(settlement_class), completed_stop)
+    if let Some(exit) = exit
+        && !exit_supports(
+            outcome,
+            exit == SealedExit::Clean,
+            Some(settlement_class),
+            completed_stop,
+        )
     {
-        // The host's own budget and context stops are timeouts; their signal
-        // exit is the stop, not a provider fault.
-        let failed = match cause {
-            Some(CauseKind::TokenBudget | CauseKind::ContextHandoff) => Outcome::TimedOut,
-            _ => Outcome::Failed,
+        // The sealed stop reason decides, not the cause: a blocked handoff
+        // renames the cause of a budget stop that still ended the provider.
+        let failed = match exit {
+            SealedExit::HostLimit => Outcome::TimedOut,
+            SealedExit::Clean | SealedExit::Unclean => Outcome::Failed,
         };
         // As in step 5, a failure withholds its signals from the class unless
         // the lane or host declared the stop.

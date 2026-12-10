@@ -2877,7 +2877,8 @@ fn publication_crashes_preserve_committed_records_and_allow_retry() -> TestResul
             );
         }
         assert!(store.record(id, &call)?.terminal_basis.is_some());
-        assert!(
+        // Bytes adopted without an intent are kept but not claimed complete.
+        assert_eq!(
             store
                 .read_output(
                     id,
@@ -2886,7 +2887,9 @@ fn publication_crashes_preserve_committed_records_and_allow_retry() -> TestResul
                     &context,
                     &call
                 )?
-                .complete
+                .complete,
+            phase != "withdraw-auth-result",
+            "{phase}"
         );
     }
     Ok(())

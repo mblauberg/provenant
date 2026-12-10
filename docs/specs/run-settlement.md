@@ -196,18 +196,22 @@ Delivery follows the published fact.
 
 The decider also reads the attempt's sealed provider exit and applies the one exit rule
 ([supervisor](supervisor.md#custody)) itself. A success or review that exit does not support settles as
-`failed`, or as `timed_out` after the host's own budget or context stop. It keeps its cause, handoff,
+`failed`, or as `timed_out` when the sealed stop reason is the host's own deadline, token budget or
+context stop, whatever cause a blocked handoff or route mismatch gives it. It keeps its cause, handoff,
 signals, head and result, so a lane that lost its token and exited non-zero still continues from its
-handoff and a signalled soft budget stop still gets its one wrap-up. The exit never raises an
-outcome. Publication repeats the check only as a guard.
+handoff and a signalled soft budget stop still gets its one wrap-up unless its handoff is blocked.
+The exit never raises an outcome. Publication repeats the check only as a guard.
 - Why: the sealed exit never changes, so a decision that publication refuses is refused on every
   re-drive and holds a writer whose provider is proven gone (#4144).
 - Owner: `crates/records/src/settlement/classify.rs`, `crates/run/src/holder.rs`
 
 A publication seals `result.md`, then the terminal intent that names it, then commits. When only the
 result was sealed, the next terminal path that has its usual custody proof keeps those bytes as the
-result and records the outcome it observed. For an attempt that never launched, the terminal note
-carries the sealed text, which never becomes a typed cause.
+result and records the outcome it observed. Nothing sealed says whether adopted bytes are whole, so the
+result is recorded with `complete: false`, unless they equal the text a never-launched attempt's
+recovery renders itself. For an attempt that never launched, the terminal note carries a bounded
+excerpt of differing sealed text when the recovering path has no note of its own. That text never
+becomes a typed cause.
 - Why: a second rendering conflicts with the seal on every retry, so an interrupted refusal could be
   neither recovered nor stopped.
 - Owner: `crates/run/src/store.rs`
@@ -339,8 +343,11 @@ and disclosure uses a destination projection.
 A writer whose sealed head moved from its pinned base keeps that commit when the observed provider
 identity contradicts the requested route. Settlement records `review_required` with the typed
 `identity_mismatch` cause, the head and a warning naming both identities; neither the commit nor
-the evidence is discarded and the lane is not reported failed. A writer with no verified moved
-head, and every read-only lane, keeps the fatal mismatch decision.
+the evidence is discarded and the lane is not reported failed. The exception is a provider exit that
+does not support a review ([outcome before release](#outcome-before-release)): the lane then settles
+`failed`, or `timed_out` after a host limit stop, and still keeps the cause, the head, the warning and
+the commit. A writer with no verified moved head, and every read-only lane, keeps the fatal mismatch
+decision.
 - Why: a wrong provider identity is a reason for a chair to review real work, not to discard it.
 - Owner: `crates/run/src/holder.rs`, `crates/run/src/store.rs`
 

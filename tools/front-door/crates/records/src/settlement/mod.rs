@@ -182,6 +182,18 @@ pub enum CompletedStop {
     TokenBudget,
 }
 
+/// How the sealed provider exit bears on an outcome.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SealedExit {
+    /// Exit code zero, whether or not a stop was requested.
+    Clean,
+    /// An unclean exit after the host's own deadline, token-budget or context
+    /// stop: the stop ended the provider, so the lane timed out.
+    HostLimit,
+    /// Any other signal, non-zero exit or missing process.
+    Unclean,
+}
+
 /// The one exit rule for an outcome that stands. [`classify::settle_exited`]
 /// decides by it; Run checks it again when it publishes a decision and whenever
 /// it reads one back. A success or a review needs a clean provider exit, a host

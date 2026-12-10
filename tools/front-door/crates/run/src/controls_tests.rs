@@ -2641,6 +2641,11 @@ fn stop_settles_a_sealed_running_attempt_without_a_holder() -> TestResult {
             settled.exit_evidence.is_some(),
             "the sealed exit was dropped from the terminal decision"
         );
+        assert_eq!(
+            settled.result.as_ref().map(|result| result.complete),
+            Some(sealed_answer.is_none()),
+            "an adopted answer is not claimed complete"
+        );
         // Every captured artifact survives the terminal commit.
         assert_eq!(
             crate::artifacts::read_sealed(&attempt, "result.md", RESULT_LIMIT)?.as_deref(),

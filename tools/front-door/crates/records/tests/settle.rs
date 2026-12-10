@@ -18,7 +18,7 @@ use provenant_records::run::{CauseKind, Outcome, SettlementClass, SettlementSign
 use provenant_records::settlement::project::graph_outcome;
 use provenant_records::settlement::{
     CustodyFacts, DeclarationSource, GitEvidence, HeadProgress, HostFacts, IdentityEvidence,
-    IdentityPolicyEffect, LaneRole, PrimaryCheckout, SETTLEMENT_EVIDENCE_SCHEMA,
+    IdentityPolicyEffect, LaneRole, PrimaryCheckout, SETTLEMENT_EVIDENCE_SCHEMA, SealedExit,
     SettlementEvidence,
     classify::budget_completed,
     classify::settle,
@@ -568,28 +568,37 @@ fn every_decision_over_a_sealed_exit_is_publishable() {
     }
     for (name, evidence) in evidence {
         let unjudged = settle(&evidence);
-        assert_eq!(settle_exited(&evidence, true), unjudged, "{name}: clean");
-        let fact = settle_exited(&evidence, false);
-        assert!(
-            exit_supports(
-                fact.outcome,
-                false,
-                Some(fact.settlement_class),
-                fact.completed_stop
-            ),
-            "{name}: {fact:?}"
+        assert_eq!(
+            settle_exited(&evidence, SealedExit::Clean),
+            unjudged,
+            "{name}: clean"
         );
-        if fact.outcome != unjudged.outcome {
+        for (exit, lowered) in [
+            (SealedExit::HostLimit, Outcome::TimedOut),
+            (SealedExit::Unclean, Outcome::Failed),
+        ] {
+            let fact = settle_exited(&evidence, exit);
             assert!(
-                matches!(fact.outcome, Outcome::Failed | Outcome::TimedOut),
-                "{name}: an unclean exit only lowers an outcome: {fact:?}"
+                exit_supports(
+                    fact.outcome,
+                    false,
+                    Some(fact.settlement_class),
+                    fact.completed_stop
+                ),
+                "{name}: {fact:?}"
             );
-            assert!(!fact.delivery_eligible, "{name}");
+            if fact.outcome != unjudged.outcome {
+                assert_eq!(
+                    fact.outcome, lowered,
+                    "{name}: an unclean exit only lowers an outcome: {fact:?}"
+                );
+                assert!(!fact.delivery_eligible, "{name}");
+            }
+            assert_eq!(fact.cause, unjudged.cause, "{name}: cause");
+            assert_eq!(fact.handoff, unjudged.handoff, "{name}: handoff");
+            assert_eq!(fact.signals, unjudged.signals, "{name}: signals");
+            assert_eq!(fact.head_progress, unjudged.head_progress, "{name}: head");
         }
-        assert_eq!(fact.cause, unjudged.cause, "{name}: cause");
-        assert_eq!(fact.handoff, unjudged.handoff, "{name}: handoff");
-        assert_eq!(fact.signals, unjudged.signals, "{name}: signals");
-        assert_eq!(fact.head_progress, unjudged.head_progress, "{name}: head");
     }
 }
 
@@ -606,7 +615,7 @@ fn host_stopped(cause: CauseKind, note: &str) -> SettlementEvidence {
 #[test]
 fn a_lost_lane_token_with_a_failed_exit_keeps_its_stop() -> Result<(), Box<dyn std::error::Error>> {
     let evidence = host_stopped(CauseKind::LaneTokenLost, "Parser done; renderer next");
-    let fact = settle_exited(&evidence, false);
+    let fact = settle_exited(&evidence, SealedExit::Unclean);
     assert_eq!(fact.outcome, Outcome::Failed);
     assert_eq!(fact.settlement_class, SettlementClass::DeclaredStop);
     assert_eq!(fact.release, provenant_records::run::DependantRelease::Hold);

@@ -688,10 +688,12 @@ fn an_unlaunched_attempt_adopts_the_refusal_its_launcher_sealed() -> TestResult 
             "status must name the sealed refusal: {:?}",
             record.state
         );
+        let result = record.result.ok_or("result")?;
         assert_eq!(
-            record.result.ok_or("result")?.digest,
+            result.digest,
             provenant_records::CanonicalV1::file_digest(REFUSAL.as_bytes())
         );
+        assert!(!result.complete, "adopted bytes are not claimed complete");
         assert_eq!(
             crate::artifacts::read_sealed(&attempt, "result.md", RESULT_LIMIT)?.as_deref(),
             Some(REFUSAL.as_bytes())

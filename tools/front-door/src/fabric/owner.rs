@@ -4114,14 +4114,8 @@ impl BoundGraphOwner<'_> {
                             }))
                     {
                         GraphAttemptOutcome::OtherFailure
-                    } else if outcome == Outcome::TimedOut
-                        && deadline_seconds.is_some()
-                        && preparation_cause != Some(provenant_records::run::CauseKind::TokenBudget)
-                    {
-                        GraphAttemptOutcome::DeadlineExceeded
                     } else {
-                        provenant_records::settlement::project::graph_outcome(&attempt)
-                            .unwrap_or(GraphAttemptOutcome::OtherFailure)
+                        settled_graph_outcome(&attempt, deadline_seconds)
                     },
                     result,
                     result_warning,
@@ -4241,6 +4235,36 @@ enum StartedAttempt {
     },
     /// Refused before launch; this is the node's observation.
     Refused(provenant_fabric_runtime::graph::AttemptObservation),
+}
+
+/// The graph outcome of a settled attempt under its node's deadline. A budget
+/// or context stop also settles as timed out, and neither is the deadline. A
+/// handoff the host made marks such a stop whatever cause replaced its own; the
+/// causes cover a hard budget stop and records without that fact.
+fn settled_graph_outcome(
+    attempt: &provenant_records::run::AttemptRecord,
+    deadline_seconds: Option<u64>,
+) -> provenant_fabric_runtime::graph::GraphAttemptOutcome {
+    use provenant_fabric_runtime::graph::GraphAttemptOutcome;
+    use provenant_records::run::{AttemptState, CauseKind, Outcome};
+    let timed_out = matches!(
+        attempt.state,
+        AttemptState::Terminal {
+            outcome: Outcome::TimedOut,
+            ..
+        }
+    );
+    let other_stop = attempt.declaration_source
+        == Some(provenant_records::settlement::DeclarationSource::Host)
+        || matches!(
+            attempt.state.cause(),
+            Some(CauseKind::TokenBudget | CauseKind::ContextHandoff | CauseKind::Blocked)
+        );
+    if timed_out && deadline_seconds.is_some() && !other_stop {
+        return GraphAttemptOutcome::DeadlineExceeded;
+    }
+    provenant_records::settlement::project::graph_outcome(attempt)
+        .unwrap_or(GraphAttemptOutcome::OtherFailure)
 }
 
 /// The node facts a terminal observation reads.
@@ -4587,6 +4611,9 @@ fn capture_graph_output(
 #[cfg(test)]
 #[path = "owner_delivery_hygiene_receipt_tests.rs"]
 mod delivery_hygiene_receipt_tests;
+#[cfg(test)]
+#[path = "owner_graph_outcome_tests.rs"]
+mod graph_outcome_tests;
 #[cfg(test)]
 #[path = "owner_peer_capture_tests.rs"]
 mod peer_capture_tests;

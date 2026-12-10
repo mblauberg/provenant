@@ -1276,7 +1276,8 @@ impl RunStore {
         let attempt_dir = self.attempt_dir(id, true)?;
         // An interrupted withdrawal resumes its own sealed facts, so a retry
         // never renders a second finished_at or reason.
-        let mut resumed = false;
+        // `Some` when resuming, with the completeness the intent recorded.
+        let mut resumed = None;
         let (outcome, finished_at, reason, preparation_failure, cause, mut terminal_note) =
             match read_sealed(
                 &attempt_dir,
@@ -1305,7 +1306,8 @@ impl RunStore {
                             && saved.provider_launched == Some(false)
                             && Some(saved.revision) == revision.checked_add(1) =>
                         {
-                            resumed = true;
+                            resumed =
+                                Some(saved.result.as_ref().is_none_or(|result| result.complete));
                             (
                                 saved_outcome,
                                 finished_at,
@@ -1345,9 +1347,14 @@ impl RunStore {
         // A crash after the result seal but before the intent leaves only the
         // first publisher's text. Keep it as the result and name it beside the
         // facts this caller observed; its prose never becomes a typed cause.
+        // Nothing sealed says those bytes are complete, so they are not claimed
+        // to be; text equal to this rendering is this rendering.
+        let mut complete = resumed.unwrap_or(true);
         let refusal_result = match sealed_result(&attempt_dir)? {
             Some(sealed) => {
-                if !resumed && terminal_note.is_none() && sealed != rendered && !sealed.is_empty() {
+                let adopted = resumed.is_none() && sealed != rendered;
+                complete &= !adopted;
+                if adopted && terminal_note.is_none() && !sealed.is_empty() {
                     terminal_note = Some(provenant_core::bounded_line(
                         &format!("an interrupted publication had recorded: {sealed}"),
                         320,
@@ -1361,7 +1368,10 @@ impl RunStore {
             CustodyFacts, HostFacts, SettlementEvidence, classify::settle,
         };
         let evidence = SettlementEvidence::host_decided(
-            HostFacts::decided(outcome, cause, reason, terminal_note),
+            HostFacts {
+                complete,
+                ..HostFacts::decided(outcome, cause, reason, terminal_note)
+            },
             CustodyFacts::host_decided(false, outcome == Outcome::Cancelled),
         );
         let fact = settle(&evidence);
@@ -1950,13 +1960,19 @@ impl RunStore {
         use provenant_records::settlement::{
             CustodyFacts, HostFacts, SettlementEvidence, classify::settle,
         };
+        // Settlement may have sealed the provider's answer before it died.
+        // Without its intent, nothing says whether that answer was complete.
+        let sealed = sealed_result(&attempt)?;
         let evidence = SettlementEvidence::host_decided(
-            HostFacts::decided(
-                Outcome::Cancelled,
-                None,
-                Some(provenant_core::bounded_line(reason, 4096)),
-                None,
-            ),
+            HostFacts {
+                complete: sealed.is_none(),
+                ..HostFacts::decided(
+                    Outcome::Cancelled,
+                    None,
+                    Some(provenant_core::bounded_line(reason, 4096)),
+                    None,
+                )
+            },
             CustodyFacts {
                 cancellation_delivered: exit.cancel_delivered_before_exit,
                 process_exit: true,
@@ -1964,8 +1980,7 @@ impl RunStore {
             },
         );
         let fact = settle(&evidence);
-        // Settlement may have sealed the provider's answer before it died.
-        let result = sealed_result(&attempt)?.unwrap_or_default();
+        let result = sealed.unwrap_or_default();
         let publication = TerminalPublication {
             fact,
             evidence: None,

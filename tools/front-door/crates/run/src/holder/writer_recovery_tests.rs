@@ -2188,7 +2188,8 @@ fn writer_context_handoff_stop_settles_as_a_declared_stop_with_its_handoff()
         };
         assert_eq!(*outcome, expected, "reason: {reason:?}");
         assert_eq!(*cause, Some(CauseKind::ContextHandoff));
-        // Only a declared stop: the owner maps this to the graph's restart.
+        // No other signal. A review projects to the graph as a declared stop; a
+        // timeout does not, and restarts from its sealed stop cause.
         assert_eq!(
             finished.signals,
             vec![provenant_records::run::SettlementSignal::DeclaredStop]
@@ -2406,6 +2407,7 @@ fn budget_wrap_up_resumes_once_with_remaining_grace_and_natural_completion_wins(
     budget_stop_case(BudgetStopCase::Clean)?;
     budget_stop_case(BudgetStopCase::WrapUpRefused)?;
     budget_stop_case(BudgetStopCase::WrapUpBlocked)?;
+    budget_stop_case(BudgetStopCase::WrapUpBlockedSignalled)?;
     budget_stop_case(BudgetStopCase::NativeStaged)
 }
 
@@ -2419,6 +2421,8 @@ enum BudgetStopCase {
     WrapUpSignalled,
     WrapUpRefused,
     WrapUpBlocked,
+    /// As `WrapUpBlocked`, with the provider ended by signal.
+    WrapUpBlockedSignalled,
     NativeStaged,
     Natural,
     Clean,
@@ -2459,6 +2463,7 @@ fn budget_stop_case(case: BudgetStopCase) -> std::result::Result<(), Box<dyn std
             | BudgetStopCase::WrapUpSignalled
             | BudgetStopCase::WrapUpRefused
             | BudgetStopCase::WrapUpBlocked
+            | BudgetStopCase::WrapUpBlockedSignalled
             | BudgetStopCase::Natural
             | BudgetStopCase::Clean
     ) {
@@ -2911,7 +2916,11 @@ fn budget_stop_case(case: BudgetStopCase) -> std::result::Result<(), Box<dyn std
     let mut observed = crate::tests::exit();
     observed.scope = scope;
     observed.stop_reason = Some(StopReason::TokenBudget);
-    if matches!(case, BudgetStopCase::WrapUpSignalled) {
+    let signalled = matches!(
+        case,
+        BudgetStopCase::WrapUpSignalled | BudgetStopCase::WrapUpBlockedSignalled
+    );
+    if signalled {
         observed.termination = Some(Termination::Signal(15));
     }
     if matches!(case, BudgetStopCase::Clean) {
@@ -2939,7 +2948,10 @@ fn budget_stop_case(case: BudgetStopCase) -> std::result::Result<(), Box<dyn std
             Outcome::TimedOut
         }),
     );
-    if matches!(case, BudgetStopCase::WrapUpBlocked) {
+    if matches!(
+        case,
+        BudgetStopCase::WrapUpBlocked | BudgetStopCase::WrapUpBlockedSignalled
+    ) {
         // A blocked wrap-up must be declared; a fenced block in the provider
         // answer is only captured text and cannot seal a typed blocked stop.
         crate::dispatch_tests::declare_handoff(
@@ -2965,6 +2977,7 @@ fn budget_stop_case(case: BudgetStopCase) -> std::result::Result<(), Box<dyn std
             | BudgetStopCase::WrapUpSignalled
             | BudgetStopCase::WrapUpRefused
             | BudgetStopCase::WrapUpBlocked
+            | BudgetStopCase::WrapUpBlockedSignalled
             | BudgetStopCase::Natural
             | BudgetStopCase::Clean
     ) {
@@ -2981,12 +2994,20 @@ fn budget_stop_case(case: BudgetStopCase) -> std::result::Result<(), Box<dyn std
         crate::artifacts::seal(&attempt, "provider-state-expired.json", b"{}", RECORD_LIMIT)?;
     }
     let finished = store.finish(id, &attempt, &observed, &fake, &call)?;
+    // The outcome follows the sealed stop reason, whatever cause a blocked
+    // handoff gives the stop.
+    let wrap_up_outcome = if signalled {
+        Outcome::TimedOut
+    } else {
+        Outcome::ReviewRequired
+    };
     if matches!(
         case,
         BudgetStopCase::WrapUp
             | BudgetStopCase::WrapUpSignalled
             | BudgetStopCase::WrapUpRefused
             | BudgetStopCase::WrapUpBlocked
+            | BudgetStopCase::WrapUpBlockedSignalled
             | BudgetStopCase::Natural
             | BudgetStopCase::Clean
     ) {
@@ -3004,10 +3025,14 @@ fn budget_stop_case(case: BudgetStopCase) -> std::result::Result<(), Box<dyn std
                 }
             ));
             assert!(store.prepare_budget_wrap_up(id, &call)?.is_none());
-        } else if matches!(case, BudgetStopCase::WrapUpBlocked) {
+        } else if matches!(
+            case,
+            BudgetStopCase::WrapUpBlocked | BudgetStopCase::WrapUpBlockedSignalled
+        ) {
             assert!(store.prepare_budget_wrap_up(id, &call)?.is_none());
             assert!(finished.superseded_by.is_none());
             let AttemptState::Terminal {
+                outcome,
                 terminal_note,
                 stop,
                 ..
@@ -3015,6 +3040,7 @@ fn budget_stop_case(case: BudgetStopCase) -> std::result::Result<(), Box<dyn std
             else {
                 panic!("not terminal")
             };
+            assert_eq!(*outcome, wrap_up_outcome);
             let stop = stop.as_ref().ok_or("stop")?;
             assert_eq!(stop.cause(), provenant_records::StopCause::Blocked);
             assert_eq!(
@@ -3037,13 +3063,8 @@ fn budget_stop_case(case: BudgetStopCase) -> std::result::Result<(), Box<dyn std
             );
             assert!(store.custody_released(&store.record(id, &call)?, &call)?);
         } else {
-            let expected = if matches!(case, BudgetStopCase::WrapUpSignalled) {
-                Outcome::TimedOut
-            } else {
-                Outcome::ReviewRequired
-            };
             assert!(
-                matches!(finished.state, AttemptState::Terminal { outcome, .. } if outcome == expected),
+                matches!(finished.state, AttemptState::Terminal { outcome, .. } if outcome == wrap_up_outcome),
                 "{:?}",
                 finished.state
             );
