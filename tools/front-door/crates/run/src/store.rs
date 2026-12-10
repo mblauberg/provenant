@@ -1226,7 +1226,7 @@ impl RunStore {
             finished_at,
             failure,
             cause,
-            terminal_note,
+            mut terminal_note,
         } = withdrawal;
         // A refusal whose producer named no cause is recorded as unrecorded,
         // never as a cause the host did not observe.
@@ -1274,62 +1274,44 @@ impl RunStore {
         }
         let revision = old.revision;
         let attempt_dir = self.attempt_dir(id, true)?;
-        // An interrupted withdrawal resumes its own sealed facts, so a retry
-        // never renders a second finished_at or reason.
-        // `Some` when resuming, with the completeness the intent recorded.
-        let mut resumed = None;
-        let (outcome, finished_at, reason, preparation_failure, cause, mut terminal_note) =
-            match read_sealed(
-                &attempt_dir,
-                AttemptFile::TerminalPending.name(),
-                TERMINAL_RECORD_LIMIT,
-            )? {
-                Some(raw) => {
-                    let saved: AttemptRecord = crate::db::decode_attempt(&raw)?;
-                    super::reader::validate_attempt(&saved)?;
-                    match saved.state {
-                        AttemptState::Terminal {
-                            outcome:
-                                saved_outcome @ (Outcome::Rejected
-                                | Outcome::Cancelled
-                                | Outcome::AuthRequired),
-                            exit_code: None,
-                            finished_at,
-                            reason,
-                            cause,
-                            terminal_note,
-                            ..
-                        } if saved.attempt_id == id
-                            && saved.attempt_id == old.attempt_id
-                            && saved.generation == old.generation
-                            && saved.exit_evidence.is_none()
-                            && saved.provider_launched == Some(false)
-                            && Some(saved.revision) == revision.checked_add(1) =>
-                        {
-                            resumed =
-                                Some(saved.result.as_ref().is_none_or(|result| result.complete));
-                            (
-                                saved_outcome,
-                                finished_at,
-                                reason,
-                                saved.preparation_failure,
-                                cause,
-                                terminal_note,
-                            )
-                        }
-                        _ => return Err(RunError::TerminalRecoveryRequired),
-                    }
+        // A withdrawal whose commit failed left its exact decision sealed.
+        // Commit those bytes: rebuilding them would pick up facts sealed since,
+        // such as a late stop, and conflict with the intent on every retry. The
+        // commit acknowledges that stop beside the decision.
+        if let Some(raw) = read_sealed(
+            &attempt_dir,
+            AttemptFile::TerminalPending.name(),
+            TERMINAL_RECORD_LIMIT,
+        )? {
+            let saved: AttemptRecord = crate::db::decode_attempt(&raw)?;
+            super::reader::validate_attempt(&saved)?;
+            let withdrawn = matches!(
+                saved.state,
+                AttemptState::Terminal {
+                    outcome: Outcome::Rejected | Outcome::Cancelled | Outcome::AuthRequired,
+                    exit_code: None,
+                    ..
                 }
-                None => (
-                    outcome,
-                    finished_at,
-                    Some(reason.chars().take(256).collect()),
-                    failure,
-                    cause,
-                    terminal_note,
-                ),
-            };
-        old.preparation_failure = preparation_failure;
+            );
+            if !withdrawn
+                || saved.attempt_id != old.attempt_id
+                || saved.project_id != old.project_id
+                || saved.key != old.key
+                || saved.generation != old.generation
+                || saved.exit_evidence.is_some()
+                || saved.provider_launched != Some(false)
+                || Some(saved.revision) != revision.checked_add(1)
+            {
+                return Err(RunError::TerminalRecoveryRequired);
+            }
+            let (record, _) = self.replay_terminal_locked(id, call)?;
+            drop(writer);
+            return self
+                .finish_withdrawal(&record, defer_writer_cleanup, preserve_evidence, call)
+                .map(Some);
+        }
+        let reason: Option<String> = Some(reason.chars().take(256).collect());
+        old.preparation_failure = failure;
         let safe_state = AttemptState::Terminal {
             extra: Default::default(),
             cause,
@@ -1349,12 +1331,11 @@ impl RunStore {
         // facts this caller observed; its prose never becomes a typed cause.
         // Nothing sealed says those bytes are complete, so they are not claimed
         // to be; text equal to this rendering is this rendering.
-        let mut complete = resumed.unwrap_or(true);
+        let mut complete = true;
         let refusal_result = match sealed_result(&attempt_dir)? {
             Some(sealed) => {
-                let adopted = resumed.is_none() && sealed != rendered;
-                complete &= !adopted;
-                if adopted && terminal_note.is_none() && !sealed.is_empty() {
+                complete = sealed == rendered;
+                if !complete && terminal_note.is_none() && !sealed.is_empty() {
                     terminal_note = Some(provenant_core::bounded_line(
                         &format!("an interrupted publication had recorded: {sealed}"),
                         320,
@@ -1389,48 +1370,51 @@ impl RunStore {
             usage: UsageRecord::default(),
             session: None,
         };
-        let result = self
-            .commit_terminal(
-                old,
-                revision,
-                &publication,
-                None,
-                None,
-                false,
-                None,
-                TerminalDecision::Ordinary,
-                true,
-                call,
-            )
-            .map(Some);
+        let record = self.commit_terminal(
+            old,
+            revision,
+            &publication,
+            None,
+            None,
+            false,
+            None,
+            TerminalDecision::Ordinary,
+            true,
+            call,
+        )?;
         drop(writer);
-        match result {
-            Ok(Some(record)) => {
-                // A failed handoff must publish its refusal promptly. Git pin
-                // cleanup can block on Git; tmp_retained makes reconciliation
-                // discover this terminal attempt and complete it there.
-                if defer_writer_cleanup
-                    && matches!(
-                        record.state,
-                        AttemptState::Terminal {
-                            outcome: Outcome::Rejected,
-                            ..
-                        }
-                    )
-                    && self.request(record.attempt_id, call)?.task.writer.is_some()
-                {
-                    self.release_admission(&record, call);
-                    return self.record(id, call).map(Some);
+        self.finish_withdrawal(&record, defer_writer_cleanup, preserve_evidence, call)
+            .map(Some)
+    }
+
+    /// The cleanup a committed withdrawal owes, after `publication.lock` is
+    /// released.
+    fn finish_withdrawal(
+        &self,
+        record: &AttemptRecord,
+        defer_writer_cleanup: bool,
+        preserve_evidence: bool,
+        call: &Request<'_>,
+    ) -> Result<AttemptRecord> {
+        let id = record.attempt_id;
+        // A failed handoff must publish its refusal promptly. Git pin
+        // cleanup can block on Git; tmp_retained makes reconciliation
+        // discover this terminal attempt and complete it there.
+        let deferred = defer_writer_cleanup
+            && matches!(
+                record.state,
+                AttemptState::Terminal {
+                    outcome: Outcome::Rejected,
+                    ..
                 }
-                if !preserve_evidence {
-                    self.settle_cleanup(&record, None, call);
-                } else {
-                    self.release_admission(&record, call);
-                }
-                self.record(id, call).map(Some)
-            }
-            other => other,
+            )
+            && self.request(id, call)?.task.writer.is_some();
+        if deferred || preserve_evidence {
+            self.release_admission(record, call);
+        } else {
+            self.settle_cleanup(record, None, call);
         }
+        self.record(id, call)
     }
     pub(crate) fn record_admission_binding(
         &self,
@@ -2241,6 +2225,17 @@ impl RunStore {
             SettlementEffect::CleanupCustodyRelease,
             disposition,
             call,
+        )
+    }
+
+    /// Whether the sealed exit behind this decision was the host's wall-deadline
+    /// stop. `None` when the record names no exit this store can read.
+    pub fn stopped_at_deadline(&self, record: &AttemptRecord) -> Option<bool> {
+        let evidence = record.exit_evidence.as_ref()?;
+        let raw = self.artifact_bytes(evidence, RECORD_LIMIT).ok()?;
+        let exit = decode::<StoredExit>(&raw).ok()?;
+        (exit.scope == Self::scope(record)).then_some(
+            exit.stop_reason == Some(provenant_supervisor::machine::StopReason::WallDeadline),
         )
     }
 

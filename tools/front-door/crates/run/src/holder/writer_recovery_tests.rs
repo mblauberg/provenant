@@ -3041,6 +3041,7 @@ fn budget_stop_case(case: BudgetStopCase) -> std::result::Result<(), Box<dyn std
                 panic!("not terminal")
             };
             assert_eq!(*outcome, wrap_up_outcome);
+            assert_eq!(store.stopped_at_deadline(&finished), Some(false));
             let stop = stop.as_ref().ok_or("stop")?;
             assert_eq!(stop.cause(), provenant_records::StopCause::Blocked);
             assert_eq!(

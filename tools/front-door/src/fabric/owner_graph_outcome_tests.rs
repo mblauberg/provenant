@@ -96,13 +96,20 @@ fn a_node_deadline_never_renames_a_budget_or_context_stop() -> Result<(), Box<dy
             finished_at: WallTime::from_micros(2)?,
             reason: fact.reason,
         };
+        // The sealed stop reason decides; the record only where it is unreadable.
+        for (sealed, expected) in [
+            (None, expected),
+            (Some(true), GraphAttemptOutcome::DeadlineExceeded),
+            (Some(false), GraphAttemptOutcome::OtherFailure),
+        ] {
+            assert_eq!(
+                settled_graph_outcome(&record, Some(60), || sealed),
+                expected,
+                "{cause:?}, sealed deadline stop {sealed:?}"
+            );
+        }
         assert_eq!(
-            settled_graph_outcome(&record, Some(60)),
-            expected,
-            "{cause:?}"
-        );
-        assert_eq!(
-            settled_graph_outcome(&record, None),
+            settled_graph_outcome(&record, None, || Some(true)),
             GraphAttemptOutcome::OtherFailure,
             "{cause:?}: no node deadline to exceed"
         );

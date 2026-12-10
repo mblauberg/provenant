@@ -207,11 +207,14 @@ The exit never raises an outcome. Publication repeats the check only as a guard.
 
 A publication seals `result.md`, then the terminal intent that names it, then commits. When only the
 result was sealed, the next terminal path that has its usual custody proof keeps those bytes as the
-result and records the outcome it observed. Nothing sealed says whether adopted bytes are whole, so the
-result is recorded with `complete: false`, unless they equal the text a never-launched attempt's
-recovery renders itself. For an attempt that never launched, the terminal note carries a bounded
-excerpt of differing sealed text when the recovering path has no note of its own. That text never
-becomes a typed cause.
+result and records the outcome it observed. A withdrawal before launch or a stop after the provider's
+exit cannot tell whether adopted bytes are whole, so it records the result with `complete: false`,
+unless they equal the text the withdrawal renders itself. Settlement that re-derives the decision from
+the sealed exit records the completeness it derives. For an attempt that never launched, the terminal
+note carries a bounded excerpt of differing sealed text when the recovering path has no note of its
+own. That text never becomes a typed cause. When a withdrawal's intent was sealed too, the next
+withdrawal, including one a stop asks for, commits that exact intent and acknowledges a stop that
+arrived after it.
 - Why: a second rendering conflicts with the seal on every retry, so an interrupted refusal could be
   neither recovered nor stopped.
 - Owner: `crates/run/src/store.rs`
