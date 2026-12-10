@@ -90,7 +90,8 @@ impl FileJournal {
     }
 
     /// The last `k` of the run `BASE-first`, `BASE-(first+1)`, ... whose names are
-    /// reserved, or `None` when `BASE-first` is free. `BASE-(k+1)` is always free.
+    /// reserved, or `None` when `BASE-first` is free. `BASE-(k+1)` is free, unless
+    /// it is the largest suffix.
     /// The naming rule takes suffixes in order, so doubling and then bisecting
     /// finds the end of the run in logarithmically many probes.
     pub fn last_graph_suffix(
@@ -104,11 +105,14 @@ impl FileJournal {
             Err(error) if error.is_not_found() => return Ok(None),
             Err(error) => return Err(error.into()),
         };
-        let taken = |k: u64| id_reserved(&directory, &format!("{base}-{k}"));
+        // The largest suffix has no successor, so it always ends the search.
+        let taken = |k: u64| -> Result<bool, JournalError> {
+            Ok(k != u64::MAX && id_reserved(&directory, &format!("{base}-{k}"))?)
+        };
         if !taken(first)? {
             return Ok(None);
         }
-        let (mut last, mut step) = (first, 1);
+        let (mut last, mut step) = (first, 1_u64);
         let mut free = loop {
             let next = last.saturating_add(step);
             if !taken(next)? {

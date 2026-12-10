@@ -250,8 +250,8 @@ pub fn list_for_gc_preview(
     )
 }
 
-/// Selected entries for an advisory read. The census stops when `cancel` does
-/// and leaves custody unknown; no checkout runs Git here.
+/// Selected entries for an advisory read. The census and the listing stop when
+/// `cancel` does, so the result may be partial; no checkout runs Git here.
 pub fn list_advisory(
     context: &WorktreeContext<'_>,
     cancel: &CancelToken,
@@ -343,6 +343,11 @@ fn list_impl(
     let primary = context.layout.project().map(canonicalize).transpose()?;
     let mut result = Vec::with_capacity(candidates.len());
     for (path, entry) in candidates {
+        // A bounded listing is a read for display: what is left is not worth
+        // verifying once its caller has stopped waiting.
+        if census_bound.is_some() && cancel.is_cancelled() {
+            break;
+        }
         let head = entry.head.ok_or(WorktreeError::InvalidOutput)?;
         let branch_text = entry
             .branch
