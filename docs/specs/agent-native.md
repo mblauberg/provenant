@@ -90,7 +90,7 @@ The steps run in this fixed order and are shared by tick:
 | Caps | Task budget, then the per-subject cap, then each I/O call. |
 | Blocking I/O | Git and forge calls run as bounded subprocesses through the existing process runner, with `timeout = remaining`. Filesystem work stays in-process and is checked between subjects. |
 | Overrun | A task whose worker outlives its deadline reports `over_budget`. It keeps its single-flight lease until the worker actually ends, so the next tick sees `Busy` and never runs the task twice. |
-| Fairness cursor | Persisted per task as the last visited `(project, subject)`. It advances past each visited subject whether it was `Advanced`, `Busy`, `Skipped`, `OverBudget` or failed. A subject that was `Busy` or `OverBudget` is retried first on the next pass. |
+| Fairness cursor | Persisted per task as the last visited `(project, subject)`. It advances past each visited subject whether it was `Advanced`, `Busy`, `Skipped`, `OverBudget` or failed. A subject that was `Busy` is retried first on the next pass. A subject that failed, overran its own budget or found its worktree missing rests: 60 seconds, then four times longer after each further failure, up to 10 minutes, ending early when its checkpoint is saved. A cancelled graph with nothing left to settle has its pending marker cleared. |
 
 **Tick.** `tick` keeps its `TaskResult` (`src/tick.rs:49`) and gains a `TickTask` registry.
 - **Tasks:** `settlement`, `graphs` (wakes each due subject, oldest wake first, from the cursor), `forge_events`, `gc` (dispatch only) and `steward`.
