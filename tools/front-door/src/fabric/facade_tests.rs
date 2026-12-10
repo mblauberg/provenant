@@ -589,6 +589,19 @@ fn scratch_prepare_lock_timeout_keeps_a_fixed_cause() {
 }
 
 #[test]
+fn a_moved_head_is_told_apart_from_malformed_input() {
+    use provenant_fabric_runtime::coordination::facade::InvalidInputDetail;
+    let diagnostic = FacadeError::invalid(InvalidInputDetail::StaleHead {
+        supplied: "a".repeat(40),
+        current: "b".repeat(40),
+    })
+    .diagnostic();
+    assert_eq!(diagnostic.code, "head_moved");
+    let next = diagnostic.next.unwrap();
+    assert!(next.contains(&"a".repeat(40)) && next.contains(&"b".repeat(40)));
+}
+
+#[test]
 fn prompt_limit_refusal_keeps_safe_field_and_existing_code() {
     let error = run_error(provenant_run::RunError::PromptTooLarge { limit: 1_048_576 });
     let projection = error.diagnostic();

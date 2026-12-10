@@ -1002,15 +1002,17 @@ impl FacadeError {
                 projected = projected.detail(refusal.to_string())
                     .next(next);
             }
-            Self::InvalidInput { detail: Some(detail @ InvalidInputDetail::StaleHead { supplied, .. }) }
-            | Self::GraphRelayRefused { detail: Some(detail @ InvalidInputDetail::StaleHead { supplied, .. }), .. } => {
+            Self::InvalidInput { detail: Some(detail @ InvalidInputDetail::StaleHead { supplied, current }) }
+            | Self::GraphRelayRefused { detail: Some(detail @ InvalidInputDetail::StaleHead { supplied, current }), .. } => {
                 let text = detail.safe_text().unwrap_or_default();
-                // The caller pinned the head they just pushed; the forge still
-                // reports its predecessor. Name the pinned head in the repair:
-                // rerunning with the forge's stale head would repeat the review
-                // of the wrong commit once the push becomes visible.
+                // The input was well formed: the pull request and the pin differ.
+                // Its own code lets a caller re-read the pull request instead of
+                // treating the launch as malformed.
+                projected.code = "head_moved".into();
+                // Either the pinned push is not visible yet, or a later push
+                // replaced it. Only the caller knows which commit it wants.
                 projected = projected.detail(text).next(format!(
-                    "the pinned head is stale; rerun with --head {supplied} once the push is visible"
+                    "rerun with --head {supplied} once that push is visible, or with --head {current} if it is newer"
                 ));
             }
             Self::InvalidInput { detail: Some(detail) } | Self::GraphRelayRefused { detail: Some(detail), .. } => {
