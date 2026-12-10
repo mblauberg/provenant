@@ -6353,6 +6353,25 @@ fn graph_node_reads_full_upstream_result_from_its_inputs_directory() -> Result {
     .ok_or("full-inputs checkpoint")?;
     let checkpoint = serde_json::to_value(checkpoint)?;
     let nodes = checkpoint["nodes"].as_array().ok_or("nodes")?;
+    // The ledger still names the settled attempt; its state says it has ended.
+    let ledger = rig.command(&["fabric", "claim", "list", "--json"])?;
+    let ledger: Value = serde_json::from_slice(&ledger.stdout.bytes)?;
+    let held = ledger["data"]["page"]["items"]
+        .as_array()
+        .ok_or("ledger items")?
+        .iter()
+        .find(|item| item["holder"]["kind"] == "attempt" && item["subject"]["kind"] == "attempt")
+        .and_then(|item| item["holder"]["attempt"].as_str())
+        .ok_or("attempt custody")?;
+    let verified = rig.command(&[
+        "fabric",
+        "claim",
+        "verify",
+        &format!("attempt:{held}"),
+        "--json",
+    ])?;
+    let verified: Value = serde_json::from_slice(&verified.stdout.bytes)?;
+    assert_eq!(verified["data"]["holder_state"], "terminal", "{verified}");
     let producer = &nodes[0]["outputs"]["result"];
     assert_eq!(producer["truncated"], true, "{status}");
     assert!(producer["excerpt"].as_str().ok_or("excerpt")?.len() <= 4096);
