@@ -1251,3 +1251,54 @@ fn enrichment_preserves_existing_token_buckets_and_excludes_text() -> Result {
     assert_eq!(row["reply"]["inferred"], "unknown");
     Ok(())
 }
+
+/// Whatever store the writer may save, the next run reads: the byte cap is the
+/// only bound. The store here is filled to that cap, far past the shared
+/// decoder's member limit, which once discarded it and made every run reread
+/// every transcript.
+#[test]
+fn a_cursor_store_filled_to_its_byte_cap_still_resumes() -> Result {
+    let f = Fixture::new()?;
+    f.write(
+        "claude",
+        "projects/p/s.jsonl",
+        &message("m1", "2026-10-01T00:00:00Z", 1, 0, 0, 1),
+    )?;
+    let dirs = [ConfigDir {
+        path: f.dir("claude"),
+    }];
+    let chairs = BTreeMap::new();
+    let run = || {
+        ingest(
+            &f.roots,
+            &Request {
+                dirs: &dirs,
+                chair_sessions: &chairs,
+                provider: None,
+                since: None,
+                deadline: None,
+                incremental: true,
+            },
+        )
+    };
+    assert!(run()?.bytes_read > 0);
+
+    let path = f.base.join("state").join(CURSORS);
+    let mut store: CursorStore = serde_json::from_slice(&std::fs::read(&path)?)?;
+    let cursor = store.files.values().next().ok_or("no cursor")?.clone();
+    // A 64-character key, its quotes, a colon and a comma.
+    let entry = serde_json::to_vec(&cursor)?.len() + 68;
+    let room = CURSOR_CAP as usize - std::fs::metadata(&path)?.len() as usize;
+    for index in 0..room / entry {
+        store.files.insert(format!("{index:064x}"), cursor.clone());
+    }
+    let bytes = provenant_records::encode(&store)?;
+    assert!(bytes.len() as u64 <= CURSOR_CAP);
+    assert!(bytes.len() + 2 * entry > CURSOR_CAP as usize, "not full");
+    std::fs::write(&path, &bytes)?;
+
+    let second = run()?;
+    assert_eq!(second.files, 1);
+    assert_eq!(second.bytes_read, 0);
+    Ok(())
+}
