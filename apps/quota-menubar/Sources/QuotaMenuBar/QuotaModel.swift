@@ -49,7 +49,13 @@ final class QuotaModel {
     }
     @ObservationIgnored private var overviewNow: () -> Date = { .now }
     @ObservationIgnored private var overviewUptime: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
-    private let overviewReadInterval: TimeInterval = 2
+    /// Reads of the overview are at least this far apart while the menu is open, so what a person watches stays
+    /// current, and far apart while it is closed, when nothing draws it and opening the menu reads at once.
+    static let openReadInterval: TimeInterval = 2
+    static let closedReadInterval: TimeInterval = 30
+    @ObservationIgnored private var panelIsOpen = false
+    @ObservationIgnored private var overviewRerunToken = 0
+    private var overviewReadInterval: TimeInterval { panelIsOpen ? Self.openReadInterval : Self.closedReadInterval }
     /// The status item's content, replaced only when it changes.
     private(set) var label = MenuLabel()
     @ObservationIgnored private var timer: Timer?
@@ -73,7 +79,9 @@ final class QuotaModel {
 
     /// A controlled reader and scheduler exercise the same refresh path without a CLI or timers.
     init(overviewReader: @escaping OverviewReader, schedule: @escaping (TimeInterval, @escaping () -> Void) -> Void,
-         now: @escaping () -> Date = { .now }, uptime: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) {
+         now: @escaping () -> Date = { .now }, uptime: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
+         panelOpen: Bool = true) {
+        self.panelIsOpen = panelOpen
         self.overviewReader = overviewReader
         self.scheduleOverview = schedule
         self.overviewNow = now
@@ -113,8 +121,9 @@ final class QuotaModel {
             let remaining = overviewReadInterval - (overviewUptime() - at)
             if remaining > 0 {
                 overviewRerunScheduled = true
+                let token = overviewRerunToken
                 scheduleOverview(remaining) { [weak self] in
-                    guard let self, !self.stopped else { return }
+                    guard let self, !self.stopped, token == self.overviewRerunToken else { return }
                     self.overviewRerunScheduled = false
                     self.refreshLanes(force: true)
                 }
@@ -171,10 +180,20 @@ final class QuotaModel {
 
     /// Each menu open; avoid closely spaced ticks.
     func panelOpened() {
-        refreshLanes()
+        overviewPanelOpened()
         if !isRefreshing, let updatedAt, Date.now.timeIntervalSince(updatedAt) < 5 { return }
         run(.panel)
     }
+
+    /// Opening the menu reads the overview now, even if a change was deferred to the closed-menu floor.
+    func overviewPanelOpened() {
+        panelIsOpen = true
+        let deferred = overviewRerunScheduled
+        if deferred { overviewRerunScheduled = false; overviewRerunToken &+= 1 }
+        refreshLanes(force: deferred)
+    }
+
+    func panelClosed() { panelIsOpen = false }
 
     /// A wake always ticks so the CLI can refresh due accounts.
     private func woke() {
