@@ -71,6 +71,20 @@ fn add(now: i64, seconds: u64) -> Result<i64, QuotaError> {
     now.checked_add(i64::try_from(seconds).map_err(|_| QuotaError::TimeRange)?)
         .ok_or(QuotaError::TimeRange)
 }
+/// When a spent account's windows next reopen: the soonest known reset of a
+/// window that is fully used.
+fn spent_until(record: &AccountRecord) -> Option<i64> {
+    let snapshot = record.snapshot.as_ref()?;
+    if snapshot.status != QuotaStatus::Exhausted {
+        return None;
+    }
+    snapshot
+        .windows
+        .iter()
+        .filter(|window| window.used_basis_points >= 10_000)
+        .filter_map(|window| window.resets_unix_seconds)
+        .min()
+}
 pub fn next_due(
     policies: &[QuotaPolicy],
     record: &AccountRecord,
@@ -99,6 +113,16 @@ pub fn next_due(
         }
         _ => i64::MIN,
     };
+    // A spent account reads the same until its window resets, so the timer
+    // waits for the reset. The panel, a manual refresh, a wake or a login still
+    // probe at once, so a top-up or an early reset shows when someone looks.
+    if !event_auth_retry
+        && trigger == Trigger::Timer
+        && let (Some(reset), Some(at)) = (spent_until(record), record.last_attempt_unix_seconds)
+        && reset > at
+    {
+        due = due.max(reset);
+    }
     // A live free-pool refusal gets a cheap re-check before its provider reset
     // when the adapter registers a quota probe. It is still subject to the
     // backoff and claim bounds below, so a confirmed refusal is not re-probed
@@ -809,6 +833,41 @@ mod tests {
                 Some(115)
             );
         }
+    }
+    #[test]
+    fn a_spent_account_waits_for_its_reset_on_the_timer_only() {
+        let mut record = AccountRecord::empty(account());
+        record.last_attempt_unix_seconds = Some(100);
+        record.snapshot = Some(QuotaSnapshot::test_snapshot(
+            account(),
+            QuotaStatus::Exhausted,
+            100,
+            vec![QuotaWindow {
+                extra: Default::default(),
+                pool: "five_hour".into(),
+                window_seconds: None,
+                used_basis_points: 10_000,
+                resets_unix_seconds: Some(9_000),
+            }],
+        ));
+        let due = |record: &AccountRecord, trigger| {
+            next_due(
+                crate::source::TEST_POLICIES,
+                record,
+                trigger,
+                Power::Ac,
+                &crate::DEFAULT_FRESHNESS,
+            )
+            .unwrap()
+            .unwrap()
+        };
+        assert_eq!(due(&record, Trigger::Timer), 9_000);
+        for trigger in [Trigger::Panel, Trigger::Manual, Trigger::Wake] {
+            assert!(due(&record, trigger) < 9_000, "{trigger:?}");
+        }
+        // A reading below the limit is probed on the ordinary interval.
+        record.snapshot.as_mut().unwrap().status = QuotaStatus::Available;
+        assert!(due(&record, Trigger::Timer) < 9_000);
     }
     #[test]
     fn missing_isolated_keychain_has_its_own_quota_status() {
