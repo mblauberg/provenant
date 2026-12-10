@@ -246,7 +246,9 @@ pin has no pool selection, so its family names the stand-in tier from
 `depletion.tiers`. An unclassified provider error settles as `Unclassified`,
 including after text and exit 0, keeps the provider message and is never
 recorded as usage-limited; a clean exit without an error still settles as
-`Succeeded`. Retries spend the single lineage allowance in
+`Succeeded`. A dropped connection or a failed provider store keeps the
+`Unclassified` outcome but seals its own typed cause and shows fixed text, not
+the provider's message ([what follows a stop](run.md#what-follows-a-stop)). Retries spend the single lineage allowance in
 [retry owner](retry-owner.md).
 
 - Why: capacity and quota need different remedies without multiplying retries.

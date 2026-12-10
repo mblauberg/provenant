@@ -208,6 +208,62 @@ fn unknown_opencode_error_settles_unclassified() {
     assert!(!reason.contains("fixture failure"), "{reason}");
 }
 
+/// Decode one observed OpenCode error frame through the production classifier,
+/// as a lane that exited 1 after it.
+fn decode_opencode_failure(frame: &[u8]) -> run::Decoded {
+    use run::Providers;
+    let mut exit = clean_exit();
+    exit.termination = Some(provenant_os::exec::Termination::Exit(1));
+    let route = run::RouteRecord {
+        provider: Some("opencode".into()),
+        model: Some("opencode/anthropic/test".into()),
+        ..Default::default()
+    };
+    Registry::default()
+        .decode(&route, frame, &exit, Path::new("/nonexistent"))
+        .unwrap()
+}
+
+// Spec: docs/specs/run.md#what-follows-a-stop
+#[test]
+fn an_observed_connection_reset_settles_with_the_transport_cause() {
+    let decoded = decode_opencode_failure(
+        br#"{"type":"error","timestamp":1,"sessionID":"ses_a","error":{"type":"unknown","message":"Transport: ECONNRESET: The socket connection was closed unexpectedly. For more information, pass `verbose: true` in the second argument to fetch()"}}"#,
+    );
+    assert_eq!(decoded.outcome, run::Outcome::Unclassified);
+    assert_eq!(decoded.cause, Some(run::CauseKind::ProviderTransportLost));
+    let reason = decoded.reason.as_deref().unwrap_or_default();
+    assert!(
+        reason.starts_with(run::CauseKind::ProviderTransportLost.detail()),
+        "{reason}"
+    );
+    // The stop the cause seals is transient and the provider's own.
+    let stop = provenant_records::StopCause::from(run::CauseKind::ProviderTransportLost);
+    assert_eq!(stop, provenant_records::StopCause::ProviderTransport);
+    assert_eq!(stop.source(), provenant_records::run::CauseSource::Provider);
+    assert!(stop.rule().retries >= 1);
+}
+
+// Spec: docs/specs/run.md#what-follows-a-stop
+#[test]
+fn an_observed_store_failure_settles_as_a_host_cause_the_route_does_not_retry() {
+    let decoded = decode_opencode_failure(
+        br#"{"type":"error","timestamp":1,"sessionID":"ses_a","error":{"type":"unknown","message":"Failed to execute statement"}}"#,
+    );
+    assert_eq!(decoded.outcome, run::Outcome::Unclassified);
+    assert_eq!(decoded.cause, Some(run::CauseKind::ProviderStoreFailed));
+    let reason = decoded.reason.as_deref().unwrap_or_default();
+    assert!(
+        reason.starts_with(run::CauseKind::ProviderStoreFailed.detail()),
+        "{reason}"
+    );
+    let stop = provenant_records::StopCause::from(run::CauseKind::ProviderStoreFailed);
+    assert_eq!(stop.source(), provenant_records::run::CauseSource::Host);
+    let rule = stop.rule();
+    assert_eq!(rule.retries, 0);
+    assert_eq!(rule.default, provenant_records::NextStep::Chair);
+}
+
 // Spec: docs/specs/routing.md#capacity-is-not-quota
 #[test]
 fn text_then_unclassified_error_with_exit_zero_is_not_success() {

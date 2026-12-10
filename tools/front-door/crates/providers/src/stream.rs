@@ -43,6 +43,19 @@ pub enum ProviderEvent {
     Unclassified {
         message: String,
     },
+    /// The connection to the provider's service dropped mid-run (a reset or a
+    /// closed socket). Transient and the provider's own: the session and the
+    /// worktree are intact. The message is provider text and never reaches a
+    /// record.
+    TransportLost {
+        message: String,
+    },
+    /// The provider's own local store failed (a database statement or a full
+    /// disk). A host fault that a retry on the same route repeats. The message
+    /// is provider text and never reaches a record.
+    StoreFailed {
+        message: String,
+    },
     /// Provider configuration advice, such as a deprecated config key. It
     /// never marks the turn failed; the host surfaces it once per attempt as
     /// a warning, naming the config file when the provider gave one.
@@ -451,7 +464,9 @@ impl StreamState {
                 }
                 ProviderEvent::Error
                 | ProviderEvent::Denied { .. }
-                | ProviderEvent::Unclassified { .. } => self.error = true,
+                | ProviderEvent::Unclassified { .. }
+                | ProviderEvent::TransportLost { .. }
+                | ProviderEvent::StoreFailed { .. } => self.error = true,
                 ProviderEvent::TransientError => self.transient_error = true,
                 ProviderEvent::Refusal
                 | ProviderEvent::QuotaLimited { .. }

@@ -1168,6 +1168,37 @@ fn retry_events(error: RetryError, attempt: Option<u64>) -> Vec<E> {
     }
 }
 
+/// OpenCode's own wording for a failed local store: its SQLite statements and
+/// the disk under them. Matched on an error that carries no status, so a
+/// provider answer never reads as a host fault.
+const LOCAL_STORE_MARKERS: &[&str] = &[
+    "failed to execute statement",
+    "database or disk is full",
+    "no space left on device",
+    "enospc",
+    "disk i/o error",
+    "database disk image is malformed",
+    "database is locked",
+];
+
+/// Split an error with no kind and no status by what the message says: a
+/// dropped connection (transient, the provider's), a failed local store (a
+/// host fault) or neither. The transport wording is owned by `core::retry`.
+fn unknown_error(message: String) -> E {
+    if provenant_core::retry::is_transport_drop(&message) {
+        return E::TransportLost { message };
+    }
+    let lowered = message.to_lowercase();
+    if LOCAL_STORE_MARKERS
+        .iter()
+        .any(|marker| lowered.contains(marker))
+    {
+        E::StoreFailed { message }
+    } else {
+        E::Unclassified { message }
+    }
+}
+
 fn decode(bytes: &[u8]) -> Result<Vec<E>, ProviderError> {
     Ok(match wire::<Event>(bytes)? {
         // OpenCode emits completed text parts, but can drop the final
@@ -1279,10 +1310,11 @@ fn decode(bytes: &[u8]) -> Result<Vec<E>, ProviderError> {
                 && !auth
                 && !limited
             {
-                let message = error
-                    .message
-                    .unwrap_or_else(|| "unclassified provider error".into());
-                E::Unclassified { message }
+                unknown_error(
+                    error
+                        .message
+                        .unwrap_or_else(|| "unclassified provider error".into()),
+                )
             } else {
                 E::Error
             };

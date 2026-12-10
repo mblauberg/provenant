@@ -364,6 +364,67 @@ fn unclassified_retries_once_before_advancing_to_a_new_route() {
     );
 }
 
+/// A dropped connection is transient and the provider's own; a failed provider
+/// store is a host fault the route never retries. Neither starts another
+/// writer while custody of the stopped attempt is not proved released: the
+/// stop goes to the chair whatever the node overrides or has left to retry.
+// Spec: docs/specs/run.md#what-follows-a-stop
+#[test]
+fn transport_and_store_stops_never_start_a_writer_without_released_custody() {
+    use crate::run::{CauseKind, CauseSource};
+    let fresh = NextStep::SameRoute {
+        continuation: Continuation::Fresh,
+    };
+    for (kind, source, retried) in [
+        (
+            CauseKind::ProviderTransportLost,
+            CauseSource::Provider,
+            true,
+        ),
+        (CauseKind::ProviderStoreFailed, CauseSource::Host, false),
+    ] {
+        let cause = StopCause::from(kind);
+        let rule = cause.rule();
+        assert_eq!(cause.source(), source, "{cause}");
+        assert!(!rule.pinned, "{cause}");
+        assert_eq!(rule.retries > 0, retried, "{cause}");
+        for on_stop in [
+            OnStop::default(),
+            override_of(cause, fresh),
+            override_of(cause, NextStep::NewRoute),
+        ] {
+            for retries in 0..=rule.retries {
+                assert_eq!(
+                    cause.next_step(
+                        &on_stop,
+                        StopFacts {
+                            retries,
+                            custody_released: false,
+                        }
+                    ),
+                    NextStep::Chair,
+                    "{cause} retry {retries}"
+                );
+            }
+        }
+        let released = |retries| {
+            cause.next_step(
+                &OnStop::default(),
+                StopFacts {
+                    retries,
+                    custody_released: true,
+                },
+            )
+        };
+        if retried {
+            assert_eq!(released(0), fresh, "{cause}");
+            assert_eq!(released(rule.retries), NextStep::NewRoute, "{cause}");
+        } else {
+            assert_eq!(released(0), NextStep::Chair, "{cause}");
+        }
+    }
+}
+
 #[test]
 fn on_stop_reads_a_step_object_or_its_name() {
     let on_stop: OnStop = serde_json::from_value(json!({
