@@ -147,6 +147,10 @@ impl<W: Write> Delivery<W> {
 }
 
 /// The worker: run the launch its caller passed on stdin.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "this worker's stdout is the private receipt pipe its caller reads, not command output"
+)]
 pub(crate) fn work(globals: &Globals, workers: &'static dyn WorkerObserver) -> u8 {
     let mut bytes = Vec::new();
     let request = std::io::stdin()
@@ -255,12 +259,13 @@ mod tests {
     #[test]
     fn only_the_first_receipt_reaches_the_caller() {
         let mut written = Vec::new();
-        let delivery = Delivery {
-            writer: Mutex::new(Some(&mut written)),
-        };
-        assert!(delivery.send(receipt("first")));
-        assert!(!delivery.send(receipt("second")));
-        drop(delivery);
+        {
+            let delivery = Delivery {
+                writer: Mutex::new(Some(&mut written)),
+            };
+            assert!(delivery.send(receipt("first")));
+            assert!(!delivery.send(receipt("second")));
+        }
         let lines: Vec<_> = written.split_inclusive(|byte| *byte == b'\n').collect();
         assert_eq!(lines.len(), 1);
         let read: Receipt = serde_json::from_slice(lines[0]).unwrap();
@@ -288,6 +293,10 @@ mod tests {
             "TIMEOUT",
             "late",
         );
-        assert!(named.result.error.unwrap().message.contains("late"));
+        let error = serde_json::to_string(&named.result.error).unwrap();
+        assert!(
+            error.contains("late") && error.contains("\"lane\""),
+            "{error}"
+        );
     }
 }
