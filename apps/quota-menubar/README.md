@@ -3,8 +3,7 @@
 The optional macOS menu agent displays account quota and opens Provenant
 Console. It reads through the CLI and does not read credentials or open the
 provider stores. A failed refresh retains the last good content and reports
-its age or error. The [human inbox runbook](../../docs/runbooks/human-inbox.md)
-explains the request and answer workflow.
+its age or error.
 
 ## Packages
 

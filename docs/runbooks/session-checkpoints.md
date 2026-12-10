@@ -44,7 +44,7 @@ restore only sourced, unexpired grants.
 
 ## Identity
 
-Saves, hooks and hand-off share one inbox actor: host plus
+Saves, hooks and hand-off share one Fabric actor: host plus
 `PROVENANT_AGENT_LABEL`, then `domains.fabric.agent_label`, the harness client,
 then `domains.fabric.client_label` (default `agent`). The harness is inferred
 from `CODEX_THREAD_ID` (Codex) or `CLAUDECODE=1`, `CLAUDE_CODE_SESSION_ID` or
@@ -69,8 +69,7 @@ The record keeps the last 8 bindings. Corrupt discovery JSON returns `HISTORY`
 and an unreadable file `IO`: restore the discovery record from backup. Discovery
 (the per-cwd lookup hooks read) is advisory: if publishing fails after the
 checkpoint commits, the save succeeds with a warning, and repeating it from the
-same working directory repairs it. A missing, stale or rebound entry delivers no
-inbox answers.
+same working directory repairs it.
 
 ## Revisions
 
@@ -97,9 +96,7 @@ invalid header warns and leaves the summary unavailable. Read it with
 `provenant chair summary show SESSION --json`, change fields with
 `chair summary update SESSION --file PATCH.json --expect-revision N` (revision 0
 adds one) and compare revisions with `chair summary diff SESSION --from N`.
-`SUMMARY_STALE` returns `data.current_revision`: reread and reapply. `show` also
-reports stale `needs_you` references against the local inbox; coverage is
-`partial` when the scan was truncated.
+`SUMMARY_STALE` returns `data.current_revision`: reread and reapply. `needs_you` is free text: a tracker reference or a short note for the owner.
 
 `console sessions` shows one short `summary_line` per chair (a string, or null
 when no line is usable) and a `summary_source` naming its source: `structured`

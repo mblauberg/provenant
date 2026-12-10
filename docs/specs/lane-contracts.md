@@ -86,7 +86,7 @@ consumer's processing, and a crash before the cursor write can redeliver a line.
 An append touches two wake files under `observed/`: `all` for `events --follow`, and `runs`, only
 for an observation of an attempt or pull request, for `run` and pull-request waiters. An attempt's
 terminal commit touches both too, so a run wait ends then and not when the settlement reactions
-finish. It never bumps the inbox or board generations in
+finish. It never bumps the board generation in
 `changes.json`, which people and apps watch: a store write must declare which scopes it touches
 (`VISIBLE` or `SILENT`). A graph wait watches its graphs' files and rereads a graph whose checkpoint was saved.
 - Why: graph checkpoints append about once a second, and waking every reader for each one cost

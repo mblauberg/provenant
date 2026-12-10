@@ -18,7 +18,7 @@ use, flags and limits. Paths are relative to `tools/front-door/`.
 ## Identity and store
 
 Chair custody and session checkpoints derive the actor through the same
-harness-aware inbox identity; when `PROVENANT_SESSION_ID` is unset, custody uses
+harness-aware Fabric identity; when `PROVENANT_SESSION_ID` is unset, custody uses
 the actor's saved session if one exists.
 
 ### Projects never merge by guess
@@ -112,18 +112,19 @@ chair session or another project is `not_found`.
 - Owner: `crates/cli/src/fabric/graph_relay.rs`,
   `crates/fabric-runtime/src/coordination/facade.rs`
 
-## Human requests
+## Control messages
 
-One service for the CLI owns requests and immutable answers, binding project,
-host and actor from identity, never request JSON. An answer commits with its
-history, delivery intent and receipt in one transaction, and a competing answer
-cannot replace the winner. Claimed work stays unverified until host coverage
-verifies it. Only an explicit acknowledgement from the exact target consumes an
-answer, and an answer never starts, resumes or approves anything. Remote answers
-run on the owning host; an unavailable owner is reported, never mirrored.
-- Why: a timeout, a forged label or a competing UI must not produce a second
-  authoritative answer or stand in for a workflow gate.
-- Owner: `crates/fabric-runtime/src/inbox.rs`, `crates/fabric-store/src/human_inbox.rs`
+Every lane control (`steer`, `chair message`) goes through one service and one
+peer control frame; a new control extends them and adds no parallel path
+([ADR 0043](../adr/0043-retire-the-human-inbox.md)). The service records each
+operation once in the coordination operations ledger under the tag `control_v1`:
+a repeat with the same operation ID and input returns the first receipt, and
+changed input under that ID conflicts. A peer's attempts are steered on that peer;
+an unavailable owner is reported, never mirrored. Guidance grants no authority.
+Usage is in [lane lifecycle](../runbooks/lane-lifecycle.md#steering).
+- Why: a retried or replayed control must not reach a lane twice, and one path
+  gives every control the same ownership and replay rules.
+- Owner: `crates/fabric-runtime/src/control.rs`
 
 ## CLI and relay surfaces
 
@@ -431,8 +432,8 @@ any admitted successor remain available in the run record.
 An explicit stop of an attempt holding accepted steering resolves it as not
 continued (`terminal_stop`). When placement or
 the run owner is temporarily unavailable, the graph journal persists a bounded
-steer intent for the work key and warns; tick replays the original inbox
-operation under its original requester, a committed inbox receipt precedes queue
+steer intent for the work key and warns; tick replays the original operation from the control ledger
+under its original requester, a committed control receipt precedes queue
 removal, and identity or lineage conflicts never take this path.
 
 For native launches the host records one session root for the final prepared
@@ -635,23 +636,26 @@ another round, though an upheld changes-request legitimately needs repair.
   is named and swept; lens verdicts drift when a panel re-runs without a shared
   rubric, and no node resolved a split verdict.
 
-### Node asks and decide nodes
+### Nodes that need the owner
 
-The inbox owns the question and answer; graph checkpoints link to it, and replay
-never creates another request. A decide request stores its optional default and
-effective timeout with source. Outcomes distinguish owner answers, answers by
-declared default or policy and unanswered deadlines; an unanswered outcome
-carries no option and follows its declared disposition without releasing
-dependants as if one were chosen. Answers need held authority and the exact
-target, and cancellation closes owned requests. A timed-out authority gate has no
-default and never grants authority through silence.
-- Why: the owner and chair need one authoritative answer.
+A graph never files a request. A node that needs the owner pauses or settles
+blocked with a typed cause (an exhausted loop, a blocked lane, a delivery park,
+a waiting land, the `review-repair` scope gate), and replay never creates a
+second pause. The owner resolves it with `retry` (`--extend`, `--brief`) or
+`stop`; `status` and `wait` show the cause. The `review-repair` scope gate is
+evaluated by the host: it passes when the design is within scope and not a
+one-way door, and otherwise settles blocked with `owner_decision`. Nothing
+approves a gate in place, and silence never grants authority.
+- Why: the owner reads one typed state, and a graph cannot hold a question that
+  chat, the session summary and the tracker already carry.
 
 ### Land nodes
 
 Graph landing uses the [landing authority policy](cli.md#landing-adds-no-merge-authority).
-An inbox answer alone never approves a land.
-- Why: a graph cannot confer authority through an inbox answer.
+Under land policy `chair` the node waits, blocked, for the chair to land the
+pull request at the recorded head, and only observes the merge. No graph action
+approves a land.
+- Why: a graph cannot confer landing authority.
 
 ### Typed node outputs
 
