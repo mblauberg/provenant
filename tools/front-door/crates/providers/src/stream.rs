@@ -50,9 +50,10 @@ pub enum ProviderEvent {
     TransportLost {
         message: String,
     },
-    /// The provider's own local store failed (a database statement or a full
-    /// disk). A host fault that a retry on the same route repeats. The message
-    /// is provider text and never reaches a record.
+    /// The provider's own local store failed lastingly (a full or failing
+    /// disk, or a damaged database). A host fault that a retry on the same
+    /// route repeats; contention is not one. The message is provider text and
+    /// never reaches a record.
     StoreFailed {
         message: String,
     },

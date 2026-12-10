@@ -246,9 +246,9 @@ fn an_observed_connection_reset_settles_with_the_transport_cause() {
 
 // Spec: docs/specs/run.md#what-follows-a-stop
 #[test]
-fn an_observed_store_failure_settles_as_a_host_cause_the_route_does_not_retry() {
+fn a_lasting_store_failure_settles_as_a_host_cause_the_route_does_not_retry() {
     let decoded = decode_opencode_failure(
-        br#"{"type":"error","timestamp":1,"sessionID":"ses_a","error":{"type":"unknown","message":"Failed to execute statement"}}"#,
+        br#"{"type":"error","timestamp":1,"sessionID":"ses_a","error":{"type":"unknown","message":"Failed to execute statement: database or disk is full"}}"#,
     );
     assert_eq!(decoded.outcome, run::Outcome::Unclassified);
     assert_eq!(decoded.cause, Some(run::CauseKind::ProviderStoreFailed));
@@ -262,6 +262,43 @@ fn an_observed_store_failure_settles_as_a_host_cause_the_route_does_not_retry() 
     let rule = stop.rule();
     assert_eq!(rule.retries, 0);
     assert_eq!(rule.default, provenant_records::NextStep::Chair);
+}
+
+/// A refusal that names what the account must do (log in, wait for allowance)
+/// outranks a dropped connection or a failed store in the same stream, whatever
+/// the order of the frames: the typed provider causes only name a stop no
+/// refusal explains.
+// Spec: docs/specs/run.md#what-follows-a-stop
+#[test]
+fn quota_and_auth_refusals_win_over_a_transport_or_store_frame() {
+    const RESET: &str = r#"{"type":"error","sessionID":"ses_a","error":{"type":"unknown","message":"Transport: ECONNRESET: The socket connection was closed unexpectedly."}}"#;
+    const STORE: &str = r#"{"type":"error","sessionID":"ses_a","error":{"type":"unknown","message":"database or disk is full"}}"#;
+    const AUTH: &str = r#"{"type":"error","sessionID":"ses_a","error":{"type":"provider.auth","message":"credentials rejected"}}"#;
+    const QUOTA: &str = r#"{"type":"error","sessionID":"ses_a","error":{"type":"unknown","status":429,"message":"rate limited"}}"#;
+    for (refusal, outcome) in [
+        (AUTH, run::Outcome::AuthRequired),
+        (QUOTA, run::Outcome::QuotaLimited),
+    ] {
+        for stop in [RESET, STORE] {
+            for stream in [
+                format!("{refusal}\n{stop}\n"),
+                format!("{stop}\n{refusal}\n"),
+            ] {
+                let decoded = decode_opencode_failure(stream.as_bytes());
+                assert_eq!(decoded.outcome, outcome, "{stream}");
+                assert!(
+                    !matches!(
+                        decoded.cause,
+                        Some(
+                            run::CauseKind::ProviderTransportLost
+                                | run::CauseKind::ProviderStoreFailed
+                        )
+                    ),
+                    "{stream}"
+                );
+            }
+        }
+    }
 }
 
 // Spec: docs/specs/routing.md#capacity-is-not-quota

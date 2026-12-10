@@ -362,10 +362,14 @@ A provider error that carries no kind and no status is split by what it says bef
 `unclassified`. Wording of a dropped connection (a reset, a closed socket, a failed lookup; the
 markers live in `crates/core/src/retry.rs`, the one owner of transient text) settles as
 `provider_transport`: the provider's own, transient, one fresh same-route attempt on the retained
-worktree, then a new route. Wording of a failed provider-local store (a database statement, a full
-disk) settles as `provider_store_failed`: a host cause, never retried on the route, so a full disk
-is not repeated in a loop; it goes to the chair. Neither resumes the dropped provider
-session: a graph restart is always a fresh session (#4221). Whatever a node overrides or has left
+worktree, then a new route. Wording of a lasting provider-local store fault (a full or failing disk,
+a damaged database; the markers live beside the OpenCode decoder) settles as `provider_store_failed`:
+a host cause, never retried on the route, so a full disk is not repeated in a loop; it goes to the
+chair. A message naming both a store fault and a dropped connection is the store fault. Contention
+(`database is locked`) and a bare `Failed to execute statement`, which names no lasting fault, stay
+`unclassified` and keep its single retry. Neither typed cause resumes the dropped provider
+session: a graph restart is always a fresh session (#4221). A quota or authentication refusal in
+the same stream settles as that refusal, never as either. Whatever a node overrides or has left
 to retry, a stop whose custody is not proved released never starts another writer.
 
 A `blocked` stop is pinned to the chair, and its pause says which kind: only `owner_decision`

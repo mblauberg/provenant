@@ -638,11 +638,27 @@ pub(crate) fn live_fallback_allowed(
         .allows_preparation_switch()
 }
 
+/// What an `unclassified` outcome tells the reader, by the cause the stop
+/// sealed. A dropped connection and a failed provider store share the outcome
+/// but not the note: each names itself, as the stop table gives each its own
+/// next step. A stop with no such cause is the provider's unclassified error.
+pub(super) fn unclassified_note(stop: Option<provenant_records::StopCause>) -> &'static str {
+    use provenant_records::StopCause;
+    match stop {
+        Some(StopCause::ProviderTransport) => "The connection to the provider dropped.",
+        Some(StopCause::ProviderStoreFailed) => {
+            "The provider's local store failed (a full or failing disk, or a damaged database)."
+        }
+        _ => "The provider reported an unclassified error.",
+    }
+}
+
 pub(crate) fn fallback_denial(
     launched: bool,
     access: AccessMode,
     unreadable: bool,
     outcome: GraphAttemptOutcome,
+    stop: Option<provenant_records::StopCause>,
     cause: Option<&provenant_records::RouteExclusionReason>,
 ) -> (&'static str, String) {
     let (code, denial) = if launched && access == AccessMode::WorktreeWrite {
@@ -669,7 +685,7 @@ pub(crate) fn fallback_denial(
         }
         GraphAttemptOutcome::AdapterUnavailable => "The lane's adapter is unavailable.",
         GraphAttemptOutcome::PreparationRefused(cause) => cause.detail(),
-        GraphAttemptOutcome::Unclassified => "The provider reported an unclassified error.",
+        GraphAttemptOutcome::Unclassified => unclassified_note(stop),
         _ => "The lane failed.",
     };
     let detail = cause.map(provenant_routing::exclusion_detail);
