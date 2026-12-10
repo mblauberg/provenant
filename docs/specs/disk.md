@@ -86,6 +86,8 @@ launched writer's `tmp` is kept whole, at any age, cap or grace, and the report
 names why. The same holds when the attempt directory that would prove it is
 missing.
 
+A lane's `tmp` is temporary by contract: its work belongs in its worktree or in Git.
+
 The invariant is that deleting scratch never deletes a Git object the host lacks.
 Such an object can live only in the view's own object store, so a settled writer's
 `tmp` is freed one of two ways, decided by one proof taken under the locks the
@@ -108,15 +110,16 @@ removal holds:
 A view that cannot be read is kept whole and tried again: a missing or swapped part,
 a missing host repository or index, a Git call that times out, a spent pass or
 preview budget, or a cancelled pass. The same keep applies to everything settlement
-has not finished with. No ref, stash, reflog or reachability rule is needed: each is
+has not finished with, and for a writer whose worktree lies inside its own `tmp`,
+which no launch mode does. No ref, stash, reflog or reachability rule is needed: each is
 only a name for an object, and the store is what a removal deletes.
 
 The host is the primary checkout sealed at launch (the sealed request's project only
 when there is none, since that can be a lane worktree pruned after its merge), never
 the view's alternates. The proof costs one `git cat-file --batch-check`, one
-`git show-index` per pack and one `git diff-index` per index. Each runs in the
-host on a copy of the index outside the attempt, so a preview writes nothing to it
-and reports the bytes a trim would free. Every Git call shares the caller's
+`git show-index` per pack and one `git diff-index` per index. All run in the
+host, and `diff-index` reads a copy of the index kept outside the attempt, so a
+preview writes nothing to the attempt and reports the bytes a trim would free. Every Git call shares the caller's
 cancellation and what is left of its pass or preview budget, up to 10 seconds per
 view.
 - Rejected: reachability from a host ref, because a squash merge deletes the branch

@@ -75,17 +75,20 @@ type Seeded = (
 );
 
 fn seeded() -> std::result::Result<Seeded, Box<dyn std::error::Error>> {
-    seeded_for(|_| None)
+    seeded_for(|_, _| None)
 }
 
 /// A seeded attempt whose sealed request names a writer, as one with a
 /// `writer_scratch` view does.
 fn seeded_writer() -> std::result::Result<Seeded, Box<dyn std::error::Error>> {
-    seeded_for(|project| Some(host_writer(project)))
+    seeded_for(|project, _| Some(host_writer(project)))
 }
 
 fn seeded_for(
-    writer: impl FnOnce(provenant_core::ProjectId) -> Option<provenant_records::run::WriterRequest>,
+    writer: impl FnOnce(
+        provenant_core::ProjectId,
+        &Path,
+    ) -> Option<provenant_records::run::WriterRequest>,
 ) -> std::result::Result<Seeded, Box<dyn std::error::Error>> {
     let temp = tempfile::tempdir()?;
     let context = context(temp.path())?;
@@ -93,7 +96,7 @@ fn seeded_for(
     let call = call(&clock, &cancel);
     let store = RunStore::open(&context, &call)?;
     let mut input = input();
-    input.request.task.writer = writer(context.project_id);
+    input.request.task.writer = writer(context.project_id, context.state_root.as_path());
     store.create(&input, &call)?;
     let attempt = context
         .state_root
@@ -3711,7 +3714,7 @@ fn a_pruned_lane_worktree_does_not_hide_the_host_that_holds_the_work() -> TestRe
         ],
         None,
     );
-    let (_temp, context, store, input, attempt) = seeded_for(|project| {
+    let (_temp, context, store, input, attempt) = seeded_for(|project, _| {
         Some(provenant_records::run::WriterRequest {
             extra: Default::default(),
             custody_project: Some(project),
@@ -3756,6 +3759,109 @@ fn a_pruned_lane_worktree_does_not_hide_the_host_that_holds_the_work() -> TestRe
     let collected = collect_scratch(&store, &context, 0, now, &call)?;
     assert_eq!(collected.attempt_tmp.len(), 1, "{collected:?}");
     assert!(survivors(&attempt)?.is_empty());
+    Ok(())
+}
+
+/// A linked worktree of the host with a modified tracked file and an untracked
+/// one, and what a reader sees of it.
+fn lane_worktree(parent: &Path) -> std::result::Result<PathBuf, Box<dyn std::error::Error>> {
+    let worktree = parent.canonicalize()?.join("lane");
+    let path = worktree.to_str().ok_or("path")?;
+    git_in(
+        &host_repo().0,
+        &["worktree", "add", "-q", "-b", "kept-lane", path],
+        None,
+    );
+    fs::write(worktree.join("tracked.txt"), "committed\n")?;
+    git_in(&worktree, &["add", "tracked.txt"], None);
+    git_in(&worktree, &["commit", "-qm", "track"], None);
+    fs::write(worktree.join("tracked.txt"), "modified, not staged\n")?;
+    fs::write(worktree.join("untracked.txt"), b"\x00untracked\xff")?;
+    Ok(worktree)
+}
+
+fn lane_work(worktree: &Path) -> std::result::Result<Vec<Vec<u8>>, Box<dyn std::error::Error>> {
+    Ok(vec![
+        fs::read(worktree.join("tracked.txt"))?,
+        fs::read(worktree.join("untracked.txt"))?,
+        git_in(worktree, &["status", "--porcelain"], None).into_bytes(),
+    ])
+}
+
+#[test]
+// Spec: docs/specs/disk.md#scratch-and-cache-custody
+fn a_trim_and_a_full_free_leave_the_lanes_worktree_as_it_was() -> TestResult {
+    use provenant_core::Clock;
+    let lane = tempfile::tempdir()?;
+    let worktree = lane_worktree(lane.path())?;
+    let before = lane_work(&worktree)?;
+    let (_temp, context, store, input, attempt) = seeded_for(|project, _| {
+        Some(provenant_records::run::WriterRequest {
+            extra: Default::default(),
+            custody_project: Some(project),
+            project: host_repo().0.clone(),
+            worktree: worktree.clone(),
+        })
+    })?;
+    let (clock, cancel) = (clock(), CancelToken::new());
+    let call = call(&clock, &cancel);
+    let scope = launched(&store, &input, &call)?;
+    let now = provenant_os::clock::SystemClock.wall_now()?;
+    writer_scratch(&attempt, 1, now)?;
+    set_disposition(&attempt, scope, crate::writer::WRITER_SETTLED)?;
+    crate::settlement::complete(&Directory::open_anchor(&attempt)?, scope)?;
+    let lost = private_object(&attempt)?;
+    let trimmed = collect_scratch(&store, &context, 0, now, &call)?;
+    assert_eq!(survivors(&attempt)?, only_private_git(), "{trimmed:?}");
+    assert_eq!(lane_work(&worktree)?, before, "a trim touched the worktree");
+    fs::remove_file(&lost)?;
+    let freed = collect_scratch(&store, &context, 0, now, &call)?;
+    assert!(survivors(&attempt)?.is_empty(), "{freed:?}");
+    assert_eq!(
+        lane_work(&worktree)?,
+        before,
+        "a full free touched the worktree"
+    );
+    git_in(
+        &host_repo().0,
+        &[
+            "worktree",
+            "remove",
+            "--force",
+            worktree.to_str().ok_or("path")?,
+        ],
+        None,
+    );
+    Ok(())
+}
+
+#[test]
+// Spec: docs/specs/disk.md#scratch-and-cache-custody
+fn a_worktree_inside_its_own_scratch_keeps_all_of_it() -> TestResult {
+    use provenant_core::Clock;
+    let (_temp, context, store, input, attempt) = seeded_for(|project, state| {
+        Some(provenant_records::run::WriterRequest {
+            extra: Default::default(),
+            custody_project: Some(project),
+            project: host_repo().0.clone(),
+            worktree: crate::plan::scratch_root(state, crate::tests::input().attempt_id)
+                .join("tmp/candidate-0/lane"),
+        })
+    })?;
+    let (clock, cancel) = (clock(), CancelToken::new());
+    let call = call(&clock, &cancel);
+    let scope = launched(&store, &input, &call)?;
+    let now = provenant_os::clock::SystemClock.wall_now()?;
+    writer_scratch(&attempt, 1, now)?;
+    let worktree = scratch_root_of(&attempt).join("tmp/candidate-0/lane");
+    fs::create_dir(&worktree)?;
+    fs::write(worktree.join("untracked.txt"), b"only copy")?;
+    set_disposition(&attempt, scope, crate::writer::WRITER_SETTLED)?;
+    crate::settlement::complete(&Directory::open_anchor(&attempt)?, scope)?;
+    let kept = collect_scratch(&store, &context, 0, now, &call)?;
+    assert!(kept.attempt_tmp.is_empty(), "{kept:?}");
+    assert!(worktree.join("untracked.txt").is_file());
+    assert!(scratch_root_of(&attempt).join("tmp/payload-0").is_file());
     Ok(())
 }
 

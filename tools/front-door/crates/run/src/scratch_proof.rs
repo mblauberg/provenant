@@ -268,6 +268,26 @@ fn precheck<'a>(
     })
 }
 
+/// Whether the writer's worktree lies inside its own `tmp`, where unstaged and
+/// untracked work would go with it. No launch mode puts it there: a lane's `tmp`
+/// is temporary by contract and its work belongs in its worktree or in Git. The
+/// view that breaks the contract is kept whole.
+fn worktree_in_scratch(attempt: &Directory) -> Result<bool> {
+    let Some(writer) = crate::writer::sealed_writer(attempt)? else {
+        return Ok(false);
+    };
+    let tmp = crate::plan::temporary_dir(attempt)?.current_path()?;
+    let tmps = [
+        std::fs::canonicalize(&tmp).unwrap_or_else(|_| tmp.clone()),
+        tmp,
+    ];
+    let canonical =
+        std::fs::canonicalize(&writer.worktree).unwrap_or_else(|_| writer.worktree.clone());
+    Ok(tmps
+        .iter()
+        .any(|tmp| writer.worktree.starts_with(tmp) || canonical.starts_with(tmp)))
+}
+
 /// Whether the attempt's payload must stay whole because its view is kept: the
 /// part of the proof that needs no Git, so a payload pass pays nothing for it.
 pub(crate) fn pinned(
@@ -302,6 +322,11 @@ pub(crate) fn prove<'a>(
         Pre::Keep(keep) => return Ok(Verdict::Keep(keep)),
         Pre::Settled(excluded, head) => (excluded, head),
     };
+    if worktree_in_scratch(excluded.attempt)? {
+        return Ok(Verdict::Keep(Keep::Outstanding(
+            "the writer's worktree is inside its scratch, so its unstaged work is kept",
+        )));
+    }
     let project = match crate::writer::host_checkout(excluded.attempt) {
         Ok(Some(project)) => project,
         Ok(None) => {
