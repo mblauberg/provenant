@@ -819,6 +819,16 @@ fn host_store_decides(
     trimmed("a link to a copy of the pointer")?;
     std::fs::remove_file(&pointer)?;
     std::fs::remove_file(&copy)?;
+    // The same bytes behind a linked directory are not the pointer either.
+    let linked = candidate.join("info-copy");
+    std::fs::create_dir(&linked)?;
+    std::fs::write(linked.join("alternates"), &written)?;
+    std::fs::remove_dir(store.join("info"))?;
+    std::os::unix::fs::symlink(&linked, store.join("info"))?;
+    trimmed("a link to a directory holding the pointer")?;
+    std::fs::remove_file(store.join("info"))?;
+    std::fs::remove_dir_all(&linked)?;
+    std::fs::create_dir(store.join("info"))?;
     std::fs::write(&pointer, &written)?;
     for stray in ["info/http-alternates", "info/exclude", "pack", "ab"] {
         std::fs::write(store.join(stray), &written)?;

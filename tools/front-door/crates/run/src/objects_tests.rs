@@ -4,10 +4,13 @@ use super::verify_graph;
 use provenant_config::LaneHistory;
 use provenant_confinement::{UtilityBudget, UtilityRuntime, VerifiedWorktree};
 use provenant_core::{AttemptId, CancelToken, GitOid};
-use provenant_os::{exec::SystemExecutor, fs::Directory};
+use provenant_os::{
+    exec::{ExecOptions, ExecOutcome, Executor, SystemExecutor, Termination},
+    fs::Directory,
+};
 use std::{
     error::Error,
-    ffi::OsStr,
+    ffi::{OsStr, OsString},
     fs,
     os::unix::fs::{MetadataExt, PermissionsExt, symlink},
     path::{Path, PathBuf},
@@ -339,6 +342,12 @@ fn object_path(directory: &Path, oid: GitOid) -> PathBuf {
 
 impl Fixture {
     fn new(format: &str) -> TestResult<Self> {
+        Self::in_state(format, "state")
+    }
+
+    /// A fixture whose state directory has the given name, so every scratch
+    /// path under it does too.
+    fn in_state(format: &str, state_name: &str) -> TestResult<Self> {
         let temp = tempfile::tempdir()?;
         let root = fs::canonicalize(temp.path())?;
         let home = root.join("home");
@@ -346,7 +355,7 @@ impl Fixture {
         let lane = root.join("lane");
         let source = root.join("private-objects");
         let staging = root.join("host-staging");
-        let state = root.join("state");
+        let state = root.join(state_name);
         for path in [&home, &project, &source, &staging] {
             fs::create_dir(path)?;
         }
@@ -4812,13 +4821,66 @@ fn bounded_exec_path(fixture: &Fixture, name: &str) -> TestResult<PathBuf> {
     Ok(exec)
 }
 
+/// Longest any Git command of the borrower tests may run.
+const BORROWER_GIT_LIMIT: Duration = Duration::from_secs(30);
+
+/// Run `program` as Git under `BORROWER_GIT_LIMIT`, in its own process group
+/// so a timeout ends its children too. `extra` replaces or adds environment.
+fn bounded_git(
+    fixture: &Fixture,
+    program: &Path,
+    cwd: &Path,
+    extra: &[(&str, &Path)],
+    args: &[&str],
+) -> TestResult<ExecOutcome> {
+    let mut argv = vec![
+        program.as_os_str().to_owned(),
+        "-c".into(),
+        "gc.auto=0".into(),
+        "-c".into(),
+        "maintenance.auto=false".into(),
+    ];
+    argv.extend(args.iter().map(OsString::from));
+    let mut env: Vec<(OsString, OsString)> = provenant_os::fixture::fixture_git_settings().into();
+    env.push(("PATH".into(), "/usr/bin:/bin".into()));
+    env.push(("HOME".into(), fixture.home.clone().into()));
+    env.retain(|(key, _)| !extra.iter().any(|(name, _)| key == OsStr::new(name)));
+    env.extend(
+        extra
+            .iter()
+            .map(|(key, value)| (OsString::from(key), value.as_os_str().to_owned())),
+    );
+    let mut options = ExecOptions::new(&argv, cwd, BORROWER_GIT_LIMIT);
+    options.env = Some(&env);
+    options.process_group = true;
+    let outcome = SystemExecutor::new(1)?.execute(options)?;
+    assert!(
+        !outcome.timed_out,
+        "Git {args:?} outran {BORROWER_GIT_LIMIT:?}"
+    );
+    Ok(outcome)
+}
+
+/// `bounded_git` that must succeed; returns its standard output.
+fn bounded_git_ok(fixture: &Fixture, cwd: &Path, args: &[&str]) -> TestResult<Vec<u8>> {
+    let outcome = bounded_git(fixture, &fixture.git, cwd, &[], args)?;
+    if outcome.termination != Termination::Exit(0) {
+        return Err(format!(
+            "Git {args:?} failed: {}",
+            String::from_utf8_lossy(&outcome.stderr.bytes)
+        )
+        .into());
+    }
+    Ok(outcome.stdout.bytes)
+}
+
 /// Fetch from a promisor remote into a partial clone that borrows `common`'s
 /// objects as an alternate, as a lane's tool may. Returns the exit status and
 /// how many lazy fetches Git started, which a missing object makes it repeat.
 fn borrowing_fetch(fixture: &Fixture, name: &str, common: &Path) -> TestResult<(bool, usize)> {
     let remote = fixture.root.join(format!("remote-{name}"));
     fs::create_dir(&remote)?;
-    let remote_git = |args: &[&str]| git(&fixture.git, &fixture.home, &remote, None, args);
+    let remote_git = |args: &[&str]| bounded_git_ok(fixture, &remote, args);
     remote_git(&["init", "-q", "-b", "master"])?;
     for (key, value) in [
         ("uploadpack.allowFilter", "true"),
@@ -4829,13 +4891,13 @@ fn borrowing_fetch(fixture: &Fixture, name: &str, common: &Path) -> TestResult<(
     fs::write(remote.join("file"), "remote\n")?;
     remote_git(&["add", "file"])?;
     remote_git(&["commit", "-qm", "remote"])?;
-    let want = oid(remote_git(&["rev-parse", "HEAD"])?)?.to_string();
+    let want = String::from_utf8(remote_git(&["rev-parse", "HEAD"])?)?
+        .trim()
+        .to_owned();
     let borrower = fixture.root.join(format!("borrower-{name}"));
-    git(
-        &fixture.git,
-        &fixture.home,
+    bounded_git_ok(
+        fixture,
         &fixture.root,
-        None,
         &[
             "init",
             "-q",
@@ -4847,7 +4909,7 @@ fn borrowing_fetch(fixture: &Fixture, name: &str, common: &Path) -> TestResult<(
         borrower.join("objects/info/alternates"),
         format!("{}\n", common.join("objects").display()),
     )?;
-    let borrower_git = |args: &[&str]| git(&fixture.git, &fixture.home, &borrower, None, args);
+    let borrower_git = |args: &[&str]| bounded_git_ok(fixture, &borrower, args);
     borrower_git(&[
         "remote",
         "add",
@@ -4863,25 +4925,23 @@ fn borrowing_fetch(fixture: &Fixture, name: &str, common: &Path) -> TestResult<(
     let exec = bounded_exec_path(fixture, name)?;
     let log = fixture.root.join(format!("{name}.log"));
     fs::write(&log, "")?;
-    let status = Command::new(exec.join("git"))
-        .env_clear()
-        .envs(provenant_os::fixture::fixture_git_settings())
-        .env("PATH", format!("{}:/usr/bin:/bin", exec.display()))
-        .env("HOME", &fixture.home)
-        .env("GIT_EXEC_PATH", &exec)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("LAZY_LOG", &log)
-        .current_dir(&borrower)
-        .args(["fetch", "--no-tags", "--filter=blob:none", "origin", &want])
-        .output()?
-        .status;
+    let path = PathBuf::from(format!("{}:/usr/bin:/bin", exec.display()));
+    let outcome = bounded_git(
+        fixture,
+        &exec.join("git"),
+        &borrower,
+        &[
+            ("PATH", &path),
+            ("GIT_EXEC_PATH", &exec),
+            ("LAZY_LOG", &log),
+        ],
+        &["fetch", "--no-tags", "--filter=blob:none", "origin", &want],
+    )?;
     let lazy = fs::read_to_string(&log)?
         .lines()
         .filter(|line| line.contains("negotiationAlgorithm=noop"))
         .count();
-    Ok((status.success(), lazy))
+    Ok((outcome.termination == Termination::Exit(0), lazy))
 }
 
 #[test]
@@ -4900,5 +4960,40 @@ fn a_tool_borrowing_the_common_directory_finds_every_object_its_refs_name() -> T
     fs::remove_dir_all(common.join("objects/info"))?;
     let (_, lazy) = borrowing_fetch(&fixture, "bare", &common)?;
     assert!(lazy > 0, "the control no longer reproduces the loop");
+    Ok(())
+}
+
+#[test]
+fn the_pointer_is_found_by_git_when_the_scratch_path_needs_quoting() -> TestResult {
+    // A quote, a backslash, a space and a non-ASCII name in the path: the
+    // pointer must be quoted for Git, which reads it itself here.
+    let mut fixture = Fixture::in_state("sha1", "sta\"te \\ \u{e9}")?;
+    let (_attempt, scratch) = fixture.overlay()?;
+    let common = scratch.join("git-common");
+    let pointer = fs::read_to_string(common.join("objects/info/alternates"))?;
+    assert!(
+        pointer.starts_with('"'),
+        "the pointer is not quoted: {pointer}"
+    );
+    let kind = bounded_git_ok(
+        &fixture,
+        &fixture.root,
+        &[
+            "--git-dir",
+            common.to_str().ok_or("path is not UTF-8")?,
+            "cat-file",
+            "-t",
+            &fixture.head.to_string(),
+        ],
+    );
+    // The lane's commit is in git-objects only; with its object directory left
+    // to the common directory, Git reaches it through the pointer alone.
+    assert_eq!(String::from_utf8(kind?)?.trim(), "commit");
+    let (ok, lazy) = borrowing_fetch(&fixture, "quoted", &common)?;
+    assert_eq!(
+        lazy, 0,
+        "a borrower fetched lazily through a quoted pointer"
+    );
+    assert!(ok);
     Ok(())
 }

@@ -114,7 +114,13 @@ pruned there: recover the work soon.
 Put the copy's objects where plain Git expects them, look at the work, and fetch what
 you want to keep into the host by object ID:
 
+A newer view has a one-line `git-common/objects/info/alternates` naming the
+original `git-objects`; older views have an empty `git-common/objects`. Remove the
+pointer if there is one, then put the copied objects in its place:
+
 ```sh
+rm -f "$KEPT/git-common/objects/info/alternates"
+[ ! -d "$KEPT/git-common/objects/info" ] || rmdir "$KEPT/git-common/objects/info"
 rmdir "$KEPT/git-common/objects" && mv "$KEPT/git-objects" "$KEPT/git-common/objects"
 K=$KEPT/git-common
 git --git-dir="$K" for-each-ref                      # branches, tags, newest stash
