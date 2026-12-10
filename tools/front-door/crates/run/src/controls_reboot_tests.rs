@@ -644,6 +644,170 @@ fn cancelling_an_attempt_that_never_launched_settles_it_before_returning()
     Ok(())
 }
 
+/// A launch client that died between sealing its refusal and the terminal
+/// intent leaves only `result.md`. Recovery and `stop` adopt those bytes and
+/// settle; a rendering of their own would conflict on every retry (#4144).
+// Spec: docs/specs/run-settlement.md#outcome-before-release
+#[test]
+fn an_unlaunched_attempt_adopts_the_refusal_its_launcher_sealed() -> TestResult {
+    const REFUSAL: &str = "the pinned source view could not be built";
+    const CONFLICT: &str = "result.conflict-earlier.txt";
+    for stopped in [false, true] {
+        let (_temp, store, _run, id) = starting_store()?;
+        let clock = crate::tests::clock();
+        let cancel = provenant_core::CancelToken::new();
+        let call = crate::tests::call(&clock, &cancel);
+        let attempt = store.attempt_dir(id, false)?;
+        crate::artifacts::seal(&attempt, "result.md", REFUSAL.as_bytes(), RESULT_LIMIT)?;
+        // Evidence an earlier release left when its recovery conflicted.
+        crate::artifacts::seal(&attempt, CONFLICT, b"earlier rendering", RESULT_LIMIT)?;
+
+        let expected = if stopped {
+            assert_eq!(store.cancel(id, "stop", &call)?, CancelReceipt::Cancelled);
+            Outcome::Cancelled
+        } else {
+            assert_eq!(
+                store.settle_unlaunched(id, &store.record(id, &call)?, &call)?,
+                Reconciled::Withdrawn
+            );
+            Outcome::Rejected
+        };
+
+        let record = store.record(id, &call)?;
+        assert!(
+            matches!(record.state, AttemptState::Terminal { outcome, .. } if outcome == expected),
+            "{:?}",
+            record.state
+        );
+        assert_eq!(record.provider_launched, Some(false));
+        assert!(
+            record
+                .state
+                .terminal_note()
+                .is_some_and(|note| note.contains(REFUSAL)),
+            "status must name the sealed refusal: {:?}",
+            record.state
+        );
+        let result = record.result.ok_or("result")?;
+        assert_eq!(
+            result.digest,
+            provenant_records::CanonicalV1::file_digest(REFUSAL.as_bytes())
+        );
+        assert!(!result.complete, "adopted bytes are not claimed complete");
+        assert_eq!(
+            crate::artifacts::read_sealed(&attempt, "result.md", RESULT_LIMIT)?.as_deref(),
+            Some(REFUSAL.as_bytes())
+        );
+        let conflicts = std::fs::read_dir(attempt.current_path()?)?
+            .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+            .filter(|name| name.starts_with("result.conflict-"))
+            .collect::<Vec<_>>();
+        assert_eq!(conflicts, [CONFLICT], "earlier evidence kept, none added");
+    }
+    Ok(())
+}
+
+/// A refusal whose commit failed, for example on a full disk, left its exact
+/// intent sealed. A stop that arrives afterwards adds a fact the intent lacks;
+/// the sealed decision still commits, with the stop acknowledged beside it.
+// Spec: docs/specs/run-settlement.md#outcome-before-release
+#[test]
+fn a_late_stop_commits_the_refusal_an_unlaunched_attempt_already_sealed() -> TestResult {
+    for through_cancel in [true, false] {
+        let (_temp, store, run, id) = starting_store()?;
+        let clock = crate::tests::clock();
+        let cancel = provenant_core::CancelToken::new();
+        let call = crate::tests::call(&clock, &cancel);
+        let attempt = store.attempt_dir(id, false)?;
+        let starting = store.record(id, &call)?;
+        store.db.execute_batch("CREATE TEMP TRIGGER fail_withdraw BEFORE UPDATE ON attempts BEGIN SELECT RAISE(ABORT, 'fixture withdrawal write'); END;")?;
+        assert!(matches!(
+            store.withdraw(
+                id,
+                starting.state.clone(),
+                Outcome::Rejected,
+                "the pinned source view could not be built",
+                clock.wall_now()?,
+                &call,
+            ),
+            Err(RunError::Sqlite(_))
+        ));
+        store.db.execute_batch("DROP TRIGGER fail_withdraw")?;
+        assert_eq!(store.record(id, &call)?, starting, "nothing was committed");
+        let intent =
+            crate::artifacts::read_sealed(&attempt, "terminal-pending.json", RECORD_LIMIT)?
+                .ok_or("sealed intent")?;
+
+        let reconcile = || {
+            store.reconcile_with_observer(
+                run,
+                &crate::dispatch_tests::Fake::default(),
+                &call,
+                &SystemProcessObserver,
+            )
+        };
+        if through_cancel {
+            store.cancel(id, "stop", &call)?;
+        } else {
+            custody::request_stop(
+                attempt.try_clone()?,
+                RunStore::scope(&starting),
+                starting.verified_owner.unwrap_or(store.context.actor_id),
+                StopReason::ExplicitCancellation,
+            )?;
+            reconcile()?;
+        }
+
+        let sealed = crate::db::decode_attempt(&intent)?;
+        let settled = store.record(id, &call)?;
+        assert!(
+            matches!(
+                settled.state,
+                AttemptState::Terminal {
+                    outcome: Outcome::Rejected,
+                    ..
+                }
+            ),
+            "{:?}",
+            settled.state
+        );
+        assert_eq!(settled.state, sealed.state, "the sealed decision stands");
+        assert!(
+            settled
+                .settlement_receipts
+                .as_ref()
+                .is_some_and(|receipts| receipts.late_cancellation_acknowledged),
+            "the late stop is acknowledged: {:?}",
+            settled.settlement_receipts
+        );
+
+        let events = store.events(0, 64, None, &call)?.len();
+        if through_cancel {
+            assert_eq!(
+                store.cancel(id, "stop", &call)?,
+                CancelReceipt::AlreadyTerminal
+            );
+        } else {
+            reconcile()?;
+        }
+        let repeated = store.record(id, &call)?;
+        assert_eq!(repeated.state, settled.state);
+        assert_eq!(repeated.revision, settled.revision);
+        assert_eq!(store.events(0, 64, None, &call)?.len(), events);
+        assert_eq!(
+            crate::artifacts::read_sealed(&attempt, "terminal-pending.json", RECORD_LIMIT)?,
+            Some(intent)
+        );
+        assert!(
+            !std::fs::read_dir(attempt.current_path()?)?
+                .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+                .any(|name| name.contains(".conflict-")),
+            "no second rendering was attempted"
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn a_starting_attempt_whose_launcher_died_is_reaped_and_settles()
 -> std::result::Result<(), Box<dyn std::error::Error>> {

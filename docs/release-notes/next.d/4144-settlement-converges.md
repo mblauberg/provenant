@@ -1,0 +1,3 @@
+## Fixes
+### Lanes and settlement
+- A lane whose provider has exited no longer stays held after three identical settlement failures. A writer that lost its access token and exited non-zero settles as failed and keeps its handoff, commits and uncommitted files for the continuation; a budget or context stop that ended the provider by signal settles as timed out. A launch interrupted while recording its refusal settles with the refusal it had already written, and `provenant stop` no longer reports `stored state is corrupt` for it. Run `provenant reconcile LANE` once for a lane an earlier release already reports as held (#4144).
