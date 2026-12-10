@@ -92,8 +92,11 @@ would prove it is missing.
 
 One proof guards every removal of a writer's `tmp`: a scheduled pass, its preview, the
 grace release, and the reconciliation that runs when settlement releases custody
-(a tick, a reboot or a retry). A removal cannot be written without it, and it is
-taken under the locks the removal holds. Work kept for a person (staged paths, an
+(a tick, a reboot or a retry). Every function that removes a recorded writer's `tmp`
+takes the proof, and it is taken under the locks the removal holds. The generic tree
+removers (`remove_entry_tree`, `remove_payload_contents`) take none, and the type
+does not stop a new caller from using them on a writer's `tmp`; no current caller
+does, and a review of one that touches scratch must keep it so. Work kept for a person (staged paths, an
 unfinished merge, commits the host lacks, a view that could not be read, a missing
 attempt directory) stays whatever settled the attempt. Reconciliation then drops
 the retained marker, as it does for a refused import, so neither it nor the scratch
@@ -103,12 +106,21 @@ The host's own object store answers, never the lane's view. A view is held only
 when its identities match the sealed binding (a missing or swapped part is unreadable,
 never held), no Git operation is under way, and, wherever HEAD or a branch ends, every ref tip in it (all namespaces,
 tags, every stash reflog entry, and a detached HEAD in the common directory or the
-worktree registration) and the settled head exist in the host store, and each index
-equals the settled head's tree. The host is the primary checkout sealed at launch (the sealed request's project only
+worktree registration) and the settled head exist in the host store with every tree and
+file they need (a tip whose objects the host lacks is unreadable, not held, and no
+host ref has to reach it), and each index equals the settled head's tree, split or
+not. The host is the primary checkout sealed at launch (the sealed request's project only
 when there is none, since that can be a lane worktree pruned after its merge), never
 the view's alternates, and a missing index, request or host repository keeps the
-view. It costs one `git cat-file --batch-check` plus one `git diff-index` per index,
-which runs on a copy outside the attempt, so a preview writes nothing to it. A
+view. A host store that borrows objects from the run store, directly or through
+nested alternates (relative entries resolved and canonicalised, depth and count
+bounded), cannot answer for itself, so the view is unreadable; an ordinary reference
+clone elsewhere does not. It costs one `git cat-file --batch-check`, one
+`git rev-list --objects --missing=error` over the tips, and one `git diff-index` per
+index. The `diff-index` runs in a minimal Git directory outside the attempt that holds
+only copies of the indexes (and the shared part of a split index, found by its
+validated name) and borrows the host's objects, never the lane's configuration or
+objects, so a preview writes nothing to the attempt. A
 launched writer whose request names a writer but whose binding is missing is kept; a
 read-only attempt has none and frees its scratch.
 - Rejected: reachability from a host ref, because a squash merge deletes the branch

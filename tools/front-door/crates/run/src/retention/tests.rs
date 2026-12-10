@@ -3810,6 +3810,16 @@ fn no_age_collects_a_launched_writers_unimported_git() -> TestResult {
         assert!(kept.attempt_tmp.is_empty(), "{retained}: {kept:?}");
         fs::remove_file(attempt.join(retained))?;
     }
+    // A marker that cannot be read proves nothing, so the view is kept.
+    let unreadable = attempt.join("retained-index.json");
+    fs::write(&unreadable, b"{}")?;
+    fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o666))?;
+    let kept = collect_scratch(&store, &context, 0, now, &call)?;
+    assert!(
+        kept.attempt_tmp.is_empty(),
+        "an unreadable marker: {kept:?}"
+    );
+    fs::remove_file(&unreadable)?;
     // Settled, but the view holds a commit or an object the host lacks: a later
     // commit, a rescue branch, any stash entry, a tag, or a detached HEAD.
     let view = scratch_root_of(&attempt).join("tmp/candidate-0/git-common");
@@ -3876,6 +3886,34 @@ fn no_age_collects_a_launched_writers_unimported_git() -> TestResult {
     fs::remove_file(view.join("CHERRY_PICK_HEAD"))?;
     let collected = collect_scratch(&store, &context, 0, now, &call)?;
     assert_eq!(collected.attempt_tmp.len(), 1, "{collected:?}");
+    Ok(())
+}
+
+#[test]
+// Spec: docs/specs/disk.md#scratch-and-cache-custody
+fn a_proof_covers_only_the_attempt_directory_it_read() -> TestResult {
+    use crate::scratch_proof::{Excluded, Provider, Verdict, prove};
+    let (_temp, _context, _store, input, attempt) = seeded()?;
+    let directory = Directory::open_anchor(&attempt)?;
+    let lock = |name: &str| {
+        directory.try_lock(
+            std::ffi::OsStr::new(name),
+            provenant_os::fs::LockMode::Exclusive,
+        )
+    };
+    let (publication, writer) = (lock("publication.lock")?, lock("writer.lock")?);
+    let excluded = || Excluded::new(&directory, &publication, Some(&writer));
+    let other = provenant_core::AttemptId::from_bytes([77; 16]);
+    assert_ne!(other, input.attempt_id);
+    assert!(matches!(
+        prove(other, Some(excluded()), None, Provider::Unknown),
+        Err(RunError::Validation(_))
+    ));
+    // Its own id is judged on the view, not refused: no view, so disposable.
+    assert!(matches!(
+        prove(input.attempt_id, Some(excluded()), None, Provider::Unknown)?,
+        Verdict::Disposable(_)
+    ));
     Ok(())
 }
 

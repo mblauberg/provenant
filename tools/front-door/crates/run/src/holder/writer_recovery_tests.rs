@@ -842,9 +842,133 @@ fn host_store_decides(
     unreadable("a swapped candidate")?;
     std::fs::remove_dir(candidate)?;
     std::fs::rename(&moved, candidate)?;
-    // The host repository gone is unreadable too, not "the work is held".
+    // A split index is read through its shared part: clean it is freed, staged it is kept.
+    private_git(&["update-index", "--split-index"])?;
+    assert!(
+        std::fs::read_dir(&common)?.any(|entry| {
+            entry.is_ok_and(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("sharedindex.")
+            })
+        }),
+        "the fixture must really split its index"
+    );
+    freed("a clean split index")?;
+    let empty = private_git(&["hash-object", "-w", "/dev/null"])?;
+    private_git(&[
+        "update-index",
+        "--add",
+        "--cacheinfo",
+        &format!("100644,{empty},added.txt"),
+    ])?;
+    kept("a staged split index")?;
+    private_git(&["update-index", "--force-remove", "added.txt"])?;
+    private_git(&["update-index", "--no-split-index"])?;
+    freed("an index that is no longer split")?;
+    host_store_is_complete(fixture, private_git, &freed, &unreadable)?;
+    host_borrows_nothing_from_the_run_store(attempt, fixture, &freed, &unreadable)?;
     freed("everything restored")?;
     Ok(())
+}
+
+type Check<'a> = &'a dyn Fn(&str) -> Fallible<()>;
+type PrivateGit<'a> = &'a dyn Fn(&[&str]) -> Fallible<String>;
+
+/// A tip must be complete in the host, not just present: a commit whose tree or a
+/// file is missing cannot give the work back. Reachability is not required.
+fn host_store_is_complete(
+    fixture: &crate::delivery_tests::PrepareFixture,
+    private_git: PrivateGit<'_>,
+    freed: Check<'_>,
+    unreadable: Check<'_>,
+) -> Fallible<()> {
+    let objects = fixture.writer.project.join(".git/objects");
+    let scratch = tempfile::tempdir()?;
+    // A commit on no host ref, with its own tree and file, all loose in the host.
+    let make = |label: &str| -> Fallible<(String, String, String)> {
+        let file = scratch.path().join(label);
+        std::fs::write(&file, label)?;
+        let blob = fixture.git_text(&["hash-object", "-w", file.to_str().ok_or("path")?])?;
+        fixture.git_text(&[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("100644,{blob},{label}.txt"),
+        ])?;
+        let tree = fixture.git_text(&["write-tree"])?;
+        fixture.git_text(&["read-tree", "HEAD"])?;
+        let commit = fixture.git_text(&["commit-tree", &tree, "-m", label])?;
+        Ok((commit, tree, blob))
+    };
+    let loose = |oid: &str| objects.join(&oid[..2]).join(&oid[2..]);
+    let (commit, _, _) = make("complete")?;
+    private_git(&["update-ref", "refs/heads/complete", &commit])?;
+    freed("a complete commit no host ref reaches")?;
+    private_git(&["update-ref", "-d", "refs/heads/complete"])?;
+    let (commit, tree, _) = make("no-tree")?;
+    private_git(&["update-ref", "refs/heads/incomplete", &commit])?;
+    std::fs::remove_file(loose(&tree))?;
+    unreadable("a tip whose tree the host lacks")?;
+    private_git(&["update-ref", "-d", "refs/heads/incomplete"])?;
+    let (commit, _, blob) = make("no-file")?;
+    private_git(&["update-ref", "refs/heads/incomplete", &commit])?;
+    std::fs::remove_file(loose(&blob))?;
+    unreadable("a tip whose file the host lacks")?;
+    private_git(&["update-ref", "-d", "refs/heads/incomplete"])?;
+    freed("no incomplete tip")
+}
+
+/// The host's own store answers, so it must not borrow from the run store, however
+/// it is spelled or nested; an ordinary reference clone elsewhere is fine.
+fn host_borrows_nothing_from_the_run_store(
+    attempt: &Directory,
+    fixture: &crate::delivery_tests::PrepareFixture,
+    freed: Check<'_>,
+    unreadable: Check<'_>,
+) -> Fallible<()> {
+    let state = attempt
+        .current_path()?
+        .parent()
+        .and_then(std::path::Path::parent)
+        .ok_or("state root")?
+        .to_path_buf();
+    let borrowed = state.join("borrowed/objects");
+    std::fs::create_dir_all(&borrowed)?;
+    let elsewhere = tempfile::tempdir()?;
+    let root = elsewhere.path().canonicalize()?;
+    let alternates = fixture.writer.project.join(".git/objects/info/alternates");
+    std::fs::create_dir_all(alternates.parent().ok_or("info")?)?;
+    // Direct, and in Git's quoted spelling.
+    std::fs::write(&alternates, format!("{}\n", borrowed.display()))?;
+    unreadable("a direct alternate in the run store")?;
+    std::fs::write(&alternates, format!("\"{}\"\n", borrowed.display()))?;
+    unreadable("a quoted alternate in the run store")?;
+    // Nested, relative to its own objects directory, through a link.
+    std::fs::create_dir_all(root.join("mid/objects/info"))?;
+    std::os::unix::fs::symlink(state.join("borrowed"), root.join("link"))?;
+    std::fs::write(
+        root.join("mid/objects/info/alternates"),
+        "../../link/objects\n",
+    )?;
+    std::fs::write(
+        &alternates,
+        format!("{}\n", root.join("mid/objects").display()),
+    )?;
+    unreadable("a nested relative alternate that leads into the run store")?;
+    // An ordinary reference clone, with a nested one of its own, passes.
+    std::fs::create_dir_all(root.join("reference/objects"))?;
+    std::fs::write(
+        root.join("mid/objects/info/alternates"),
+        format!(
+            "# a reference\n{}\n",
+            root.join("reference/objects").display()
+        ),
+    )?;
+    freed("an ordinary nested alternate elsewhere")?;
+    std::fs::remove_file(&alternates)?;
+    freed("no alternates")
 }
 
 #[test]
@@ -3781,6 +3905,17 @@ fn retained_import_excludes_writer_after_lock_release()
 }
 
 #[test]
+// Spec: docs/specs/disk.md#scratch-and-cache-custody
+fn one_pass_that_settles_a_writer_frees_a_clean_view_and_keeps_a_staged_one()
+-> std::result::Result<(), Box<dyn std::error::Error>> {
+    for mode in ["release_one_pass_clean", "release_one_pass_staged"] {
+        settlement_fault_modes(&[mode])
+            .map_err(|error| std::io::Error::other(format!("{mode}: {error}")))?;
+    }
+    Ok(())
+}
+
+#[test]
 fn retained_graph_writer_import_completes_while_recovery_holds_writer_lock()
 -> std::result::Result<(), Box<dyn std::error::Error>> {
     settlement_fault_modes(&["held_import_success"])
@@ -3863,6 +3998,40 @@ fn settlement_fault_modes(modes: &[&str]) -> std::result::Result<(), Box<dyn std
             launch.branch.as_str(),
             launch.base,
         )?;
+        if mode == "release_one_pass_staged" {
+            // Work only the lane's index holds: staged, never committed.
+            let private =
+                |args: &[&str]| -> std::result::Result<String, Box<dyn std::error::Error>> {
+                    let output = provenant_os::fixture::git_command_at(&git)
+                        .arg("--git-dir")
+                        .arg(candidate.join("git-common"))
+                        .args(args)
+                        .current_dir(launch.worktree.path())
+                        .env("GIT_OBJECT_DIRECTORY", candidate.join("git-objects"))
+                        .env(
+                            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+                            launch.worktree.repo().common_git_dir().join("objects"),
+                        )
+                        .output()?;
+                    assert!(
+                        output.status.success(),
+                        "{}",
+                        String::from_utf8_lossy(&output.stderr)
+                    );
+                    Ok(String::from_utf8(output.stdout)?.trim().to_owned())
+                };
+            let blob = private(&["hash-object", "-w", "/dev/null"])?;
+            private(&[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("100644,{blob},staged-only.txt"),
+            ])?;
+            assert_eq!(
+                private(&["diff-index", "--cached", "--name-only", "HEAD"])?,
+                "staged-only.txt"
+            );
+        }
         let retained_commit = if mode.starts_with("reconcile_")
             || matches!(mode, "held_import_success" | "gc_during_import")
         {
@@ -4101,6 +4270,8 @@ fn settlement_fault_modes(modes: &[&str]) -> std::result::Result<(), Box<dyn std
                 mode,
                 "normal"
                     | "release_boundary"
+                    | "release_one_pass_clean"
+                    | "release_one_pass_staged"
                     | "archived_fault"
                     | "reconcile_failed"
                     | "reconcile_reboot"
@@ -4569,7 +4740,7 @@ fn settlement_fault_modes(modes: &[&str]) -> std::result::Result<(), Box<dyn std
                 provenant_os::fs::PublishMode::Replace,
             )?
             .require_durable()?;
-        if mode == "release_boundary" {
+        if mode.starts_with("release_") {
             let directory = store.writer_custody_directory(&first.record, &fixture.writer)?;
             let mut recovery = store
                 .recover_writer_exit(directory, scope, &call)?
@@ -4623,6 +4794,18 @@ fn settlement_fault_modes(modes: &[&str]) -> std::result::Result<(), Box<dyn std
                     custody::CustodyError::ImportRetained { fence }
                 ) if fence.scope == scope
             ));
+            // A successor owns the worktree, so this attempt's scratch is finished
+            // with and the pass that settles it goes on to its removal.
+            if mode != "release_boundary" {
+                let child = provenant_core::AttemptId::from_bytes([88; 16]);
+                store.db.execute(
+                    "INSERT INTO attempts(id,project,graph,node,attempt,digest,actor,operation,number,continues,operation_record,revision,terminal,record,tmp_retained)
+                     SELECT ?1,project,graph,node,attempt+1,digest,actor,?2,number+1,id,operation_record,1,1,record,0 FROM attempts WHERE id=?3",
+                    rusqlite::params![child.to_string(), format!("budget-wrap-up-{id}"), id.to_string()],
+                )?;
+                assert_eq!(store.record(id, &call)?.superseded_by, Some(child));
+                assert!(candidate.is_dir());
+            }
             let found = store.reconcile_with_observer(
                 run.attempt_id,
                 &providers,
@@ -4635,6 +4818,38 @@ fn settlement_fault_modes(modes: &[&str]) -> std::result::Result<(), Box<dyn std
                     .any(|(_, state)| matches!(state, crate::Reconciled::Uncertain { .. })),
                 "{found:?}"
             );
+            if mode != "release_boundary" {
+                // The one pass settled the attempt: the import is done, custody is
+                // released, and nothing awaits settlement.
+                assert_eq!(
+                    store
+                        .record(id, &call)?
+                        .settlement_receipts
+                        .ok_or("receipts")?
+                        .git_import,
+                    EffectDisposition::Done,
+                    "{mode}: {found:?}"
+                );
+                assert!(store.writer_fences()?.is_empty(), "{mode}: {found:?}");
+                if mode == "release_one_pass_staged" {
+                    assert!(
+                        candidate.is_dir(),
+                        "{mode}: the pass freed staged work: {found:?}"
+                    );
+                    assert_eq!(
+                        crate::writer::host_work(&attempt)?,
+                        crate::writer::HostWork::Outstanding
+                    );
+                } else {
+                    // The same pass with a clean view reaches its removal, so the
+                    // staged case cannot pass by never getting there.
+                    assert!(
+                        !candidate.exists(),
+                        "{mode}: a clean view survived: {found:?}"
+                    );
+                    assert!(!store.temporary_retained(id, &call)?, "{mode}");
+                }
+            }
         } else if mode == "gc_during_import" {
             // A concurrent GC pass while the settlement driver owns the
             // retry must not take the private objects the import reads.
