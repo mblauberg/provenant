@@ -135,6 +135,9 @@ fn cross_project_matches(
                 matches.push(binding)
             }
             Err(ResolveError::NotFound { .. }) => {}
+            // Another project's broken state must not turn a miss in the
+            // caller's own project into a failure.
+            Err(ResolveError::Read(error)) if !error.is_unreadable() => {}
             Err(error) => return Err(target_fault(error).into()),
         }
     }
