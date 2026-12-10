@@ -1015,7 +1015,7 @@ pub(crate) fn tick_graphs(
         }
         if stalled {
             let stamp = checkpoint_stamp(&resolved.roots.state, project, &id);
-            cursor.rest(&key, now, stamp, GRAPH_REST_SECONDS, GRAPH_REST_CAP_SECONDS);
+            cursor.rest(&key, now, stamp);
         }
         cursor.advance(&key, retry_subject.get());
         if let Err(error) =
@@ -1040,12 +1040,6 @@ pub(crate) fn tick_graphs(
     Ok(report)
 }
 
-/// First wait after a visit that advanced nothing: one tick interval.
-const GRAPH_REST_SECONDS: u64 = 60;
-/// A graph that keeps failing is still visited this often, as an outage or a
-/// provider limit can clear without touching its checkpoint.
-const GRAPH_REST_CAP_SECONDS: u64 = 600;
-
 /// Changes whenever the graph's checkpoint is saved, so any save ends a rest.
 fn checkpoint_stamp(
     state: &provenant_core::StateRoot,
@@ -1062,11 +1056,22 @@ fn checkpoint_stamp(
         })
 }
 
+/// Work the checkpoint alone shows is due: a queued steer, or a timer that has run
+/// out. `wake_at` is the earliest of the graph's timers, launch-retry backoffs
+/// included. A cancelled graph has no timers.
+pub(super) fn graph_work_due(
+    checkpoint: &provenant_fabric_runtime::graph::GraphCheckpoint,
+    now: provenant_core::WallTime,
+) -> bool {
+    checkpoint.pending_steers.has_pending()
+        || (!checkpoint.cancelled && checkpoint.wake_at.is_some_and(|deadline| now >= deadline))
+}
+
 pub(super) fn graph_wake_due(
     checkpoint: &provenant_fabric_runtime::graph::GraphCheckpoint,
     now: provenant_core::WallTime,
 ) -> bool {
-    if checkpoint.pending_steers.has_pending() {
+    if graph_work_due(checkpoint, now) {
         return true;
     }
     if checkpoint.cancelled {

@@ -83,11 +83,10 @@ stored cursor that advances after each line is flushed, so it records delivery t
 consumer's processing, and a crash before the cursor write can redeliver a line.
 - Why: waiters and consumers need one replayable stream without a second source of truth.
 
-An append wakes only the waiters on its subject, through a small wake file per graph, attempt
-or pull request under `observed/` (hashed into 64 files, so a collision costs one reread), and
-`events --follow` through one file for all. It never bumps the inbox or board generations in
+An append touches two wake files under `observed/`: `all` for `events --follow`, and `runs`, only
+for an observation of an attempt or pull request, for `run` and pull-request waiters. It never bumps the inbox or board generations in
 `changes.json`, which people and apps watch: a store write must declare which scopes it touches
-(`VISIBLE` or `SILENT`). A graph wait watches its own graph files and rereads its named graphs.
+(`VISIBLE` or `SILENT`). A graph wait watches its graphs' files and rereads a graph whose checkpoint was saved.
 - Why: graph checkpoints append about once a second, and waking every reader for each one cost
   a core.
 

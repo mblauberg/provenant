@@ -102,24 +102,10 @@ pub(crate) fn append_observation(
     let dedup = format!("observation:{}", observation.id);
     append(tx, &record, Some(&dedup))
 }
-/// The graph, attempt and pull requests an observation concerns.
-pub(crate) fn observation_subjects(observation: &ObservationEvent) -> Vec<String> {
-    use provenant_os::changes::observed;
-    let detail = &observation.detail;
-    let mut subjects = Vec::new();
-    subjects.extend(observation.lineage.attempt.map(observed::attempt));
-    subjects.extend(detail["graph"].as_str().map(observed::graph));
-    if let Some(repository) = detail["repository"].as_str() {
-        let numbers = detail["number"].as_u64().into_iter().chain(
-            detail["pull_requests"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|number| number.as_u64()),
-        );
-        subjects.extend(numbers.map(|number| observed::pull_request(repository, number)));
-    }
-    subjects
+/// Whether an observation concerns a lane attempt or a pull request, as run and
+/// pull-request waiters need; graph checkpoints and the like do not.
+fn concerns_a_run(observation: &ObservationEvent) -> bool {
+    observation.lineage.attempt.is_some() || observation.detail["repository"].is_string()
 }
 
 impl Store {
@@ -134,14 +120,14 @@ impl Store {
         let seq = self.write(request, SILENT, |tx| {
             append_observation(tx, observation, at)
         })?;
-        self.observed(&[observation_subjects(observation)]);
+        self.observed(concerns_a_run(observation));
         Ok(seq)
     }
 
-    /// Wake the waiters on each subject. Called after the commit that recorded
-    /// their observation, so a woken reader finds it.
-    pub(crate) fn observed(&self, subjects: &[Vec<String>]) {
-        provenant_os::changes::observed::touch(self.state_root.as_path(), &subjects.concat());
+    /// Wake the observation waiters. Called after the commit that recorded the
+    /// observation, so a woken reader finds it.
+    pub(crate) fn observed(&self, concerns_a_run: bool) {
+        provenant_os::changes::observed::touch(self.state_root.as_path(), concerns_a_run);
     }
 
     /// Latest project observation cursor, captured before a subscriber reconciles.

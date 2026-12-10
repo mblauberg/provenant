@@ -117,11 +117,13 @@ pub(crate) struct Cursor {
 /// One subject's wait: it ends when the time comes or its record changes.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Rest {
-    visits: u32,
     until: WallTime,
     /// A stamp of the subject's record when the wait began.
     seen: String,
 }
+
+/// How long a subject that advanced nothing is left alone.
+pub(crate) const REST_SECONDS: u64 = 300;
 
 impl Cursor {
     /// Retry-front first, then the remaining due subjects in due order.
@@ -145,45 +147,29 @@ impl Cursor {
         ordered
     }
 
-    /// Whether `key` is still waiting out visits that advanced nothing. Any change
-    /// to its record (`seen`) ends the wait, so new work is never held back.
+    /// Whether `key` is still resting after a visit that advanced nothing. A change
+    /// to its record (`seen`) ends the rest, so new work is never held back, and a
+    /// rest set by a clock that has since moved back is ignored.
     pub(crate) fn is_resting(&self, key: &str, now: WallTime, seen: &str) -> bool {
-        self.resting
-            .get(key)
-            .is_some_and(|rest| now < rest.until && rest.seen == seen)
+        let limit = DurationMicros::from_seconds(REST_SECONDS)
+            .ok()
+            .and_then(|rest| now.checked_add(rest).ok());
+        self.resting.get(key).is_some_and(|rest| {
+            now < rest.until && limit.is_some_and(|limit| rest.until <= limit) && rest.seen == seen
+        })
     }
 
-    /// Record a visit that advanced nothing. Each one in a row lengthens the wait
-    /// as a failed collection's retry does, from `base` up to `cap` seconds.
-    pub(crate) fn rest(
-        &mut self,
-        key: &str,
-        now: WallTime,
-        seen: String,
-        base_seconds: u64,
-        cap_seconds: u64,
-    ) {
-        let visits = self
-            .resting
-            .get(key)
-            .map_or(1, |rest| rest.visits.saturating_add(1));
-        let seconds = super::retry_delay_seconds(visits, base_seconds, cap_seconds);
-        if let Some(until) = DurationMicros::from_seconds(seconds)
+    /// Record a visit that advanced nothing.
+    pub(crate) fn rest(&mut self, key: &str, now: WallTime, seen: String) {
+        if let Some(until) = DurationMicros::from_seconds(REST_SECONDS)
             .ok()
-            .and_then(|delay| now.checked_add(delay).ok())
+            .and_then(|rest| now.checked_add(rest).ok())
         {
-            self.resting.insert(
-                key.to_owned(),
-                Rest {
-                    visits,
-                    until,
-                    seen,
-                },
-            );
+            self.resting.insert(key.to_owned(), Rest { until, seen });
         }
     }
 
-    /// A visit advanced the subject, so it starts again from the shortest wait.
+    /// A visit advanced the subject, so it no longer rests.
     pub(crate) fn recover(&mut self, key: &str) {
         self.resting.remove(key);
     }
@@ -448,7 +434,7 @@ mod tests {
         assert_eq!(cursor.order(&due)[0], "2");
     }
     // A subject that fails every visit must not take the pass from the rest: it
-    // rests, longer each time, until its record changes.
+    // rests until its record changes, and a rest from a clock gone back is ignored.
     #[test]
     fn a_resting_subject_yields_the_pass_and_wakes_when_its_record_changes() {
         let due: Vec<String> = (0..4).map(|i| i.to_string()).collect();
@@ -474,21 +460,24 @@ mod tests {
                 room -= 1;
                 *visits.entry(key.clone()).or_default() += 1;
                 if key == "0" {
-                    cursor.rest(&key, now, "same".into(), 60, 3600);
+                    cursor.rest(&key, now, "same".into());
                 } else {
                     cursor.recover(&key);
                 }
                 cursor.advance(&key, false);
             }
         }
-        assert!(visits["0"] <= 6, "{visits:?}");
+        assert!(visits["0"] <= 8, "{visits:?}");
         for key in ["1", "2", "3"] {
             assert!(visits[key] >= 20, "{visits:?}");
         }
         let now = after(40 * 60);
-        cursor.rest("0", now, "before".into(), 60, 3600);
+        cursor.rest("0", now, "before".into());
         assert!(cursor.is_resting("0", now, "before"));
         assert!(!cursor.is_resting("0", now, "after"));
+        assert!(!cursor.is_resting("0", after(40 * 60 + REST_SECONDS), "before"));
+        // A rest dated further ahead than one rest was set by a clock that moved back.
+        assert!(!cursor.is_resting("0", after(30 * 60), "before"));
         cursor.forget_but(&["1".into()]);
         assert!(!cursor.is_resting("0", now, "before"));
     }

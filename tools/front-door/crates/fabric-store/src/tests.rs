@@ -66,10 +66,10 @@ fn fabric_commits_signal_inbox_and_board() {
     assert!(board.board > after.board);
 }
 
-// An observation is machine traffic: it wakes the waiters on its own subject and
-// never the inbox or board, which a person watches.
+// An observation is machine traffic: it wakes the observation followers and never
+// the inbox or board, which a person watches.
 #[test]
-fn an_observation_wakes_its_subject_and_not_the_inbox_or_board() {
+fn an_observation_wakes_its_followers_and_not_the_inbox_or_board() {
     use provenant_records::lane_contract::{
         Coverage, ObservationCursor, ObservationEvent, ObservationKind, ObservationLineage,
     };
@@ -97,11 +97,11 @@ fn an_observation_wakes_its_subject_and_not_the_inbox_or_board() {
         detail: serde_json::json!({"graph":"g1"}),
         extra: Default::default(),
     };
-    let subjects = [provenant_os::changes::observed::graph("g1")];
-    let mut watcher = provenant_os::changes::watch::Watcher::subscribe(
-        &provenant_os::changes::observed::watched(fixture.root.as_path(), &subjects),
-    )
-    .unwrap();
+    let mut watcher =
+        provenant_os::changes::watch::Watcher::subscribe(&[provenant_os::changes::observed::all(
+            fixture.root.as_path(),
+        )])
+        .unwrap();
     store
         .append_observation(&observation, fixture.now(), &fixture.request())
         .unwrap();

@@ -580,17 +580,24 @@ fn attempt_on_peer(
 /// Whether a read verb should advance `graph_id`, and how much time that may
 /// take. It decides from recorded state alone, with no Git, reconcile or sync:
 /// a graph is behind when an unsettled node's current attempt is already
-/// terminal, in the run store or in the checkpoint, or when the attempt runs
-/// on a peer, whose reading only a wake fetches. A graph that is merely
-/// running is a pure snapshot. The holder that settled the lane advances its
+/// terminal, in the run store or in the checkpoint, when the attempt runs on a
+/// peer, whose reading only a wake fetches, or when the checkpoint holds a
+/// queued steer or an elapsed timer. A graph that is merely running is a pure
+/// snapshot. The holder that settled the lane advances its
 /// graph, and the tick catches a holder that died.
 pub(in crate::fabric) fn read_wake_scope(
     checkpoint: &provenant_fabric_runtime::graph::GraphCheckpoint,
     local: provenant_core::HostId,
+    now: provenant_core::WallTime,
     mut run_terminal: impl FnMut(provenant_core::AttemptId) -> bool,
 ) -> Option<WakeScope> {
     use provenant_fabric_runtime::graph::{AttemptState, NodeState};
     let mut scope = None;
+    if checkpoint.nodes.iter().any(|node| !node.state.settled())
+        && crate::fabric::graph_execution::graph_work_due(checkpoint, now)
+    {
+        scope = Some(WakeScope::Local);
+    }
     for node in checkpoint.nodes.iter().filter(|node| !node.state.settled()) {
         let Some(attempt) = node.attempts.last() else {
             continue;
@@ -638,7 +645,8 @@ pub(in crate::fabric) fn reader_wake_scope(
     };
     let call = provenant_run::Request { clock, cancel };
     let mut store = None;
-    read_wake_scope(&checkpoint, context.identity.host, |attempt| {
+    let now = clock.wall_now().ok()?;
+    read_wake_scope(&checkpoint, context.identity.host, now, |attempt| {
         let opened = store.get_or_insert_with(|| {
             provenant_run::RunStore::open_read_only(&execution, &call)
                 .ok()

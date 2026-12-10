@@ -298,7 +298,7 @@ impl Store {
             i64::try_from(event.sequence).map_err(|_| Error::Invalid("run event sequence"))?;
             previous = event.sequence;
         }
-        self.write(request, VISIBLE, |tx| {
+        let latest = self.write(request, VISIBLE, |tx| {
             let current: i64 = tx
                 .query_row(
                     "SELECT sequence FROM run_event_cursors WHERE project=?1 AND host=?2",
@@ -387,7 +387,12 @@ impl Store {
                 )?;
             }
             u64::try_from(latest).map_err(|_| Error::Invalid("stored run cursor"))
-        })
+        })?;
+        // Each event recorded an attempt observation; wake the run waiters and followers.
+        if !incoming.is_empty() {
+            self.observed(true);
+        }
+        Ok(latest)
     }
 }
 

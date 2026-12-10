@@ -545,12 +545,13 @@ fn answer_delivery_reply(
         let commands = crate::output::command_prefix(&selected, &cwd);
         let at = SystemClock::new().wall_now()?;
         let mut oversized = Vec::new();
+        // The hint is settled only by a scan that finishes and finds nothing, and only
+        // if no answer was queued since this token was read.
+        let hint_token = answer_hint::token(root, &session);
         let page = {
             let Some(store) = Store::open_read_only(&resolved.roots.state, deadline)? else {
                 return Ok(None);
             };
-            // Clear before the scan so an answer queued during it re-marks.
-            answer_hint::clear(root, &session);
             select_answers(
                 &store,
                 &target,
@@ -565,7 +566,7 @@ fn answer_delivery_reply(
         // snapshot before opening a writer, which otherwise inherits it read-only.
         mark_oversized_answers(&resolved.roots.state, &target, &oversized, deadline)?;
         if page.items.is_empty() {
-            answer_hint::settle(root);
+            answer_hint::settle(root, &session, &hint_token);
             return Ok(None);
         }
         // An offered answer repeats until acknowledged, so the hint stays.
@@ -1952,14 +1953,25 @@ mod answer_delivery_tests {
                 &failure,
             )
         };
-        answer_hint::settle(&resolved.roots.state);
+        let state = &resolved.roots.state;
+        let settle = |session: &str| {
+            answer_hint::settle(state, session, &answer_hint::token(state, session))
+        };
+        // Settled for one session says nothing about another, or a never-settled one.
+        settle("other");
+        assert_eq!(answer_hint::read(state, "chair"), Hint::Unknown);
+        assert_eq!(call(), Ok(None));
+        assert!(failures.exists(), "a session never settled must scan");
+        std::fs::remove_file(&failures)?;
+        settle("chair");
         assert_eq!(call(), Ok(None));
         assert!(!failures.exists(), "a clear hint read the broken config");
-        answer_hint::mark(&resolved.roots.state, "chair");
-        assert_eq!(
-            answer_hint::read(&resolved.roots.state, "chair"),
-            Hint::Pending
-        );
+        // An answer queued after a scan began (its token taken) leaves the hint pending
+        // even when that scan then settles.
+        let started = answer_hint::token(state, "chair");
+        answer_hint::mark(state, "chair");
+        answer_hint::settle(state, "chair", &started);
+        assert_eq!(answer_hint::read(state, "chair"), Hint::Pending);
         assert_eq!(call(), Ok(None));
         assert!(failures.exists(), "a pending hint must scan");
         Ok(())

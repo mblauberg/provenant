@@ -162,32 +162,6 @@ impl Journal {
             && progress.last_success_micros > 0
             && (0..=freshness).contains(&age))
     }
-    pub(crate) fn drain_attempts(
-        &mut self,
-    ) -> Result<std::collections::BTreeSet<provenant_core::AttemptId>> {
-        let clock = SystemClock;
-        let cancel = CancelToken::new();
-        let request = Request {
-            clock: &clock,
-            cancel: &cancel,
-        };
-        let mut attempts = std::collections::BTreeSet::new();
-        loop {
-            let page = self
-                .store
-                .observations(self.project, self.cursor, REPLAY_PAGE, &request)?;
-            let full = page.items.len() == REPLAY_PAGE as usize;
-            for event in page.items {
-                self.cursor = event.cursor.seq;
-                if let Some(attempt) = event.lineage.attempt {
-                    attempts.insert(attempt);
-                }
-            }
-            if !page.truncated && !full {
-                return Ok(attempts);
-            }
-        }
-    }
     /// Replays all intervening records before waiting. Hints never advance a cursor.
     /// None marks a gap/expiry: the caller reconciles its authoritative source.
     pub(crate) fn next_pr(
@@ -199,12 +173,9 @@ impl Journal {
     ) -> Result<Option<Value>> {
         let deadline = Instant::now() + maximum;
         // Subscribe before the first replay so an append cannot fall between them.
-        let mut watcher = Watcher::subscribe(&provenant_os::changes::observed::watched(
+        let mut watcher = Watcher::subscribe(&[provenant_os::changes::observed::runs(
             self.roots.state.as_path(),
-            &[provenant_os::changes::observed::pull_request(
-                repository, number,
-            )],
-        ))?;
+        )])?;
         loop {
             if cancel.is_cancelled() {
                 return Ok(None);

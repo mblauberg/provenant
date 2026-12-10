@@ -146,7 +146,7 @@ fn stream(
     // initial read and registration. Hints are advisory; timeout rereads heal gaps.
     let mut watcher = if follow {
         Some(Watcher::subscribe(&[
-            provenant_os::changes::observed::watched_all(resolved.roots.state.as_path()),
+            provenant_os::changes::observed::all(resolved.roots.state.as_path()),
         ])?)
     } else {
         None

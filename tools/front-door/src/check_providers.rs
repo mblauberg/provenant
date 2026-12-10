@@ -444,6 +444,11 @@ fn live(
             mark_settlement_wait_expired(row);
             return Ok(());
         }
+        let seen = crate::status_wait::checkpoint_stamp(
+            &factory.context.roots.state,
+            factory.context.identity.project,
+            &name,
+        );
         let run = factory.graph(
             GraphInput::Status {
                 extra: Default::default(),
@@ -471,7 +476,13 @@ fn live(
             if let Some(outcome) = native_wait {
                 match outcome {
                     Ok(provenant_os::changes::watch::WaitOutcome::Changed) => {
-                        refresh_status = true;
+                        // Any graph's save wakes the project directory watch; reread
+                        // only when this graph's own checkpoint moved.
+                        refresh_status = crate::status_wait::checkpoint_stamp(
+                            &factory.context.roots.state,
+                            factory.context.identity.project,
+                            &name,
+                        ) != seen;
                     }
                     Ok(provenant_os::changes::watch::WaitOutcome::TimedOut) => {
                         refresh_status = factory

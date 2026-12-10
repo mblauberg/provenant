@@ -144,9 +144,7 @@ never applied by the report.
 `usage.jsonl` records never carry argument, prompt or result text, are
 best-effort single appends without a sync, and never create a state root. An I/O
 error drops the event, and a crash may lose the last few. Each record carries the
-command's `cpu_ms` (itself and its finished children) and, when non-zero, its
-`effects`: child processes started, durable syncs and exclusive locks taken. A
-no-op hook and a named read must record none.
+command's `cpu_ms` (itself and its finished children).
 - Why: counting demand must not leak work content or slow a command; a sync per
   record cost more than most commands it counted.
 

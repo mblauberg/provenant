@@ -30,7 +30,6 @@ fn event_line(
         outcome: None,
         duration_ms: 1,
         cpu_ms: None,
-        effects: Default::default(),
         timestamp: timestamp.into(),
         trace: project_trace(project),
         account_identity: AccountIdentity::no_provider_account(),

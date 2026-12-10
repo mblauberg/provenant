@@ -493,11 +493,12 @@ mod graph_writer_admission_tests {
         let checkpoint = graph::FileJournal::read_checkpoint(&roots.state, project, "behind")?
             .ok_or("checkpoint")?;
         let local = context.identity.host;
+        let now = clock.wall_now()?;
 
         // A running lane is a pure snapshot: the run store is asked, and says no.
         let mut asked = Vec::new();
         assert_eq!(
-            read_wake_scope(&checkpoint, local, |id| {
+            read_wake_scope(&checkpoint, local, now, |id| {
                 asked.push(id);
                 false
             }),
@@ -506,13 +507,22 @@ mod graph_writer_admission_tests {
         assert_eq!(asked, [attempt]);
         // The run store has settled the attempt and the graph has not followed.
         assert_eq!(
-            read_wake_scope(&checkpoint, local, |_| true),
+            read_wake_scope(&checkpoint, local, now, |_| true),
             Some(WakeScope::Local)
         );
+        // A running lane is also read when its checkpoint has an elapsed timer.
+        let mut timed = checkpoint.clone();
+        timed.wake_at = Some(now);
+        assert_eq!(
+            read_wake_scope(&timed, local, now, |_| false),
+            Some(WakeScope::Local)
+        );
+        timed.cancelled = true;
+        assert_eq!(read_wake_scope(&timed, local, now, |_| false), None);
         // An attempt on another host is read by waking, and needs no run store.
         let other = provenant_core::HostId::from_bytes([2; 16]);
         assert_eq!(
-            read_wake_scope(&checkpoint, other, |_| panic!(
+            read_wake_scope(&checkpoint, other, now, |_| panic!(
                 "a peer's run store is not read"
             )),
             Some(WakeScope::Peer)
@@ -522,7 +532,7 @@ mod graph_writer_admission_tests {
         for node in &mut settled.nodes {
             node.state = graph::NodeState::Succeeded;
         }
-        assert_eq!(read_wake_scope(&settled, local, |_| true), None);
+        assert_eq!(read_wake_scope(&settled, local, now, |_| true), None);
         Ok(())
     }
 
