@@ -32,6 +32,9 @@ type Response = (CommandResult<Value>, String);
 #[derive(Serialize, Deserialize)]
 struct Request {
     input: Value,
+    /// The caller's output flags: `internal` commands take none of their own.
+    json: bool,
+    full: bool,
     chair: Option<provenant_records::custody::HolderProcess>,
     invoker: Vec<provenant_supervisor::census::ProcessIdentity>,
 }
@@ -72,14 +75,11 @@ pub(crate) fn run(input: &Value, globals: &Globals) -> Option<u8> {
             argv.extend([flag.into(), path.into()]);
         }
     }
-    for (flag, given) in [("--json", globals.json), ("--full", globals.full)] {
-        if given {
-            argv.push(flag.into());
-        }
-    }
     argv.extend(["internal".into(), "graph-launch".into()]);
     let request = serde_json::to_vec(&Request {
         input: input.clone(),
+        json: globals.json,
+        full: globals.full,
         chair: provenant_cli::fabric::chair_process(),
         invoker: worktrees::invoking_processes(),
     })
@@ -110,12 +110,17 @@ pub(crate) fn run(input: &Value, globals: &Globals) -> Option<u8> {
 struct Reports {
     latest: Option<Response>,
     warnings: Vec<(Warning, bool)>,
+    refusal: Option<String>,
 }
 
 impl Reports {
     /// Keep one report and say how much longer another is worth waiting for.
     fn receive(&mut self, line: &[u8]) -> Option<Duration> {
-        let report: Report = serde_json::from_slice(line).ok()?;
+        let Ok(report) = serde_json::from_slice::<Report>(line) else {
+            // A worker that could not start the launch prints its refusal.
+            self.refusal = Some(String::from_utf8_lossy(line).trim().to_owned());
+            return None;
+        };
         self.latest = Some((report.result, report.human));
         self.warnings.extend(report.warnings);
         (!report.finished).then_some(SETTLE)
@@ -136,7 +141,13 @@ impl Reports {
                     input,
                     Outcome::Error,
                     provenant_run::ErrorKind::LaunchUnknown.code(),
-                    "the launch process ended without a readable report",
+                    &match self.refusal {
+                        Some(refusal) => format!(
+                            "the launch process did not start the launch: {}",
+                            provenant_core::bounded_line(&refusal, 512)
+                        ),
+                        None => "the launch process ended without a report".to_owned(),
+                    },
                 )
             }
         })
@@ -204,6 +215,12 @@ pub(crate) fn work(globals: &Globals, workers: &'static dyn WorkerObserver) -> u
     };
     provenant_cli::fabric::adopt_chair_process(request.chair);
     worktrees::adopt_invoker(request.invoker);
+    let globals = &Globals {
+        json: request.json,
+        full: request.full,
+        state_dir: globals.state_dir.clone(),
+        project: globals.project.clone(),
+    };
     let input = request.input;
     let saved = Mutex::new(None);
     let (result, human) = std::thread::scope(|scope| {
@@ -337,9 +354,19 @@ mod tests {
     }
 
     #[test]
+    fn a_worker_that_cannot_start_the_launch_says_why() {
+        let mut reports = Reports::default();
+        assert_eq!(reports.receive(b"flag refused\n"), None);
+        let (result, _) = reports.conclude(&json!({}), false);
+        assert!(result.error.unwrap().message.contains("flag refused"));
+    }
+
+    #[test]
     fn a_truncated_request_is_refused() {
         let request = serde_json::to_vec(&Request {
             input: json!({"name": "lane"}),
+            json: true,
+            full: false,
             chair: None,
             invoker: worktrees::invoking_processes(),
         })
