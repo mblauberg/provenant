@@ -1,6 +1,8 @@
 //! Temporary and provider-private state retention after terminal settlement.
 use crate::reclaim::Reclaimable;
-use crate::scratch_proof::{Disposable, Excluded, Provider, Verdict, prove, view_status};
+use crate::scratch_proof::{
+    Budget, Excluded, Provider, Removal, Verdict, pinned, prove, view_status,
+};
 use crate::{
     artifacts::{seal, subdir},
     *,
@@ -856,8 +858,9 @@ impl RunStore {
                                 Some(Excluded::new(&attempt, &_publication, _writer.as_ref())),
                                 Some(&record),
                                 Provider::Unknown,
+                                &Budget::new(call.cancel, allowance()),
                             )? {
-                                Verdict::Disposable(proof) => proof,
+                                Verdict::Remove(proof) => proof,
                                 Verdict::Keep(keep) => {
                                     report.kept.push(ProviderStateIssue {
                                         path: temporary.clone(),
@@ -866,7 +869,7 @@ impl RunStore {
                                     return Ok(());
                                 }
                             };
-                            collect_temporary(
+                            let done = collect_temporary(
                                 &proof,
                                 &scratch,
                                 &temporary,
@@ -875,11 +878,7 @@ impl RunStore {
                                 &mut temporary_sizes,
                                 &|| scan.permits(call),
                             )?;
-                            if !dry_run
-                                && scratch
-                                    .metadata_at(OsStr::new("tmp"), false)
-                                    .is_err_and(|error| error.is_not_found())
-                            {
+                            if done {
                                 self.write(call, |tx| {
                                 tx.execute(
                                     "UPDATE attempts SET tmp_retained=0 WHERE id=?1 AND project=?2 AND terminal=1",
@@ -1336,8 +1335,15 @@ impl RunStore {
             }
             _ => None,
         };
-        let proof = match prove(parsed, excluded, unproven.record, Provider::Recorded)? {
-            Verdict::Disposable(proof) => proof,
+        let budget = Budget::new(call.cancel, unproven.allowance);
+        let proof = match prove(
+            parsed,
+            excluded,
+            unproven.record,
+            Provider::Recorded,
+            &budget,
+        )? {
+            Verdict::Remove(proof) => proof,
             Verdict::Keep(keep) => {
                 report.kept.push(ProviderStateIssue {
                     path: temporary,
@@ -1346,7 +1352,7 @@ impl RunStore {
                 return Ok(());
             }
         };
-        if let Err(error) = collect_temporary(
+        match collect_temporary(
             &proof,
             &scratch,
             &temporary,
@@ -1355,25 +1361,22 @@ impl RunStore {
             sizes,
             &keep_going,
         ) {
-            if retention_interrupted(&error) {
-                return Err(error);
+            Err(error) => {
+                if retention_interrupted(&error) {
+                    return Err(error);
+                }
+                record_issue(report, temporary, &error);
             }
-            record_issue(report, temporary, &error);
-            return Ok(());
-        }
-        // A held Cargo lock keeps the tree without an error.
-        if !dry_run
-            && scratch
-                .metadata_at(OsStr::new("tmp"), false)
-                .is_err_and(|error| error.is_not_found())
-        {
-            self.clear_grace_marker(id, attempt.as_ref(), unproven.record, call)?;
+            // A held Cargo lock or a preview leaves the marker, without an error.
+            Ok(false) => {}
+            Ok(true) => self.clear_grace_marker(id, attempt.as_ref(), unproven.record, call)?,
         }
         Ok(())
     }
 
-    /// Clear the retained marker of an attempt whose `tmp` is gone, unless it
-    /// still owes Git ref cleanup: the marker also drives those retries.
+    /// Clear the retained marker of an attempt whose `tmp` is gone or trimmed to
+    /// its private Git, unless it still owes Git ref cleanup: the marker also
+    /// drives those retries.
     fn clear_grace_marker(
         &self,
         id: &str,
@@ -1794,19 +1797,11 @@ fn issue(report: &mut PayloadReport, path: PathBuf, error: &RunError) {
     }
 }
 
-/// Whether the attempt's payload holds anything custody still needs: the shared
-/// scratch proof, taken under the locks `excluded` names. A view whose binding
-/// is permanent says nothing by its presence, so the proof reads the work in it.
+/// Whether the attempt's payload must stay whole because settlement keeps its
+/// private view for a person or has not finished with it: the shared scratch
+/// proof's check that runs no Git, taken under the locks `excluded` names.
 fn pinned_payload(excluded: Excluded<'_>, record: &AttemptRecord) -> Result<bool> {
-    Ok(matches!(
-        prove(
-            record.attempt_id,
-            Some(excluded),
-            Some(record),
-            Provider::Unknown
-        )?,
-        Verdict::Keep(_)
-    ))
+    pinned(record.attempt_id, excluded, record)
 }
 
 /// Entries and time the advisory size reads (ranking, deferred bytes) share.
@@ -2398,15 +2393,18 @@ pub(crate) fn collect_empty_scratch_root(scratch: &Directory) -> Result<()> {
     Ok(())
 }
 
+/// Free what `proof` allows of an attempt's `tmp`, or measure it for a preview.
+/// Returns whether nothing is left owed: the removal ran to the end, so the
+/// retained marker may go. A preview, or a Cargo lock that keeps the tree, owes it.
 fn collect_temporary(
-    proof: &Disposable<'_>,
+    proof: &Removal<'_>,
     scratch: &Directory,
     path: &std::path::Path,
     dry_run: bool,
     report: &mut ProviderStateGc,
     preview_sizes: &mut provenant_os::disk::DiskReport,
     keep_going: &dyn Fn() -> bool,
-) -> Result<()> {
+) -> Result<bool> {
     if !keep_going() {
         return Err(RunError::Cancelled);
     }
@@ -2419,7 +2417,7 @@ fn collect_temporary(
                 crate::short_temporary::remove(path);
                 collect_empty_scratch_root(scratch)?;
             }
-            return Ok(());
+            return Ok(!dry_run);
         }
         Err(error) => return Err(error.into()),
     };
@@ -2433,7 +2431,7 @@ fn collect_temporary(
                     path: path.into(),
                     reason: "Cargo lock held or tmp could not be probed".into(),
                 });
-                return Ok(());
+                return Ok(false);
             }
         }
     } else {
@@ -2444,7 +2442,12 @@ fn collect_temporary(
         // each attempt. Size errors are explicit lower bounds only.
         preview_sizes.entries.clear();
         let measured = preview_sizes;
-        measured.measure_at("attempt_tmp", scratch, name, path);
+        match proof {
+            Removal::Free(_) => {
+                measured.measure_at("attempt_tmp", scratch, name, path);
+            }
+            Removal::Trim(proof) => measure_trim(proof, scratch, path, measured)?,
+        }
         for error in measured.errors.drain(..) {
             report.errors.push(ProviderStateIssue {
                 path: error.path,
@@ -2456,9 +2459,14 @@ fn collect_temporary(
         })
     } else {
         let mut bytes = 0;
-        let result = crate::artifacts::remove_unreserved_terminal_temporary(
-            proof, scratch, path, keep_going, &mut bytes,
-        );
+        let result = match proof {
+            Removal::Free(proof) => crate::artifacts::remove_unreserved_terminal_temporary(
+                proof, scratch, path, keep_going, &mut bytes,
+            ),
+            Removal::Trim(proof) => crate::artifacts::trim_terminal_temporary(
+                proof, scratch, path, keep_going, &mut bytes,
+            ),
+        };
         if result.is_err() && bytes > 0 {
             report.partial_tmp.push(AttemptTmpRemoval {
                 path: path.into(),
@@ -2469,12 +2477,42 @@ fn collect_temporary(
         scratch.sync()?;
         bytes
     };
-    report.attempt_tmp.push(AttemptTmpRemoval {
-        path: path.into(),
-        bytes,
-    });
-    if !dry_run {
+    // A view already trimmed to its private Git has nothing more to report.
+    if bytes > 0 || matches!(proof, Removal::Free(_)) {
+        report.attempt_tmp.push(AttemptTmpRemoval {
+            path: path.into(),
+            bytes,
+        });
+    }
+    if !dry_run && matches!(proof, Removal::Free(_)) {
         collect_empty_scratch_root(scratch)?;
+    }
+    Ok(!dry_run)
+}
+
+/// Measure what a trim would free: every entry of `tmp` but the bound
+/// candidate, and every entry of the candidate but its private Git. Reads only.
+fn measure_trim(
+    proof: &crate::scratch_proof::Trimmable<'_>,
+    scratch: &Directory,
+    path: &std::path::Path,
+    measured: &mut provenant_os::disk::DiskReport,
+) -> Result<()> {
+    let tmp = scratch.open_verified_directory(OsStr::new("tmp"))?;
+    let candidate = OsStr::new(proof.candidate());
+    for entry in tmp.entries()? {
+        let entry = entry?;
+        if entry != candidate {
+            measured.measure_at("attempt_tmp", &tmp, &entry, &path.join(&entry));
+            continue;
+        }
+        let held = tmp.open_verified_directory(&entry)?;
+        for part in held.entries()? {
+            let part = part?;
+            if part != OsStr::new("git-common") && part != OsStr::new("git-objects") {
+                measured.measure_at("attempt_tmp", &held, &part, &path.join(&entry).join(&part));
+            }
+        }
     }
     Ok(())
 }

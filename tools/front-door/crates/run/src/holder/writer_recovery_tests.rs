@@ -464,6 +464,13 @@ fn settlement_finish_case(
         native_status()?.is_empty(),
         "{case}: native Git state must be clean"
     );
+    let probe = || {
+        crate::scratch_proof::probe(
+            &attempt,
+            &crate::scratch_proof::Budget::cancellable(&cancel),
+        )
+    };
+    use crate::scratch_proof::Probe;
 
     let pin = crate::objects::import_pin(scope.attempt, launch.base);
     fixture.git(&["update-ref", &pin, &launch.base.to_string()])?;
@@ -527,10 +534,7 @@ fn settlement_finish_case(
         let marker = attempt.current_path()?.join("retained-index.json");
         let aside = marker.with_extension("aside");
         std::fs::rename(&marker, &aside)?;
-        assert_eq!(
-            crate::writer::host_work(&attempt)?,
-            crate::writer::HostWork::Outstanding
-        );
+        assert_eq!(probe()?, Probe::Trim);
         std::fs::rename(&aside, &marker)?;
         assert_eq!(private_git(&["show", ":base.txt"])?, staged_contents.trim());
         assert_eq!(std::fs::read_to_string(&staged_file)?, base_contents);
@@ -569,10 +573,7 @@ fn settlement_finish_case(
             retained,
             "unfinished clean work retains scratch after release"
         );
-        assert_eq!(
-            crate::writer::host_work(&attempt)?,
-            crate::writer::HostWork::Held
-        );
+        assert_eq!(probe()?, Probe::Free);
         host_store_decides(&attempt, &candidate, &fixture, &private_git)?;
     }
     assert!(
@@ -602,18 +603,17 @@ fn settlement_finish_case(
             !store.temporary_retained(id, &call)?,
             "{case}: kept work is not cleanup debt"
         );
-        // A guardian settles without the marker, so the index itself decides.
+        // A guardian settles without the marker, so the index itself decides:
+        // the private Git stays whole and the rest of tmp goes.
         let marker = attempt_path.join("retained-index.json");
         let aside = marker.with_extension("aside");
         std::fs::rename(&marker, &aside)?;
+        assert!(reconcile_frees()?, "{case}: a trim is a removal");
         assert!(
-            !reconcile_frees()?,
-            "{case}: reconcile freed a staged index"
-        );
-        assert!(
-            candidate.is_dir(),
+            candidate.join("git-common").is_dir() && candidate.join("git-objects").is_dir(),
             "{case}: reconcile removed a staged index"
         );
+        assert_eq!(private_git(&["show", ":base.txt"])?, staged_contents.trim());
         // Reading the view writes nothing to the attempt, even for a preview,
         // so a kill mid-read leaves nothing behind.
         let listing = |dir: &std::path::Path| -> std::result::Result<Vec<String>, Box<dyn std::error::Error>> {
@@ -639,15 +639,18 @@ fn settlement_finish_case(
                 &crate::RetentionScan::default(),
             )?;
             assert!(report.attempt_tmp.is_empty(), "{case}: {report:?}");
-            assert!(candidate.is_dir(), "{case}: GC removed a staged index");
+            assert!(
+                candidate.join("git-common").is_dir(),
+                "{case}: GC removed a staged index"
+            );
             assert_eq!(listing(&attempt_path)?, before, "{case}: dry_run={dry_run}");
         }
         // Even a read-only attempt directory leaves the verdict intact.
         use std::os::unix::fs::PermissionsExt as _;
         std::fs::set_permissions(&attempt_path, std::fs::Permissions::from_mode(0o500))?;
-        let verdict = crate::writer::host_work(&attempt);
+        let verdict = probe();
         std::fs::set_permissions(&attempt_path, std::fs::Permissions::from_mode(0o700))?;
-        assert_eq!(verdict?, crate::writer::HostWork::Outstanding);
+        assert_eq!(verdict?, Probe::Trim);
         std::fs::rename(&aside, &marker)?;
     } else {
         // An unfinished merge is kept for a person even though the index is clean.
@@ -684,15 +687,28 @@ fn settlement_finish_case(
             "{case}: reconcile removed an unreadable view"
         );
         std::fs::rename(&aside, &objects)?;
-        // Work the host lacks outranks everything else a reconcile may see.
-        let stash = candidate.join("git-common/refs/stash");
-        std::fs::write(&stash, format!("{}\n", "2".repeat(40)))?;
+        // An object the host lacks keeps the view's Git, whatever else is true.
+        let work = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        let oid = private_git(&["hash-object", "-w", work.to_str().ok_or("path")?])?;
+        let loose = candidate
+            .join("git-objects")
+            .join(&oid[..2])
+            .join(&oid[2..]);
         assert!(
-            !reconcile_frees()?,
-            "{case}: reconcile freed a stash the host lacks"
+            loose.is_file(),
+            "{case}: the fixture must hold a loose object"
         );
-        assert!(candidate.is_dir(), "{case}: reconcile removed a stash");
-        std::fs::remove_file(&stash)?;
+        std::fs::create_dir(candidate.join("target"))?;
+        assert!(reconcile_frees()?, "{case}: a trim is a removal");
+        assert!(
+            loose.is_file(),
+            "{case}: reconcile removed an object the host lacks"
+        );
+        assert!(
+            !candidate.join("target").exists(),
+            "{case}: the trim left build output"
+        );
+        std::fs::remove_file(&loose)?;
         // Ordinary success still frees its scratch through reconciliation.
         assert!(
             reconcile_frees()?,
@@ -706,21 +722,43 @@ fn settlement_finish_case(
 
 type Fallible<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-/// The host's own object store decides whether a finished view holds work, never
-/// the lane's: each change below is work the host lacks (or a view that cannot be
-/// trusted), and each is undone, so the view must be freed again at the end.
+/// The invariant: deleting scratch never deletes a Git object the host lacks.
+/// Each change below puts one kind of private work, or one doubt, in the view.
+/// The view's Git must then survive (a trim), or the view must be unreadable and
+/// kept whole; each is undone, so the view is freed whole again at the end.
 fn host_store_decides(
     attempt: &Directory,
     candidate: &std::path::Path,
     fixture: &crate::delivery_tests::PrepareFixture,
     private_git: &dyn Fn(&[&str]) -> Fallible<String>,
 ) -> Fallible<()> {
-    use crate::writer::{HostWork, host_work};
+    use crate::scratch_proof::{Budget, Keep, Probe, probe};
+    let cancel = CancelToken::new();
+    let verdict = || -> Fallible<Probe> { Ok(probe(attempt, &Budget::cancellable(&cancel))?) };
+    let freed = |label: &str| -> Fallible<()> {
+        assert_eq!(verdict()?, Probe::Free, "{label}");
+        Ok(())
+    };
+    let trimmed = |label: &str| -> Fallible<()> {
+        assert_eq!(verdict()?, Probe::Trim, "{label}");
+        Ok(())
+    };
+    let unreadable = |label: &str| -> Fallible<()> {
+        assert!(
+            matches!(verdict()?, Probe::Keep(Keep::Unreadable(_))),
+            "{label}"
+        );
+        Ok(())
+    };
     let common = candidate.join("git-common");
+    let registration = common.join("worktrees/lane");
     let head = private_git(&["rev-parse", "HEAD"])?;
     let tree = private_git(&["rev-parse", "HEAD^{tree}"])?;
-    let commit = |message: &str| {
-        private_git(&[
+    // A commit only the view's own store has, loose there.
+    let mut serial = 0;
+    let mut work = || -> Fallible<(String, std::path::PathBuf)> {
+        serial += 1;
+        let oid = private_git(&[
             "-c",
             "user.name=t",
             "-c",
@@ -730,61 +768,96 @@ fn host_store_decides(
             "-p",
             &head,
             "-m",
-            message,
-        ])
+            &format!("private work {serial}"),
+        ])?;
+        let loose = candidate
+            .join("git-objects")
+            .join(&oid[..2])
+            .join(&oid[2..]);
+        assert!(loose.is_file(), "the commit must be loose in the view");
+        Ok((oid, loose))
     };
-    let kept = |label: &str| -> std::result::Result<(), Box<dyn std::error::Error>> {
-        assert_eq!(host_work(attempt)?, HostWork::Outstanding, "{label}");
-        Ok(())
-    };
-    let freed = |label: &str| -> std::result::Result<(), Box<dyn std::error::Error>> {
-        assert_eq!(host_work(attempt)?, HostWork::Held, "{label}");
-        Ok(())
-    };
-    // An amended or rebased commit only the lane's store has was replaced on purpose.
-    let lost = commit("amended")?;
-    freed("an amended commit")?;
-    // The host's own stash, copied at launch, is not work.
-    let host_tree = fixture.git_text(&["rev-parse", "HEAD^{tree}"])?;
-    let host_head = fixture.git_text(&["rev-parse", "HEAD"])?;
-    let host_stash = fixture.git_text(&[
-        "commit-tree",
-        &host_tree,
-        "-p",
-        &host_head,
-        "-m",
-        "host stash",
-    ])?;
-    private_git(&["update-ref", "--create-reflog", "refs/stash", &host_stash])?;
-    freed("the host's stash")?;
-    private_git(&["update-ref", "-d", "refs/stash"])?;
-    // Anything the host lacks is work, wherever the lane put it.
-    private_git(&["update-ref", "--create-reflog", "refs/stash", &lost])?;
-    kept("a stash")?;
+    freed("a view the host holds whole")?;
+
+    // Every kind of private work keeps the view's own Git, however it is named.
+    let (oid, loose) = work()?;
+    trimmed("a dropped commit no ref names")?;
+    private_git(&["update-ref", "refs/heads/side", &oid])?;
+    trimmed("a commit on a side branch")?;
+    private_git(&["update-ref", "-d", "refs/heads/side"])?;
+    private_git(&["update-ref", "refs/tags/rescued", &oid])?;
+    trimmed("a tag")?;
+    private_git(&["update-ref", "-d", "refs/tags/rescued"])?;
+    private_git(&["update-ref", "--create-reflog", "refs/stash", &oid])?;
     private_git(&["update-ref", "refs/stash", &head])?;
-    kept("an older stash entry")?;
+    trimmed("an older stash entry")?;
     private_git(&["update-ref", "-d", "refs/stash"])?;
-    freed("no stash")?;
-    for reference in ["refs/heads/side", "refs/tags/rescued", "refs/notes/n"] {
-        private_git(&["update-ref", reference, &lost])?;
-        kept(reference)?;
-        private_git(&["pack-refs", "--all"])?;
-        kept(&format!("{reference} packed"))?;
-        private_git(&["update-ref", "-d", reference])?;
-        freed(reference)?;
-    }
-    // Both HEADs are tips: a detached one names a commit no ref may.
-    let registration = common.join("worktrees/lane");
     for path in [common.join("HEAD"), registration.join("HEAD")] {
         let original = std::fs::read(&path)?;
-        std::fs::write(&path, format!("{lost}\n"))?;
-        kept(&format!("detached {}", path.display()))?;
+        std::fs::write(&path, format!("{oid}\n"))?;
+        trimmed(&format!("detached {}", path.display()))?;
         std::fs::write(&path, original)?;
-        freed("restored HEAD")?;
     }
-    // An index the registration keeps for itself is checked too.
+    std::fs::remove_file(&loose)?;
+    freed("the private work gone")?;
+    // A packed object is private work too, and a pack that cannot be listed is not held.
+    let (oid, loose) = work()?;
+    private_git(&["update-ref", "refs/heads/packed", &oid])?;
+    private_git(&["repack", "-a", "-d", "-l", "-q"])?;
+    assert!(!loose.exists(), "the commit must be packed");
+    private_git(&["update-ref", "-d", "refs/heads/packed"])?;
+    trimmed("a packed object")?;
+    let pack = candidate.join("git-objects/pack");
+    let index = std::fs::read_dir(&pack)?
+        .map(|entry| entry.map(|entry| entry.path()))
+        .collect::<std::result::Result<Vec<_>, _>>()?
+        .into_iter()
+        .find(|path| path.extension().is_some_and(|extension| extension == "idx"))
+        .ok_or("the pack has no index")?;
+    let aside = index.with_extension("aside");
+    std::fs::rename(&index, &aside)?;
+    trimmed("a pack without an index")?;
+    std::fs::rename(&aside, &index)?;
+    for entry in std::fs::read_dir(&pack)? {
+        std::fs::remove_file(entry?.path())?;
+    }
+    freed("the packed work gone")?;
+
+    // A host ref reaching a tip whose tree the host has lost, while the view has
+    // it: the view's copy is the only one left.
+    let objects = fixture.writer.project.join(".git/objects");
+    let scratch = tempfile::tempdir()?;
+    let file = scratch.path().join("tip");
+    std::fs::write(&file, "tip")?;
+    let blob = fixture.git_text(&["hash-object", "-w", file.to_str().ok_or("path")?])?;
+    fixture.git_text(&[
+        "update-index",
+        "--add",
+        "--cacheinfo",
+        &format!("100644,{blob},tip.txt"),
+    ])?;
+    let tip_tree = fixture.git_text(&["write-tree"])?;
+    fixture.git_text(&["read-tree", "HEAD"])?;
+    let tip = fixture.git_text(&["commit-tree", &tip_tree, "-m", "tip"])?;
+    fixture.git_text(&["update-ref", "refs/heads/reach", &tip])?;
+    let loose_in = |root: &std::path::Path, oid: &str| root.join(&oid[..2]).join(&oid[2..]);
+    for oid in [&blob, &tip_tree, &tip] {
+        let copy = loose_in(&candidate.join("git-objects"), oid);
+        std::fs::create_dir_all(copy.parent().ok_or("fan-out")?)?;
+        std::fs::copy(loose_in(&objects, oid), copy)?;
+    }
+    freed("a host ref reaching a tip the host holds whole")?;
+    let lost = loose_in(&objects, &tip_tree);
+    let saved = std::fs::read(&lost)?;
+    std::fs::remove_file(&lost)?;
+    trimmed("a host ref reaching a tip whose tree the host lost")?;
+    std::fs::write(&lost, saved)?;
+    fixture.git_text(&["update-ref", "-d", "refs/heads/reach"])?;
+    freed("the tree back in the host")?;
+
+    // An index that is not the settled head's, in either place, is staged work.
     let original = std::fs::read(common.join("index"))?;
-    let empty = private_git(&["hash-object", "-w", "/dev/null"])?;
+    let empty = fixture.git_text(&["hash-object", "-w", "/dev/null"])?;
     private_git(&[
         "update-index",
         "--add",
@@ -792,29 +865,49 @@ fn host_store_decides(
         &format!("100644,{empty},added.txt"),
     ])?;
     let staged = std::fs::read(common.join("index"))?;
+    trimmed("a staged index")?;
     std::fs::write(common.join("index"), &original)?;
     std::fs::write(registration.join("index"), staged)?;
-    kept("a staged registration index")?;
+    trimmed("a staged registration index")?;
     std::fs::remove_file(registration.join("index"))?;
     freed("no registration index")?;
-    // A Git operation under way is kept for a person to resume.
+    // A Git operation under way, or an index being written, is open work.
     for marker in ["CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_START"] {
         for directory in [&common, &registration] {
             std::fs::write(directory.join(marker), format!("{head}\n"))?;
-            kept(marker)?;
+            trimmed(marker)?;
             std::fs::remove_file(directory.join(marker))?;
         }
     }
-    freed("operations finished")?;
+    for directory in [&common, &registration] {
+        std::fs::write(directory.join("index.lock"), "")?;
+        trimmed("an index.lock")?;
+        std::fs::remove_file(directory.join("index.lock"))?;
+    }
+    // A split index is not read: the view's Git stays.
+    private_git(&["update-index", "--split-index"])?;
+    let shared = std::fs::read_dir(&common)?
+        .map(|entry| entry.map(|entry| entry.path()))
+        .collect::<std::result::Result<Vec<_>, _>>()?
+        .into_iter()
+        .filter(|path| {
+            path.file_name()
+                .is_some_and(|name| name.to_string_lossy().starts_with("sharedindex."))
+        })
+        .collect::<Vec<_>>();
+    assert!(
+        !shared.is_empty(),
+        "the fixture must really split its index"
+    );
+    trimmed("a split index")?;
+    private_git(&["update-index", "--no-split-index"])?;
+    for path in shared {
+        std::fs::remove_file(path)?;
+    }
+    freed("an index that is no longer split")?;
+
     // Anything missing that should be there is unreadable, never held.
-    let unreadable = |label: &str| -> std::result::Result<(), Box<dyn std::error::Error>> {
-        assert!(
-            matches!(host_work(attempt)?, HostWork::Unreadable(_)),
-            "{label}"
-        );
-        Ok(())
-    };
-    let swap = |name: &str, replace: bool| -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let swap = |name: &str, replace: bool| -> Fallible<()> {
         let path = candidate.join(name);
         let aside = candidate.join(format!("{name}.aside"));
         std::fs::rename(&path, &aside)?;
@@ -842,83 +935,24 @@ fn host_store_decides(
     unreadable("a swapped candidate")?;
     std::fs::remove_dir(candidate)?;
     std::fs::rename(&moved, candidate)?;
-    // A split index is read through its shared part: clean it is freed, staged it is kept.
-    private_git(&["update-index", "--split-index"])?;
-    assert!(
-        std::fs::read_dir(&common)?.any(|entry| {
-            entry.is_ok_and(|entry| {
-                entry
-                    .file_name()
-                    .to_string_lossy()
-                    .starts_with("sharedindex.")
-            })
-        }),
-        "the fixture must really split its index"
-    );
-    freed("a clean split index")?;
-    let empty = private_git(&["hash-object", "-w", "/dev/null"])?;
-    private_git(&[
-        "update-index",
-        "--add",
-        "--cacheinfo",
-        &format!("100644,{empty},added.txt"),
-    ])?;
-    kept("a staged split index")?;
-    private_git(&["update-index", "--force-remove", "added.txt"])?;
-    private_git(&["update-index", "--no-split-index"])?;
-    freed("an index that is no longer split")?;
-    host_store_is_complete(fixture, private_git, &freed, &unreadable)?;
+    // A proof that runs out of budget, or is cancelled, proves nothing: kept, retried.
+    let stopped = CancelToken::new();
+    stopped.cancel();
+    for budget in [
+        Budget::new(&cancel, std::time::Duration::ZERO),
+        Budget::cancellable(&stopped),
+    ] {
+        assert!(
+            matches!(probe(attempt, &budget)?, Probe::Keep(Keep::Unreadable(_))),
+            "a spent budget or a cancelled pass"
+        );
+    }
     host_borrows_nothing_from_the_run_store(attempt, fixture, &freed, &unreadable)?;
     freed("everything restored")?;
     Ok(())
 }
 
 type Check<'a> = &'a dyn Fn(&str) -> Fallible<()>;
-type PrivateGit<'a> = &'a dyn Fn(&[&str]) -> Fallible<String>;
-
-/// A tip must be complete in the host, not just present: a commit whose tree or a
-/// file is missing cannot give the work back. Reachability is not required.
-fn host_store_is_complete(
-    fixture: &crate::delivery_tests::PrepareFixture,
-    private_git: PrivateGit<'_>,
-    freed: Check<'_>,
-    unreadable: Check<'_>,
-) -> Fallible<()> {
-    let objects = fixture.writer.project.join(".git/objects");
-    let scratch = tempfile::tempdir()?;
-    // A commit on no host ref, with its own tree and file, all loose in the host.
-    let make = |label: &str| -> Fallible<(String, String, String)> {
-        let file = scratch.path().join(label);
-        std::fs::write(&file, label)?;
-        let blob = fixture.git_text(&["hash-object", "-w", file.to_str().ok_or("path")?])?;
-        fixture.git_text(&[
-            "update-index",
-            "--add",
-            "--cacheinfo",
-            &format!("100644,{blob},{label}.txt"),
-        ])?;
-        let tree = fixture.git_text(&["write-tree"])?;
-        fixture.git_text(&["read-tree", "HEAD"])?;
-        let commit = fixture.git_text(&["commit-tree", &tree, "-m", label])?;
-        Ok((commit, tree, blob))
-    };
-    let loose = |oid: &str| objects.join(&oid[..2]).join(&oid[2..]);
-    let (commit, _, _) = make("complete")?;
-    private_git(&["update-ref", "refs/heads/complete", &commit])?;
-    freed("a complete commit no host ref reaches")?;
-    private_git(&["update-ref", "-d", "refs/heads/complete"])?;
-    let (commit, tree, _) = make("no-tree")?;
-    private_git(&["update-ref", "refs/heads/incomplete", &commit])?;
-    std::fs::remove_file(loose(&tree))?;
-    unreadable("a tip whose tree the host lacks")?;
-    private_git(&["update-ref", "-d", "refs/heads/incomplete"])?;
-    let (commit, _, blob) = make("no-file")?;
-    private_git(&["update-ref", "refs/heads/incomplete", &commit])?;
-    std::fs::remove_file(loose(&blob))?;
-    unreadable("a tip whose file the host lacks")?;
-    private_git(&["update-ref", "-d", "refs/heads/incomplete"])?;
-    freed("no incomplete tip")
-}
 
 /// The host's own store answers, so it must not borrow from the run store, however
 /// it is spelled or nested; an ordinary reference clone elsewhere is fine.
@@ -4836,9 +4870,17 @@ fn settlement_fault_modes(modes: &[&str]) -> std::result::Result<(), Box<dyn std
                         candidate.is_dir(),
                         "{mode}: the pass freed staged work: {found:?}"
                     );
-                    assert_eq!(
-                        crate::writer::host_work(&attempt)?,
-                        crate::writer::HostWork::Outstanding
+                    assert!(
+                        matches!(
+                            crate::scratch_proof::probe(
+                                &attempt,
+                                &crate::scratch_proof::Budget::cancellable(&cancel),
+                            )?,
+                            crate::scratch_proof::Probe::Keep(
+                                crate::scratch_proof::Keep::Outstanding(_)
+                            )
+                        ),
+                        "{mode}: the retained marker holds the staged view"
                     );
                 } else {
                     // The same pass with a clean view reaches its removal, so the

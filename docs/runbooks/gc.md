@@ -58,12 +58,16 @@ provenant --project /absolute/path/to/repo gc --apply --json
 
 A writer's private Git (`<state>/attempt-scratch/<attempt>/tmp/<candidate>/git-common`
 for refs and the index, `git-objects` for objects) is kept at any age while it may
-be the only copy of the lane's work: staged paths, an unfinished Git operation, an
-object or ref the host repository lacks (a stash, a tag, a side branch, a detached
-HEAD), a refused import, or a view that could not be read. Once reconcile decides
-such a view is kept for a person it drops the attempt's retained marker, so the
-attempt leaves later `provenant gc` reports. Find it by the private Git still on
-disk: a finished writer that is still listed well after `gc.idle` was kept.
+hold work the host repository lacks: an object in the view's own store the host
+does not have (a commit on a side branch, a tag, a stash entry, a detached HEAD, a
+dropped commit no ref names, a packed object), staged paths in an index, an unfinished
+Git operation or a leftover `index.lock`, a split index, or a refused import. Only
+that Git is kept: the rest of `tmp`, which is almost all of it, is already gone, and
+what remains is a few megabytes per attempt. A view that could not be read is kept
+whole and tried again. Once reconcile decides a view is kept for a person it drops
+the attempt's retained marker, so the attempt leaves later `provenant gc` reports.
+Find it by the private Git still on disk: a finished writer that is still listed
+well after `gc.idle` was kept.
 
 ```sh
 S=<state>
@@ -107,7 +111,8 @@ K=$KEPT/git-common
 git --git-dir="$K" for-each-ref                      # branches, tags, newest stash
 git --git-dir="$K" stash list --format='%gd %H'      # every stash entry
 cat "$K/HEAD" "$K"/worktrees/*/HEAD                  # a detached HEAD names a commit
-git --git-dir="$K" diff --cached --name-status HEAD  # staged paths
+git --git-dir="$K" diff --cached --name-status HEAD  # staged paths in the common index
+for i in "$K"/worktrees/*/index; do GIT_INDEX_FILE=$i git --git-dir="$K" diff-index --cached --name-status HEAD; done  # the registration's own index, when it has one
 git -C <host-checkout> fetch "$K" <object-id>:refs/rescued/<name>
 ```
 

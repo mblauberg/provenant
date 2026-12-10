@@ -2,20 +2,6 @@
 //! reopened for settlement; launch never reads or resets a sibling index.
 use super::*;
 
-/// The file name of a split index's shared part, from the path Git reports for
-/// it: `sharedindex.` and a full object id, nothing else.
-pub(super) fn shared_index_name(shared: &str) -> Result<&str> {
-    let name = Path::new(shared)
-        .file_name()
-        .and_then(OsStr::to_str)
-        .ok_or_else(invalid)?;
-    let hash = name.strip_prefix("sharedindex.").ok_or_else(invalid)?;
-    if !matches!(hash.len(), 40 | 64) || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(invalid());
-    }
-    Ok(name)
-}
-
 /// Copy a stable index, expanding split indexes before a clean host view uses it.
 pub(crate) fn copy_index(
     git: &Path,
@@ -48,7 +34,14 @@ pub(crate) fn copy_index(
             )?;
             let shared = std::str::from_utf8(&shared).map_err(|_| invalid())?.trim();
             if !shared.is_empty() {
-                let name = shared_index_name(shared)?;
+                let name = Path::new(shared)
+                    .file_name()
+                    .and_then(OsStr::to_str)
+                    .ok_or_else(invalid)?;
+                let hash = name.strip_prefix("sharedindex.").ok_or_else(invalid)?;
+                if !matches!(hash.len(), 40 | 64) || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err(invalid());
+                }
                 write(
                     common,
                     name,
@@ -495,7 +488,7 @@ pub(crate) fn bind(attempt: &Directory, scratch: &Path) -> Result<()> {
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct ObjectBinding {
     schema_version: u64,
-    candidate: String,
+    pub(super) candidate: String,
     identities: ViewIdentities,
     #[serde(default, flatten)]
     extra: provenant_records::ExtraFields,

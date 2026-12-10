@@ -1442,7 +1442,9 @@ fn collecting_tmp_prunes_only_empty_attempt_scratch_roots() -> TestResult {
         std::time::Duration::from_secs(1),
     );
     collect_temporary(
-        &crate::scratch_proof::Disposable::unchecked_for_fixture(input.attempt_id),
+        &crate::scratch_proof::Removal::Free(
+            crate::scratch_proof::Disposable::unchecked_for_fixture(input.attempt_id),
+        ),
         &Directory::open_anchor(&scratch_root)?,
         &temporary,
         false,
@@ -1460,7 +1462,9 @@ fn collecting_tmp_prunes_only_empty_attempt_scratch_roots() -> TestResult {
     private(&temporary)?;
     fs::write(temporary.join("payload"), "disposable")?;
     collect_temporary(
-        &crate::scratch_proof::Disposable::unchecked_for_fixture(input.attempt_id),
+        &crate::scratch_proof::Removal::Free(
+            crate::scratch_proof::Disposable::unchecked_for_fixture(input.attempt_id),
+        ),
         &Directory::open_anchor(&scratch_root)?,
         &temporary,
         false,
@@ -2149,8 +2153,10 @@ fn gc_reclaims_only_old_terminal_tmp_and_previews_paths_and_bytes() -> TestResul
 }
 
 /// A proof for a mechanics test whose scratch has no attempt behind it.
-fn fixture_proof() -> crate::scratch_proof::Disposable<'static> {
-    crate::scratch_proof::Disposable::unchecked_for_fixture(AttemptId::from_bytes([1; 16]))
+fn fixture_proof() -> crate::scratch_proof::Removal<'static> {
+    crate::scratch_proof::Removal::Free(crate::scratch_proof::Disposable::unchecked_for_fixture(
+        AttemptId::from_bytes([1; 16]),
+    ))
 }
 
 #[test]
@@ -3740,14 +3746,16 @@ fn a_pruned_lane_worktree_does_not_hide_the_host_that_holds_the_work() -> TestRe
     );
     git_in(&host, &["branch", "-D", "pruned-lane"], None);
     assert!(!worktree.exists());
-    // An unimported stash keeps the view even though its worktree is gone.
-    let stash = scratch_root_of(&attempt).join("tmp/candidate-0/git-common/refs/stash");
-    fs::write(&stash, format!("{MISSING_OBJECT}\n"))?;
-    let kept = collect_scratch(&store, &context, 0, now, &call)?;
-    assert!(kept.attempt_tmp.is_empty(), "{kept:?}");
-    fs::remove_file(&stash)?;
+    // An object the host lacks keeps the view's Git even though its worktree is
+    // gone; the rest of tmp goes.
+    let lost = private_object(&attempt)?;
     let collected = collect_scratch(&store, &context, 0, now, &call)?;
     assert_eq!(collected.attempt_tmp.len(), 1, "{collected:?}");
+    assert_eq!(survivors(&attempt)?, only_private_git(), "{collected:?}");
+    fs::remove_file(&lost)?;
+    let collected = collect_scratch(&store, &context, 0, now, &call)?;
+    assert_eq!(collected.attempt_tmp.len(), 1, "{collected:?}");
+    assert!(survivors(&attempt)?.is_empty());
     Ok(())
 }
 
@@ -3820,80 +3828,157 @@ fn no_age_collects_a_launched_writers_unimported_git() -> TestResult {
         "an unreadable marker: {kept:?}"
     );
     fs::remove_file(&unreadable)?;
-    // Settled, but the view holds a commit or an object the host lacks: a later
-    // commit, a rescue branch, any stash entry, a tag, or a detached HEAD.
+    // A view that cannot be read proves nothing, so all of tmp is kept: a missing
+    // index, with an object the host lacks beside it, frees nothing.
     let view = scratch_root_of(&attempt).join("tmp/candidate-0/git-common");
-    let lacks = format!("{MISSING_OBJECT}\n");
-    let rewrite = |path: &str, content: &str| -> TestResult {
-        let path = view.join(path);
-        fs::create_dir_all(path.parent().ok_or("parent")?)?;
-        Ok(fs::write(path, content)?)
-    };
-    let heads = format!("{}\n", settled_head());
-    for (name, path, content, restore) in [
-        ("a later commit", "refs/heads/lane", &lacks, &heads),
-        ("a rescue branch", "refs/heads/rescue", &lacks, &lacks),
-        ("a stash", "refs/stash", &lacks, &lacks),
-        ("a tag", "refs/tags/v1", &lacks, &lacks),
-        (
-            "a detached HEAD",
-            "HEAD",
-            &lacks,
-            &"ref: refs/heads/lane\n".to_owned(),
-        ),
-    ] {
-        rewrite(path, content)?;
-        let kept = collect_scratch(&store, &context, 0, now, &call)?;
-        assert!(kept.attempt_tmp.is_empty(), "{name}: {kept:?}");
-        if restore == &lacks {
-            fs::remove_file(view.join(path))?;
-        } else {
-            rewrite(path, restore)?;
-        }
-    }
-    // An older stash entry is work too, though the newest one is the host's.
-    rewrite("refs/stash", &heads)?;
-    rewrite(
-        "logs/refs/stash",
-        &format!(
-            "{} {} t <t@t> 1 +0000\twip\n",
-            "0".repeat(40),
-            MISSING_OBJECT
-        ),
-    )?;
-    let kept = collect_scratch(&store, &context, 0, now, &call)?;
-    assert!(
-        kept.attempt_tmp.is_empty(),
-        "an older stash entry: {kept:?}"
-    );
-    // The host's own stash, copied at launch, is not work.
-    fs::write(
-        view.join("logs/refs/stash"),
-        format!(
-            "{} {} t <t@t> 1 +0000\twip\n",
-            "0".repeat(40),
-            settled_head()
-        ),
-    )?;
-    // A missing index, and an operation under way, are kept.
+    let lost = private_object(&attempt)?;
     fs::rename(view.join("index"), view.join("index.aside"))?;
     let kept = collect_scratch(&store, &context, 0, now, &call)?;
     assert!(kept.attempt_tmp.is_empty(), "no index: {kept:?}");
+    assert!(scratch_root_of(&attempt).join("tmp/payload-0").is_file());
     fs::rename(view.join("index.aside"), view.join("index"))?;
-    rewrite("CHERRY_PICK_HEAD", &heads)?;
-    let kept = collect_scratch(&store, &context, 0, now, &call)?;
-    assert!(kept.attempt_tmp.is_empty(), "a cherry-pick: {kept:?}");
-    fs::remove_file(view.join("CHERRY_PICK_HEAD"))?;
+    // Settled, and the view's own Git holds an object the host lacks: whatever
+    // else tmp holds goes, the private Git stays, and a second pass changes
+    // nothing.
     let collected = collect_scratch(&store, &context, 0, now, &call)?;
     assert_eq!(collected.attempt_tmp.len(), 1, "{collected:?}");
+    assert_eq!(survivors(&attempt)?, only_private_git(), "{collected:?}");
+    let again = collect_scratch(&store, &context, 0, now, &call)?;
+    assert!(again.attempt_tmp.is_empty(), "{again:?}");
+    assert_eq!(survivors(&attempt)?, only_private_git(), "{again:?}");
+    assert!(lost.is_file());
+    // Once the host holds it, nothing is owed: all of tmp goes.
+    fs::remove_file(&lost)?;
+    let collected = collect_scratch(&store, &context, 0, now, &call)?;
+    assert_eq!(collected.attempt_tmp.len(), 1, "{collected:?}");
+    assert!(survivors(&attempt)?.is_empty());
+    Ok(())
+}
+
+/// A loose object in the view's own store that the host lacks, with some build
+/// output beside the view's Git.
+fn private_object(attempt: &Path) -> std::result::Result<PathBuf, Box<dyn std::error::Error>> {
+    let view = scratch_root_of(attempt).join("tmp/candidate-0");
+    let fan = view.join("git-objects").join(&MISSING_OBJECT[..2]);
+    fs::create_dir_all(&fan)?;
+    let lost = fan.join(&MISSING_OBJECT[2..]);
+    fs::write(&lost, b"work")?;
+    fs::create_dir_all(view.join("target/debug"))?;
+    fs::write(view.join("target/debug/artifact"), b"regenerable")?;
+    Ok(lost)
+}
+
+/// What a trim leaves of tmp, relative to it, to two levels.
+fn only_private_git() -> Vec<String> {
+    ["candidate-0/git-common", "candidate-0/git-objects"]
+        .map(str::to_owned)
+        .to_vec()
+}
+
+/// The entries left in the attempt's tmp, to two levels, sorted.
+fn survivors(attempt: &Path) -> std::result::Result<Vec<String>, Box<dyn std::error::Error>> {
+    let tmp = scratch_root_of(attempt).join("tmp");
+    let mut found = Vec::new();
+    let Ok(entries) = fs::read_dir(&tmp) else {
+        return Ok(found);
+    };
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if entry.file_type()?.is_dir() && name.starts_with("candidate") {
+            for inner in fs::read_dir(entry.path())? {
+                found.push(format!("{name}/{}", inner?.file_name().to_string_lossy()));
+            }
+        } else {
+            found.push(name);
+        }
+    }
+    found.sort();
+    Ok(found)
+}
+
+#[test]
+// Spec: docs/specs/disk.md#scratch-and-cache-custody
+fn a_preview_of_a_trim_counts_what_it_would_free_and_writes_nothing() -> TestResult {
+    use provenant_core::Clock;
+    let (_temp, context, store, input, attempt) = seeded_writer()?;
+    let (clock, cancel) = (clock(), CancelToken::new());
+    let call = call(&clock, &cancel);
+    let scope = launched(&store, &input, &call)?;
+    let now = provenant_os::clock::SystemClock.wall_now()?;
+    writer_scratch(&attempt, 3, now)?;
+    set_disposition(&attempt, scope, crate::writer::WRITER_SETTLED)?;
+    crate::settlement::complete(&Directory::open_anchor(&attempt)?, scope)?;
+    private_object(&attempt)?;
+    let before = survivors(&attempt)?;
+    let policy = ScratchPolicy {
+        grace_seconds: 0,
+        ..ScratchPolicy::new(0)
+    };
+    let preview = store.gc_temporary(
+        &Directory::open_anchor(context.state_root.as_path())?,
+        &policy,
+        now,
+        true,
+        &call,
+        &RetentionScan::default(),
+    )?;
+    assert_eq!(preview.attempt_tmp.len(), 1, "{preview:?}");
+    assert!(preview.attempt_tmp[0].bytes > 0, "{preview:?}");
+    assert_eq!(survivors(&attempt)?, before);
+    assert!(scratch_root_of(&attempt).join("tmp/payload-0").is_file());
+    Ok(())
+}
+
+#[test]
+// Spec: docs/specs/disk.md#scratch-and-cache-custody
+fn a_trim_interrupted_half_way_finishes_on_the_next_pass() -> TestResult {
+    use provenant_core::Clock;
+    let (_temp, context, store, input, attempt) = seeded_writer()?;
+    let (clock, cancel) = (clock(), CancelToken::new());
+    let call = call(&clock, &cancel);
+    let scope = launched(&store, &input, &call)?;
+    let now = provenant_os::clock::SystemClock.wall_now()?;
+    writer_scratch(&attempt, 1, now)?;
+    set_disposition(&attempt, scope, crate::writer::WRITER_SETTLED)?;
+    crate::settlement::complete(&Directory::open_anchor(&attempt)?, scope)?;
+    let lost = private_object(&attempt)?;
+    let bulk = scratch_root_of(&attempt).join("tmp/bulk");
+    fs::create_dir(&bulk)?;
+    for number in 0..40 {
+        fs::write(bulk.join(format!("file-{number}")), b"regenerable")?;
+    }
+    // A removal that stops after a few steps leaves the Git whole.
+    let scratch = Directory::open_anchor(&scratch_root_of(&attempt))?;
+    let steps = std::cell::Cell::new(0);
+    let stopped = crate::artifacts::trim_terminal_temporary(
+        &crate::scratch_proof::Trimmable::unchecked_for_fixture(input.attempt_id, "candidate-0"),
+        &scratch,
+        &scratch_root_of(&attempt).join("tmp"),
+        &|| {
+            steps.set(steps.get() + 1);
+            steps.get() < 6
+        },
+        &mut 0,
+    );
+    assert!(stopped.is_err(), "the removal was not interrupted");
+    assert!(lost.is_file());
+    assert!(survivors(&attempt)?.len() > only_private_git().len());
+    // The next pass completes it.
+    let collected = collect_scratch(&store, &context, 0, now, &call)?;
+    assert_eq!(collected.attempt_tmp.len(), 1, "{collected:?}");
+    assert_eq!(survivors(&attempt)?, only_private_git(), "{collected:?}");
+    assert!(lost.is_file());
     Ok(())
 }
 
 #[test]
 // Spec: docs/specs/disk.md#scratch-and-cache-custody
 fn a_proof_covers_only_the_attempt_directory_it_read() -> TestResult {
-    use crate::scratch_proof::{Excluded, Provider, Verdict, prove};
+    use crate::scratch_proof::{Budget, Excluded, Provider, Removal, Verdict, prove};
     let (_temp, _context, _store, input, attempt) = seeded()?;
+    let cancel = CancelToken::new();
+    let budget = Budget::cancellable(&cancel);
     let directory = Directory::open_anchor(&attempt)?;
     let lock = |name: &str| {
         directory.try_lock(
@@ -3906,13 +3991,19 @@ fn a_proof_covers_only_the_attempt_directory_it_read() -> TestResult {
     let other = provenant_core::AttemptId::from_bytes([77; 16]);
     assert_ne!(other, input.attempt_id);
     assert!(matches!(
-        prove(other, Some(excluded()), None, Provider::Unknown),
+        prove(other, Some(excluded()), None, Provider::Unknown, &budget),
         Err(RunError::Validation(_))
     ));
     // Its own id is judged on the view, not refused: no view, so disposable.
     assert!(matches!(
-        prove(input.attempt_id, Some(excluded()), None, Provider::Unknown)?,
-        Verdict::Disposable(_)
+        prove(
+            input.attempt_id,
+            Some(excluded()),
+            None,
+            Provider::Unknown,
+            &budget
+        )?,
+        Verdict::Remove(Removal::Free(_))
     ));
     Ok(())
 }

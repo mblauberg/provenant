@@ -5130,18 +5130,35 @@ impl RunStore {
                 )),
                 Some(record),
                 crate::scratch_proof::Provider::Recorded,
+                &crate::scratch_proof::Budget::cancellable(call.cancel),
             )? {
-                crate::scratch_proof::Verdict::Disposable(proof) => proof,
+                crate::scratch_proof::Verdict::Remove(proof) => proof,
                 crate::scratch_proof::Verdict::Keep(keep) => return Ok(Some(keep)),
             };
-            artifacts::remove_unreserved_terminal_temporary(
-                &proof,
-                &scratch,
-                &path,
-                &|| !call.cancel.is_cancelled(),
-                &mut 0,
-            )?;
-            crate::retention::collect_empty_scratch_root(&scratch)?;
+            let keep_going = || !call.cancel.is_cancelled();
+            match &proof {
+                crate::scratch_proof::Removal::Free(proof) => {
+                    artifacts::remove_unreserved_terminal_temporary(
+                        proof,
+                        &scratch,
+                        &path,
+                        &keep_going,
+                        &mut 0,
+                    )?;
+                    crate::retention::collect_empty_scratch_root(&scratch)?;
+                }
+                // The private Git stays; the rest of tmp, which is the bulk, goes.
+                crate::scratch_proof::Removal::Trim(proof) => {
+                    artifacts::trim_terminal_temporary(
+                        proof,
+                        &scratch,
+                        &path,
+                        &keep_going,
+                        &mut 0,
+                    )?;
+                    scratch.sync()?;
+                }
+            }
             Ok(None)
         };
         Ok(Some(match remove() {

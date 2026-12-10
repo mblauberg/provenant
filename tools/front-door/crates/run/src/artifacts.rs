@@ -69,6 +69,98 @@ pub(crate) fn remove_unreserved_terminal_temporary(
     Ok(bytes)
 }
 
+/// Free everything in an attempt's tmp except the bound candidate's
+/// `git-common` and `git-objects`, which hold Git objects the host lacks. The
+/// removal is in place: nothing moves and the kept directories are never written
+/// to, so the sealed identities and paths stay valid. Completed removals are the
+/// resume state, so an interrupted trim is safe to repeat.
+pub(crate) fn trim_terminal_temporary(
+    proof: &crate::scratch_proof::Trimmable<'_>,
+    scratch: &Directory,
+    temporary: &std::path::Path,
+    keep_going: &dyn Fn() -> bool,
+    reclaimed: &mut u64,
+) -> provenant_os::fs::Result<u64> {
+    if !keep_going() {
+        return Err(provenant_os::fs::FsError::Cancelled {
+            path: temporary.to_owned(),
+        });
+    }
+    let name = OsStr::new("tmp");
+    if scratch.current_path()?.file_name() != Some(OsStr::new(&proof.id().to_string())) {
+        return Err(provenant_os::fs::FsError::PayloadMismatch { name: name.into() });
+    }
+    crate::short_temporary::remove(temporary);
+    let metadata = match scratch.metadata_at(name, false) {
+        Ok(metadata) => metadata,
+        Err(error) if error.is_not_found() => return Ok(0),
+        Err(error) => return Err(error),
+    };
+    if metadata.kind != FileKind::Directory {
+        return Err(provenant_os::fs::FsError::PayloadMismatch { name: name.into() });
+    }
+    scratch.make_owner_accessible_at(name)?;
+    let tree = PayloadTree::claim(scratch, name, &scratch.metadata_at(name, false)?)?;
+    if tree.metadata()?.uid == provenant_os::fs::effective_uid() {
+        tree.make_writable()?;
+    }
+    let candidate = OsStr::new(proof.candidate());
+    let mut bytes = 0_u64;
+    let entries = tree
+        .entries()?
+        .collect::<provenant_os::fs::Result<Vec<_>>>()?;
+    for entry in entries {
+        if entry != candidate {
+            bytes = bytes.saturating_add(remove_child(&tree, &entry, keep_going, reclaimed)?);
+            continue;
+        }
+        if tree.metadata_at(&entry)?.kind != FileKind::Directory {
+            return Err(provenant_os::fs::FsError::PayloadMismatch { name: entry });
+        }
+        tree.directory().make_owner_accessible_at(&entry)?;
+        let held = tree.child(&entry)?;
+        if held.metadata()?.uid == provenant_os::fs::effective_uid() {
+            held.make_writable()?;
+        }
+        let inner = held
+            .entries()?
+            .collect::<provenant_os::fs::Result<Vec<_>>>()?;
+        for part in inner {
+            if part != OsStr::new("git-common") && part != OsStr::new("git-objects") {
+                bytes = bytes.saturating_add(remove_child(&held, &part, keep_going, reclaimed)?);
+            }
+        }
+    }
+    Ok(bytes)
+}
+
+/// Remove one entry of a claimed tree, with everything under it.
+fn remove_child(
+    tree: &PayloadTree,
+    entry: &OsStr,
+    keep_going: &dyn Fn() -> bool,
+    reclaimed: &mut u64,
+) -> provenant_os::fs::Result<u64> {
+    let metadata = tree.metadata_at(entry)?;
+    if metadata.kind != FileKind::Directory {
+        tree.unlink(entry)?;
+        *reclaimed = reclaimed.saturating_add(metadata.allocated);
+        return Ok(metadata.allocated);
+    }
+    tree.directory().make_owner_accessible_at(entry)?;
+    let child = tree.child(entry)?;
+    if child.metadata()?.uid == provenant_os::fs::effective_uid() {
+        child.make_writable()?;
+    }
+    let bytes = metadata
+        .allocated
+        .saturating_add(remove_payload_contents(&child, keep_going, reclaimed)?);
+    drop(child);
+    tree.rmdir(entry)?;
+    *reclaimed = reclaimed.saturating_add(metadata.allocated);
+    Ok(bytes)
+}
+
 /// Dispose only a claimed regenerable payload, checking the caller's budget
 /// between entries. An explicit stack supports deep trees without call-stack
 /// growth; completed unlinks are the resume state for an interrupted pass.
