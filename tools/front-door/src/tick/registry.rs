@@ -562,7 +562,7 @@ mod tests {
         let (cursor, _) = finished(Visit::Transient, false);
         assert!(cursor.is_resting("k", after(TRANSIENT_REST_SECONDS - 1), "s"));
         assert!(!cursor.is_resting("k", after(TRANSIENT_REST_SECONDS), "s"));
-        assert!(TRANSIENT_REST_SECONDS < REST_SECONDS);
+        const { assert!(TRANSIENT_REST_SECONDS < REST_SECONDS) };
         // The record changed during the visit: its stamp no longer matches, so no rest.
         let (cursor, _) = finished(Visit::Stuck, true);
         assert!(!cursor.is_resting("k", now, "saved during the visit"));

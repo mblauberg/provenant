@@ -2230,7 +2230,8 @@ fn production_files_stay_within_their_line_ceilings() -> Result<(), Box<dyn Erro
         // The #4028 hook budget, overrun warning and diagnostic reader grew this
         // owner deliberately: 2770 lines on the CI merge base. Next 250-band
         // above size + 100, with headroom for routine growth.
-        ("src/hooks.rs", 3000),
+        // The answer hook leaves before opening config or SQLite when nothing waits (#4212).
+        ("src/hooks.rs", 3250),
         ("src/install.rs", 3250),
         ("src/lane_cleanup.rs", 3250),
         // The #4042 CI observer passes declared review-gate contexts to the
