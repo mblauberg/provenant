@@ -1251,3 +1251,134 @@ fn enrichment_preserves_existing_token_buckets_and_excludes_text() -> Result {
     assert_eq!(row["reply"]["inferred"], "unknown");
     Ok(())
 }
+
+/// A cursor store has no member limit of its own: whatever a run writes the next
+/// run reads, however many transcripts there are. The store is sized past the
+/// shared decoder's member limit, the bound that once discarded it on every
+/// read and made each run reread every transcript.
+#[test]
+fn a_second_incremental_run_reads_no_transcript_bytes_whatever_the_transcript_count() -> Result {
+    let f = Fixture::new()?;
+    let limits = provenant_records::Limits::default();
+    // A cursor is about ten members; this many put the store past the limit.
+    let count = limits.max_members / 10 + 1;
+    for index in 0..count {
+        f.write(
+            "claude",
+            &format!("projects/p/s{index}.jsonl"),
+            &message("m1", "2026-10-01T00:00:00Z", 1, 0, 0, 1),
+        )?;
+    }
+    let dirs = [ConfigDir {
+        path: f.dir("claude"),
+    }];
+    let chairs = BTreeMap::new();
+    let run = || {
+        ingest(
+            &f.roots,
+            &Request {
+                dirs: &dirs,
+                chair_sessions: &chairs,
+                provider: None,
+                since: None,
+                deadline: None,
+                incremental: true,
+            },
+        )
+    };
+    let first = run()?;
+    assert_eq!(first.added, count as u64);
+    assert!(first.bytes_read > 0);
+    let stored = std::fs::read(f.base.join("state").join(CURSORS))?;
+    assert!(
+        provenant_records::decode::<CursorStore, _>(stored.as_slice(), limits).is_err(),
+        "the store must exceed the shared member limit, or this test proves nothing"
+    );
+    let second = run()?;
+    assert_eq!(second.files, count as u64);
+    assert_eq!(second.bytes_read, 0);
+    assert_eq!(second.added, 0);
+    Ok(())
+}
+
+#[test]
+fn a_deleted_transcript_loses_its_cursor() -> Result {
+    let f = Fixture::new()?;
+    for name in ["a", "b"] {
+        f.write(
+            "claude",
+            &format!("projects/p/{name}.jsonl"),
+            &message("m1", "2026-10-01T00:00:00Z", 1, 0, 0, 1),
+        )?;
+    }
+    let dirs = [ConfigDir {
+        path: f.dir("claude"),
+    }];
+    let chairs = BTreeMap::new();
+    let run = |since| {
+        ingest(
+            &f.roots,
+            &Request {
+                dirs: &dirs,
+                chair_sessions: &chairs,
+                provider: None,
+                since,
+                deadline: None,
+                incremental: true,
+            },
+        )
+    };
+    let cursors = || -> Result<usize> {
+        let stored = std::fs::read(f.base.join("state").join(CURSORS))?;
+        Ok(provenant_records::decode::<CursorStore, _>(
+            stored.as_slice(),
+            provenant_records::Limits::default(),
+        )?
+        .files
+        .len())
+    };
+    run(None)?;
+    assert_eq!(cursors()?, 2);
+    std::fs::remove_file(f.dir("claude").join("projects/p/b.jsonl"))?;
+    // A window sees only some transcripts, so it prunes nothing.
+    run(Some("2020-01-01T00:00:00Z".parse()?))?;
+    assert_eq!(cursors()?, 2);
+    run(None)?;
+    assert_eq!(cursors()?, 1);
+    Ok(())
+}
+
+#[test]
+fn only_a_recent_finished_run_is_recent() -> Result {
+    struct At(i64);
+    impl Clock for At {
+        fn wall_now(&self) -> std::result::Result<WallTime, TimeError> {
+            WallTime::from_micros(self.0 * 1_000_000)
+        }
+        fn mono_now(&self) -> MonoTime {
+            MonoTime::from_micros(1)
+        }
+        fn wait_until(&self, _: MonoTime) -> std::result::Result<(), TimeError> {
+            Ok(())
+        }
+    }
+    let f = Fixture::new()?;
+    let window = std::time::Duration::from_secs(300);
+    let now = 1_000_000;
+    assert!(!finished_within(&f.roots, window, &At(now)), "no run yet");
+    let cursors = std::fs::File::create(f.base.join("state").join(CURSORS))?;
+    let stamp = |seconds: i64| {
+        cursors
+            .set_modified(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(seconds as u64))
+    };
+    stamp(now - 60)?;
+    assert!(finished_within(&f.roots, window, &At(now)));
+    stamp(now - 600)?;
+    assert!(!finished_within(&f.roots, window, &At(now)));
+    stamp(now + 600)?;
+    assert!(
+        !finished_within(&f.roots, window, &At(now)),
+        "a future stamp"
+    );
+    Ok(())
+}

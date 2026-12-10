@@ -198,14 +198,27 @@ pub(crate) fn ingest_worker_argv(
     ]
 }
 
+/// A worker that finished within this window makes another pointless: the next
+/// one resumes the same cursors and reads what arrived since. Readers are
+/// reports over whole days, so a few minutes of delay changes nothing.
+const INGEST_HOOK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(300);
+
 /// Queue usage ingest without doing it on the hook path. The worker resumes
 /// durable per-transcript cursors and has no `since` window, so a large
 /// transcript set cannot hold the chair hook. The hook returns as soon as the
-/// child is queued; every failure is advisory.
+/// child is queued, and queues nothing within [`INGEST_HOOK_INTERVAL`] of the
+/// last finished run; every failure is advisory.
 pub fn ingest_after_chair_hook(globals: &Globals) -> bool {
     let Ok(resolved) = roots::resolve(globals, Workspace::Directory, Product::Optional) else {
         return false;
     };
+    if provenant_telemetry::ingest::finished_within(
+        &resolved.roots,
+        INGEST_HOOK_INTERVAL,
+        &provenant_os::clock::SystemClock::new(),
+    ) {
+        return false;
+    }
     let Ok(executable) = std::env::current_exe() else {
         return false;
     };

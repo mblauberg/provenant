@@ -30,8 +30,10 @@ the chair's own switch settings. Every hook runs under a single local budget of
 records the overrun and its setting source under the state root's
 `hooks/diagnostics/failures.jsonl`, and returns before the host timeout. Usage
 ingest is never done on the hook path: chair hooks queue a detached
-`telemetry ingest --incremental` worker, which resumes durable transcript cursors
-and has no time window to rescan. `provenant doctor` (and `provenant hosts doctor`)
+`telemetry ingest --incremental` worker, at most one every five minutes (judged from
+the cursor file's modification time; the next worker reads what the skipped ones
+would have), which resumes durable transcript cursors and has no time window to
+rescan. `provenant doctor` (and `provenant hosts doctor`)
 shows the installed timeout with its source and every overrun in the last 24 h.
 
 - Why: a slow transcript must not cost the chair a hook, and the operator can see
