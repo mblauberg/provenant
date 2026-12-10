@@ -2139,7 +2139,11 @@ fn gc_reclaims_only_old_terminal_tmp_and_previews_paths_and_bytes() -> TestResul
     assert!(preview.errors.is_empty(), "{:?}", preview.errors);
     assert_eq!(preview.attempt_tmp.len(), 1);
     assert_eq!(preview.attempt_tmp[0].path, temporary);
-    assert!(preview.attempt_tmp[0].bytes >= 8192);
+    assert!(
+        preview.attempt_tmp[0]
+            .bytes
+            .is_some_and(|bytes| bytes >= 8192)
+    );
     assert!(temporary.join("candidate-0/payload.lock").exists());
     let applied = sweep(&store, &context, 7, 7 * DAY_MICROS, false, &call)?;
     assert!(applied.errors.is_empty(), "{:?}", applied.errors);
@@ -2195,6 +2199,130 @@ fn temporary_preview_preserves_directory_permissions() -> TestResult {
     assert_eq!(std::fs::read(temporary.join("keep"))?, b"diagnostics");
     assert_eq!(report.attempt_tmp.len(), 1);
     std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o700))?;
+    Ok(())
+}
+
+/// A settled writer's scratch under `root/<id>`: bulk beside a bound candidate
+/// whose private Git stays when the view is trimmed.
+fn trimmable_scratch(
+    root: &Path,
+    id: AttemptId,
+) -> std::result::Result<(PathBuf, PathBuf), Box<dyn std::error::Error>> {
+    let scratch = root.join(id.to_string());
+    let temporary = scratch.join("tmp");
+    let private = |path: PathBuf| {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(path)
+    };
+    private(temporary.join("candidate-0/git-common"))?;
+    private(temporary.join("candidate-0/git-objects"))?;
+    private(temporary.join("candidate-0/build"))?;
+    fs::write(temporary.join("candidate-0/build/artifact"), vec![1; 4096])?;
+    fs::write(temporary.join("candidate-0/git-common/HEAD"), "ref: lane\n")?;
+    fs::write(temporary.join("bulk"), vec![1; 8192])?;
+    Ok((scratch, temporary))
+}
+
+#[test]
+// Spec: docs/specs/disk.md#scratch-and-cache-custody
+fn a_preview_with_its_walk_budget_spent_lists_the_trims_an_apply_runs() -> TestResult {
+    let fixture = tempfile::tempdir()?;
+    let mut scratches = Vec::new();
+    for number in 1..=3_u8 {
+        let id = AttemptId::from_bytes([number; 16]);
+        scratches.push((id, trimmable_scratch(fixture.path(), id)?));
+    }
+    let temporaries = scratches
+        .iter()
+        .map(|(_, (_, temporary))| temporary.clone())
+        .collect::<Vec<_>>();
+    // One shared budget with nothing left, as after a large tree earlier in the
+    // pass: no tree can be measured.
+    let budget = |entries: usize| {
+        provenant_os::disk::DiskReport::with_walk_budget(
+            fixture.path().into(),
+            0,
+            entries,
+            std::time::Duration::from_secs(60),
+        )
+    };
+    let pass = |dry_run: bool,
+                sizes: &mut provenant_os::disk::DiskReport|
+     -> std::result::Result<ProviderStateGc, Box<dyn std::error::Error>> {
+        let mut report = ProviderStateGc::default();
+        for (id, (scratch, temporary)) in &scratches {
+            collect_temporary(
+                &crate::scratch_proof::Removal::Trim(
+                    crate::scratch_proof::Trimmable::unchecked_for_fixture(*id, "candidate-0"),
+                ),
+                &Directory::open_anchor(scratch)?,
+                temporary,
+                dry_run,
+                &mut report,
+                sizes,
+                &|| true,
+            )?;
+        }
+        Ok(report)
+    };
+
+    let mut spent = budget(0);
+    let preview = pass(true, &mut spent)?;
+    assert!(spent.traversal_exhausted());
+    let listed = preview
+        .attempt_tmp
+        .iter()
+        .map(|removal| removal.path.clone())
+        .collect::<Vec<_>>();
+    assert_eq!(listed, temporaries, "{preview:?}");
+    // An unmeasured size is unknown, never zero.
+    assert!(
+        preview
+            .attempt_tmp
+            .iter()
+            .all(|removal| removal.bytes.is_none()),
+        "{preview:?}"
+    );
+    assert_eq!(preview.temporary_bytes_exact(), None);
+    assert!(
+        preview
+            .errors
+            .iter()
+            .any(|issue| issue.reason.contains("walk budget")),
+        "{preview:?}"
+    );
+    for temporary in &temporaries {
+        assert!(temporary.join("bulk").is_file(), "a preview removed it");
+    }
+
+    let applied = pass(false, &mut budget(1_000))?;
+    let trimmed = applied
+        .attempt_tmp
+        .iter()
+        .map(|removal| removal.path.clone())
+        .collect::<Vec<_>>();
+    assert_eq!(trimmed, listed, "{applied:?}");
+    assert!(
+        applied
+            .attempt_tmp
+            .iter()
+            .all(|removal| removal.bytes.is_some_and(|bytes| bytes > 0)),
+        "{applied:?}"
+    );
+    for temporary in &temporaries {
+        assert!(!temporary.join("bulk").exists());
+        assert!(!temporary.join("candidate-0/build").exists());
+        assert!(temporary.join("candidate-0/git-common/HEAD").is_file());
+        assert!(temporary.join("candidate-0/git-objects").is_dir());
+    }
+
+    // A view already trimmed to its private Git is not listed, measured or not.
+    for entries in [0, 1_000] {
+        let trimmed = pass(true, &mut budget(entries))?;
+        assert!(trimmed.attempt_tmp.is_empty(), "{entries}: {trimmed:?}");
+    }
     Ok(())
 }
 
@@ -4037,7 +4165,10 @@ fn a_preview_of_a_trim_counts_what_it_would_free_and_writes_nothing() -> TestRes
         &RetentionScan::default(),
     )?;
     assert_eq!(preview.attempt_tmp.len(), 1, "{preview:?}");
-    assert!(preview.attempt_tmp[0].bytes > 0, "{preview:?}");
+    assert!(
+        preview.attempt_tmp[0].bytes.is_some_and(|bytes| bytes > 0),
+        "{preview:?}"
+    );
     assert_eq!(survivors(&attempt)?, before);
     assert!(scratch_root_of(&attempt).join("tmp/payload-0").is_file());
     Ok(())
@@ -4114,7 +4245,10 @@ fn a_full_free_stopped_after_its_rename_finishes_on_the_next_pass() -> TestResul
         let scan = RetentionScan::default();
         let preview = store.gc_temporary(&state, &policy, now, true, &call, &scan)?;
         assert!(
-            preview.attempt_tmp.iter().all(|tmp| tmp.bytes > 0),
+            preview
+                .attempt_tmp
+                .iter()
+                .all(|tmp| tmp.bytes.is_some_and(|bytes| bytes > 0)),
             "{preview:?}"
         );
         assert_eq!(preview.attempt_tmp.len(), 1, "{allowed}: {preview:?}");

@@ -80,12 +80,24 @@ pub struct ProviderStateGc {
 }
 
 impl ProviderStateGc {
+    /// Bytes the listed scratch removals report: a lower bound while any entry
+    /// is unmeasured.
     pub fn temporary_bytes(&self) -> u64 {
         self.attempt_tmp
             .iter()
             .chain(&self.partial_tmp)
-            .map(|entry| entry.bytes)
+            .filter_map(|entry| entry.bytes)
             .fold(0_u64, u64::saturating_add)
+    }
+
+    /// The same total, or None when any listed entry could not be measured.
+    pub fn temporary_bytes_exact(&self) -> Option<u64> {
+        self.attempt_tmp
+            .iter()
+            .chain(&self.partial_tmp)
+            .try_fold(0_u64, |total, entry| {
+                entry.bytes.map(|bytes| total.saturating_add(bytes))
+            })
     }
 }
 
@@ -106,8 +118,10 @@ pub struct AttemptLogRemoval {
 #[derive(Debug, Serialize)]
 pub struct AttemptTmpRemoval {
     pub path: PathBuf,
-    /// Best-effort observed allocated bytes; measurement errors leave a partial estimate.
-    pub bytes: u64,
+    /// Allocated bytes the removal frees. None when a preview could not
+    /// measure the whole tree (its walk budget ran out or a read failed): the
+    /// entry is still listed, because listing never depends on a size.
+    pub bytes: Option<u64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -2465,32 +2479,47 @@ fn collect_temporary(
     } else {
         Vec::new()
     };
-    let bytes = if dry_run {
+    let (listed, bytes) = if dry_run {
         // A preview must not repair permissions or restart its walk budget for
-        // each attempt. Size errors are explicit lower bounds only.
+        // each attempt. Whether the removal deletes anything comes from
+        // listing the tree, never from a measurement: the budget is shared, so
+        // a spent one measures nothing and says so as an unknown size.
         preview_sizes.entries.clear();
         let measured = preview_sizes;
+        let mut owed = false;
         if metadata.is_some() {
             match proof {
                 Removal::Free(_) => {
+                    owed = true;
                     measured.measure_at("attempt_tmp", scratch, name, path);
                 }
-                Removal::Trim(proof) => measure_trim(proof, scratch, path, measured)?,
+                Removal::Trim(proof) => visit_trim(
+                    proof,
+                    scratch,
+                    path,
+                    &mut |parent: &Directory, entry: &OsStr, entry_path: &std::path::Path| {
+                        owed = true;
+                        measured.measure_at("attempt_tmp", parent, entry, entry_path);
+                    },
+                )?,
             }
         }
         if crate::artifacts::freed_remains(scratch)? {
+            owed = true;
             let freed = OsStr::new(crate::artifacts::FREED);
             measured.measure_at("attempt_tmp", scratch, freed, &path.with_file_name(freed));
         }
+        let complete = measured.errors.is_empty() && !measured.traversal_exhausted();
         for error in measured.errors.drain(..) {
             report.errors.push(ProviderStateIssue {
                 path: error.path,
                 reason: format!("temporary size estimate incomplete: {}", error.reason),
             });
         }
-        measured.entries.iter().fold(0_u64, |sum, entry| {
+        let sum = measured.entries.iter().fold(0_u64, |sum, entry| {
             sum.saturating_add(entry.allocated_bytes)
-        })
+        });
+        (owed, complete.then_some(sum))
     } else {
         let mut bytes = 0;
         let result = match proof {
@@ -2505,15 +2534,18 @@ fn collect_temporary(
         if result.is_err() && bytes > 0 {
             report.partial_tmp.push(AttemptTmpRemoval {
                 path: path.into(),
-                bytes,
+                bytes: Some(bytes),
             });
         }
         result?;
         scratch.sync()?;
-        bytes
+        (
+            bytes > 0 || (metadata.is_some() && matches!(proof, Removal::Free(_))),
+            Some(bytes),
+        )
     };
     // A view already trimmed to its private Git has nothing more to report.
-    if bytes > 0 || (metadata.is_some() && matches!(proof, Removal::Free(_))) {
+    if listed {
         report.attempt_tmp.push(AttemptTmpRemoval {
             path: path.into(),
             bytes,
@@ -2525,27 +2557,28 @@ fn collect_temporary(
     Ok(!dry_run)
 }
 
-/// Measure what a trim would free: every entry of `tmp` but the bound
-/// candidate, and every entry of the candidate but its private Git. Reads only.
-fn measure_trim(
+/// Visit what a trim would delete: every entry of `tmp` but the bound
+/// candidate, and every entry of the candidate but its private Git. Reads only;
+/// a view already trimmed to its private Git visits nothing.
+fn visit_trim(
     proof: &crate::scratch_proof::Trimmable<'_>,
     scratch: &Directory,
     path: &std::path::Path,
-    measured: &mut provenant_os::disk::DiskReport,
+    visit: &mut dyn FnMut(&Directory, &OsStr, &std::path::Path),
 ) -> Result<()> {
     let tmp = scratch.open_verified_directory(OsStr::new("tmp"))?;
     let candidate = OsStr::new(proof.candidate());
     for entry in tmp.entries()? {
         let entry = entry?;
         if entry != candidate {
-            measured.measure_at("attempt_tmp", &tmp, &entry, &path.join(&entry));
+            visit(&tmp, &entry, &path.join(&entry));
             continue;
         }
         let held = tmp.open_verified_directory(&entry)?;
         for part in held.entries()? {
             let part = part?;
             if part != OsStr::new("git-common") && part != OsStr::new("git-objects") {
-                measured.measure_at("attempt_tmp", &held, &part, &path.join(&entry).join(&part));
+                visit(&held, &part, &path.join(&entry).join(&part));
             }
         }
     }

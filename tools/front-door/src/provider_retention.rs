@@ -751,7 +751,11 @@ pub(crate) fn provider_retention_classes_sweep_host_and_refuse_replaced_roots()
     drop(reader);
     assert_eq!(preview_scratch.attempt_tmp.len(), 1);
     assert_eq!(preview_scratch.attempt_tmp[0].path, temporary);
-    assert!(preview_scratch.attempt_tmp[0].bytes >= 8192);
+    assert!(
+        preview_scratch.attempt_tmp[0]
+            .bytes
+            .is_some_and(|bytes| bytes >= 8192)
+    );
     assert!(
         preview_payload.errors.is_empty(),
         "{:?}",

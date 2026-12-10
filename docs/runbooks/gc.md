@@ -52,7 +52,10 @@ provenant --project /absolute/path/to/repo gc --apply --json
   anything is collected. The report names how many settled candidates were
   decided, collected and deferred with their bytes when measured; retained
   bytes are unknown when not measured. Previews say what would be collected,
-  and a class not reached is unmeasured. An undecided candidate is kept.
+  and a class not reached is unmeasured. A preview lists every attempt whose
+  scratch an apply would free or trim, even when its tree could not be measured
+  in the preview's walk budget: its bytes show as unknown (`null` in JSON), never
+  zero, and the pass total is then unknown. An undecided candidate is kept.
 
 ## Kept writer scratch
 
