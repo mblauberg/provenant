@@ -293,8 +293,10 @@ fn sealed_stop_code_survives_a_denied_later_route() {
 /// A dropped connection and a failed provider store settle under an
 /// `unclassified` outcome but name themselves in the advance note, wherever it
 /// is written: on the last route (the code is the sealed cause's) and when a
-/// launched attempt's later route is denied (the denial's code). The one retry
-/// on the last route is the transport row's, not a failure.
+/// launched attempt's later route is denied (the denial's code). This decision
+/// writes only the note of a node that has already failed; the one same-route
+/// retry of a dropped connection belongs to the graph's stop decision and is
+/// pinned in `next_step_tests`.
 #[test]
 fn provider_transport_and_store_stops_name_themselves_in_the_advance_note() {
     use provenant_records::StopCause;
@@ -335,23 +337,18 @@ fn provider_transport_and_store_stops_name_themselves_in_the_advance_note() {
             (StopCause::ProviderStoreFailed, "local store"),
         ] {
             let held = json!({ (cause.as_str()): "chair" });
-            // (on_stop, route): the last route retries a transport loss once
-            // unless the node holds it; every other stop fails with a note.
+            // (on_stop, route): each fails with a note that names its cause.
             for (on_stop, route_index) in [
                 (serde_json::Value::Null, 0),
                 (serde_json::Value::Null, 1),
                 (held, 1),
             ] {
                 let label = format!("{cause} on {access}, route {route_index}, {on_stop}");
-                let retries =
-                    cause == StopCause::ProviderTransport && route_index == 1 && on_stop.is_null();
                 match decide(on_stop, route_index, Some(cause)) {
-                    SettlementFallback::ContinueSameRoute => assert!(retries, "{label}"),
                     SettlementFallback::Fail {
                         code,
                         message: Some(message),
                     } => {
-                        assert!(!retries, "{label}");
                         if route_index == 1 {
                             assert_eq!(code, Some(cause.advance_code()), "{label}");
                         }

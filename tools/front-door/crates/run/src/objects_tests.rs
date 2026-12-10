@@ -4067,15 +4067,24 @@ fn lane_branch(fixture: &Fixture) -> TestResult<GitOid> {
 
 /// Whether Git itself, merging this pair with nothing neutralised, runs the
 /// recording driver. Which attribute sources `git merge-tree` reads differs by
-/// Git version, so a vector is judged live by running it, not by assuming it.
+/// Git version and by how it is invoked, so a vector is judged live by running
+/// it the way the host merge does (the repository's Git directory named, the
+/// repository root as the working directory), not by assuming it.
 fn plain_merge_runs_the_driver(fixture: &Fixture, marker: &Path, lane: GitOid) -> TestResult<bool> {
     let host = lane_branch(fixture)?;
+    let repo = fixture.worktree.repo();
+    let git_dir = repo
+        .common_git_dir()
+        .to_str()
+        .ok_or("Git directory is not UTF-8")?;
     git(
         &fixture.git,
         &fixture.home,
-        &fixture.project,
+        repo.root_path(),
         None,
         &[
+            "--git-dir",
+            git_dir,
             "merge-tree",
             "--write-tree",
             "--no-messages",
@@ -4107,8 +4116,9 @@ fn assert_driver_never_runs(
     let outcome = publish_diverged(fixture, ancestor, lane);
     assert!(!marker.exists(), "{label}: the driver ran");
     if live {
-        let error =
-            outcome.expect_err("a path that names a driver conflicts instead of running it");
+        let error = outcome.expect_err(&format!(
+            "{label}: a path that names a driver conflicts instead of running it"
+        ));
         assert!(
             matches!(
                 error,
