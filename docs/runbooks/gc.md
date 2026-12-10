@@ -62,11 +62,20 @@ be the only copy of the lane's work: staged paths, an unfinished Git operation, 
 object or ref the host repository lacks (a stash, a tag, a side branch, a detached
 HEAD), a refused import, or a view that could not be read. Once reconcile decides
 such a view is kept for a person it drops the attempt's retained marker, so the
-attempt leaves later `provenant gc` reports. Find it by the sealed record beside it:
+attempt leaves later `provenant gc` reports. Find it by the private Git still on
+disk: a finished writer that is still listed well after `gc.idle` was kept.
 
 ```sh
-ls <state>/attempts/*/{retained-index.json,private-merge-retained.json,object-import-refused.json} 2>/dev/null
+S=<state>
+find "$S/attempt-scratch" -mindepth 2 -maxdepth 2 -type d -name tmp | while read -r tmp; do
+  attempt=$(basename "$(dirname "$tmp")")
+  [ -e "$S/attempts/$attempt/writer-objects.json" ] && echo "$attempt"
+done
 ```
+
+`retained-index.json`, `private-merge-retained.json` or `object-import-refused.json`
+in `<state>/attempts/<attempt>` names the cause when settlement recorded one. A stash
+or side branch has no such record, so look at the view itself.
 
 An unreadable view (a Git timeout, an unmounted repository) keeps its marker and is
 tried again by the next pass; fix the cause and let it run. Look at a kept view with
