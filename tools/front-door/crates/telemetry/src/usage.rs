@@ -48,6 +48,15 @@ struct Event {
     #[serde(skip_serializing_if = "Option::is_none")]
     outcome: Option<String>,
     duration_ms: u64,
+    /// CPU milliseconds of the command and its finished children; wall time hides idle waits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cpu_ms: Option<u64>,
+    /// Child processes, durable syncs and exclusive locks the command took; absent means none.
+    #[serde(
+        default,
+        skip_serializing_if = "provenant_os::effects::Effects::is_none"
+    )]
+    effects: provenant_os::effects::Effects,
     timestamp: String,
     /// Only the project, and only when attribution is on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -85,7 +94,7 @@ fn append(roots: &Roots, event: Event, rotate_log: bool) -> Option<()> {
     if rotate_log {
         let _ = ledger.rotate(CAP, line.len() as u64, &[OsStr::new(BACKUP)]);
     }
-    ledger.append(&line).ok()
+    ledger.append_lossy(&line).ok()
 }
 
 pub fn record_cli(
@@ -138,6 +147,8 @@ pub fn record_cli_context(
             exit_code: Some(exit_code),
             outcome: None,
             duration_ms,
+            cpu_ms: Some(provenant_os::effects::cpu_millis()),
+            effects: provenant_os::effects::read(),
             timestamp: now.to_string(),
             trace: Some(Trace {
                 project: project_id,
@@ -177,6 +188,8 @@ pub fn record_chair(
             exit_code: None,
             outcome: None,
             duration_ms: 0,
+            cpu_ms: None,
+            effects: Default::default(),
             timestamp: now.to_string(),
             trace: project_trace(project),
             account_identity,

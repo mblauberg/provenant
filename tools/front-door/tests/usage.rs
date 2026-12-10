@@ -53,6 +53,8 @@ fn cli_usage_records_exclude_arguments_prompts_and_results() -> Result {
                 "exit_code",
                 "outcome",
                 "duration_ms",
+                "cpu_ms",
+                "effects",
                 "timestamp",
                 "account_identity",
             ]
@@ -130,4 +132,70 @@ fn usage_report_includes_zero_count_cli_verbs() -> Result {
             .any(|v| v["kind"] == "cli.verb" && v["unit"] == "quota tick")
     );
     rig.assert_v1_root_untouched()
+}
+
+/// A command with nothing to do must do nothing: no child process, no durable
+/// sync and no exclusive lock. Counts are exact, so the rule holds on any host.
+#[test]
+fn a_hook_with_no_answer_and_a_named_read_do_no_work() -> Result {
+    let rig = TestRig::new()?;
+    fs::create_dir_all(&rig.state)?;
+    fs::set_permissions(&rig.state, fs::Permissions::from_mode(0o700))?;
+    let document = rig.root.join("graph.json");
+    fs::write(
+        &document,
+        serde_json::to_vec(&serde_json::json!({
+            "schema_version": support::GRAPH_DOCUMENT_SCHEMA_VERSION,
+            "graph_id": "settles-now",
+            "nodes": [{"id": "accept", "kind": "gate", "access": "read_only", "condition": {"type": "budget"}}]
+        }))?,
+    )?;
+    let file = document.to_str().ok_or("document path")?;
+    assert_eq!(code(&rig.command(&["run", "--file", file, "--json"])?), 0);
+    assert_eq!(
+        code(&rig.command(&["wait", "settles-now", "--timeout", "30s", "--json"])?),
+        0
+    );
+    let mut hook: Value = serde_json::from_slice(&fs::read(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/external/hooks/claude/post-tool-use.json"),
+    )?)?;
+    hook["cwd"] = rig.project.to_str().ok_or("project path")?.into();
+    let state = rig.state.to_str().ok_or("state path")?;
+    let hooked = rig.execute(
+        std::path::Path::new(env!("CARGO_BIN_EXE_provenant")),
+        &["--state-dir", state, "hook", "claude", "post-tool-use"],
+        Some(&serde_json::to_vec(&hook)?),
+    )?;
+    assert_eq!(code(&hooked), 0);
+    for read in ["status", "result"] {
+        assert_eq!(
+            code(&rig.command(&[read, "settles-now", "--json"])?),
+            0,
+            "{read}"
+        );
+    }
+    let log = fs::read_to_string(rig.state.join("usage.jsonl"))?;
+    let events = log
+        .lines()
+        .map(serde_json::from_str::<Value>)
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let none = |unit: &str| -> Result<()> {
+        let event = events
+            .iter()
+            .rev()
+            .find(|event| {
+                event["unit"]
+                    .as_str()
+                    .is_some_and(|name| name.split(' ').next() == Some(unit))
+            })
+            .ok_or_else(|| format!("no usage record for {unit}"))?;
+        assert!(event["cpu_ms"].is_u64(), "{unit}: {event}");
+        assert_eq!(event.get("effects"), None, "{unit} did work: {event}");
+        Ok(())
+    };
+    for unit in ["hook", "status", "result"] {
+        none(unit)?;
+    }
+    Ok(())
 }

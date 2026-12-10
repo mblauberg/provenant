@@ -6,6 +6,7 @@ pub mod capture;
 pub mod changes;
 pub mod clock;
 pub mod disk;
+pub mod effects;
 pub mod exec;
 pub mod fs;
 pub mod git;

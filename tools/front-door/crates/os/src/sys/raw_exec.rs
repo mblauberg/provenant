@@ -310,6 +310,7 @@ impl OwnedPid {
         inherit_stderr: bool,
         setup: impl FnOnce(&mut Self) -> io::Result<()>,
     ) -> io::Result<Self> {
+        crate::effects::spawned();
         let profile = spec
             .inherited_profile
             .map(|source| source.prepare(spec.argv))

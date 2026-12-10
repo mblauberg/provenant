@@ -29,6 +29,7 @@ pub fn durability_relaxed() -> bool {
 /// relaxed setting uses plain `fsync`, which survives a process crash but not
 /// power loss. Elsewhere `sync_all` is already plain `fsync`.
 pub fn sync_file(file: &File) -> io::Result<()> {
+    crate::effects::synced();
     #[cfg(target_os = "macos")]
     if durability_relaxed() {
         // SAFETY: the descriptor is owned by `file` and remains open for the call.
@@ -843,6 +844,9 @@ pub fn open_following(path: &Path) -> io::Result<File> {
         .open(path)
 }
 pub fn try_flock(file: &File, mode: crate::fs::LockMode) -> io::Result<()> {
+    if mode == crate::fs::LockMode::Exclusive {
+        crate::effects::write_locked();
+    }
     let op = match mode {
         crate::fs::LockMode::Shared => libc::LOCK_SH,
         crate::fs::LockMode::Exclusive => libc::LOCK_EX,
