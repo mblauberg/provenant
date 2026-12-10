@@ -1127,22 +1127,6 @@ pub fn ingest_with_clock(
     Ok(report)
 }
 
-/// Whether an incremental run finished within `window`, judged by the cursor
-/// file's modification time. A missing file, or one dated in the future, is not
-/// recent.
-pub fn finished_within(roots: &Roots, window: std::time::Duration, clock: &dyn Clock) -> bool {
-    let Ok(modified) =
-        std::fs::metadata(roots.state.as_path().join(CURSORS)).and_then(|meta| meta.modified())
-    else {
-        return false;
-    };
-    let (Ok(now), Ok(at)) = (clock.wall_now(), jiff::Timestamp::try_from(modified)) else {
-        return false;
-    };
-    let age = now.as_timestamp().as_second() - at.as_second();
-    (0..window.as_secs() as i64).contains(&age)
-}
-
 /// Point a native sub-agent row at its attempt. True when the row changed.
 fn link(row: &mut Row, links: &BTreeMap<(&str, &str, &str), &str>) -> bool {
     if row.source != Source::Subagent {

@@ -1347,38 +1347,3 @@ fn a_deleted_transcript_loses_its_cursor() -> Result {
     assert_eq!(cursors()?, 1);
     Ok(())
 }
-
-#[test]
-fn only_a_recent_finished_run_is_recent() -> Result {
-    struct At(i64);
-    impl Clock for At {
-        fn wall_now(&self) -> std::result::Result<WallTime, TimeError> {
-            WallTime::from_micros(self.0 * 1_000_000)
-        }
-        fn mono_now(&self) -> MonoTime {
-            MonoTime::from_micros(1)
-        }
-        fn wait_until(&self, _: MonoTime) -> std::result::Result<(), TimeError> {
-            Ok(())
-        }
-    }
-    let f = Fixture::new()?;
-    let window = std::time::Duration::from_secs(300);
-    let now = 1_000_000;
-    assert!(!finished_within(&f.roots, window, &At(now)), "no run yet");
-    let cursors = std::fs::File::create(f.base.join("state").join(CURSORS))?;
-    let stamp = |seconds: i64| {
-        cursors
-            .set_modified(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(seconds as u64))
-    };
-    stamp(now - 60)?;
-    assert!(finished_within(&f.roots, window, &At(now)));
-    stamp(now - 600)?;
-    assert!(!finished_within(&f.roots, window, &At(now)));
-    stamp(now + 600)?;
-    assert!(
-        !finished_within(&f.roots, window, &At(now)),
-        "a future stamp"
-    );
-    Ok(())
-}
