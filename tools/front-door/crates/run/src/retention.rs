@@ -1202,9 +1202,12 @@ impl RunStore {
             Err(error) if missing_directory(&error) => None,
             Err(error) => return Err(error),
         };
-        if std::fs::symlink_metadata(&temporary)
-            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
-        {
+        let gone = std::fs::symlink_metadata(&temporary)
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
+        // A freed remainder is debt to finish, not scratch to judge, so it skips
+        // the grace below; the locks and the removal still apply.
+        let remainder = temporary.with_file_name(crate::artifacts::FREED);
+        if gone && std::fs::symlink_metadata(&remainder).is_err() {
             if !dry_run {
                 self.clear_grace_marker(id, attempt.as_ref(), unproven.record, call)?;
             }
@@ -1259,7 +1262,7 @@ impl RunStore {
             )
         };
         // A recent marker decides it without walking the tree.
-        if let Some(remaining) = marked_ns.and_then(remaining_seconds) {
+        if !gone && let Some(remaining) = marked_ns.and_then(remaining_seconds) {
             report.kept.push(ProviderStateIssue {
                 path: temporary,
                 reason: within_grace(remaining),
@@ -1272,6 +1275,7 @@ impl RunStore {
             return Err(RunError::Cancelled);
         }
         let reason = match seen {
+            _ if gone => None,
             // One recent write is enough, however much of the tree was seen.
             Some(seen) => match remaining_seconds(seen.newest_ns) {
                 Some(remaining) => Some(within_grace(remaining)),
@@ -2410,18 +2414,17 @@ fn collect_temporary(
     }
 
     let name = OsStr::new("tmp");
+    // Without `tmp` only a freed remainder can be left, and the removal below
+    // finishes it, so a missing `tmp` is "done" only after that.
     let metadata = match scratch.metadata_at(name, false) {
-        Ok(metadata) => metadata,
-        Err(error) if error.is_not_found() => {
-            if !dry_run {
-                crate::short_temporary::remove(path);
-                collect_empty_scratch_root(scratch)?;
-            }
-            return Ok(!dry_run);
-        }
+        Ok(metadata) => Some(metadata),
+        Err(error) if error.is_not_found() => None,
         Err(error) => return Err(error.into()),
     };
-    let _cargo_guards = if metadata.kind == FileKind::Directory {
+    let _cargo_guards = if metadata
+        .as_ref()
+        .is_some_and(|metadata| metadata.kind == FileKind::Directory)
+    {
         let tmp_dir = scratch.open_verified_directory(name)?;
         match provenant_confinement::cache::lock_scratch_cargo_profiles(&tmp_dir, keep_going) {
             Some(guards) => guards,
@@ -2442,11 +2445,17 @@ fn collect_temporary(
         // each attempt. Size errors are explicit lower bounds only.
         preview_sizes.entries.clear();
         let measured = preview_sizes;
-        match proof {
-            Removal::Free(_) => {
-                measured.measure_at("attempt_tmp", scratch, name, path);
+        if metadata.is_some() {
+            match proof {
+                Removal::Free(_) => {
+                    measured.measure_at("attempt_tmp", scratch, name, path);
+                }
+                Removal::Trim(proof) => measure_trim(proof, scratch, path, measured)?,
             }
-            Removal::Trim(proof) => measure_trim(proof, scratch, path, measured)?,
+        }
+        if crate::artifacts::freed_remains(scratch)? {
+            let freed = OsStr::new(crate::artifacts::FREED);
+            measured.measure_at("attempt_tmp", scratch, freed, &path.with_file_name(freed));
         }
         for error in measured.errors.drain(..) {
             report.errors.push(ProviderStateIssue {
@@ -2479,13 +2488,13 @@ fn collect_temporary(
         bytes
     };
     // A view already trimmed to its private Git has nothing more to report.
-    if bytes > 0 || matches!(proof, Removal::Free(_)) {
+    if bytes > 0 || (metadata.is_some() && matches!(proof, Removal::Free(_))) {
         report.attempt_tmp.push(AttemptTmpRemoval {
             path: path.into(),
             bytes,
         });
     }
-    if !dry_run && matches!(proof, Removal::Free(_)) {
+    if !dry_run && (metadata.is_none() || matches!(proof, Removal::Free(_))) {
         collect_empty_scratch_root(scratch)?;
     }
     Ok(!dry_run)

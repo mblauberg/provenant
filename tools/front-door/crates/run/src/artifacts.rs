@@ -17,43 +17,44 @@ pub(crate) fn subdir(parent: &Directory, name: &OsStr, create: bool) -> Result<D
     Ok(dir)
 }
 
-/// Reconcile and retention GC may dispose of lock-named payloads after proving the
-/// attempt terminal and unreserved. It checks worktree reservations first,
-/// then holds the attempt's writer lock, which excludes read-only guardians.
-/// It does not hold the worktree writer lock during deletion.
-/// The exception is rooted at the literal tmp entry of the per-attempt scratch
-/// root, never the attempt record directory (#3947).
-/// Every removal of an attempt's tmp comes through here, and the proof is the
-/// only way in: it shows the host holds the work in the writer's private view.
-pub(crate) fn remove_unreserved_terminal_temporary(
-    proof: &crate::scratch_proof::Disposable<'_>,
+/// What a proved free renames `tmp` to before it deletes it. The rename is the
+/// commit point: before it the view is whole and is proved again, after it there
+/// is no view, only a remainder, which any pass holding the attempt's locks
+/// finishes without a proof. Only a proved free makes one, and anything a lane
+/// leaves under that name is temporary by contract.
+pub(crate) const FREED: &str = "tmp.free";
+
+fn exists(scratch: &Directory, name: &str) -> Result<bool> {
+    match scratch.metadata_at(OsStr::new(name), false) {
+        Ok(_) => Ok(true),
+        Err(error) if error.is_not_found() => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Whether a freed remainder is waiting to be deleted.
+pub(crate) fn freed_remains(scratch: &Directory) -> Result<bool> {
+    exists(scratch, FREED)
+}
+
+/// Whether the scratch root still holds `tmp` or a freed remainder.
+pub(crate) fn temporary_remains(scratch: &Directory) -> Result<bool> {
+    Ok(exists(scratch, "tmp")? || freed_remains(scratch)?)
+}
+
+/// Delete the remainder of a free that stopped after its rename. A link or a
+/// file there is unlinked, never followed. Nothing to do is not an error.
+pub(crate) fn finish_freed_temporary(
     scratch: &Directory,
-    temporary: &std::path::Path,
     keep_going: &dyn Fn() -> bool,
     reclaimed: &mut u64,
-) -> Result<u64> {
-    if !keep_going() {
-        return Err(provenant_os::fs::FsError::Cancelled {
-            path: temporary.to_owned(),
-        }
-        .into());
-    }
-    let name = OsStr::new("tmp");
-    // A proof covers one attempt's scratch, never another's.
-    if scratch.current_path()?.file_name() != Some(OsStr::new(&proof.id().to_string())) {
-        return Err(provenant_os::fs::FsError::PayloadMismatch { name: name.into() }.into());
-    }
+) -> provenant_os::fs::Result<u64> {
+    let name = OsStr::new(FREED);
     let metadata = match scratch.metadata_at(name, false) {
         Ok(metadata) => metadata,
-        Err(error) if error.is_not_found() => {
-            crate::short_temporary::remove(temporary);
-            return Ok(0);
-        }
-        Err(error) => return Err(error.into()),
+        Err(error) if error.is_not_found() => return Ok(0),
+        Err(error) => return Err(error),
     };
-    // Once this record is sealed any later pass can finish the removal.
-    proof.begin()?;
-    crate::short_temporary::remove(temporary);
     if metadata.kind != FileKind::Directory {
         scratch.unlink(name)?;
         *reclaimed = reclaimed.saturating_add(metadata.allocated);
@@ -67,12 +68,70 @@ pub(crate) fn remove_unreserved_terminal_temporary(
         .saturating_add(remove_payload_contents(&tree, keep_going, reclaimed)?);
     drop(tree);
     if !scratch.metadata_at(name, false)?.same_identity(&metadata) {
-        return Err(provenant_os::fs::FsError::PayloadMismatch { name: name.into() }.into());
+        return Err(provenant_os::fs::FsError::PayloadMismatch { name: name.into() });
     }
-    // tmp itself is not lock-named, so ordinary removal suffices.
     scratch.rmdir(name)?;
+    scratch.sync()?;
     *reclaimed = reclaimed.saturating_add(metadata.allocated);
     Ok(bytes)
+}
+
+/// Reconcile and retention GC may dispose of lock-named payloads after proving the
+/// attempt terminal and unreserved. It checks worktree reservations first,
+/// then holds the attempt's writer lock, which excludes read-only guardians.
+/// It does not hold the worktree writer lock during deletion.
+/// The exception is rooted at the literal tmp entry of the per-attempt scratch
+/// root, never the attempt record directory (#3947).
+///
+/// The whole tmp is renamed to [`FREED`] without replacing anything, synced, then
+/// deleted. A remainder an earlier free left is finished first, so the rename
+/// never meets one. Every removal of tmp comes through here or the trim, and the
+/// proof is the only way in: it shows the host holds the work in the writer's
+/// private view.
+pub(crate) fn remove_unreserved_terminal_temporary(
+    proof: &crate::scratch_proof::Disposable<'_>,
+    scratch: &Directory,
+    temporary: &std::path::Path,
+    keep_going: &dyn Fn() -> bool,
+    reclaimed: &mut u64,
+) -> Result<u64> {
+    if !keep_going() {
+        return Err(provenant_os::fs::FsError::Cancelled {
+            path: temporary.to_owned(),
+        }
+        .into());
+    }
+    // A proof covers one attempt's scratch, never another's.
+    if scratch.current_path()?.file_name() != Some(OsStr::new(&proof.id().to_string())) {
+        return Err(provenant_os::fs::FsError::PayloadMismatch {
+            name: OsStr::new("tmp").into(),
+        }
+        .into());
+    }
+    let bytes = finish_freed_temporary(scratch, keep_going, reclaimed)?;
+    let name = OsStr::new("tmp");
+    let metadata = match scratch.metadata_at(name, false) {
+        Ok(metadata) => metadata,
+        Err(error) if error.is_not_found() => {
+            crate::short_temporary::remove(temporary);
+            return Ok(bytes);
+        }
+        Err(error) => return Err(error.into()),
+    };
+    // A tree the claim refuses (not private, swapped) is refused here, while
+    // the view is whole, and never half way through a deletion.
+    if metadata.kind == FileKind::Directory {
+        scratch.make_owner_accessible_at(name)?;
+        drop(PayloadTree::claim(
+            scratch,
+            name,
+            &scratch.metadata_at(name, false)?,
+        )?);
+    }
+    scratch.rename_noreplace(name, scratch, OsStr::new(FREED))?;
+    crate::short_temporary::remove(temporary);
+    scratch.sync()?;
+    Ok(bytes.saturating_add(finish_freed_temporary(scratch, keep_going, reclaimed)?))
 }
 
 /// Free everything in an attempt's tmp except the bound candidate's
@@ -96,10 +155,12 @@ pub(crate) fn trim_terminal_temporary(
     if scratch.current_path()?.file_name() != Some(OsStr::new(&proof.id().to_string())) {
         return Err(provenant_os::fs::FsError::PayloadMismatch { name: name.into() });
     }
+    // A remainder a stopped free left goes first: nothing else will revisit it.
+    let mut bytes = finish_freed_temporary(scratch, keep_going, reclaimed)?;
     crate::short_temporary::remove(temporary);
     let metadata = match scratch.metadata_at(name, false) {
         Ok(metadata) => metadata,
-        Err(error) if error.is_not_found() => return Ok(0),
+        Err(error) if error.is_not_found() => return Ok(bytes),
         Err(error) => return Err(error),
     };
     if metadata.kind != FileKind::Directory {
@@ -111,7 +172,6 @@ pub(crate) fn trim_terminal_temporary(
         tree.make_writable()?;
     }
     let candidate = OsStr::new(proof.candidate());
-    let mut bytes = 0_u64;
     let entries = tree
         .entries()?
         .collect::<provenant_os::fs::Result<Vec<_>>>()?;

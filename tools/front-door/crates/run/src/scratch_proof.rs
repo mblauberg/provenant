@@ -60,9 +60,7 @@ impl<'a> Budget<'a> {
 /// of `tmp` may go.
 pub(crate) struct Disposable<'a> {
     id: AttemptId,
-    /// The settled head a view was proved held at, when a view was read.
-    head: Option<GitOid>,
-    excluded: Option<Excluded<'a>>,
+    _excluded: Option<Excluded<'a>>,
 }
 
 impl Disposable<'_> {
@@ -71,30 +69,13 @@ impl Disposable<'_> {
         self.id
     }
 
-    /// Seal that a removal proved at this head has begun, under the locks the proof
-    /// holds and before the first unlink. A removal that stops part way leaves
-    /// a view no proof can read, so a later pass finishes it on this record alone.
-    pub(crate) fn begin(&self) -> Result<()> {
-        let (Some(head), Some(excluded)) = (self.head, self.excluded.as_ref()) else {
-            return Ok(());
-        };
-        let record = serde_json::json!({"schema_version": 1, "head": head.to_string()});
-        crate::artifacts::replace(
-            excluded.attempt,
-            provenant_records::AttemptFile::ScratchFree.name(),
-            &crate::db::bytes(&record)?,
-            crate::RECORD_LIMIT,
-        )
-    }
-
     /// A proof for a fixture that has no attempt behind it. Production code
     /// cannot call this; a test of a remover's own mechanics can.
     #[cfg(test)]
     pub(crate) fn unchecked_for_fixture(id: AttemptId) -> Disposable<'static> {
         Disposable {
             id,
-            head: None,
-            excluded: None,
+            _excluded: None,
         }
     }
 }
@@ -307,19 +288,6 @@ fn worktree_in_scratch(attempt: &Directory) -> Result<bool> {
         .any(|tmp| writer.worktree.starts_with(tmp) || canonical.starts_with(tmp)))
 }
 
-/// Whether a removal of this attempt's `tmp` was proved at `head` and begun.
-fn released(attempt: &Directory, head: GitOid) -> bool {
-    crate::artifacts::read_sealed(
-        attempt,
-        provenant_records::AttemptFile::ScratchFree.name(),
-        crate::RECORD_LIMIT,
-    )
-    .ok()
-    .flatten()
-    .and_then(|raw| crate::db::decode::<serde_json::Value>(&raw).ok())
-    .is_some_and(|record| record["head"] == head.to_string())
-}
-
 /// Whether the attempt's payload must stay whole because its view is kept: the
 /// part of the proof that needs no Git, so a payload pass pays nothing for it.
 pub(crate) fn pinned(
@@ -343,9 +311,14 @@ pub(crate) fn prove<'a>(
     provider: Provider,
     budget: &Budget<'_>,
 ) -> Result<Verdict<'a>> {
-    let free = |excluded, head| Verdict::Remove(Removal::Free(Disposable { id, head, excluded }));
+    let free = |excluded| {
+        Verdict::Remove(Removal::Free(Disposable {
+            id,
+            _excluded: excluded,
+        }))
+    };
     let (excluded, head) = match precheck(id, excluded, record, provider)? {
-        Pre::Free(excluded) => return Ok(free(excluded, None)),
+        Pre::Free(excluded) => return Ok(free(excluded)),
         Pre::Keep(keep) => return Ok(Verdict::Keep(keep)),
         Pre::Settled(excluded, head) => (excluded, head),
     };
@@ -353,11 +326,6 @@ pub(crate) fn prove<'a>(
         return Ok(Verdict::Keep(Keep::Outstanding(
             "the writer's worktree is inside its scratch, so its unstaged work is kept",
         )));
-    }
-    // A removal that began at this head and stopped is finished, not read again:
-    // the view it was proved on may be half gone. Keeps outrank it (above).
-    if released(excluded.attempt, head) {
-        return Ok(free(Some(excluded), None));
     }
     let project = match crate::writer::host_checkout(excluded.attempt) {
         Ok(Some(project)) => project,
@@ -370,7 +338,7 @@ pub(crate) fn prove<'a>(
     };
     Ok(
         match crate::objects::view_holds_only(excluded.attempt, head, &project, budget) {
-            Ok(crate::objects::ViewState::Held) => free(Some(excluded), Some(head)),
+            Ok(crate::objects::ViewState::Held) => free(Some(excluded)),
             Ok(crate::objects::ViewState::Unheld(candidate)) => {
                 Verdict::Remove(Removal::Trim(Trimmable {
                     id,

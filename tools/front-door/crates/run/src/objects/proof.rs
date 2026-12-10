@@ -14,9 +14,10 @@
 //! 3. each index equals the settled head's tree, and none is split;
 //! 4. the host does not borrow objects from the run store.
 //!
-//! The Git calls share the caller's cancellation and what is left of its budget,
-//! up to a small ceiling per view. Running out is an error, which keeps the view
-//! and retries, never "not held".
+//! A view that is readable but cannot be proved (over a read limit, odd host
+//! alternates, another registration) is not held. The Git calls share the
+//! caller's cancellation and what is left of its budget, up to a small ceiling
+//! per view. Running out is an error, which keeps the view and retries.
 use super::*;
 use crate::scratch_proof::Budget;
 use std::{
@@ -145,7 +146,9 @@ fn holds(
         deadline: Instant::now() + budget.remaining.min(VIEW_CEILING),
     };
     git.remaining()?;
-    reject_borrowed_store(&host, attempt)?;
+    if host_borrows(&host, attempt)? {
+        return Ok(false);
+    }
     let registration = super::view::registered_directory(source)?;
     // The lane's own registration is the only one read; any other one may hold
     // an index, an operation or work this proof does not look at.
@@ -186,13 +189,12 @@ fn holds(
     indexes_equal_head(&roots, head, &git)
 }
 
-/// Objects the host store reaches through its alternates, however nested, must
-/// not be the run store: the lane's own store would then answer for itself.
-fn reject_borrowed_store(host: &Path, attempt: &Directory) -> Result<()> {
+/// Whether the host store, through its alternates however nested, is or may be
+/// the run store, where the lane's own store would answer for itself. Alternates
+/// that cannot be followed safely (quoted, too deep, too many, too large) count
+/// as borrowing, so the view is not held; a real I/O error is an error.
+fn host_borrows(host: &Path, attempt: &Directory) -> Result<bool> {
     use std::os::unix::ffi::OsStrExt as _;
-    const DEPTH: usize = 8;
-    const STORES: usize = 64;
-    const ALTERNATES_LIMIT: u64 = 1024 * 1024;
     let path = attempt.current_path()?;
     let state = path
         .parent()
@@ -206,15 +208,8 @@ fn reject_borrowed_store(host: &Path, attempt: &Directory) -> Result<()> {
     let mut seen = 0;
     while let Some((objects, depth)) = pending.pop() {
         seen += 1;
-        if seen > STORES {
-            return Err(RunError::Validation(
-                "the host's alternates name more than 64 object stores",
-            ));
-        }
-        if depth > DEPTH {
-            return Err(RunError::Validation(
-                "the host's alternates nest deeper than 8 levels",
-            ));
+        if seen > 64 || depth > 8 {
+            return Ok(true);
         }
         let objects = match objects.canonicalize() {
             Ok(objects) => objects,
@@ -223,17 +218,11 @@ fn reject_borrowed_store(host: &Path, attempt: &Directory) -> Result<()> {
             Err(error) => return Err(RunError::Io(error)),
         };
         if depth > 0 && objects.starts_with(&state) {
-            return Err(RunError::Validation(
-                "the host object store borrows from the run store",
-            ));
+            return Ok(true);
         }
         let file = objects.join("info/alternates");
         let text = match std::fs::metadata(&file) {
-            Ok(metadata) if metadata.len() > ALTERNATES_LIMIT => {
-                return Err(RunError::Validation(
-                    "the host's alternates file is larger than 1 MiB",
-                ));
-            }
+            Ok(metadata) if metadata.len() > 1024 * 1024 => return Ok(true),
             Ok(_) => std::fs::read(&file).map_err(RunError::Io)?,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(error) => return Err(RunError::Io(error)),
@@ -241,17 +230,22 @@ fn reject_borrowed_store(host: &Path, attempt: &Directory) -> Result<()> {
         for line in text.split(|byte| *byte == b'\n') {
             match line.first() {
                 None | Some(b'#') => {}
-                // Git also reads a C-quoted path but never writes one here.
-                Some(b'"') => {
-                    return Err(RunError::Validation(
-                        "the host's alternates use a quoted path, which is not read",
-                    ));
-                }
+                // Git also reads a C-quoted path; it is not followed here.
+                Some(b'"') => return Ok(true),
                 Some(_) => pending.push((objects.join(OsStr::from_bytes(line)), depth + 1)),
             }
         }
     }
-    Ok(())
+    Ok(false)
+}
+
+/// A file's bytes, or `None` over the read limit: readable but not provably held.
+fn read_limited(directory: &Directory, name: &OsStr) -> Result<Option<Vec<u8>>> {
+    match directory.read_stable(name, FILE_LIMIT) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(provenant_os::fs::FsError::TooLarge { .. }) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
 }
 
 fn is_hex(text: &str) -> bool {
@@ -296,10 +290,9 @@ fn own_objects(
             if let Some(rest) = file?
                 .to_str()
                 .filter(|rest| rest.len() == width - 2 && is_hex(rest))
+                && !add(format!("{fan}{rest}"))
             {
-                if !add(format!("{fan}{rest}")) {
-                    return Ok(None);
-                }
+                return Ok(None);
             }
         }
     }
@@ -322,10 +315,8 @@ fn own_objects(
             show.push("--object-format=sha256");
         }
         for stem in &indexes {
-            let bytes = match pack.read_stable(OsStr::new(&format!("{stem}.idx")), FILE_LIMIT) {
-                Ok(bytes) => bytes,
-                Err(provenant_os::fs::FsError::TooLarge { .. }) => return Ok(None),
-                Err(error) => return Err(error.into()),
+            let Some(bytes) = read_limited(&pack, OsStr::new(&format!("{stem}.idx")))? else {
+                return Ok(None);
             };
             let listing = git.run(&show, Some(&bytes), None)?;
             for line in listing.split(|byte| *byte == b'\n') {
@@ -403,10 +394,11 @@ fn indexes_equal_head(roots: &[&Directory], head: GitOid, git: &HostGit<'_>) -> 
     let anchor = Directory::open_anchor(&temporary.0)?;
     let head = head.to_string();
     for (number, root) in roots.iter().enumerate() {
-        let bytes = match root.read_stable(OsStr::new("index"), FILE_LIMIT) {
-            Ok(bytes) => bytes,
-            Err(error) if error.is_not_found() && number > 0 => continue,
-            Err(error) => return Err(error.into()),
+        let bytes = match read_limited(root, OsStr::new("index")) {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => return Ok(false),
+            Err(RunError::Filesystem(error)) if error.is_not_found() && number > 0 => continue,
+            Err(error) => return Err(error),
         };
         let name = format!("index-{number}");
         anchor

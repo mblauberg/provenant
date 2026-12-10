@@ -717,6 +717,19 @@ fn settlement_finish_case(
         );
         assert!(!candidate.exists(), "{case}: scratch left behind");
         assert!(!store.temporary_retained(id, &call)?);
+        // A free that stopped after its rename left no view, only a remainder,
+        // which reconcile finishes without a proof, then the scratch root.
+        use std::os::unix::fs::DirBuilderExt as _;
+        let root = store.attempt_scratch_dir(id, true)?.current_path()?;
+        let deep = root.join("tmp.free/deep");
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&deep)?;
+        std::fs::write(deep.join("file"), b"half deleted")?;
+        assert!(reconcile_frees()?, "{case}: a remainder is finished");
+        assert!(!root.exists(), "{case}: remainder or root left behind");
+        assert!(!store.temporary_retained(id, &call)?);
     }
     Ok(())
 }
@@ -976,7 +989,7 @@ fn host_store_decides(
             "a spent budget or a cancelled pass"
         );
     }
-    host_borrows_nothing_from_the_run_store(attempt, fixture, &freed, &unreadable)?;
+    host_borrows_nothing_from_the_run_store(attempt, fixture, &freed, &trimmed)?;
     freed("everything restored")?;
     Ok(())
 }
@@ -984,12 +997,13 @@ fn host_store_decides(
 type Check<'a> = &'a dyn Fn(&str) -> Fallible<()>;
 
 /// The host's own store answers, so it must not borrow from the run store, however
-/// it is spelled or nested; an ordinary reference clone elsewhere is fine.
+/// it is spelled or nested; odd alternates are not held, and an ordinary reference
+/// clone elsewhere is fine.
 fn host_borrows_nothing_from_the_run_store(
     attempt: &Directory,
     fixture: &crate::delivery_tests::PrepareFixture,
     freed: Check<'_>,
-    unreadable: Check<'_>,
+    trimmed: Check<'_>,
 ) -> Fallible<()> {
     let state = attempt
         .current_path()?
@@ -1005,9 +1019,11 @@ fn host_borrows_nothing_from_the_run_store(
     std::fs::create_dir_all(alternates.parent().ok_or("info")?)?;
     // Direct, and in Git's quoted spelling.
     std::fs::write(&alternates, format!("{}\n", borrowed.display()))?;
-    unreadable("a direct alternate in the run store")?;
+    trimmed("a direct alternate in the run store")?;
     std::fs::write(&alternates, format!("\"{}\"\n", borrowed.display()))?;
-    unreadable("a quoted alternate in the run store")?;
+    trimmed("a quoted alternate in the run store")?;
+    std::fs::write(&alternates, vec![b'#'; 1024 * 1024 + 1])?;
+    trimmed("an alternates file over 1 MiB")?;
     // Nested, relative to its own objects directory, through a link.
     std::fs::create_dir_all(root.join("mid/objects/info"))?;
     std::os::unix::fs::symlink(state.join("borrowed"), root.join("link"))?;
@@ -1019,7 +1035,7 @@ fn host_borrows_nothing_from_the_run_store(
         &alternates,
         format!("{}\n", root.join("mid/objects").display()),
     )?;
-    unreadable("a nested relative alternate that leads into the run store")?;
+    trimmed("a nested relative alternate that leads into the run store")?;
     // An ordinary reference clone, with a nested one of its own, passes.
     std::fs::create_dir_all(root.join("reference/objects"))?;
     std::fs::write(

@@ -1604,7 +1604,7 @@ fn scratch_budget_resume_finishes_the_open_sequence_page() -> TestResult {
 
     // Scratch is ranked by size, so the later attempt is reclaimed first.
     // Stop as soon as it is gone, at the earlier attempt's apply boundary.
-    let keep_going = || second_tmp.exists();
+    let keep_going = || second_tmp.exists() || second_tmp.with_file_name("tmp.free").exists();
     let root = Directory::open_anchor(context.state_root.as_path())?;
     let now = WallTime::from_micros(200 + 31 * DAY_MICROS)?;
     let partial = store.gc_temporary(
@@ -1874,7 +1874,8 @@ fn scratch_budget_stops_inside_an_attempt_and_resumes_remaining_files() -> TestR
         partial.temporary_bytes() > 0,
         "partial reclaimed bytes remain observable"
     );
-    let remaining = fs::read_dir(&temporary)?.count();
+    // The stopped free left a remainder, which has lost part of its files.
+    let remaining = fs::read_dir(temporary.with_file_name("tmp.free"))?.count();
     assert!(
         remaining > 0 && remaining < 256,
         "bounded pass makes durable progress"
@@ -4042,11 +4043,12 @@ fn a_preview_of_a_trim_counts_what_it_would_free_and_writes_nothing() -> TestRes
     Ok(())
 }
 
-/// A writer's full free, authorised and begun, then stopped before it unlinked
-/// anything, as a crash or a cancelled pass leaves it.
-fn begun_free(
+/// A writer's full free, proved and then stopped after `allowed` checks of its
+/// removal, as a crash or a cancelled pass leaves it.
+fn stopped_free(
     attempt: &Path,
     id: AttemptId,
+    allowed: usize,
 ) -> std::result::Result<(), Box<dyn std::error::Error>> {
     use crate::scratch_proof::{Budget, Excluded, Provider, Removal, Verdict, prove};
     let directory = Directory::open_anchor(attempt)?;
@@ -4076,7 +4078,7 @@ fn begun_free(
         &scratch_root_of(attempt).join("tmp"),
         &|| {
             steps.set(steps.get() + 1);
-            steps.get() < 2
+            steps.get() < allowed
         },
         &mut 0,
     );
@@ -4086,36 +4088,44 @@ fn begun_free(
 
 #[test]
 // Spec: docs/specs/disk.md#scratch-and-cache-custody
-fn an_interrupted_full_free_finishes_on_the_next_pass() -> TestResult {
+fn a_full_free_stopped_after_its_rename_finishes_on_the_next_pass() -> TestResult {
     use provenant_core::Clock;
-    for gone in ["git-common/index", "git-objects"] {
+    // Straight after the rename, and part way through the deletion.
+    for allowed in [2, 6] {
         let (_temp, context, store, input, attempt) = seeded_writer()?;
         let (clock, cancel) = (clock(), CancelToken::new());
         let call = call(&clock, &cancel);
         let scope = launched(&store, &input, &call)?;
         let now = provenant_os::clock::SystemClock.wall_now()?;
-        writer_scratch(&attempt, 1, now)?;
+        writer_scratch(&attempt, 3, now)?;
         set_disposition(&attempt, scope, crate::writer::WRITER_SETTLED)?;
         crate::settlement::complete(&Directory::open_anchor(&attempt)?, scope)?;
-        begun_free(&attempt, input.attempt_id)?;
-        let record = attempt.join(provenant_records::AttemptFile::ScratchFree.name());
-        assert!(
-            record.is_file(),
-            "{gone}: the removal did not record itself"
-        );
-        // The unlinks that ran before the stop took a part of the view.
-        let tmp = scratch_root_of(&attempt).join("tmp/candidate-0");
-        match fs::remove_file(tmp.join(gone)) {
-            Ok(()) => {}
-            Err(_) => fs::remove_dir_all(tmp.join(gone))?,
-        }
+        stopped_free(&attempt, input.attempt_id, allowed)?;
+        // The rename is the commit point: there is no view, only a remainder.
+        let root = scratch_root_of(&attempt);
+        assert!(!root.join("tmp").exists(), "{allowed}");
+        assert!(root.join("tmp.free").is_dir(), "{allowed}");
         store.set_temporary_retained(input.attempt_id, true, &call)?;
+        let policy = ScratchPolicy {
+            grace_seconds: 0,
+            ..ScratchPolicy::new(0)
+        };
+        let state = Directory::open_anchor(context.state_root.as_path())?;
+        let scan = RetentionScan::default();
+        let preview = store.gc_temporary(&state, &policy, now, true, &call, &scan)?;
+        assert!(
+            preview.attempt_tmp.iter().all(|tmp| tmp.bytes > 0),
+            "{preview:?}"
+        );
+        assert_eq!(preview.attempt_tmp.len(), 1, "{allowed}: {preview:?}");
+        assert!(root.join("tmp.free").is_dir(), "a preview deleted it");
+        assert!(store.temporary_retained(input.attempt_id, &call)?);
         let collected = collect_scratch(&store, &context, 0, now, &call)?;
-        assert_eq!(collected.attempt_tmp.len(), 1, "{gone}: {collected:?}");
-        assert!(survivors(&attempt)?.is_empty(), "{gone}: {collected:?}");
+        assert_eq!(collected.attempt_tmp.len(), 1, "{allowed}: {collected:?}");
+        assert!(!root.exists(), "{allowed}: {collected:?}");
         assert!(
             !store.temporary_retained(input.attempt_id, &call)?,
-            "{gone}"
+            "{allowed}"
         );
     }
     Ok(())
@@ -4123,7 +4133,60 @@ fn an_interrupted_full_free_finishes_on_the_next_pass() -> TestResult {
 
 #[test]
 // Spec: docs/specs/disk.md#scratch-and-cache-custody
-fn a_record_naming_another_head_does_not_free_a_view_that_cannot_be_read() -> TestResult {
+fn a_planted_remainder_never_changes_how_tmp_is_judged() -> TestResult {
+    use provenant_core::Clock;
+    for kind in ["directory", "file", "link"] {
+        for lacking in [true, false] {
+            let label = format!("{kind}, host lacks work: {lacking}");
+            let (temp, context, store, input, attempt) = seeded_writer()?;
+            let (clock, cancel) = (clock(), CancelToken::new());
+            let call = call(&clock, &cancel);
+            let scope = launched(&store, &input, &call)?;
+            let now = provenant_os::clock::SystemClock.wall_now()?;
+            writer_scratch(&attempt, 1, now)?;
+            set_disposition(&attempt, scope, crate::writer::WRITER_SETTLED)?;
+            crate::settlement::complete(&Directory::open_anchor(&attempt)?, scope)?;
+            let lost = lacking.then(|| private_object(&attempt)).transpose()?;
+            let outside = temp.path().join("outside");
+            fs::create_dir(&outside)?;
+            fs::write(outside.join("keep"), b"not scratch")?;
+            let root = scratch_root_of(&attempt);
+            let planted = root.join("tmp.free");
+            match kind {
+                "directory" => {
+                    let deep = planted.join("deep");
+                    fs::DirBuilder::new()
+                        .recursive(true)
+                        .mode(0o700)
+                        .create(&deep)?;
+                    fs::write(deep.join("file"), b"x")?;
+                    std::os::unix::fs::symlink(&outside, deep.join("out"))?;
+                }
+                "file" => fs::write(&planted, b"x")?,
+                _ => std::os::unix::fs::symlink(&outside, &planted)?,
+            }
+            collect_scratch(&store, &context, 0, now, &call)?;
+            assert!(fs::symlink_metadata(&planted).is_err(), "{label}");
+            assert!(outside.join("keep").is_file(), "{label}: followed a link");
+            match lost {
+                // The view holds work the host lacks: a trim, Git whole.
+                Some(lost) => {
+                    assert!(lost.is_file(), "{label}");
+                    assert_eq!(survivors(&attempt)?, only_private_git(), "{label}");
+                }
+                None => {
+                    assert!(survivors(&attempt)?.is_empty(), "{label}");
+                    assert!(!root.exists(), "{label}");
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+// Spec: docs/specs/disk.md#scratch-and-cache-custody
+fn a_remainder_that_cannot_be_deleted_keeps_tmp_and_the_marker() -> TestResult {
     use provenant_core::Clock;
     let (_temp, context, store, input, attempt) = seeded_writer()?;
     let (clock, cancel) = (clock(), CancelToken::new());
@@ -4133,33 +4196,30 @@ fn a_record_naming_another_head_does_not_free_a_view_that_cannot_be_read() -> Te
     writer_scratch(&attempt, 1, now)?;
     set_disposition(&attempt, scope, crate::writer::WRITER_SETTLED)?;
     crate::settlement::complete(&Directory::open_anchor(&attempt)?, scope)?;
-    crate::artifacts::replace(
-        &Directory::open_anchor(&attempt)?,
-        provenant_records::AttemptFile::ScratchFree.name(),
-        &crate::db::bytes(&serde_json::json!({"schema_version": 1, "head": "3".repeat(40)}))?,
-        crate::RECORD_LIMIT,
-    )?;
-    let view = scratch_root_of(&attempt).join("tmp/candidate-0/git-common");
-    fs::remove_file(view.join("index"))?;
-    let kept = collect_scratch(&store, &context, 0, now, &call)?;
-    assert!(kept.attempt_tmp.is_empty(), "{kept:?}");
-    assert!(scratch_root_of(&attempt).join("tmp/payload-0").is_file());
-    // A retained-index marker outranks the record, whatever head it names.
-    crate::artifacts::replace(
-        &Directory::open_anchor(&attempt)?,
-        provenant_records::AttemptFile::ScratchFree.name(),
-        &crate::db::bytes(&serde_json::json!({"schema_version": 1, "head": settled_head()}))?,
-        crate::RECORD_LIMIT,
-    )?;
-    crate::artifacts::seal(
-        &Directory::open_anchor(&attempt)?,
-        "retained-index.json",
-        b"{}",
-        crate::RECORD_LIMIT,
-    )?;
-    let kept = collect_scratch(&store, &context, 0, now, &call)?;
-    assert!(kept.attempt_tmp.is_empty(), "{kept:?}");
-    assert!(scratch_root_of(&attempt).join("tmp/payload-0").is_file());
+    // A directory other users can enter is refused, as a payload tree is.
+    let planted = scratch_root_of(&attempt).join("tmp.free");
+    fs::DirBuilder::new().mode(0o755).create(&planted)?;
+    fs::set_permissions(&planted, fs::Permissions::from_mode(0o755))?;
+    store.set_temporary_retained(input.attempt_id, true, &call)?;
+    let collected = collect_scratch(&store, &context, 0, now, &call)?;
+    assert!(
+        collected
+            .errors
+            .iter()
+            .any(|issue| issue.path.ends_with("tmp")),
+        "{collected:?}"
+    );
+    assert!(planted.is_dir());
+    assert_eq!(
+        survivors(&attempt)?,
+        [
+            "candidate-0/git-common",
+            "candidate-0/git-objects",
+            "payload-0"
+        ]
+        .map(str::to_owned)
+    );
+    assert!(store.temporary_retained(input.attempt_id, &call)?);
     Ok(())
 }
 
