@@ -52,6 +52,8 @@ pub struct Store {
     pub(crate) db: Connection,
     pub(crate) state_root: StateRoot,
     database_path: std::path::PathBuf,
+    /// Sessions whose answer hint is written once the enclosing commit lands.
+    pub(crate) answered: std::cell::RefCell<Vec<String>>,
     // SQLite supports movable connections, but Fabric requires worker ownership.
     _owner: PhantomData<Rc<()>>,
 }
@@ -154,6 +156,7 @@ impl Store {
             db,
             state_root: root.clone(),
             database_path,
+            answered: Default::default(),
             _owner: PhantomData,
         };
         check_version(&store.db)?;
@@ -203,6 +206,7 @@ impl Store {
             db,
             state_root: root.clone(),
             database_path,
+            answered: Default::default(),
             _owner: PhantomData,
         })
     }
@@ -347,6 +351,7 @@ impl Store {
             db,
             state_root: root.clone(),
             database_path: db_path,
+            answered: Default::default(),
             _owner: PhantomData,
         })
     }
@@ -354,6 +359,9 @@ impl Store {
     pub(crate) fn signal_changes(&self) {
         use provenant_os::changes::{Scope, hint};
         hint(self.state_root.as_path(), &[Scope::Inbox, Scope::Board]);
+        for session in self.answered.take() {
+            crate::answer_hint::mark(&self.state_root, &session);
+        }
     }
     pub(crate) fn write<T>(
         &self,

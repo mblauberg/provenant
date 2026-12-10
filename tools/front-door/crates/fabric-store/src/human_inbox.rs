@@ -506,6 +506,9 @@ impl Store {
         message: &Message,
         request: &Request<'_>,
     ) -> Result<HumanRequest> {
+        // The hint is written after the commit that owns this write, which may be
+        // an enclosing operation's.
+        self.answered.borrow_mut().push(delivery.target_session.clone());
         self.write(request, |tx| {
             let mut value = load(tx, message.project, answer.request_id)?;
             if value.revision != answer.request_revision

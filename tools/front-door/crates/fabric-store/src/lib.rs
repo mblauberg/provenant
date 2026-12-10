@@ -1,6 +1,7 @@
 //! Project-scoped mail and events. One concrete connection per worker.
 #![forbid(unsafe_code)]
 
+pub mod answer_hint;
 mod chairs;
 mod claims;
 mod db;

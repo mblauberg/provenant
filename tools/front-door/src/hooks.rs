@@ -6,7 +6,10 @@ use provenant_confinement::{
     push::{PushContext, PushUpdate},
 };
 use provenant_core::{CancelToken, Clock, GitOid, WaitBudget};
-use provenant_fabric_store::{Page, Store};
+use provenant_fabric_store::{
+    Page, Store,
+    answer_hint::{self, Hint},
+};
 use provenant_os::{clock::SystemClock, exec::SystemExecutor, sys::hook_io};
 use provenant_records::{
     Harness, HookAction, HookProtocol,
@@ -518,6 +521,12 @@ fn answer_delivery_reply(
             crate::roots::Workspace::At(&cwd),
             crate::roots::Product::Optional,
         )?;
+        // Nothing queued for this session: leave before config or SQLite. The
+        // hint can only delay an answer to the next scan; mail still carries it.
+        let root = &resolved.roots.state;
+        if answer_hint::read(root, &session) == Hint::Clear {
+            return Ok(None);
+        }
         let config = provenant_cli::config_reads::show_for(&resolved.roots, "hook")?
             .domains
             .fabric;
@@ -540,6 +549,8 @@ fn answer_delivery_reply(
             let Some(store) = Store::open_read_only(&resolved.roots.state, deadline)? else {
                 return Ok(None);
             };
+            // Clear before the scan so an answer queued during it re-marks.
+            answer_hint::clear(root, &session);
             select_answers(
                 &store,
                 &target,
@@ -554,8 +565,11 @@ fn answer_delivery_reply(
         // snapshot before opening a writer, which otherwise inherits it read-only.
         mark_oversized_answers(&resolved.roots.state, &target, &oversized, deadline)?;
         if page.items.is_empty() {
+            answer_hint::settle(root);
             return Ok(None);
         }
+        // An offered answer repeats until acknowledged, so the hint stays.
+        answer_hint::mark(root, &session);
         let offered =
             Store::offer_human_answers_once(&resolved.roots.state, &target, page, at, deadline)?;
         Ok(answer_output(
@@ -1890,6 +1904,64 @@ mod answer_delivery_tests {
             "schema_version=1\n[domains.run]\nreview_exempt=false\n",
         )?;
         assert!(provenant_cli::config_reads::show_for(&resolved.roots, "hook").is_err());
+        Ok(())
+    }
+
+    // A session with nothing queued must leave before it reads configuration.
+    // A missing hint scans as before, so no answer waits on it.
+    #[test]
+    fn a_clear_answer_hint_skips_the_scan_and_a_missing_one_does_not() -> Result<(), Error> {
+        let temp = tempfile::tempdir()?;
+        let state_root = tempfile::tempdir()?;
+        std::fs::write(
+            state_root.path().join("config.toml"),
+            "schema_version=1\n[domains.run]\nreview_exempt=false\n",
+        )?;
+        let globals = Globals {
+            state_dir: Some(state_root.path().to_path_buf()),
+            ..Default::default()
+        };
+        let resolved = crate::roots::resolve(
+            &globals,
+            crate::roots::Workspace::At(temp.path()),
+            crate::roots::Product::Optional,
+        )?;
+        let failures = resolved
+            .roots
+            .state
+            .as_path()
+            .join("hooks/diagnostics/failures.jsonl");
+        let call = || {
+            let failure = Failure::new(
+                Some(resolved.roots.state.as_path()),
+                HookAction::PostToolUse.command(),
+                Some("PostToolUse"),
+                Instant::now(),
+            );
+            let event = serde_json::from_value(json!({
+                "hook_event_name":"PostToolUse", "tool_name":"Bash",
+                "tool_input":{"command":"git status"}, "cwd":temp.path(), "session_id":"chair"
+            }))
+            .unwrap();
+            answer_delivery_reply(
+                &globals,
+                event,
+                Instant::now() + test_budget(),
+                false,
+                Some(Harness::Claude),
+                &failure,
+            )
+        };
+        answer_hint::settle(&resolved.roots.state);
+        assert_eq!(call(), Ok(None));
+        assert!(!failures.exists(), "a clear hint read the broken config");
+        answer_hint::mark(&resolved.roots.state, "chair");
+        assert_eq!(
+            answer_hint::read(&resolved.roots.state, "chair"),
+            Hint::Pending
+        );
+        assert_eq!(call(), Ok(None));
+        assert!(failures.exists(), "a pending hint must scan");
         Ok(())
     }
 
