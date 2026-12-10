@@ -43,6 +43,47 @@ fn record_held(held: &mut HeldProcesses, root: &Path, process: &ObservedProcess)
     }
 }
 
+/// The command a detached launch worker acts for, then that command's ancestors.
+/// The worker runs in its own session and outlives the command, so its own
+/// ancestry no longer shows who asked for the launch.
+static INVOKER: std::sync::OnceLock<Vec<provenant_supervisor::census::ProcessIdentity>> =
+    std::sync::OnceLock::new();
+
+/// This process and its ancestors up to their session's leader: the processes
+/// the ancestor exclusion below would skip for a command run in place.
+pub fn invoking_processes() -> Vec<provenant_supervisor::census::ProcessIdentity> {
+    use provenant_supervisor::census::{SystemProcessObserver, current_process};
+    let ProcessObservation::Present(mut child) = current_process() else {
+        return Vec::new();
+    };
+    let session = child.identity.session_id;
+    let mut chain = vec![child.identity.clone()];
+    while child.identity.pid != session {
+        let ProcessObservation::Present(parent) =
+            SystemProcessObserver.observe_topology(child.parent_pid)
+        else {
+            break;
+        };
+        // A parent starts before its child; anything else is a reused PID.
+        if parent.identity.session_id != session
+            || parent.identity.boot != child.identity.boot
+            || parent.identity.native_start > child.identity.native_start
+            || chain.contains(&parent.identity)
+        {
+            break;
+        }
+        chain.push(parent.identity.clone());
+        child = parent;
+    }
+    chain
+}
+
+/// Act for the command that started this worker. Each identity is checked
+/// against the census before it excuses a process, so a reused PID excuses none.
+pub fn adopt_invoker(chain: Vec<provenant_supervisor::census::ProcessIdentity>) {
+    let _ = INVOKER.set(chain);
+}
+
 /// Whether a process the listing could not name may be named in a held
 /// report. This applies the same caller-session and verified-ancestor
 /// exclusion as the named paths: an ancestor is excluded by pid even when the
@@ -1652,6 +1693,12 @@ pub(super) fn observe_worker_holders_while(
     // where one inside a root still makes it live, so an incomplete ancestry
     // hides nothing.
     let mut excluded = BTreeSet::from([current.identity.clone()]);
+    if let Some(invoker) = INVOKER.get() {
+        let adopted = if ancestors { invoker.len() } else { 1 };
+        excluded.extend(invoker.iter().take(adopted).filter(|identity| {
+            matches!(census.process(identity.pid), ProcessLookup::Present(fact) if fact.identity == **identity)
+        }).cloned());
+    }
     if ancestors {
         let mut child = current;
         while child.identity.pid != current.identity.session_id {

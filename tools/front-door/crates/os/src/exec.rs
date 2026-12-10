@@ -393,11 +393,24 @@ pub fn spawn_detached(argv: &[OsString], cwd: &Path) -> Result<(), ExecError> {
 /// signalling it: its work and any custody it holds must continue. `None` means
 /// only that the deadline expired. A worker that ends or breaks its stream
 /// early gives whatever it wrote, which the caller must validate.
-#[allow(clippy::disallowed_methods)] // This is a real process deadline.
 pub fn detached_receipt(
     argv: &[OsString],
     cwd: &Path,
     timeout: Duration,
+) -> Result<Option<Vec<u8>>, ExecError> {
+    detached_exchange(argv, cwd, None, timeout, DETACHED_RECEIPT_LIMIT)
+}
+
+/// [`detached_receipt`] for a worker that first reads `request` from its stdin.
+/// A caller that dies while writing leaves the worker a truncated request, which
+/// the worker must refuse. An error means no worker was started.
+#[allow(clippy::disallowed_methods)] // This is a real process deadline.
+pub fn detached_exchange(
+    argv: &[OsString],
+    cwd: &Path,
+    request: Option<&[u8]>,
+    timeout: Duration,
+    limit: usize,
 ) -> Result<Option<Vec<u8>>, ExecError> {
     if argv
         .first()
@@ -418,7 +431,7 @@ pub fn detached_receipt(
             argv,
             env: None,
             cwd,
-            input: false,
+            input: request.is_some(),
             secret_input: None,
             inherited_lease: None,
             inherited_profile: None,
@@ -429,30 +442,52 @@ pub fn detached_receipt(
         },
     )
     .map_err(io_error("spawn detached worker"))?;
-    let mut output = child.stdout.take().ok_or(ExecError::EmptyArgv)?;
-    Ok(receipt_until(deadline, Instant::now, |buffer, expired| {
-        match child.ready(Some(&output), None, None) {
-            Ok(true) => {}
-            Ok(false) => return ReceiptStep::Pending,
-            Err(_) => return ReceiptStep::End,
-        }
-        if expired() {
-            return ReceiptStep::Expired;
-        }
-        match output.read(buffer) {
-            Ok(0) => ReceiptStep::End,
-            Ok(count) => ReceiptStep::Bytes(count),
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-                ) =>
-            {
-                ReceiptStep::Retry
+    if let (Some(request), Some(mut input)) = (request, child.stdin.take()) {
+        // A worker that ended early reports through its receipt, not this write.
+        let mut rest = request;
+        while !rest.is_empty() && Instant::now() < deadline {
+            match input.write(rest) {
+                Ok(0) => break,
+                Ok(count) => rest = &rest[count..],
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    if child.ready(None, None, Some(&input)).is_err() {
+                        break;
+                    }
+                }
+                Err(_) => break,
             }
-            Err(_) => ReceiptStep::End,
         }
-    }))
+    }
+    let mut output = child.stdout.take().ok_or(ExecError::EmptyArgv)?;
+    Ok(receipt_until(
+        deadline,
+        limit,
+        Instant::now,
+        |buffer, expired| {
+            match child.ready(Some(&output), None, None) {
+                Ok(true) => {}
+                Ok(false) => return ReceiptStep::Pending,
+                Err(_) => return ReceiptStep::End,
+            }
+            if expired() {
+                return ReceiptStep::Expired;
+            }
+            match output.read(buffer) {
+                Ok(0) => ReceiptStep::End,
+                Ok(count) => ReceiptStep::Bytes(count),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    ReceiptStep::Retry
+                }
+                Err(_) => ReceiptStep::End,
+            }
+        },
+    ))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -466,6 +501,7 @@ enum ReceiptStep {
 
 fn receipt_until<T: Copy + Ord>(
     deadline: T,
+    limit: usize,
     mut now: impl FnMut() -> T,
     mut next: impl FnMut(&mut [u8], &mut dyn FnMut() -> bool) -> ReceiptStep,
 ) -> Option<Vec<u8>> {
@@ -483,7 +519,7 @@ fn receipt_until<T: Copy + Ord>(
             ReceiptStep::Expired => return None,
             ReceiptStep::Bytes(count) => {
                 receipt.extend_from_slice(&buffer[..count]);
-                if receipt.len() > DETACHED_RECEIPT_LIMIT || receipt.last() == Some(&b'\n') {
+                if receipt.len() > limit || receipt.last() == Some(&b'\n') {
                     return Some(receipt);
                 }
             }

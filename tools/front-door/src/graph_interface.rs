@@ -536,9 +536,6 @@ fn invoke(
     workers: &'static dyn WorkerObserver,
     timeout_seconds: Option<u64>,
 ) -> u8 {
-    // `--timeout` bounds the whole invocation; nested waits receive what is
-    // left of it through a smaller launch budget.
-    let cap = |seconds: u64| timeout_seconds.map_or(seconds, |timeout| seconds.min(timeout));
     let input = match input {
         Ok(input) => input,
         Err(projection) => {
@@ -560,7 +557,74 @@ fn invoke(
             return crate::emit(&result, globals, "", false);
         }
     };
+    if command == "run"
+        && let Some(status) = crate::launch_handoff::run(&input, globals)
+    {
+        return status;
+    }
     let announced = std::cell::Cell::new(false);
+    // The compact view names the lane as soon as its checkpoint is saved.
+    let announce =
+        |document: &provenant_fabric_runtime::graph::GraphDocument,
+         checkpoint: &provenant_fabric_runtime::graph::GraphCheckpoint| {
+            let requested = input["name"]
+                .as_str()
+                .or_else(|| input["document"]["graph_id"].as_str())
+                .or_else(|| input["graph_id"].as_str());
+            let line = match requested.filter(|name| *name != checkpoint.graph_id) {
+                Some(superseded) => format!(
+                    "started {} ({} exists with a different input)\n",
+                    checkpoint.graph_id, superseded
+                ),
+                None => {
+                    let document = serde_json::to_value(document).unwrap_or_default();
+                    let checkpoint = serde_json::to_value(checkpoint).unwrap_or_default();
+                    run_headline(&checkpoint, "pending", Some(&document), &input) + "\n"
+                }
+            };
+            let mut stdout = std::io::stdout().lock();
+            if stdout
+                .write_all(line.as_bytes())
+                .and_then(|()| stdout.flush())
+                .is_ok()
+            {
+                announced.set(true);
+            }
+        };
+    let announce = (command == "run" && !globals.json && !globals.full)
+        .then_some(&announce as fabric::Announce<'_>);
+    let (result, human) = respond(
+        command,
+        &input,
+        globals,
+        workers,
+        timeout_seconds,
+        announce,
+        &|| announced.get(),
+    );
+    let templates = command == "templates" && !result.data.is_null();
+    let summary = if templates {
+        templates_summary(&result.data, input.get("name").and_then(Value::as_str))
+    } else {
+        None
+    };
+    crate::emit_summarised(&result, globals, &human, templates, summary.as_ref())
+}
+
+/// Run one graph command and describe its result without writing it.
+/// `announced` says whether `announce` has already shown the headline.
+pub(crate) fn respond(
+    command: &str,
+    input: &Value,
+    globals: &Globals,
+    workers: &'static dyn WorkerObserver,
+    timeout_seconds: Option<u64>,
+    announce: Option<fabric::Announce<'_>>,
+    announced: &dyn Fn() -> bool,
+) -> (CommandResult<Value>, String) {
+    // `--timeout` bounds the whole invocation; nested waits receive what is
+    // left of it through a smaller launch budget.
+    let cap = |seconds: u64| timeout_seconds.map_or(seconds, |timeout| seconds.min(timeout));
     let result = (|| -> Result<Value, Box<dyn std::error::Error>> {
         if command == "run"
             && std::env::var_os(provenant_core::consumer_env::PARENT_ATTEMPT_ID).is_some()
@@ -570,7 +634,7 @@ fn invoke(
                 .as_u64()
                 .unwrap_or(factory.context.config.graph.launch_wait_seconds));
             let budget = WaitBudget::cli(factory.clock.mono_now(), wait_seconds)?;
-            return Ok(factory.relay_document(&input, budget, &CancelToken::new())?);
+            return Ok(factory.relay_document(input, budget, &CancelToken::new())?);
         }
         let factory = if input["explain"] == true || command == "templates" {
             fabric::read_factory(globals, workers)?
@@ -586,36 +650,6 @@ fn invoke(
         let local_branch = (command == "run" && input["host"].is_null())
             .then(|| input["branch"].as_str().map(str::to_owned))
             .flatten();
-        // The compact view names the lane as soon as its checkpoint is saved.
-        let announce =
-            |document: &provenant_fabric_runtime::graph::GraphDocument,
-             checkpoint: &provenant_fabric_runtime::graph::GraphCheckpoint| {
-                let requested = input["name"]
-                    .as_str()
-                    .or_else(|| input["document"]["graph_id"].as_str())
-                    .or_else(|| input["graph_id"].as_str());
-                let line = match requested.filter(|name| *name != checkpoint.graph_id) {
-                    Some(superseded) => format!(
-                        "started {} ({} exists with a different input)\n",
-                        checkpoint.graph_id, superseded
-                    ),
-                    None => {
-                        let document = serde_json::to_value(document).unwrap_or_default();
-                        let checkpoint = serde_json::to_value(checkpoint).unwrap_or_default();
-                        run_headline(&checkpoint, "pending", Some(&document), &input) + "\n"
-                    }
-                };
-                let mut stdout = std::io::stdout().lock();
-                if stdout
-                    .write_all(line.as_bytes())
-                    .and_then(|()| stdout.flush())
-                    .is_ok()
-                {
-                    announced.set(true);
-                }
-            };
-        let announce = (command == "run" && !globals.json && !globals.full)
-            .then_some(&announce as fabric::Announce<'_>);
         let mut result = factory.graph_document_announcing(
             input.clone(),
             budget,
@@ -673,7 +707,7 @@ fn invoke(
                 && !globals.full
                 && data["checkpoint"]["graph_id"].is_string()
             {
-                let (human, step) = run_human(&data, &input, announced.get());
+                let (human, step) = run_human(&data, input, announced());
                 (human, Some(step))
             } else {
                 (
@@ -724,18 +758,7 @@ fn invoke(
                     "correct the reported launch failure and rerun `provenant run`",
                 ));
             }
-            let summary = if command == "templates" {
-                templates_summary(&result.data, input.get("name").and_then(Value::as_str))
-            } else {
-                None
-            };
-            crate::emit_summarised(
-                &result,
-                globals,
-                &human,
-                command == "templates",
-                summary.as_ref(),
-            )
+            (result, human)
         }
         Err(error) => {
             let config = config_cause(error.as_ref());
@@ -782,9 +805,35 @@ fn invoke(
             );
             error.set_diagnostic(Some((&projection).into()));
             result.error = Some(error);
-            crate::emit(&result, globals, "", false)
+            (result, String::new())
         }
     }
+}
+
+/// The result of a handle launch whose graph is saved and whose lanes are still
+/// being prepared.
+pub(crate) fn admitted(
+    checkpoint: &provenant_fabric_runtime::graph::GraphCheckpoint,
+    input: &Value,
+    globals: &Globals,
+) -> (CommandResult<Value>, String) {
+    let mut data = fabric::admitted_launch(checkpoint);
+    let requested = input["name"].as_str();
+    data["named"] = json!({
+        "requested": requested, "graph": checkpoint.graph_id, "replayed": false,
+        "superseded": requested.filter(|name| *name != checkpoint.graph_id),
+    });
+    let (human, next) = run_human(&data, input, false);
+    let human = if globals.full {
+        serde_json::to_string_pretty(&data).unwrap_or_default() + "\n"
+    } else {
+        human
+    };
+    let next = if globals.full { Vec::new() } else { vec![next] };
+    (
+        CommandResult::new("run", Outcome::Ok, data).with_next(next),
+        human,
+    )
 }
 
 /// Observe a local checkout only after graph admission has reported a writer

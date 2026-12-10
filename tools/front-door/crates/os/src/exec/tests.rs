@@ -9,6 +9,7 @@ fn detached_receipt_deadline_does_not_treat_a_running_worker_as_finished() {
     let reads = std::cell::Cell::new(0);
     let result = receipt_until(
         3,
+        DETACHED_RECEIPT_LIMIT,
         || {
             let tick = ticks.get();
             ticks.set(tick + 1);
@@ -41,6 +42,28 @@ fn detached_receipt_tells_an_ended_worker_from_an_expired_wait()
     ];
     let receipt = detached_receipt(&argv, temp.path(), Duration::from_secs(60))?;
     assert_eq!(receipt, Some(Vec::new()));
+    Ok(())
+}
+
+#[test]
+fn detached_exchange_passes_a_request_larger_than_a_pipe() -> Result<(), Box<dyn std::error::Error>>
+{
+    let temp = tempfile::tempdir()?;
+    let argv = [
+        OsString::from("/bin/sh"),
+        OsString::from("-c"),
+        OsString::from("wc -c"),
+    ];
+    let request = vec![b'x'; 300_000];
+    let receipt = detached_exchange(
+        &argv,
+        temp.path(),
+        Some(&request),
+        Duration::from_secs(60),
+        DETACHED_RECEIPT_LIMIT,
+    )?
+    .ok_or("the worker outlived its deadline")?;
+    assert_eq!(String::from_utf8(receipt)?.trim(), "300000");
     Ok(())
 }
 
