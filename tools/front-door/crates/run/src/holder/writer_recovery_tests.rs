@@ -468,6 +468,7 @@ fn settlement_finish_case(
         crate::scratch_proof::probe(
             &attempt,
             &crate::scratch_proof::Budget::cancellable(&cancel),
+            &call,
         )
     };
     use crate::scratch_proof::Probe;
@@ -574,7 +575,7 @@ fn settlement_finish_case(
             "unfinished clean work retains scratch after release"
         );
         assert_eq!(probe()?, Probe::Free);
-        host_store_decides(&attempt, &candidate, &fixture, &private_git)?;
+        host_store_decides(&attempt, &candidate, &fixture, &private_git, &call)?;
     }
     assert!(
         native_status()?.is_empty(),
@@ -731,21 +732,25 @@ fn host_store_decides(
     candidate: &std::path::Path,
     fixture: &crate::delivery_tests::PrepareFixture,
     private_git: &dyn Fn(&[&str]) -> Fallible<String>,
+    call: &Request<'_>,
 ) -> Fallible<()> {
     use crate::scratch_proof::{Budget, Keep, Probe, probe};
     let cancel = CancelToken::new();
-    let verdict = || -> Fallible<Probe> { Ok(probe(attempt, &Budget::cancellable(&cancel))?) };
+    let verdict = |label: &str| -> Fallible<Probe> {
+        probe(attempt, &Budget::cancellable(&cancel), call)
+            .map_err(|error| format!("{label}: {error:?}").into())
+    };
     let freed = |label: &str| -> Fallible<()> {
-        assert_eq!(verdict()?, Probe::Free, "{label}");
+        assert_eq!(verdict(label)?, Probe::Free, "{label}");
         Ok(())
     };
     let trimmed = |label: &str| -> Fallible<()> {
-        assert_eq!(verdict()?, Probe::Trim, "{label}");
+        assert_eq!(verdict(label)?, Probe::Trim, "{label}");
         Ok(())
     };
     let unreadable = |label: &str| -> Fallible<()> {
         assert!(
-            matches!(verdict()?, Probe::Keep(Keep::Unreadable(_))),
+            matches!(verdict(label)?, Probe::Keep(Keep::Unreadable(_))),
             "{label}"
         );
         Ok(())
@@ -943,7 +948,10 @@ fn host_store_decides(
         Budget::cancellable(&stopped),
     ] {
         assert!(
-            matches!(probe(attempt, &budget)?, Probe::Keep(Keep::Unreadable(_))),
+            matches!(
+                probe(attempt, &budget, call)?,
+                Probe::Keep(Keep::Unreadable(_))
+            ),
             "a spent budget or a cancelled pass"
         );
     }
@@ -4875,6 +4883,7 @@ fn settlement_fault_modes(modes: &[&str]) -> std::result::Result<(), Box<dyn std
                             crate::scratch_proof::probe(
                                 &attempt,
                                 &crate::scratch_proof::Budget::cancellable(&cancel),
+                                &call,
                             )?,
                             crate::scratch_proof::Probe::Keep(
                                 crate::scratch_proof::Keep::Outstanding(_)

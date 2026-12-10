@@ -363,9 +363,18 @@ pub(crate) enum Probe {
 /// Prove an attempt's scratch under its own locks, as a removal does, without
 /// removing anything. The attempt's record is taken as unknown.
 #[cfg(test)]
-pub(crate) fn probe(attempt: &Directory, budget: &Budget<'_>) -> Result<Probe> {
+pub(crate) fn probe(attempt: &Directory, budget: &Budget<'_>, call: &Request<'_>) -> Result<Probe> {
     use provenant_os::fs::LockMode;
-    let lock = |name: &str| attempt.try_lock(OsStr::new(name), LockMode::Exclusive);
+    // A settlement or guardian that has just finished may still hold a lock.
+    let lock = |name: &str| {
+        attempt.lock(
+            OsStr::new(name),
+            LockMode::Exclusive,
+            call.lock_budget(),
+            call.cancel,
+            call.clock,
+        )
+    };
     let (publication, writer) = (lock("publication.lock")?, lock("writer.lock")?);
     let id = attempt
         .current_path()?
