@@ -4133,6 +4133,54 @@ fn a_full_free_stopped_after_its_rename_finishes_on_the_next_pass() -> TestResul
 
 #[test]
 // Spec: docs/specs/disk.md#scratch-and-cache-custody
+fn a_remainder_is_finished_whatever_its_age_or_the_scratch_cap() -> TestResult {
+    use provenant_core::Clock;
+    // The free began because the scratch was over the cap; once its `tmp` is
+    // renamed the cap no longer measures it, and gc.idle has not passed.
+    for writer in [true, false] {
+        let (_temp, context, store, input, attempt) =
+            if writer { seeded_writer()? } else { seeded()? };
+        let (clock, cancel) = (clock(), CancelToken::new());
+        let call = call(&clock, &cancel);
+        let real = provenant_os::clock::SystemClock.wall_now()?;
+        let tmp = scratch_root_of(&attempt).join("tmp");
+        if writer {
+            let scope = launched(&store, &input, &call)?;
+            writer_scratch(&attempt, 1, real)?;
+            set_disposition(&attempt, scope, crate::writer::WRITER_SETTLED)?;
+            crate::settlement::complete(&Directory::open_anchor(&attempt)?, scope)?;
+        } else {
+            withdraw(&store, &input, &call)?;
+            fs::DirBuilder::new().mode(0o700).create(&tmp)?;
+        }
+        fs::write(tmp.join("payload-big"), vec![1; 8192])?;
+        stopped_free(&attempt, input.attempt_id, 2)?;
+        let root = scratch_root_of(&attempt);
+        assert!(!tmp.exists() && root.join("tmp.free").is_dir(), "{writer}");
+        store.set_temporary_retained(input.attempt_id, true, &call)?;
+        let unowned = |_: &AttemptRecord, _: &CanonicalRequest| ScratchOwner::Unowned;
+        let policy = ScratchPolicy {
+            scratch_cap_bytes: 4096,
+            owner: (!writer).then_some(&unowned),
+            ..ScratchPolicy::new(7 * 86_400)
+        };
+        // Three days into a seven-day idle window.
+        let now = WallTime::from_micros(200 + 3 * DAY_MICROS)?;
+        let state = Directory::open_anchor(context.state_root.as_path())?;
+        let scan = RetentionScan::default();
+        let collected = store.gc_temporary(&state, &policy, now, false, &call, &scan)?;
+        assert_eq!(collected.attempt_tmp.len(), 1, "{writer}: {collected:?}");
+        assert!(!root.exists(), "{writer}: {collected:?}");
+        assert!(
+            !store.temporary_retained(input.attempt_id, &call)?,
+            "{writer}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+// Spec: docs/specs/disk.md#scratch-and-cache-custody
 fn a_planted_remainder_never_changes_how_tmp_is_judged() -> TestResult {
     use provenant_core::Clock;
     for kind in ["directory", "file", "link"] {

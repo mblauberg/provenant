@@ -105,9 +105,10 @@ removal holds:
   free renames `tmp` to `tmp.free` in the same scratch root without replacing
   anything, syncs the directory, then deletes it. The rename is the commit point:
   before it the view is whole and is proved again, after it there is no view, only a
-  remainder. Any pass holding the attempt's locks, scheduled GC and reconcile alike,
-  finishes a remainder without a proof, before it judges `tmp`, and the retained
-  marker and the scratch root go only once it is gone. A remainder that cannot be
+  remainder. Scheduled GC, at any age and under any scratch cap, and reconcile
+  finish a remainder before any other removal of that attempt's scratch; a view kept
+  whole keeps its remainder. The retained marker and the scratch root go only once
+  it is gone. A remainder that cannot be
   deleted is reported and keeps `tmp` and the marker. A preview counts its bytes
   and writes nothing. Whatever a lane leaves under `tmp.free` is temporary by
   contract, and never changes how `tmp` is judged.

@@ -562,16 +562,23 @@ impl RunStore {
                         .join("tmp");
                     sizes.entries.clear();
                     sizes.errors.clear();
-                    let present = !std::fs::symlink_metadata(&temporary)
-                        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
-                    let bytes = if present && scan.permits(call) {
-                        sizes
-                            .measure("attempt_tmp", &temporary)
-                            .and_then(|index| sizes.entries.get(index))
-                            .map_or(0, |entry| entry.allocated_bytes)
-                    } else {
-                        0
-                    };
+                    // A freed remainder ranks with the `tmp` it came from.
+                    let mut bytes = 0_u64;
+                    for path in [
+                        &temporary,
+                        &temporary.with_file_name(crate::artifacts::FREED),
+                    ] {
+                        let present = !std::fs::symlink_metadata(path)
+                            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
+                        if present && scan.permits(call) {
+                            bytes = bytes.saturating_add(
+                                sizes
+                                    .measure("attempt_tmp", path)
+                                    .and_then(|index| sizes.entries.get(index))
+                                    .map_or(0, |entry| entry.allocated_bytes),
+                            );
+                        }
+                    }
                     ranked.push((bytes, row));
                 }
                 ranked.sort_by(|left, right| {
@@ -773,6 +780,17 @@ impl RunStore {
                         let idle = i64::try_from(policy.idle_seconds)
                             .unwrap_or(i64::MAX)
                             .saturating_mul(1_000_000);
+                        // A freed remainder is always owed, whatever its age or the cap.
+                        let remainder = || {
+                            std::fs::symlink_metadata(
+                                crate::plan::scratch_root(
+                                    self.context.state_root.as_path(),
+                                    record.attempt_id,
+                                )
+                                .join(crate::artifacts::FREED),
+                            )
+                            .is_ok()
+                        };
                         let over_cap = || {
                             policy.scratch_cap_bytes > 0
                                 && observe_scratch(
@@ -786,7 +804,7 @@ impl RunStore {
                                 )
                                 .is_some_and(|seen| seen.bytes > policy.scratch_cap_bytes)
                         };
-                        !continuing && (age >= idle || over_cap())
+                        !continuing && (age >= idle || remainder() || over_cap())
                     });
                     // The sealed effect list names the effects that apply. The
                     // mutable receipts are authoritative for their completion.
@@ -1207,7 +1225,12 @@ impl RunStore {
         // A freed remainder is debt to finish, not scratch to judge, so it skips
         // the grace below; the locks and the removal still apply.
         let remainder = temporary.with_file_name(crate::artifacts::FREED);
-        if gone && std::fs::symlink_metadata(&remainder).is_err() {
+        // Only not-found means nothing is left; any other error goes on to the
+        // locked removal, which reports it.
+        if gone
+            && std::fs::symlink_metadata(&remainder)
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        {
             if !dry_run {
                 self.clear_grace_marker(id, attempt.as_ref(), unproven.record, call)?;
             }

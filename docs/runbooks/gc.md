@@ -75,7 +75,8 @@ uncommitted files in a second worktree or a clone it made there. Commit or copy 
 work out of `tmp` before the attempt settles.
 
 A `tmp.free` beside `tmp`, or alone, is a freed view whose deletion stopped. It holds
-no kept work and needs no recovery: the next pass finishes it.
+no kept work and needs no recovery: the next pass finishes it, unless the view beside
+it is kept whole.
 
 ```sh
 S=<state>
