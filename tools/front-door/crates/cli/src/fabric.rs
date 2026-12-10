@@ -230,10 +230,10 @@ pub fn edge_diagnostic(error: &EdgeError) -> Option<provenant_records::diagnosti
     }
 }
 
-/// The state of the attempt that holds a subject. The ledger keeps a settled
-/// attempt as holder until another takes over, so the holder alone does not say
-/// whether a branch is in use. `unknown` is an attempt this host cannot read, and
-/// a chair-held subject has no attempt.
+/// The run state of the attempt a claim names. The ledger keeps a settled
+/// attempt as holder until another takes over, so the name alone does not say
+/// that it still runs. `unknown` is an attempt this host and project cannot
+/// read; a chair-held subject has no attempt and no state.
 fn holder_state(
     ctx: &Context,
     holder: &Value,
@@ -250,7 +250,9 @@ fn holder_state(
             actor_id: ActorId::from_bytes([0; 16]),
             read_prompts: false,
         };
-        let store = provenant_run::RunStore::open_read_only(&context, &call).ok()??;
+        let busy = std::time::Duration::from_secs(2);
+        let store =
+            provenant_run::RunStore::open_read_only_within(&context, &call, busy).ok()??;
         let state = serde_json::to_value(store.record(id, &call).ok()?.state).ok()?;
         Some(state["state"].clone())
     };
