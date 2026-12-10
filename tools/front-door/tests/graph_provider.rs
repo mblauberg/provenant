@@ -5408,6 +5408,62 @@ fn run_graph_provider(rig: &TestRig, graph_id: &str, node: Value) -> Result<Valu
 }
 
 // Spec: docs/specs/retry-owner.md#recovery-preserves-work-and-budget
+// A detached launch is read by nobody and no tick runs: the supervisor that
+// settles the lane advances its graph, so the graph settles by itself.
+fn a_detached_graph_settles_without_a_reader_or_a_tick() -> Result {
+    if !graph_fixture_available()? {
+        return Ok(());
+    }
+    let rig = policy_codex_fixture()?;
+    let _cleanup = rig.process_cleanup();
+    let account =
+        provenant_providers::identity::codex_account(br#"{"tokens":{"account_id":"fixture-one"}}"#)
+            .ok_or("account key")?;
+    support::register_account(&rig, "codex", "fixture", &account, &rig.root.join("codex"))?;
+    let git = provenant_os::git::resolve_git_executable(None).ok_or("git")?;
+    let commit = rig.execute(&git, &["commit", "--allow-empty", "-qm", "base"], None)?;
+    assert_eq!(code(&commit), 0, "{commit:?}");
+    let document = rig.root.join("detached.json");
+    fs::write(
+        &document,
+        serde_json::to_vec(&json!({
+            "schema_version": support::GRAPH_DOCUMENT_SCHEMA_VERSION,
+            "graph_id": "detached",
+            "nodes": [
+                {"id":"first", "prompt":"fixture read only", "access":"read_only",
+                    "route":{"adapter":"codex", "model":"gpt-6-luna"}},
+                {"id":"second", "prompt":"fixture read only", "access":"read_only",
+                    "depends_on":["first"], "route":{"adapter":"codex", "model":"gpt-6-luna"}}
+            ]
+        }))?,
+    )?;
+    let (launch, value) =
+        rig.launch(&["--file", document.to_str().ok_or("document")?, "--no-wait"])?;
+    assert_eq!(code(&launch), 0, "{launch:?}");
+    let graph = value["data"]["checkpoint"]["graph_id"]
+        .as_str()
+        .ok_or("graph id")?
+        .to_owned();
+    // Only the checkpoint file is read from here on: no status, result or wait.
+    let settled = provenant_test_support::wait_for(
+        "detached graph settles",
+        std::time::Duration::from_secs(60),
+        || rig.checkpoint(&graph).ok(),
+        |checkpoint| {
+            checkpoint.as_ref().is_some_and(|checkpoint| {
+                checkpoint["nodes"]
+                    .as_array()
+                    .is_some_and(|nodes| nodes.iter().all(|node| node["state"] == "succeeded"))
+            })
+        },
+    )?;
+    assert!(
+        settled.is_some(),
+        "the detached graph did not settle without a reader"
+    );
+    Ok(())
+}
+
 fn detached_graph_retry_reports_discarded_exclusion() -> Result {
     if !graph_fixture_available()? {
         return Ok(());
@@ -6876,6 +6932,10 @@ fn main() -> ExitCode {
         }
         type NamedTest = (&'static str, fn() -> Result);
         let tests: &[NamedTest] = &[
+            (
+                "a_detached_graph_settles_without_a_reader_or_a_tick",
+                a_detached_graph_settles_without_a_reader_or_a_tick,
+            ),
             (
                 "detached_graph_retry_reports_discarded_exclusion",
                 detached_graph_retry_reports_discarded_exclusion,

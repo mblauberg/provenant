@@ -577,6 +577,84 @@ fn attempt_on_peer(
             .is_some_and(|host| host != local)
 }
 
+/// Whether a read verb should advance `graph_id`, and how much time that may
+/// take. It decides from recorded state alone, with no Git, reconcile or sync:
+/// a graph is behind when an unsettled node's current attempt is already
+/// terminal, in the run store or in the checkpoint, or when the attempt runs
+/// on a peer, whose reading only a wake fetches. A graph that is merely
+/// running is a pure snapshot. The holder that settled the lane advances its
+/// graph, and the tick catches a holder that died.
+pub(in crate::fabric) fn read_wake_scope(
+    checkpoint: &provenant_fabric_runtime::graph::GraphCheckpoint,
+    local: provenant_core::HostId,
+    mut run_terminal: impl FnMut(provenant_core::AttemptId) -> bool,
+) -> Option<WakeScope> {
+    use provenant_fabric_runtime::graph::{AttemptState, NodeState};
+    let mut scope = None;
+    for node in checkpoint.nodes.iter().filter(|node| !node.state.settled()) {
+        let Some(attempt) = node.attempts.last() else {
+            continue;
+        };
+        if attempt_on_peer(attempt, local) {
+            return Some(WakeScope::Peer);
+        }
+        let retrying = node
+            .launch_retry
+            .as_ref()
+            .is_some_and(|retry| retry.wake_at.is_some());
+        let behind = if attempt.state == AttemptState::Terminal {
+            node.state == NodeState::Running && !retrying
+        } else {
+            attempt
+                .attempt_ref
+                .as_deref()
+                .and_then(|reference| reference.split_once('/'))
+                .and_then(|(_, id)| id.parse::<provenant_core::AttemptId>().ok())
+                .is_some_and(&mut run_terminal)
+        };
+        if behind {
+            scope = Some(WakeScope::Local);
+        }
+    }
+    scope
+}
+
+/// `read_wake_scope` over this host's checkpoint and run store. Either being
+/// unreadable is a snapshot: the tick owns recovery.
+pub(in crate::fabric) fn reader_wake_scope(
+    context: &Context,
+    clock: &SystemClock,
+    cancel: &CancelToken,
+    graph_id: &str,
+) -> Option<WakeScope> {
+    let checkpoint =
+        FileJournal::read_checkpoint(&context.roots.state, context.identity.project, graph_id)
+            .ok()??;
+    let execution = provenant_run::ExecutionContext {
+        state_root: context.roots.state.clone(),
+        project_id: context.identity.project,
+        actor_id: context.identity.inbox.actor,
+        read_prompts: false,
+    };
+    let call = provenant_run::Request { clock, cancel };
+    let mut store = None;
+    read_wake_scope(&checkpoint, context.identity.host, |attempt| {
+        let opened = store.get_or_insert_with(|| {
+            provenant_run::RunStore::open_read_only(&execution, &call)
+                .ok()
+                .flatten()
+        });
+        Option::as_ref(opened)
+            .and_then(|store| store.record_observed(attempt, &call).ok())
+            .is_some_and(|record| {
+                matches!(
+                    record.state,
+                    provenant_records::run::AttemptState::Terminal { .. }
+                )
+            })
+    })
+}
+
 /// Resolve the reader's progress policy and bound a wake by its configured cap.
 fn reader_wake_budget(
     roots: &provenant_core::Roots,
@@ -635,12 +713,19 @@ pub(in crate::fabric) fn wake_graph_for_reader(
 ) -> crate::fabric::progress::WakeOutcome {
     use crate::fabric::progress::{WakeOutcome, WakeSubjectRef};
     let project = factory.context.identity.project;
-    let scope = graph_wake_scope(
-        &factory.context.roots,
-        project,
-        factory.context.identity.host,
-        graph_id,
-    );
+    let scope = if reason.is_read() {
+        match reader_wake_scope(&factory.context, &factory.clock, cancel, graph_id) {
+            Some(scope) => scope,
+            None => return WakeOutcome::Idle,
+        }
+    } else {
+        graph_wake_scope(
+            &factory.context.roots,
+            project,
+            factory.context.identity.host,
+            graph_id,
+        )
+    };
     let Some(budget) = reader_wake_budget(&factory.context.roots, &factory.clock, budget, scope)
     else {
         return WakeOutcome::Idle;
@@ -1118,12 +1203,14 @@ pub(crate) fn read_lane_graph(
             let subject: provenant_records::progress::WakeSubjectRef =
                 serde_json::from_value(input["subject"].clone())?;
             let scope = match &subject {
-                provenant_records::progress::WakeSubjectRef::Graph { id, .. } => graph_wake_scope(
-                    &factory.context.roots,
-                    factory.context.identity.project,
-                    factory.context.identity.host,
-                    id,
-                ),
+                provenant_records::progress::WakeSubjectRef::Graph { id, .. } => {
+                    let Some(scope) =
+                        reader_wake_scope(&factory.context, &factory.clock, cancel, id)
+                    else {
+                        return Ok(crate::fabric::progress::WakeOutcome::Idle.to_value());
+                    };
+                    scope
+                }
                 _ => WakeScope::Local,
             };
             let Some(budget) =

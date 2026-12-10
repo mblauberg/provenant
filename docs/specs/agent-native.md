@@ -77,9 +77,9 @@ The steps run in this fixed order and are shared by tick:
 
 - **Callers.**
   - `wait` calls `wake` on every wake-up; this replaces `advance_after_remote_terminal`. If its graph worker cannot start, it reports the OS cause and a retry step; the work continues.
-  - `result` and inline `run` also call it.
+  - Inline `run` also calls it.
   - `wait --pr N` wakes the queue item bound to that PR.
-  - A named `status` or `output` wakes once with `domains.wait.advance_budget_ms`. List `status` stays a snapshot.
+  - `result`, a named `status` and `output` wake once with `domains.wait.advance_budget_ms`, but only when the recorded state shows the graph is behind: an unsettled node's attempt is already terminal, or runs on a peer. They decide from the checkpoint and the run store alone, with no Git, reconcile or sync, and one predicate (`read_wake_scope`) serves every read verb. A graph that is merely running is a pure snapshot, because the holder that settles a lane advances its graph (`settlement_reactions`), `--no-wait` included, and the tick catches a holder that died. List `status` stays a snapshot.
   - A subject with an accepted attempt on a peer wakes with `domains.wait.remote_advance_budget_ms` instead, enough for one remote observation (a status read and each result page). The caller's own deadline still bounds it.
 - **Lanes.** A lane caller sends `GraphRelay::Wake{subject}` (`crates/cli/src/fabric/graph_relay.rs`). The host runs `wake` as the subject's custody owner. The relay authorises `Wake` like a sibling-session read (line 619): same chair session, no mutation authority granted.
 
@@ -119,7 +119,7 @@ The steps run in this fixed order and are shared by tick:
 | `domains.tick.tasks.<task>.enabled` | H | `true` |
 | `domains.tick.subject_budget_seconds` | H | 10 |
 | `domains.tick.concurrency` | H | 4 |
-| `domains.wait.advance` | H/P/L | `on` (`off` makes every reader a pure snapshot) |
+| `domains.wait.advance` | H/P/L | `on` (`off` makes every reader a pure snapshot, even of a graph that is behind) |
 | `domains.wait.advance_budget_ms` | H/P/L | 2000 |
 | `domains.wait.remote_advance_budget_ms` | H/P/L | 10000 |
 

@@ -1524,7 +1524,7 @@
       "values": ["on", "off"],
       "default": "on",
       "status": "declared",
-      "effect": "Whether named read commands advance due work before returning."
+      "effect": "Whether a named read command advances a graph that its recorded state shows is behind (an attempt already terminal, or on a peer) before returning."
     },
     "domains.wait.advance_budget_ms": {
       "type": "int",
