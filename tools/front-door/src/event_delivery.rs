@@ -1181,26 +1181,45 @@ pub(crate) fn ingest_lifecycle(
     let mut cursor: u64 = read(&dir, "lifecycle-cursor.json")?;
     // Bounded catch-up per tick; source records and cursor remain replayable.
     for _ in 0..16 {
+        // Every project shares one event sequence. After a short page, move past
+        // the other projects' events too, or a quiet project rescans them all
+        // on every tick. The end is read first, so no later event is skipped.
+        let end = runs.last_sequence(&run_request)?;
         let events = runs.events(cursor, 64, None, &run_request)?;
-        if events.is_empty() {
-            break;
+        let short = events.len() < 64;
+        if !events.is_empty() {
+            store.ingest_run_events(project, host, &events, &request)?;
         }
-        store.ingest_run_events(project, host, &events, &request)?;
-        cursor = events.last().ok_or("missing lifecycle page")?.sequence;
-        save(&dir, "lifecycle-cursor.json", &cursor)?;
-        if events.len() < 64 {
+        let read = events.last().map_or(cursor, |event| event.sequence);
+        let next = if short { read.max(end) } else { read };
+        if next != cursor {
+            cursor = next;
+            save(&dir, "lifecycle-cursor.json", &cursor)?;
+        }
+        if short {
             break;
         }
     }
     Ok(())
 }
 
+const GRAPH_INDEX: &str = "graphs-indexed-through.json";
+/// A checkpoint's file time can precede its publication by the length of a
+/// durable write, and wall clocks step. Re-indexing a graph is idempotent.
+const GRAPH_INDEX_OVERLAP_MICROS: i64 = 10 * 60 * 1_000_000;
+
 fn index_graphs(roots: &Roots, project: ProjectId) -> Result<()> {
     use provenant_fabric_runtime::graph::FileJournal;
-    for graph in FileJournal::graph_ids(&roots.state, project)? {
+    // Saving a checkpoint indexes it; this pass only repairs an index lost to a
+    // crash. A checkpoint unchanged since a completed pass was covered by it.
+    let dir = directory(roots, project)?;
+    let started = SystemClock.wall_now()?.as_micros();
+    let covered: i64 = read(&dir, GRAPH_INDEX)?;
+    let since = covered.saturating_sub(GRAPH_INDEX_OVERLAP_MICROS);
+    for graph in FileJournal::graph_ids_modified_since(&roots.state, project, since)? {
         FileJournal::index_observation(&roots.state, project, &graph)?;
     }
-    Ok(())
+    save(&dir, GRAPH_INDEX, &started)
 }
 
 /// Reconcile immutable note files into the shared stream. The source-local

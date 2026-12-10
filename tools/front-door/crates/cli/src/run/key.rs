@@ -6,9 +6,10 @@ use provenant_fabric_runtime::graph::FileJournal;
 /// Resolve `target` by reading only its own graph's checkpoint.
 pub fn resolve_target(edge: &Edge<'_>, target: &Target, want: Want) -> Result<Resolved, Fail> {
     let context = execution_context(edge)?;
-    let names = FileJournal::reserved_graph_ids(&context.state_root, context.project_id)
-        .unwrap_or_default();
-    target::resolve(target, want, &names, |name| {
+    let names = || {
+        FileJournal::reserved_graph_ids(&context.state_root, context.project_id).unwrap_or_default()
+    };
+    target::resolve(target, want, names, |name| {
         FileJournal::read_status_checkpoint(&context.state_root, context.project_id, name)
     })
     .map_err(resolve_fail)

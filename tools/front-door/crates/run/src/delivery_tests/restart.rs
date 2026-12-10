@@ -1074,11 +1074,16 @@ fn gc_removes_import_pins_of_missing_attempts_and_keeps_live_ones()
         "refs/provenant/import-extra/{}/object",
         provenant_core::AttemptId::from_bytes([0x9a; 16])
     );
+    let second = format!(
+        "refs/provenant/import-extra/{}/second",
+        provenant_core::AttemptId::from_bytes([0x9a; 16])
+    );
     fixture.git(&["update-ref", &live, &oid])?;
     fixture.git(&["update-ref", &missing, &oid])?;
+    fixture.git(&["update-ref", &second, &oid])?;
     assert_eq!(
         crate::gc_import_pins(&git, launch.worktree.repo(), &store, &call, true)?,
-        1
+        2
     );
     assert_eq!(
         crate::objects::resolve_ref(&git, launch.worktree.repo(), &missing)?,
@@ -1087,9 +1092,10 @@ fn gc_removes_import_pins_of_missing_attempts_and_keeps_live_ones()
     );
     assert_eq!(
         crate::gc_import_pins(&git, launch.worktree.repo(), &store, &call, false)?,
-        1
+        2
     );
     assert!(crate::objects::resolve_ref(&git, launch.worktree.repo(), &missing).is_err());
+    assert!(crate::objects::resolve_ref(&git, launch.worktree.repo(), &second).is_err());
     assert_eq!(
         crate::objects::resolve_ref(&git, launch.worktree.repo(), &live)?,
         launch.base

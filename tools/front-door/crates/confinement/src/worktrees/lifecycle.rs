@@ -209,7 +209,7 @@ pub fn list_cached(
     context: &WorktreeContext<'_>,
     cancel: &CancelToken,
 ) -> Result<Vec<WorktreeInfo>, WorktreeError> {
-    list_impl(context, cancel, |_, _| {}, true, true, false, |_, _| true)
+    list_impl(context, cancel, |_, _| {}, true, true, None, |_, _| true)
 }
 
 /// Report the inventory size before the census and each completed row after
@@ -220,7 +220,7 @@ pub fn list_streaming(
     cancel: &CancelToken,
     report: impl FnMut(usize, Option<&WorktreeInfo>),
 ) -> Result<Vec<WorktreeInfo>, WorktreeError> {
-    list_impl(context, cancel, report, true, false, false, |_, _| true)
+    list_impl(context, cancel, report, true, false, None, |_, _| true)
 }
 
 /// Inventory for GC. Cleanliness is checked only for candidates after the
@@ -237,7 +237,36 @@ pub fn list_for_gc_preview(
     context: &WorktreeContext<'_>,
     cancel: &CancelToken,
 ) -> Result<Vec<WorktreeInfo>, WorktreeError> {
-    list_impl(context, cancel, |_, _| {}, false, false, true, |_, _| true)
+    let started = context.clock.mono_now().as_micros();
+    let within_budget = || context.clock.mono_now().as_micros().saturating_sub(started) < 2_000_000;
+    list_impl(
+        context,
+        cancel,
+        |_, _| {},
+        false,
+        false,
+        Some(&within_budget),
+        |_, _| true,
+    )
+}
+
+/// Selected entries for an advisory read. The census stops when `cancel` does
+/// and leaves custody unknown; no checkout runs Git here.
+pub fn list_advisory(
+    context: &WorktreeContext<'_>,
+    cancel: &CancelToken,
+    matches: impl Fn(&Path, Option<&str>) -> bool,
+) -> Result<Vec<WorktreeInfo>, WorktreeError> {
+    let keep_going = || !cancel.is_cancelled();
+    list_impl(
+        context,
+        cancel,
+        |_, _| {},
+        false,
+        false,
+        Some(&keep_going),
+        matches,
+    )
 }
 
 /// Read registration and custody only for selected inventory entries. The
@@ -247,7 +276,7 @@ pub fn list_for_gc_matching(
     cancel: &CancelToken,
     matches: impl Fn(&Path, Option<&str>) -> bool,
 ) -> Result<Vec<WorktreeInfo>, WorktreeError> {
-    list_impl(context, cancel, |_, _| {}, false, false, false, matches)
+    list_impl(context, cancel, |_, _| {}, false, false, None, matches)
 }
 
 fn list_impl(
@@ -256,7 +285,7 @@ fn list_impl(
     mut report: impl FnMut(usize, Option<&WorktreeInfo>),
     eager_git: bool,
     reuse_inventory: bool,
-    bounded_census: bool,
+    census_bound: Option<&dyn Fn() -> bool>,
     matches: impl Fn(&Path, Option<&str>) -> bool,
 ) -> Result<Vec<WorktreeInfo>, WorktreeError> {
     validate_binding(context)?;
@@ -285,13 +314,10 @@ fn list_impl(
     let total = candidates.len();
     report(total, None);
     let roots: Vec<_> = candidates.iter().map(|(path, _)| path.clone()).collect();
-    let worker_evidence = if bounded_census {
-        let started = context.clock.mono_now().as_micros();
-        let within_budget =
-            || context.clock.mono_now().as_micros().saturating_sub(started) < 2_000_000;
+    let worker_evidence = if let Some(within_budget) = census_bound {
         let (states, details) = context
             .workers
-            .observe_roots_while(&roots, &within_budget)
+            .observe_roots_while(&roots, within_budget)
             .unwrap_or_else(|| {
                 (
                     roots
@@ -432,7 +458,8 @@ fn list_impl(
                     process: process
                         .or_else(|| worker_evidence.holders.get(&path).cloned())
                         .or_else(|| {
-                            (!bounded_census)
+                            census_bound
+                                .is_none()
                                 .then(|| context.workers.live_process(&path))
                                 .flatten()
                         }),

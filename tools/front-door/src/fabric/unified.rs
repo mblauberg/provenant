@@ -51,13 +51,15 @@ pub(crate) fn resolve(
     target: &provenant_cli::Target,
     want: Want,
 ) -> Result<Resolved, ResolveError<JournalError>> {
-    provenant_cli::target::resolve(target, want, &graph_names(root, project), |name| {
+    let names = || graph_names(root, project);
+    provenant_cli::target::resolve(target, want, names, |name| {
         FileJournal::read_status_checkpoint(root, project, name)
     })
 }
 
 /// The newest `NAME-k` graph when a changed-input launch superseded `NAME`.
-/// Only the suffix family the naming rule defines (`k >= 2`) counts. The old
+/// Only the suffix family the naming rule defines (`k >= 2`, taken in order)
+/// counts, so this probes that family instead of listing the project. The old
 /// graph stays addressable; callers warn and name the newer handle as the next
 /// step rather than following it silently.
 pub(crate) fn superseding_handle(
@@ -65,29 +67,9 @@ pub(crate) fn superseding_handle(
     project: provenant_core::ProjectId,
     base: &str,
 ) -> Option<String> {
-    let ids = FileJournal::reserved_graph_ids(root, project).ok()?;
-    let mut newest: Option<(u64, String)> = None;
-    for id in ids {
-        let Some(digits) = id
-            .strip_prefix(base)
-            .and_then(|rest| rest.strip_prefix('-'))
-        else {
-            continue;
-        };
-        if digits.is_empty()
-            || digits.starts_with('0')
-            || !digits.bytes().all(|byte| byte.is_ascii_digit())
-        {
-            continue;
-        }
-        let Ok(k) = digits.parse::<u64>() else {
-            continue;
-        };
-        if k >= 2 && newest.as_ref().is_none_or(|(best, _)| k > *best) {
-            newest = Some((k, id));
-        }
-    }
-    newest.map(|(_, id)| id)
+    FileJournal::last_graph_suffix(root, project, base, 2)
+        .ok()?
+        .map(|last| format!("{base}-{last}"))
 }
 
 /// The warning a superseded name adds to a human view, plus the typed step
@@ -140,10 +122,9 @@ fn cross_project_matches(
     let mut matches = Vec::new();
     for binding in bindings {
         let project = binding.project_id();
-        let Ok(names) = FileJournal::reserved_graph_ids(&roots.state, project) else {
-            continue;
-        };
-        let resolved = provenant_cli::target::resolve(target, Want::Work, &names, |name| {
+        // Only a match matters here: the caller's project already listed the
+        // close matches of a miss.
+        let resolved = provenant_cli::target::resolve(target, Want::Work, Vec::new, |name| {
             FileJournal::read_status_checkpoint(&roots.state, project, name)
         });
         match resolved {
@@ -1691,12 +1672,14 @@ fn resolve_output_with_checkpoint(
     target: &provenant_cli::Target,
 ) -> Result<(Resolved, provenant_fabric_runtime::graph::GraphCheckpoint), TargetFault> {
     let mut read = None;
-    let names = graph_names(
-        &factory.context.roots.state,
-        factory.context.identity.project,
-    );
+    let names = || {
+        graph_names(
+            &factory.context.roots.state,
+            factory.context.identity.project,
+        )
+    };
     let resolved =
-        provenant_cli::target::resolve_with_document(target, Want::Output, &names, |name| {
+        provenant_cli::target::resolve_with_document(target, Want::Output, names, |name| {
             let snapshot = FileJournal::read_status_snapshot(
                 &factory.context.roots.state,
                 factory.context.identity.project,
@@ -1722,8 +1705,8 @@ fn resolve_checkpoint(
     want: Want,
 ) -> Result<(Resolved, provenant_fabric_runtime::graph::GraphCheckpoint), TargetFault> {
     let mut read = None;
-    let names = graph_names(root, project);
-    let resolved = provenant_cli::target::resolve(target, want, &names, |name| {
+    let names = || graph_names(root, project);
+    let resolved = provenant_cli::target::resolve(target, want, names, |name| {
         let checkpoint = FileJournal::read_status_checkpoint(root, project, name)?;
         read.clone_from(&checkpoint);
         Ok(checkpoint)
@@ -2117,6 +2100,8 @@ fn graph_command_read(
         let mut human = String::new();
         let mut next_steps: Vec<provenant_records::command_result::NextStep> = Vec::new();
         let mut superseded_next: Option<provenant_records::command_result::NextStep> = None;
+        // One allowance for every target, so a long target list stays bounded.
+        let mut advisory = crate::advisory::AdvisoryBudget::default();
         for (index, (selector, graph)) in selectors.into_iter().enumerate() {
             let owner = cross_project.get(index).and_then(Option::as_ref);
             let mut input = json!({"op":name,"id":selector});
@@ -2186,7 +2171,7 @@ fn graph_command_read(
             if let (Some(rows), Some(graph)) = (data["rows"].as_array_mut(), graph)
                 && !reader.context.in_lane
             {
-                localise_worktree_actions(reader, graph, rows);
+                localise_worktree_actions(reader, graph, rows, &mut advisory);
             }
             let rows = data["rows"].as_array().ok_or(FacadeError::StateCorrupt)?;
             human.push_str(&render_graph_status(rows));
@@ -3146,15 +3131,31 @@ fn collect_graph_listing(
         let cancel = CancelToken::new();
         // One bounded, advisory reading: uncommitted work in worktrees with no
         // live lane. It never changes graph selection or refuses the command.
-        let stranded_work = crate::stranded_work::survey(
-            &factory.context.roots,
-            &factory.home,
-            &factory.cwd,
-            workers,
-            &factory.clock,
-            &cancel,
-            now,
-        );
+        let (stranded_work, complete) =
+            crate::advisory::AdvisoryBudget::default().run(&factory.clock, |cancel| {
+                provenant_confinement::worktrees::with_context_using_workers(
+                    &factory.context.roots,
+                    &factory.home,
+                    &factory.cwd,
+                    &factory.clock,
+                    cancel,
+                    workers,
+                    |context| Ok(crate::stranded_work::survey_bounded(context, cancel, now)),
+                )
+                .unwrap_or_default()
+            });
+        let stranded_work = stranded_work.unwrap_or_default();
+        if !complete {
+            use provenant_records::warning::{STRANDED_WORK_PARTIAL, Warning, warn};
+            warn(
+                Warning::new(
+                    STRANDED_WORK_PARTIAL,
+                    "stranded work was only partly surveyed within this command's allowance",
+                    provenant_records::warning::detected_source(STRANDED_WORK_PARTIAL),
+                )
+                .repair("provenant worktree list"),
+            );
+        }
         let budget = invocation_wait_budget(&factory.clock, deadline, 55)?;
         let (mut finished, gathered) = listing_with_evidence(
             graphs,
@@ -4485,7 +4486,7 @@ fn node_failure_rows(
     };
     let mut rows = status_rows(&graph_snapshot(checkpoint), &target);
     enrich_status_rows_within(&mut rows, &factory.context, &factory.clock, cancel, budget)?;
-    localise_worktree_actions(factory, &target.graph, &mut rows);
+    localise_worktree_actions(factory, &target.graph, &mut rows, &mut Default::default());
     rows.retain(|row| {
         row["kind"] == "node" && matches!(row["state"].as_str(), Some("failed" | "blocked"))
     });
@@ -4662,7 +4663,12 @@ fn with_graph_failures(
 
 /// Add a current local checkout observation only to CLI readings. Remote and
 /// Relay callers retain the owner's path-free diagnostic.
-fn localise_worktree_actions(factory: &Factory, graph: &str, rows: &mut [Value]) {
+fn localise_worktree_actions(
+    factory: &Factory,
+    graph: &str,
+    rows: &mut [Value],
+    budget: &mut crate::advisory::AdvisoryBudget,
+) {
     if !rows.iter().any(|row| {
         row["kind"] == "node" && row["state"] == "failed" && row["cause_code"] != "writer_lock_busy"
     }) {
@@ -4715,7 +4721,7 @@ fn localise_worktree_actions(factory: &Factory, graph: &str, rows: &mut [Value])
         let Some(branch) = attempt.new_worktree.as_ref().map(|new| new.branch.as_str()) else {
             continue;
         };
-        if let Some(action) = crate::graph_interface::local_branch_action(factory, branch) {
+        if let Some(action) = crate::graph_interface::local_branch_action(factory, branch, budget) {
             row["next"] = json!(action);
         }
     }
