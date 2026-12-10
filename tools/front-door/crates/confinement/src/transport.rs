@@ -395,6 +395,16 @@ impl LaneRoots {
 /// them. A checkout with no project identity declares nothing.
 /// Spec: docs/specs/consumer-contract.md#lane-paths-and-dependency-preparation-are-declared-not-compiled-in
 fn declared_writes(root: &Path, host_state: &Path) -> Result<Vec<PathBuf>, TransportError> {
+    declared_writes_in(root, host_state, &candidate_homes())
+}
+
+/// [`declared_writes`] against the given homes, so each home that a `~/` entry
+/// could mean is a root.
+fn declared_writes_in(
+    root: &Path,
+    host_state: &Path,
+    homes: &[PathBuf],
+) -> Result<Vec<PathBuf>, TransportError> {
     let Some(project) = provenant_config::project_id_for_path(root) else {
         return Ok(Vec::new());
     };
@@ -410,30 +420,44 @@ fn declared_writes(root: &Path, host_state: &Path) -> Result<Vec<PathBuf>, Trans
         .get(&project)
         .map(|settings| settings.shared_paths.as_slice())
         .unwrap_or_default();
-    let home = shared
-        .iter()
-        .any(|entry| entry.starts_with("~"))
-        .then(account_home)
-        .flatten();
+    // A `~/` entry that no home can resolve is a guard that cannot be built:
+    // refuse rather than leave the directory out of the roots.
+    if homes.is_empty() && shared.iter().any(|entry| entry.starts_with("~")) {
+        return Err(TransportError::UnreadableDeclarations {
+            detail: "a `~/` shared path has no home directory to resolve against".into(),
+        });
+    }
     let mut declared: Vec<PathBuf> = run
         .writer_write_roots_for(&project)
         .map(Path::to_path_buf)
         .collect();
-    declared.extend(
-        shared
-            .iter()
-            .filter_map(|entry| match entry.strip_prefix("~") {
-                Ok(relative) => home.as_ref().map(|home| home.join(relative)),
-                Err(_) => Some(root.join(entry)),
-            }),
-    );
+    for entry in shared {
+        match entry.strip_prefix("~") {
+            Ok(relative) => declared.extend(homes.iter().map(|home| home.join(relative))),
+            Err(_) => declared.push(root.join(entry)),
+        }
+    }
     Ok(declared)
 }
 
-/// The current account's home directory, for a `~/` declared path.
-fn account_home() -> Option<PathBuf> {
-    let account = provenant_os::sys::account(provenant_os::sys::Account::Current).ok()??;
-    Some(PathBuf::from(account.home))
+/// Every home a `~/` declared path can mean. Launch resolves it against the
+/// home its process was started with (`HOME`), while the account database names
+/// another when they differ; the guard counts both, because a directory counted
+/// too many times only refuses more host Git configuration, never less.
+fn candidate_homes() -> Vec<PathBuf> {
+    let account = provenant_os::sys::account(provenant_os::sys::Account::Current)
+        .ok()
+        .flatten()
+        .map(|account| PathBuf::from(account.home));
+    let mut homes: Vec<PathBuf> = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .into_iter()
+        .chain(account)
+        .filter(|home| home.is_absolute())
+        .collect();
+    homes.sort();
+    homes.dedup();
+    homes
 }
 
 pub(crate) fn normalise(path: &Path) -> PathBuf {
@@ -838,6 +862,59 @@ mod tests {
         // Without host state the declarations are unavailable, as host ports are.
         let without = LaneRoots::project_without_host_state(&root)?;
         assert!(!without.contains(&file_in(root.join("shared/locks"))));
+        Ok(())
+    }
+
+    /// A `~/` shared path is a lane root under every home it could mean, and
+    /// with no home at all the guard refuses instead of dropping the entry.
+    #[test]
+    fn a_home_relative_shared_path_is_a_root_under_each_home_or_refuses() -> TestResult {
+        let temp = tempfile::tempdir()?;
+        let base = std::fs::canonicalize(temp.path())?;
+        let root = base.join("project");
+        let state = base.join("state");
+        for dir in [root.join(".git"), state.clone()] {
+            std::fs::create_dir_all(dir)?;
+        }
+        let id = provenant_config::project_id_for_path(&root).ok_or("project id")?;
+        std::fs::write(
+            state.join("config.toml"),
+            format!(
+                "schema_version = 1\n\
+                 [domains.lanes.projects.\"{id}\"]\n\
+                 shared_paths = ['~/lane-state', 'plain']\n"
+            ),
+        )?;
+        let (launch, passwd) = (base.join("launch-home"), base.join("passwd-home"));
+
+        let both = declared_writes_in(&root, &state, &[launch.clone(), passwd.clone()])?;
+        for home in [&launch, &passwd] {
+            assert!(
+                both.contains(&home.join("lane-state")),
+                "{home:?}: {both:?}"
+            );
+        }
+        assert!(both.contains(&root.join("plain")));
+
+        let refusal = declared_writes_in(&root, &state, &[]);
+        assert!(
+            matches!(refusal, Err(TransportError::UnreadableDeclarations { .. })),
+            "{refusal:?}"
+        );
+
+        // Without a `~/` entry no home is needed.
+        std::fs::write(
+            state.join("config.toml"),
+            format!(
+                "schema_version = 1\n\
+                 [domains.lanes.projects.\"{id}\"]\n\
+                 shared_paths = ['plain']\n"
+            ),
+        )?;
+        assert_eq!(
+            declared_writes_in(&root, &state, &[])?,
+            [root.join("plain")]
+        );
         Ok(())
     }
 

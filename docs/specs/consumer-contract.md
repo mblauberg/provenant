@@ -85,9 +85,13 @@ read grant. A directory a lane can write is never trusted for host Git
 configuration or programs, so each declared `shared_paths` entry and each
 `writer_writes` entry (the project's list replacing the host's) is a lane root
 for the Git-transport guard, beside the worktrees; `read_paths` is not, since a
-lane cannot write there. For dependencies, `build.prepare` is the one mechanism
+lane cannot write there. A `~/` entry counts under both the account's home and
+the launch `HOME` when they differ, and with neither available the guard
+refuses instead of dropping the entry. For dependencies, `build.prepare` is the one mechanism
 for a worktree it prepared: the receipt it leaves in the worktree's private Git
-directory holds the digest of the effective declaration. Any other writer
+directory holds the digest of the effective declaration. A lane can write
+there, so the host reads the receipt bounded, without following a link and only
+as a regular file; a link, a FIFO or an oversized file means "not prepared". Any other writer
 worktree (one added with plain Git, or one whose step failed or predates the
 declaration) gets the fallback: with a pnpm lockfile and no completed install it
 receives `pnpm install --frozen-lockfile` on the host before its provider
