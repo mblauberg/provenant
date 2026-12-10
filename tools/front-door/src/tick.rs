@@ -213,14 +213,20 @@ impl GcReport {
 /// Seconds to wait after the given number of consecutive unfinished attempts:
 /// 15 minutes, then 1 hour, 4 hours and 16 hours, capped at the daily cadence.
 fn gc_retry_delay_seconds(failures: u32) -> u64 {
-    let mut delay = GC_RETRY_BASE_SECONDS;
+    retry_delay_seconds(failures, GC_RETRY_BASE_SECONDS, DAY_SECONDS)
+}
+
+/// The same fourfold growth for any task: `base` after one unfinished visit,
+/// then four times longer for each further one, never more than `cap`.
+pub(crate) fn retry_delay_seconds(failures: u32, base: u64, cap: u64) -> u64 {
+    let mut delay = base;
     for _ in 1..failures {
         delay = delay.saturating_mul(GC_RETRY_FACTOR);
-        if delay >= DAY_SECONDS {
-            return DAY_SECONDS;
+        if delay >= cap {
+            return cap;
         }
     }
-    delay.min(DAY_SECONDS)
+    delay.min(cap)
 }
 
 /// A result dated after `now` comes from a clock that has since moved back. It

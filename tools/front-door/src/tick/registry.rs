@@ -108,6 +108,19 @@ pub(crate) struct Cursor {
     retry: Vec<String>,
     #[serde(default)]
     last: Option<String>,
+    /// Subjects that advanced nothing on their last visits, so a pass can move
+    /// on to the others.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    resting: std::collections::BTreeMap<String, Rest>,
+}
+
+/// One subject's wait: it ends when the time comes or its record changes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Rest {
+    visits: u32,
+    until: WallTime,
+    /// A stamp of the subject's record when the wait began.
+    seen: String,
 }
 
 impl Cursor {
@@ -130,6 +143,54 @@ impl Cursor {
             }
         }
         ordered
+    }
+
+    /// Whether `key` is still waiting out visits that advanced nothing. Any change
+    /// to its record (`seen`) ends the wait, so new work is never held back.
+    pub(crate) fn is_resting(&self, key: &str, now: WallTime, seen: &str) -> bool {
+        self.resting
+            .get(key)
+            .is_some_and(|rest| now < rest.until && rest.seen == seen)
+    }
+
+    /// Record a visit that advanced nothing. Each one in a row lengthens the wait
+    /// as a failed collection's retry does, from `base` up to `cap` seconds.
+    pub(crate) fn rest(
+        &mut self,
+        key: &str,
+        now: WallTime,
+        seen: String,
+        base_seconds: u64,
+        cap_seconds: u64,
+    ) {
+        let visits = self
+            .resting
+            .get(key)
+            .map_or(1, |rest| rest.visits.saturating_add(1));
+        let seconds = super::retry_delay_seconds(visits, base_seconds, cap_seconds);
+        if let Some(until) = DurationMicros::from_seconds(seconds)
+            .ok()
+            .and_then(|delay| now.checked_add(delay).ok())
+        {
+            self.resting.insert(
+                key.to_owned(),
+                Rest {
+                    visits,
+                    until,
+                    seen,
+                },
+            );
+        }
+    }
+
+    /// A visit advanced the subject, so it starts again from the shortest wait.
+    pub(crate) fn recover(&mut self, key: &str) {
+        self.resting.remove(key);
+    }
+
+    /// Drop waits for subjects that are no longer pending, so the file stays small.
+    pub(crate) fn forget_but(&mut self, due: &[String]) {
+        self.resting.retain(|key, _| due.contains(key));
     }
 
     /// Advance past a visited subject. Only `Busy` and `OverBudget` leave a
@@ -385,6 +446,51 @@ mod tests {
         assert_eq!(&visited[..5], &due);
         cursor.advance("2", true);
         assert_eq!(cursor.order(&due)[0], "2");
+    }
+    // A subject that fails every visit must not take the pass from the rest: it
+    // rests, longer each time, until its record changes.
+    #[test]
+    fn a_resting_subject_yields_the_pass_and_wakes_when_its_record_changes() {
+        let due: Vec<String> = (0..4).map(|i| i.to_string()).collect();
+        let start = WallTime::from_micros(1_000_000_000_000).unwrap();
+        let after = |seconds: u64| {
+            start
+                .checked_add(DurationMicros::from_seconds(seconds).unwrap())
+                .unwrap()
+        };
+        let mut cursor = Cursor::default();
+        let mut visits = std::collections::BTreeMap::<String, u32>::new();
+        for pass in 0..40_u64 {
+            let now = after(pass * 60);
+            let mut room = 2;
+            for key in cursor.order(&due) {
+                if room == 0 {
+                    break;
+                }
+                if cursor.is_resting(&key, now, "same") {
+                    cursor.advance(&key, false);
+                    continue;
+                }
+                room -= 1;
+                *visits.entry(key.clone()).or_default() += 1;
+                if key == "0" {
+                    cursor.rest(&key, now, "same".into(), 60, 3600);
+                } else {
+                    cursor.recover(&key);
+                }
+                cursor.advance(&key, false);
+            }
+        }
+        assert!(visits["0"] <= 6, "{visits:?}");
+        for key in ["1", "2", "3"] {
+            assert!(visits[key] >= 20, "{visits:?}");
+        }
+        let now = after(40 * 60);
+        cursor.rest("0", now, "before".into(), 60, 3600);
+        assert!(cursor.is_resting("0", now, "before"));
+        assert!(!cursor.is_resting("0", now, "after"));
+        cursor.forget_but(&["1".into()]);
+        assert!(!cursor.is_resting("0", now, "before"));
     }
     #[test]
     fn task_summary_contains_every_registry_entry() {
