@@ -83,6 +83,14 @@ pub enum StopCause {
     /// An unknown provider error that does not match rate/quota, auth or model unavailability.
     /// Retried once without marking the account exhausted, then falls back across eligible routes.
     Unclassified,
+    /// The connection to the provider's service dropped mid-run (a reset or a
+    /// closed socket). Transient and the provider's own: it takes one fresh
+    /// attempt on the same route, then another route.
+    ProviderTransport,
+    /// The provider's own local store failed (a database statement or a full
+    /// disk). A host fault: the same route would fail the same way, so it goes
+    /// to the chair and is never retried on the route.
+    ProviderStoreFailed,
 
     // The host refused before the provider started.
     SourceViewRefused,
@@ -346,13 +354,15 @@ pub const STOP_TABLE: &[StopRule] = {
         rule(HandoffMalformed, CHAIR, crate::run::CauseSource::Provider),
         pinned(Steered, crate::run::CauseSource::Host),
         once(Unclassified, NEW, crate::run::CauseSource::Provider),
+        once(ProviderTransport, NEW, crate::run::CauseSource::Provider),
+        rule(ProviderStoreFailed, CHAIR, crate::run::CauseSource::Host),
     ]
 };
 
 impl StopCause {
     /// Every cause. `ordinal` matches exhaustively, so a new variant fails to
     /// compile there, and the assertion below keeps this list in step.
-    pub const ALL: [StopCause; 48] = {
+    pub const ALL: [StopCause; 50] = {
         use StopCause::*;
         [
             StoppedEarly,
@@ -403,6 +413,8 @@ impl StopCause {
             Unclassified,
             PreparationRefused,
             StoppedNoWork,
+            ProviderTransport,
+            ProviderStoreFailed,
         ]
     };
 
@@ -457,6 +469,8 @@ impl StopCause {
             Unclassified => 45,
             PreparationRefused => 46,
             StoppedNoWork => 47,
+            ProviderTransport => 48,
+            ProviderStoreFailed => 49,
         }
     }
 
@@ -638,6 +652,8 @@ impl StopCause {
             Quarantined => "quarantined",
             Steered => "steered",
             Unclassified => "unclassified",
+            ProviderTransport => "provider_transport",
+            ProviderStoreFailed => "provider_store_failed",
         }
     }
 }
@@ -693,6 +709,8 @@ impl From<crate::run::CauseKind> for StopCause {
             T::ContextHandoff => Self::ContextHandoff,
             T::Blocked => Self::Blocked,
             T::LaneTokenLost => Self::LaneTokenLost,
+            T::ProviderTransportLost => Self::ProviderTransport,
+            T::ProviderStoreFailed => Self::ProviderStoreFailed,
             T::Steered => Self::Steered,
             T::Unrecorded => Self::Unsettled,
         }

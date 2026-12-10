@@ -67,6 +67,9 @@ pub(crate) struct Execution<'a> {
     pub(crate) discard: bool,
     pub(crate) input: Option<&'a [u8]>,
     pub(crate) clean_stderr: bool,
+    /// Git settings applied to this command alone, as `GIT_CONFIG_*` pairs. Keys
+    /// travel apart from values, so a key that holds `=` or a space is exact.
+    pub(crate) config: &'a [(OsString, OsString)],
 }
 
 pub(crate) struct ImportScope<'a> {
@@ -85,6 +88,7 @@ impl Default for Execution<'_> {
             discard: false,
             input: None,
             clean_stderr: false,
+            config: &[],
         }
     }
 }
@@ -216,6 +220,16 @@ fn run_operation(
     if let Some(index) = settings.index_file {
         env.push(("GIT_INDEX_FILE".into(), index.as_os_str().to_owned()));
     }
+    if !settings.config.is_empty() {
+        for (index, (key, value)) in settings.config.iter().enumerate() {
+            env.push((format!("GIT_CONFIG_KEY_{index}").into(), key.clone()));
+            env.push((format!("GIT_CONFIG_VALUE_{index}").into(), value.clone()));
+        }
+        env.push((
+            "GIT_CONFIG_COUNT".into(),
+            settings.config.len().to_string().into(),
+        ));
+    }
     env.push((
         "GIT_ALTERNATE_OBJECT_DIRECTORIES".into(),
         settings
@@ -286,7 +300,17 @@ fn raw_outcome(
     cwd: &Path,
     arguments: &[OsString],
 ) -> Result<ExecOutcome> {
-    let settings = Execution::default();
+    raw_outcome_with(git, git_dir, cwd, &Execution::default(), arguments)
+}
+
+/// [`raw_outcome`] under the given execution settings.
+fn raw_outcome_with(
+    git: &Path,
+    git_dir: &Path,
+    cwd: &Path,
+    settings: &Execution<'_>,
+    arguments: &[OsString],
+) -> Result<ExecOutcome> {
     let cancel = CancelToken::default();
     run_operation(
         git,
@@ -294,7 +318,7 @@ fn raw_outcome(
         cwd,
         arguments,
         &cancel,
-        &settings,
+        settings,
         settings.timeout,
     )
     .map_err(|failure| match *failure {
@@ -754,13 +778,11 @@ impl Published {
 enum HostMerge {
     /// The merge commit that now ends the branch.
     Merged(GitOid),
-    /// Real conflicts in these paths; the lane's private history is retained.
+    /// Conflicts in these paths, real or from a configured merge driver the
+    /// host merge declines to run; the lane's private history is retained.
     Conflict(Vec<String>),
     /// The two tips share no commit, so Git refuses to merge them.
     Unrelated,
-    /// The host repository configures a merge driver, which Git would execute
-    /// under the lane's attributes.
-    DriverConfigured,
 }
 
 /// Whether two commits share any history. `merge-base --all` exits 1 when they
@@ -779,12 +801,17 @@ fn shares_history(git: &Path, repo: &VerifiedRepo, left: GitOid, right: GitOid) 
     }
 }
 
-/// Whether the host repository configures any `merge.*.driver`. A driver runs
-/// repository code selected by lane-controlled attributes, and delivery refuses
-/// the same configuration before it merges (its "check configured merge
-/// drivers" guard). Both read the shared effective scope, so an included or
-/// worktree config cannot widen the merge past its guard.
-fn configured_merge_driver(git: &Path, repo: &VerifiedRepo) -> Result<bool> {
+/// The Git settings that keep the host merge from executing anything the host
+/// repository configures. A merge driver, or a `filter.*` command reached by
+/// renormalizing, runs repository code that attributes select, and attributes
+/// come from the lane's checkout, the host's own files and its config alike.
+/// The merge therefore does not judge which attribute or driver is safe: every
+/// configured `merge.*.driver`, from the same effective scope the merge reads
+/// (included and worktree config too), becomes a command that fails, and
+/// renormalization is off. A path that names a driver and changed on both
+/// sides conflicts; every other path merges as Git would. Delivery's own guard
+/// reads the same listing.
+fn inert_merge_config(git: &Path, repo: &VerifiedRepo) -> Result<Vec<(OsString, OsString)>> {
     let output =
         provenant_os::git_config::merge_drivers(repo.common_git_dir().join("config"), |command| {
             raw_outcome(
@@ -798,28 +825,33 @@ fn configured_merge_driver(git: &Path, repo: &VerifiedRepo) -> Result<bool> {
             reason: provenant_core::bounded_line(&error.to_string(), 512),
         })?;
     match output.termination {
-        // One `key value` line per configured driver.
-        Termination::Exit(0) => Ok(!output.stdout.bytes.is_empty()),
-        Termination::Exit(1) => Ok(false),
+        Termination::Exit(0) => Ok(provenant_os::git_config::inert_merge_overrides(
+            &output.stdout.bytes,
+        )),
+        // `--get-regexp` exits 1 when no driver is configured.
+        Termination::Exit(1) => Ok(provenant_os::git_config::inert_merge_overrides(&[])),
         _ => Err(operation_io(repo.common_git_dir(), Some(output))),
     }
 }
 
 /// Merge the host lane branch into a diverged lane tip without a worktree. The
-/// merge runs only when no merge driver is configured and the two tips share
-/// history; every outcome is classified so the caller can name the setting that
-/// decides it. A conflict retains the lane's private history.
+/// merge runs only when the two tips share history, and under
+/// [`inert_merge_config`], so no configured driver or filter can run whatever
+/// the attributes say; every outcome is classified so the caller can name the
+/// setting that decides it. A conflict retains the lane's private history.
 fn host_merge(git: &Path, repo: &VerifiedRepo, current: GitOid, head: GitOid) -> Result<HostMerge> {
-    if configured_merge_driver(git, repo)? {
-        return Ok(HostMerge::DriverConfigured);
-    }
     if !shares_history(git, repo, current, head)? {
         return Ok(HostMerge::Unrelated);
     }
-    let output = raw_outcome(
+    let config = inert_merge_config(git, repo)?;
+    let output = raw_outcome_with(
         git,
         repo.common_git_dir(),
         repo.root_path(),
+        &Execution {
+            config: &config,
+            ..Execution::default()
+        },
         &args(&[
             "merge-tree",
             "--write-tree",
@@ -986,11 +1018,6 @@ pub(crate) fn publish_branch(
                 }
                 HostMerge::Unrelated => {
                     return Err(RunError::PublicationUnrelated {
-                        setting: history.rebase.setting(REBASE),
-                    });
-                }
-                HostMerge::DriverConfigured => {
-                    return Err(RunError::PublicationMergeDriver {
                         setting: history.rebase.setting(REBASE),
                     });
                 }

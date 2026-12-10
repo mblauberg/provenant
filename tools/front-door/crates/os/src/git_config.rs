@@ -85,9 +85,19 @@ impl<E: std::error::Error + 'static> std::error::Error for ConfigError<E> {
 }
 
 /// Every configured `merge.*.driver`. A driver is repository code that Git
-/// runs under lane-controlled attributes, so both a host merge and delivery
-/// refuse any configuration that names one.
+/// runs under attributes the lane may control. Delivery refuses any
+/// configuration that names one; a host merge replaces each with
+/// [`INERT_MERGE_DRIVER`] through [`inert_merge_overrides`].
 const MERGE_DRIVER_KEY: &str = r"^merge\..*\.driver$";
+
+/// The command a host merge runs in place of every configured merge driver. It
+/// always exits non-zero, so a path that names a driver and changed on both
+/// sides conflicts instead of taking a result no driver produced.
+pub const INERT_MERGE_DRIVER: &str = "false";
+
+/// Settings besides the drivers that keep a host merge from executing
+/// configured code. Renormalizing a merge applies `filter.*` commands.
+const INERT_MERGE_SETTINGS: [(&str, &str); 1] = [("merge.renormalize", "false")];
 
 /// The supported config read shapes. Argument construction stays private.
 pub enum Read<'a> {
@@ -162,9 +172,16 @@ pub fn read<T, E>(
         Read::GetRegexpLocal(pattern) => {
             args.extend(["--local", "--get-regexp", "--", pattern].map(OsString::from))
         }
-        Read::MergeDrivers => {
-            args.extend(["--includes", "--get-regexp", "--", MERGE_DRIVER_KEY].map(OsString::from))
-        }
+        Read::MergeDrivers => args.extend(
+            [
+                "--includes",
+                "--null",
+                "--get-regexp",
+                "--",
+                MERGE_DRIVER_KEY,
+            ]
+            .map(OsString::from),
+        ),
         Read::HooksPath => args.extend(["--path", "--get", "core.hooksPath"].map(OsString::from)),
         Read::UrlRewrites => args.extend(
             [
@@ -197,10 +214,11 @@ pub fn read<T, E>(
 /// Read every configured `merge.*.driver` from the repository's effective
 /// configuration: the repository config file, the `include.path` and
 /// `includeIf` files it pulls in, and the worktree config when
-/// `extensions.worktreeConfig` enables it. A driver runs repository code
-/// selected by lane-controlled attributes, so the host merge and delivery both
-/// refuse any configuration that names one; the shared read keeps their scopes
-/// identical.
+/// `extensions.worktreeConfig` enables it. The output is one NUL-ended
+/// `key\nvalue` entry per driver, which [`inert_merge_overrides`] reads. A
+/// driver runs repository code selected by attributes the lane may control, so
+/// delivery refuses any configuration that names one and the host merge
+/// replaces each; the shared read keeps their scopes identical.
 ///
 /// `config` names the repository's config file for the failure context, and
 /// the caller supplies the process policy that runs the read. Its working
@@ -215,6 +233,33 @@ pub fn merge_drivers<T, E>(
         Read::MergeDrivers,
         run,
     )
+}
+
+/// The Git settings that make a host merge unable to execute configured code:
+/// each driver key in `listing` (the output of [`merge_drivers`]) set to
+/// [`INERT_MERGE_DRIVER`], and renormalization off. Pairs are for
+/// `GIT_CONFIG_KEY_n` and `GIT_CONFIG_VALUE_n`, never `-c`, so a driver name
+/// that holds `=` or a space is overridden exactly.
+pub fn inert_merge_overrides(listing: &[u8]) -> Vec<(OsString, OsString)> {
+    use std::os::unix::ffi::OsStringExt;
+    const SUFFIX: &[u8] = b".driver";
+    let drivers = listing.split(|byte| *byte == 0).filter_map(|entry| {
+        let key = entry.split(|byte| *byte == b'\n').next()?;
+        // `merge.<name>.driver` where `<name>` may be empty (`[merge ""]`, a
+        // `merge=` attribute): only the remainder after `merge.` must end in
+        // `.driver`, so `merge..driver` is a driver and `merge.driver` is not.
+        let name = key.strip_prefix(b"merge.")?;
+        name.ends_with(SUFFIX).then(|| {
+            (
+                OsString::from_vec(key.to_vec()),
+                OsString::from(INERT_MERGE_DRIVER),
+            )
+        })
+    });
+    let settings = INERT_MERGE_SETTINGS
+        .iter()
+        .map(|(key, value)| (OsString::from(key), OsString::from(value)));
+    drivers.chain(settings).collect()
 }
 
 /// The settings Provenant writes in a bare store or slot repository.
@@ -427,10 +472,55 @@ mod tests {
             [
                 "config",
                 "--includes",
+                "--null",
                 "--get-regexp",
                 "--",
                 "^merge\\..*\\.driver$"
             ]
+        );
+    }
+
+    #[test]
+    fn inert_overrides_cover_every_listed_driver_and_nothing_else() {
+        // A name holding `=`, a space and a dot is one key, not a split.
+        let keys = [
+            "merge.plain.driver",
+            "merge.odd=name.driver",
+            "merge.with space.driver",
+            "merge.dotted.name.driver",
+            // An empty driver name is a driver: `[merge ""]`, `merge=`.
+            "merge..driver",
+        ];
+        let mut listing = Vec::new();
+        for key in keys {
+            listing.extend_from_slice(format!("{key}\n/bin/driver %O %A %B").as_bytes());
+            listing.push(0);
+        }
+        let overrides = inert_merge_overrides(&listing);
+        for key in keys {
+            assert!(
+                overrides
+                    .iter()
+                    .any(|(name, value)| name == key && value == INERT_MERGE_DRIVER),
+                "{key}"
+            );
+        }
+        assert_eq!(overrides.len(), keys.len() + INERT_MERGE_SETTINGS.len());
+        for (key, value) in INERT_MERGE_SETTINGS {
+            assert!(overrides.iter().any(|(k, v)| k == key && v == value));
+        }
+        // No driver configured leaves only the fixed settings.
+        assert_eq!(inert_merge_overrides(&[]).len(), INERT_MERGE_SETTINGS.len());
+        // `merge.driver` has no driver name, so it is not a `merge.<name>.driver`.
+        assert_eq!(
+            inert_merge_overrides(b"merge.driver\nx\0").len(),
+            INERT_MERGE_SETTINGS.len()
+        );
+        // A value that merely looks like a driver key is not one.
+        let value_only = b"merge.real.driver\nmerge.fake.driver\0";
+        assert_eq!(
+            inert_merge_overrides(value_only).len(),
+            1 + INERT_MERGE_SETTINGS.len()
         );
     }
 

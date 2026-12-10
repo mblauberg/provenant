@@ -147,8 +147,8 @@ when it is clean. When the host branch still equals the custody-pinned launch ti
 rewrote that tip, publication moves the branch to the lane head with a rewritten-history warning.
 This needs no push or remote-tracking ref: neither a stale nor a matching tracking ref proves who
 owns a later host commit. A host tip advanced since launch instead takes the merge path. A real
-conflict names the files; unrelated histories, a configured `merge.*.driver` and a branch rewound
-behind the pinned launch base are typed refusals of their own. Each retains the lane's private
+conflict names the files; unrelated histories and a branch rewound behind the pinned launch base
+are typed refusals of their own. Each retains the lane's private
 history, and `lanes.history.rebase = "refuse"` retains a diverged or rewritten history without
 publishing it. A branch rewound behind its launch base is judged before the unrooted tip, so it refuses without first
 warning about a tip that refusal would supersede. When publication displaces a branch tip that is
@@ -159,6 +159,30 @@ retrying a branch it cannot change; a lost compare-and-swap depends on a branch 
 stays retryable.
 - Why: rebasing a lane onto the branch it feeds is legitimate, and a refusal that cannot change
   must not leave a finished lane running.
+
+The host merge executes nothing the host repository configures. It lists every `merge.*.driver` in
+the effective scope (repository config, includes and worktree config) and runs `git merge-tree`
+with each replaced by a command that fails, passed as `GIT_CONFIG_*` pairs so a driver name holding
+`=` or a space is replaced exactly (a driver with an empty name, `[merge ""]`, which a `merge=`
+attribute selects, included), and with `merge.renormalize` off, the only merge path that runs
+a `filter.*` command. Attributes are read by Git from whichever sources its version consults (the merged tree, the
+checkout, `info/attributes`, `core.attributesFile`) and `merge.default` names a driver for every
+path, so no source of an attribute needs judging: whichever
+file names a driver, and whoever wrote it, nothing configured runs. A configured driver therefore
+never refuses publication, and a repository with one settles a clean divergence like any other.
+What is lost: a path that names a driver and changed on both sides conflicts and retains the lane's
+commits, where the driver might have merged it; Git's text merge is never substituted, because it
+merges disjoint edits that a driver such as `merge=ours` resolves differently, which would publish
+a result the repository's own rule forbids. A one-sided change never invokes a driver and is
+unaffected. A repository that relies on `merge.renormalize` to absorb line-ending changes gets a
+conflict instead. Built-in `text`, `binary` and `union` attributes behave as Git defines them.
+Git 2.38 (`merge-tree --write-tree`, which publication already needs) is the minimum; below it the
+merge fails as a typed operation error, retains the commits and is retried, as before for a
+repository with no driver. Delivery's integration merge still refuses any configured driver.
+- Why: a driver is repository code a lane can choose or supply, so the boundary is that the host
+  never runs one; refusing every repository that configures one recorded finished work as failed
+  (#4222).
+- Owner: `crates/run/src/objects.rs`, `crates/os/src/git_config.rs`
 
 Settlement warns, without refusing, when a writer's commits add or modify tool-state paths at the
 repository root (first segment `.local`, `.config` or `.cache`), naming up to ten. A failure to

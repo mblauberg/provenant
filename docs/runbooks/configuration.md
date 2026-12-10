@@ -159,6 +159,17 @@ and invocation flags may override them, and read-only lanes inherit none.
 Install renames a stored `capabilities` key to `grants` once; there is no alias.
 `provenant fabric identity` prints the project ID.
 
+Provenant compiles in no repository directory beyond `.provenant/scratch`, which
+writers read. A project that keeps briefs, locks or other lane-visible state
+elsewhere (for example a directory a previous layout used) lists it under
+`read_paths` when writers only read it, or under `shared_paths` when they
+also write it; both are host configuration, per project, and a symlinked
+`read_paths` entry is refused. Each `shared_paths` and `writer_writes` directory is
+also where a lane writes, so Git configuration that includes a file from it, or
+names a program in it, is refused for host Git. A worktree that `build.prepare`
+prepared gets no `lanes.prepare_deps` install; the port is its one dependency
+step. A worktree it did not prepare gets the install when it has a pnpm lockfile.
+
 ## Lane verification
 
 Writer lanes run the commands and scopes declared in the project's `verify.lane`
@@ -182,8 +193,10 @@ the setting and its source.
   launch tip with a warning and retains it at `refs/provenant/recovery/<oid>`.
   Pushes and remote-tracking refs are not used as ownership evidence; a host tip
   advanced during the lane takes the merge path. A real conflict stays retained with
-  the files named; unrelated histories, a configured `merge.*.driver` and a
-  branch rewound behind its launch base are retained with their own typed cause.
+  the files named; unrelated histories and a branch rewound behind its launch base
+  are retained with their own typed cause. The merge never runs a configured
+  `merge.*.driver` (an empty driver name included), so a path a driver would merge
+  conflicts when both sides changed it.
   `refuse` retains the lane's private commits and refuses with the divergence
   cause.
 - `lanes.history.unrooted_tip` (`warn` default, `off`, `refuse`): a lane tip that

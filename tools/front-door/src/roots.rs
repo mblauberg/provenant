@@ -528,16 +528,12 @@ mod tests {
         );
 
         assert!(state_candidate(&roots, project.clone()).is_ok());
-        let workspace_state = project.join(".agent-run");
-        std::fs::create_dir(&workspace_state)?;
+        // A workspace directory is not a protected boundary merely because a
+        // prior layout used the name: only actual Git metadata is.
+        let workspace_dir = project.join("shared");
+        std::fs::create_dir(&workspace_dir)?;
         let roots = provenant_os::fs::bind_roots(&inputs)?;
-        assert!(matches!(
-            state_candidate(&roots, workspace_state),
-            Err(RootError::State(provenant_core::RootError::Protected {
-                boundary: provenant_core::RootBoundary::DataIntegrity,
-                ..
-            }))
-        ));
+        assert!(state_candidate(&roots, workspace_dir).is_ok());
 
         // A worktree marker can point outside the checkout, and its common
         // directory can be separate again. Every actual Git boundary holds.

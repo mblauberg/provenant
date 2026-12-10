@@ -1735,3 +1735,151 @@ fn background_wait_is_the_live_turn_finished_hint() {
         FrameEvent::Progress
     );
 }
+
+/// The frame OpenCode wrote when a connection dropped mid-run, as observed in
+/// failed attempts (identifiers and timestamp replaced).
+const OBSERVED_RESET: &[u8] = br#"{"type":"error","timestamp":1,"sessionID":"ses_a","error":{"type":"unknown","message":"Transport: ECONNRESET: The socket connection was closed unexpectedly. For more information, pass `verbose: true` in the second argument to fetch()"}}"#;
+
+/// The frame it wrote when a database statement failed. The SQLite message
+/// beneath it is not carried, so it names no lasting fault.
+const BARE_STATEMENT: &[u8] = br#"{"type":"error","timestamp":1,"sessionID":"ses_a","error":{"type":"unknown","message":"Failed to execute statement"}}"#;
+
+// Spec: docs/specs/run.md#what-follows-a-stop
+#[test]
+fn an_observed_connection_reset_is_a_transport_loss_not_unclassified() {
+    let events = decode(OBSERVED_RESET).unwrap();
+    assert!(events.contains(&E::Session("ses_a".into())), "{events:?}");
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, E::TransportLost { .. })),
+        "{events:?}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, E::Unclassified { .. } | E::StoreFailed { .. })),
+        "{events:?}"
+    );
+}
+
+// Spec: docs/specs/run.md#what-follows-a-stop
+#[test]
+fn every_local_store_marker_is_a_store_failure_not_a_transport_loss() {
+    for marker in LOCAL_STORE_MARKERS {
+        let frame = serde_json::json!({
+            "type": "error",
+            "sessionID": "ses_a",
+            "error": {"type": "unknown", "message": marker.to_uppercase()},
+        })
+        .to_string();
+        let events = decode(frame.as_bytes()).unwrap();
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, E::StoreFailed { .. })),
+            "{marker}: {events:?}"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, E::TransportLost { .. } | E::Unclassified { .. })),
+            "{marker}: {events:?}"
+        );
+    }
+}
+
+// Spec: docs/specs/run.md#what-follows-a-stop
+#[test]
+fn only_a_lasting_store_fault_is_a_store_failure() {
+    // Contention clears on its own, and a bare statement failure names no
+    // lasting fault: both keep the single retry of an unclassified error.
+    for frame in [
+        BARE_STATEMENT.to_vec(),
+        serde_json::json!({
+            "type": "error",
+            "sessionID": "ses_a",
+            "error": {"type": "unknown", "message": "SQLiteError: database is locked"},
+        })
+        .to_string()
+        .into_bytes(),
+    ] {
+        let events = decode(&frame).unwrap();
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, E::Unclassified { .. })),
+            "{events:?}"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, E::StoreFailed { .. } | E::TransportLost { .. })),
+            "{events:?}"
+        );
+    }
+    // A statement failure that names a lasting fault is a store failure.
+    let events = decode(
+        br#"{"type":"error","sessionID":"ses_a","error":{"type":"unknown","message":"Failed to execute statement: database or disk is full"}}"#,
+    )
+    .unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, E::StoreFailed { .. })),
+        "{events:?}"
+    );
+}
+
+// Spec: docs/specs/run.md#what-follows-a-stop
+#[test]
+fn a_message_naming_a_store_fault_and_a_dropped_connection_is_the_hosts_fault() {
+    for marker in LOCAL_STORE_MARKERS {
+        let message = format!("fetch failed: ECONNRESET while {marker}");
+        let frame = serde_json::json!({
+            "type": "error",
+            "sessionID": "ses_a",
+            "error": {"type": "unknown", "message": message},
+        })
+        .to_string();
+        let events = decode(frame.as_bytes()).unwrap();
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, E::StoreFailed { .. })),
+            "{marker}: {events:?}"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, E::TransportLost { .. })),
+            "{marker}: {events:?}"
+        );
+    }
+}
+
+// Spec: docs/specs/run.md#what-follows-a-stop
+#[test]
+fn only_an_error_without_a_status_is_split_by_its_message() {
+    // A status-bearing error is the provider's answer, whatever its words.
+    let with_status = serde_json::json!({
+        "type": "error",
+        "error": {"type": "unknown", "status": 500, "message": "ECONNRESET"},
+    })
+    .to_string();
+    let events = decode(with_status.as_bytes()).unwrap();
+    assert!(
+        !events.iter().any(|event| matches!(
+            event,
+            E::TransportLost { .. } | E::StoreFailed { .. } | E::Unclassified { .. }
+        )),
+        "{events:?}"
+    );
+    // Words that name neither a dropped connection nor a store stay unclassified.
+    let events =
+        decode(br#"{"type":"error","error":{"type":"unknown","message":"fixture failure"}}"#)
+            .unwrap();
+    assert!(events.contains(&E::Unclassified {
+        message: "fixture failure".into()
+    }));
+}

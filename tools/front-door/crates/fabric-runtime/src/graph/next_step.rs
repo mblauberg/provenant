@@ -1034,7 +1034,7 @@ fn settlement_fallback_decision_inner(
             ),
             GraphAttemptOutcome::Unclassified => (
                 cause.map(StopCause::advance_code),
-                Some("The provider reported an unclassified error.".into()),
+                Some(next_attempt::unclassified_note(cause).into()),
             ),
             _ => (None, None),
         };
@@ -1077,6 +1077,7 @@ fn settlement_fallback_decision_inner(
                 node.access,
                 evidence_unreadable,
                 outcome,
+                cause,
                 fallback_cause,
             );
             advance_code = Some(code);

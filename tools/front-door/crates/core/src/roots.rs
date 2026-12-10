@@ -59,7 +59,6 @@ pub struct RootInputs {
     /// Existing Git markers, private directories and common directories,
     /// captured by the OS edge. Release assets need not be a checkout.
     pub git_metadata: Vec<PathBuf>,
-    pub old_roots: Vec<PathBuf>,
     /// Credential stores declared by the host/provider/account registry.
     pub credential_roots: CredentialRoots,
 }
@@ -73,7 +72,6 @@ impl RootInputs {
             checkout,
             workspaces: Vec::new(),
             git_metadata: Vec::new(),
-            old_roots: Vec::new(),
             credential_roots,
         }
     }
@@ -674,12 +672,6 @@ fn protected_roots(inputs: &RootInputs) -> Vec<ProtectedRoot> {
         credential_directory: false,
         source: "root inputs: existing Git metadata".into(),
     }));
-    roots.extend(inputs.old_roots.iter().map(|path| ProtectedRoot {
-        path: path.clone(),
-        boundary: Some(DataIntegrity),
-        credential_directory: false,
-        source: "root inputs: old state root".into(),
-    }));
     roots
 }
 
@@ -837,7 +829,6 @@ mod tests {
     fn protected_locations_enforce_only_their_declared_boundaries() -> Result<(), RootError> {
         let mut input = inputs();
         input.workspaces.push("/selected/workspace".into());
-        input.old_roots.push("/explicit/old".into());
         let declared = protected_roots(&input);
         for root in &declared {
             let mut candidates = vec![root.path.clone(), root.path.join("nested")];
@@ -893,7 +884,7 @@ mod tests {
         }
         // A filename alone establishes no live-state boundary. Siblings of
         // declared roots also remain available for fresh stores and stages.
-        for allowed in ["/any/.agent-run/tail", "/explicit/old-sibling"] {
+        for allowed in ["/any/unlisted/tail", "/selected/workspace-sibling"] {
             input.state_dir = Some(allowed.into());
             assert!(input.resolve(&Resolver).is_ok());
         }
@@ -939,7 +930,6 @@ mod tests {
     fn changing_the_candidate_preserves_all_captured_boundaries() -> Result<(), RootError> {
         let mut input = inputs();
         input.workspaces.push("/selected/workspace".into());
-        input.old_roots.push("/explicit/old".into());
         let roots = input.resolve(&Resolver)?;
         for root in protected_roots(&input)
             .into_iter()
@@ -979,7 +969,6 @@ mod tests {
         }
         let mut input = inputs();
         input.workspaces.push("/selected/workspace".into());
-        input.old_roots.push("/explicit/old".into());
         for root in protected_roots(&input) {
             input.state_dir = Some("/alias/missing/tail".into());
             match input.resolve(&Aliases(root.path.clone())) {

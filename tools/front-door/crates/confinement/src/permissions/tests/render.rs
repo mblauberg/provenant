@@ -642,12 +642,11 @@ fn worktree_access_read_only_profile_limits_checkout_writes()
         .runtime
         .open_read_repo(&f.executor, &linked, f.budget()?, &CancelToken::new())?;
     let root = repo.root_path();
-    std::fs::create_dir_all(root.join(".agent-run/locks"))?;
+    std::fs::create_dir_all(root.join("shared/locks"))?;
     let scratch = provenant_os::fs::canonicalize(f._temp.path())?.join("private-tmp");
     std::fs::create_dir(&scratch)?;
     std::fs::set_permissions(&scratch, std::fs::Permissions::from_mode(0o700))?;
-    let policy: ReadOnlyPolicy =
-        serde_json::from_str(r#"{"readOnlyWritable":[".agent-run/locks"]}"#)?;
+    let policy: ReadOnlyPolicy = serde_json::from_str(r#"{"readOnlyWritable":["shared/locks"]}"#)?;
     let binding = f.binding()?;
     let home = provenant_os::fs::canonicalize(&f.home)?;
     let state = provenant_os::fs::canonicalize(&f._temp.path().join("state"))?;
@@ -868,7 +867,7 @@ fn worktree_access_read_only_profile_limits_checkout_writes()
     )));
     assert!(!strict_source.contains(&format!(
         "(allow file-write* (subpath \"{}\"))",
-        root.join(".agent-run/locks").display()
+        root.join("shared/locks").display()
     )));
     let git = binding.common_dir();
     assert!(repo.0.private_git_dir().starts_with(git));
@@ -886,11 +885,11 @@ fn worktree_access_read_only_profile_limits_checkout_writes()
     )));
     assert!(source.contains(&format!(
         "(allow file-write* (subpath \"{}\"))",
-        root.join(".agent-run/locks").display()
+        root.join("shared/locks").display()
     )));
     assert!(!source.contains(&format!(
         "(allow process-exec (subpath \"{}\"))",
-        root.join(".agent-run/locks").display()
+        root.join("shared/locks").display()
     )));
     for tool in [home.join(".cargo/bin"), home.join(".rustup/toolchains")] {
         assert!(source.contains(&format!(
@@ -915,7 +914,7 @@ fn worktree_access_read_only_profile_limits_checkout_writes()
     )));
     assert!(source.contains(&format!(
         "(deny file-write* (require-all (subpath \"{}\") (regex #",
-        root.join(".agent-run/locks").display()
+        root.join("shared/locks").display()
     )));
     assert!(!source.contains("(deny file-write* (regex #"));
     assert!(source.contains(&crate::plan::read_only::exclusion_regex()));
@@ -936,8 +935,8 @@ fn worktree_access_read_only_profile_limits_checkout_writes()
     std::fs::remove_file(&listed)?;
     std::fs::rename(home.join(".config/elsewhere"), &listed)?;
     // A component swapped for a symlink after resolution cannot be compiled.
-    std::fs::rename(root.join(".agent-run"), root.join("moved"))?;
-    std::os::unix::fs::symlink(root.join("moved"), root.join(".agent-run"))?;
+    std::fs::rename(root.join("shared"), root.join("moved"))?;
+    std::os::unix::fs::symlink(root.join("moved"), root.join("shared"))?;
     assert!(
         MacOsSandboxBackend {
             ready: true,
@@ -1083,7 +1082,7 @@ fn network_levels_shared_writes_and_hard_denies_render_in_order() {
         secret_roots: Vec::new(),
         selected_authentication: None,
         include_continuation: false,
-        write_roots: vec![grant("/work/repo/.agent-run")],
+        write_roots: vec![grant("/work/repo/shared")],
         network: NetworkAccess::Provider,
         nested_confinement: false,
     };
@@ -1099,7 +1098,7 @@ fn network_levels_shared_writes_and_hard_denies_render_in_order() {
             &provider,
             RuleAction::Allow,
             "process-exec",
-            Some("/work/repo/.agent-run")
+            Some("/work/repo/shared")
         )
         .is_none()
     );
@@ -1110,7 +1109,7 @@ fn network_levels_shared_writes_and_hard_denies_render_in_order() {
             .any(|value| value.contains("localhost") || value.contains("PGSQL"))
             && !rule.strings.iter().any(|value| value == "*:*")
     }));
-    let last_allow = ["/Users/fixture/.cargo/registry", "/work/repo/.agent-run"]
+    let last_allow = ["/Users/fixture/.cargo/registry", "/work/repo/shared"]
         .map(|path| {
             rule_index(&provider, RuleAction::Allow, "file-write*", Some(path))
                 .expect("declared write grant")
@@ -2064,7 +2063,7 @@ fn host_writer_roots_inside_protected_checkouts_render_as_exceptions() -> Result
     mandatory.add_protected(subtree("/fixture/primary"))?;
     mandatory.add_protected(subtree("/fixture/primary/.worktrees/other"))?;
     mandatory.add_protected_git(subtree("/fixture/elsewhere/.git"))?;
-    let locks = subtree("/fixture/primary/.agent-run/locks");
+    let locks = subtree("/fixture/primary/shared/locks");
     let target = subtree("/fixture/primary/.worktrees/other/target");
     for grant in [&locks, &target] {
         mandatory.add_host_write(grant)?;
@@ -2139,7 +2138,7 @@ fn host_writer_roots_inside_protected_checkouts_render_as_exceptions() -> Result
             &[
                 "/fixture/primary",
                 "/fixture/primary/.worktrees/lane",
-                "/fixture/primary/.agent-run/locks",
+                "/fixture/primary/shared/locks",
                 "/fixture/primary/.worktrees/other/target",
             ],
             &["subpath", "require-all", "require-not"],
@@ -2192,7 +2191,7 @@ fn host_writer_roots_inside_protected_checkouts_render_as_exceptions() -> Result
             &reader,
             RuleAction::Deny,
             "file-write*",
-            &["/fixture/primary/.agent-run/locks"],
+            &["/fixture/primary/shared/locks"],
             &["subpath"],
         )
         .is_none()

@@ -289,3 +289,89 @@ fn sealed_stop_code_survives_a_denied_later_route() {
         } if message.contains("released custody")
     ));
 }
+
+/// A dropped connection and a failed provider store settle under an
+/// `unclassified` outcome but name themselves in the advance note, wherever it
+/// is written: on the last route (the code is the sealed cause's) and when a
+/// launched attempt's later route is denied (the denial's code). This decision
+/// writes only the note of a node that has already failed; the one same-route
+/// retry of a dropped connection belongs to the graph's stop decision and is
+/// pinned in `next_step_tests`.
+#[test]
+fn provider_transport_and_store_stops_name_themselves_in_the_advance_note() {
+    use provenant_records::StopCause;
+    for access in ["read_only", "worktree_write"] {
+        let decide = |on_stop: serde_json::Value, route_index: usize, stop: Option<StopCause>| {
+            let mut raw = json!({
+                "id":"n", "prompt":"work", "access":access,
+                "routes":[{"adapter":"a","model":"a/m"},{"adapter":"b","model":"b/m"}]
+            });
+            if access == "worktree_write" {
+                raw["worktree"] = ".worktrees/n".into();
+            }
+            if !on_stop.is_null() {
+                raw["on_stop"] = on_stop;
+            }
+            let document: GraphDocument = serde_json::from_value(json!({
+                "schema_version":1, "graph_id":"g", "nodes":[raw]
+            }))
+            .unwrap();
+            let (plan, _) = validate_plan(&document).unwrap();
+            next_step::settlement_fallback_decision(
+                &plan.nodes[0],
+                route_index,
+                GraphAttemptOutcome::Unclassified,
+                stop,
+                true,
+                FallbackEvidence {
+                    preparation: None,
+                    unreadable: false,
+                    review_limit_reached: false,
+                    cause: None,
+                    skipped_accounts: &[],
+                },
+            )
+        };
+        for (cause, names) in [
+            (StopCause::ProviderTransport, "connection"),
+            (StopCause::ProviderStoreFailed, "local store"),
+        ] {
+            let held = json!({ (cause.as_str()): "chair" });
+            // (on_stop, route): each fails with a note that names its cause.
+            for (on_stop, route_index) in [
+                (serde_json::Value::Null, 0),
+                (serde_json::Value::Null, 1),
+                (held, 1),
+            ] {
+                let label = format!("{cause} on {access}, route {route_index}, {on_stop}");
+                match decide(on_stop, route_index, Some(cause)) {
+                    SettlementFallback::Fail {
+                        code,
+                        message: Some(message),
+                    } => {
+                        if route_index == 1 {
+                            assert_eq!(code, Some(cause.advance_code()), "{label}");
+                        }
+                        assert!(message.contains(names), "{label}: {message}");
+                        assert!(
+                            !message.to_lowercase().contains("unclassified"),
+                            "{label}: {message}"
+                        );
+                    }
+                    other => panic!("{label}: {other:?}"),
+                }
+            }
+        }
+        // A stop with no such cause keeps the provider's unclassified wording
+        // (its last route retries instead, so ask about the first).
+        let decision = decide(serde_json::Value::Null, 0, None);
+        assert!(
+            matches!(
+                &decision,
+                SettlementFallback::Fail { message: Some(message), .. }
+                    if message.contains("unclassified")
+            ),
+            "{access}: {decision:?}"
+        );
+    }
+}

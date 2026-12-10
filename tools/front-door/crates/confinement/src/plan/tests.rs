@@ -145,7 +145,7 @@ fn write_roots_warn_on_private_overlaps_and_refuse_credentials() {
         }];
         ConfinedPlan::new(input)
     };
-    assert!(with_write(root.join("repo/.agent-run")).is_ok());
+    assert!(with_write(root.join("repo/shared")).is_ok());
 
     let rule = Policy::default()
         .rule("PLAN_CONFINEDPLAN_NEW_DATA_INTEGRITY")

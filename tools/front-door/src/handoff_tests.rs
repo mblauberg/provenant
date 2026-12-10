@@ -436,18 +436,18 @@ fn a_delivery_that_did_not_launch_fails_unless_no_launch_was_given() {
         launch_error: Some("no Terminal".into()),
     };
     let mut data = json!({"receipt": serde_json::to_value(&receipt).unwrap()});
-    let failure = launch_failure("workshop", &receipt, false, &mut data).unwrap();
+    let failure = launch_failure("studio", &receipt, false, &mut data).unwrap();
     assert_eq!(failure.code, "LAUNCH_FAILED");
     assert!(matches!(failure.status, Outcome::Error));
     let (kept, _) = failure.data.unwrap();
     assert_eq!(kept["receipt"]["outcome"], "delivered");
     let mut data = json!({});
-    assert!(launch_failure("workshop", &receipt, true, &mut data).is_none());
+    assert!(launch_failure("studio", &receipt, true, &mut data).is_none());
     let mut launched = receipt.clone();
     if let HandoffReceipt::Delivered { launched: l, .. } = &mut launched {
         *l = true;
     }
-    assert!(launch_failure("workshop", &launched, false, &mut data).is_none());
+    assert!(launch_failure("studio", &launched, false, &mut data).is_none());
 }
 
 #[test]

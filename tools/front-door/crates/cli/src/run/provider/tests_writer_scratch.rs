@@ -1195,7 +1195,7 @@ printf 'agy 1.0.0\n'
     }
     // The primary checkout is another protected worktree for this writer; the
     // host owner's lock directory inside it must not refuse the launch.
-    let locks = project.join(".agent-run/locks");
+    let locks = project.join("shared/locks");
     std::fs::create_dir_all(&locks)?;
     std::fs::write(
         state.join("config.toml"),
@@ -2320,7 +2320,7 @@ fn host_writer_roots_inside_other_checkouts(
     use provenant_confinement::permissions::PermissionError;
     let worktree = writer.worktree.path().to_owned();
     assert!(worktree.starts_with(primary), "fixture worktree is nested");
-    let locks = primary.join(".agent-run/locks");
+    let locks = primary.join("shared/locks");
     std::fs::create_dir_all(&locks)?;
     let protected = [PathGrant {
         path: primary.to_owned(),

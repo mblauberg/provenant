@@ -231,8 +231,8 @@ mod tests {
             &provenant_core::CancelToken::new(),
         )?;
         let root = repo.0.root_path();
-        std::fs::create_dir_all(root.join(".agent-run/locks"))?;
-        std::os::unix::fs::symlink(root.join(".agent-run"), root.join("alias"))?;
+        std::fs::create_dir_all(root.join("shared/locks"))?;
+        std::os::unix::fs::symlink(root.join("shared"), root.join("alias"))?;
         let policy = |paths: &[&str]| -> ReadOnlyPolicy {
             serde_json::from_value(serde_json::json!({"readOnlyWritable": paths})).unwrap()
         };
@@ -242,8 +242,8 @@ mod tests {
                 .writes
                 .is_empty()
         );
-        let grants = policy(&[".agent-run/locks"]).resolve(&repo, &binding)?;
-        assert_eq!(grants.writes[0].path, root.join(".agent-run/locks"));
+        let grants = policy(&["shared/locks"]).resolve(&repo, &binding)?;
+        assert_eq!(grants.writes[0].path, root.join("shared/locks"));
         assert_eq!(
             grants.git_read_paths().collect::<Vec<_>>(),
             [binding.common_dir()]
@@ -280,10 +280,10 @@ mod tests {
         let project = tempfile::tempdir()?;
         let dir = Directory::open_anchor(project.path())?;
         assert!(ReadOnlyPolicy::read(&dir)?.writable.is_empty());
-        let config = br#"{"readOnlyWritable":[".agent-run/locks"],"futureOption":true}"#;
+        let config = br#"{"readOnlyWritable":["shared/locks"],"futureOption":true}"#;
         std::fs::write(project.path().join("read-only.json"), config)?;
         let loaded = ReadOnlyPolicy::read(&dir)?;
-        assert_eq!(loaded.writable, [".agent-run/locks"]);
+        assert_eq!(loaded.writable, ["shared/locks"]);
         let (_, warnings) = decode_policy("projects/fixture/read-only.json", config)?;
         assert_eq!(warnings.len(), 1);
         assert_eq!(warnings[0].source, "projects/fixture/read-only.json");

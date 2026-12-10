@@ -1563,24 +1563,21 @@ fn writers_read_the_primary_checkouts_untracked_scratch() -> Result<(), Box<dyn 
     let canonical = std::fs::canonicalize(project.path())?;
     let root = canonical.as_path();
     assert!(project_scratch_reads(root).is_empty());
-    std::fs::create_dir_all(root.join(".provenant/scratch"))?;
-    std::fs::create_dir(root.join(".agent-run"))?;
+    let scratch = root.join(provenant_config::repository_files::SCRATCH);
+    std::fs::create_dir_all(&scratch)?;
+    // A directory the repository merely names grants nothing: declaring one
+    // is the `read_paths` setting's job, not a compiled-in name.
+    std::fs::create_dir(root.join("shared"))?;
     std::fs::create_dir(root.join(".provenant/other"))?;
     let paths = |grants: Vec<PathGrant>| -> Vec<PathBuf> {
         assert!(grants.iter().all(|grant| grant.scope == PathScope::Subtree));
         grants.into_iter().map(|grant| grant.path).collect()
     };
-    assert_eq!(
-        paths(project_scratch_reads(root)),
-        [root.join(".provenant/scratch"), root.join(".agent-run")]
-    );
+    assert_eq!(paths(project_scratch_reads(root)), vec![scratch.clone()]);
     // A link could point the grant anywhere.
-    std::fs::remove_dir(root.join(".agent-run"))?;
-    std::os::unix::fs::symlink("/", root.join(".agent-run"))?;
-    assert_eq!(
-        paths(project_scratch_reads(root)),
-        [root.join(".provenant/scratch")]
-    );
+    std::fs::remove_dir(&scratch)?;
+    std::os::unix::fs::symlink("/", &scratch)?;
+    assert!(project_scratch_reads(root).is_empty());
     Ok(())
 }
 
@@ -1610,7 +1607,7 @@ fn project_scratch_reads_rejects_a_symlinked_parent_outside_the_checkout()
 #[test]
 fn host_write_paths_reach_writers_only() {
     let host = provenant_confinement::run_config::RunConfig {
-        writer_writes: vec!["/p/.agent-run/locks".into()],
+        writer_writes: vec!["/p/shared/locks".into()],
         ..Default::default()
     };
     let access = run::LaneAccessRequest {
@@ -1625,7 +1622,7 @@ fn host_write_paths_reach_writers_only() {
     };
     assert_eq!(
         paths(true),
-        [PathBuf::from("/p/extra"), "/p/.agent-run/locks".into()]
+        [PathBuf::from("/p/extra"), "/p/shared/locks".into()]
     );
     assert_eq!(paths(false), [PathBuf::from("/p/extra")]);
 }

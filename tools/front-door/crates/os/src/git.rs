@@ -153,9 +153,20 @@ pub fn repository_marker(top: &Path) -> Option<RepositoryMarker> {
     })
 }
 
+/// A marker is a small regular file, and a lane can write the checkout that
+/// holds it: the open never waits on a FIFO and anything but a regular file
+/// (a device behind a link, a FIFO) is refused rather than read.
 fn read_marker_line(path: &Path) -> io::Result<String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other("invalid Git marker"));
+    }
     let mut bytes = Vec::new();
-    fs::File::open(path)?.take(4097).read_to_end(&mut bytes)?;
+    file.take(4097).read_to_end(&mut bytes)?;
     let line = bytes.strip_suffix(b"\n").unwrap_or(&bytes);
     if bytes.len() > 4096 || line.is_empty() || line.contains(&0) || line.contains(&b'\n') {
         return Err(io::Error::other("invalid Git marker"));
@@ -600,6 +611,24 @@ mod tests {
         assert!(marker.common_dir.is_none());
         fs::write(top.join(".git"), vec![b'x'; 4097]).unwrap();
         assert!(repository_marker(&top).unwrap().git_dir.is_none());
+        // A marker a lane replaced with a FIFO, or with a link to a device, is
+        // invalid and never waited on or read.
+        fs::remove_file(top.join(".git")).unwrap();
+        crate::sys::fs::tests::mkfifo(&top.join(".git")).unwrap();
+        assert!(repository_marker(&top).unwrap().git_dir.is_none());
+        fs::remove_file(top.join(".git")).unwrap();
+        std::os::unix::fs::symlink("/dev/zero", top.join(".git")).unwrap();
+        assert!(repository_marker(&top).unwrap().git_dir.is_none());
+        fs::remove_file(top.join(".git")).unwrap();
+        fs::write(top.join(".git"), format!("gitdir: {}\n", private.display())).unwrap();
+        // The commondir file inside the private directory gets the same read.
+        fs::remove_file(private.join("commondir")).unwrap();
+        crate::sys::fs::tests::mkfifo(&private.join("commondir")).unwrap();
+        assert_eq!(
+            repository_marker(&top).unwrap().common_dir,
+            Some(private.clone())
+        );
+        fs::remove_file(private.join("commondir")).unwrap();
         assert!(repository_marker(&temp.path().join("missing")).is_none());
     }
 

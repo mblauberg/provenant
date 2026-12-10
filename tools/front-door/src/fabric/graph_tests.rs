@@ -3659,7 +3659,7 @@ mod result_tests {
         std::fs::write(
             rig.state.join("config.toml"),
             format!(
-                "schema_version=1\n[gc]\nfree_floor='1B'\n[domains.fabric]\nssh_executable={:?}\n[domains.fabric.peers.workshop]\nhost='{remote_host}'\ndestination='workshop'\n",
+                "schema_version=1\n[gc]\nfree_floor='1B'\n[domains.fabric]\nssh_executable={:?}\n[domains.fabric.peers.studio]\nhost='{remote_host}'\ndestination='studio'\n",
                 ssh.to_string_lossy()
             ),
         )?;

@@ -466,6 +466,125 @@ fn a_transient_stop_retries_once_on_its_route_then_takes_a_new_route() {
     assert!(journal.saves > 0);
 }
 
+/// A dropped connection retries once on its route, then takes a new route; a
+/// failed provider store goes to the chair and starts nothing. Both run through
+/// the graph's own stop decision for a writer and a reader, sealed as the owner
+/// observes them. A stop whose custody is not proved released starts no further
+/// attempt whatever came before it.
+// Spec: docs/specs/run.md#what-follows-a-stop
+#[test]
+fn transport_and_store_stops_follow_their_rows_through_the_graph() {
+    let fresh = NextStep::SameRoute {
+        continuation: provenant_records::Continuation::Fresh,
+    };
+    let stopped = |reference: &str, cause| {
+        terminal(
+            reference,
+            GraphAttemptOutcome::Unclassified,
+            Some(cause),
+            None,
+        )
+    };
+    for access in ["worktree_write", "read_only"] {
+        let document = document(access, serde_json::Value::Null);
+
+        let transport = StopCause::ProviderTransport;
+        let mut owner = Owner {
+            observations: [
+                stopped("a/1", transport),
+                stopped("a/2", transport),
+                done("b/1"),
+            ]
+            .into(),
+            ..Default::default()
+        };
+        let run = advance(&document, &mut owner, &mut journal(&document)).unwrap();
+        assert!(run.checkpoint.successful(), "{access}");
+        assert_eq!(adapters(&owner), ["first", "first", "second"], "{access}");
+        assert_eq!(
+            restarts(&run.checkpoint),
+            [(transport, fresh), (transport, NextStep::NewRoute)],
+            "{access}"
+        );
+        if access == "worktree_write" {
+            assert_eq!(owner.worktrees[0], owner.worktrees[1]);
+        }
+
+        let store = StopCause::ProviderStoreFailed;
+        let mut owner = Owner {
+            observations: [stopped("a/1", store), done("b/1")].into(),
+            ..Default::default()
+        };
+        let run = advance(&document, &mut owner, &mut journal(&document)).unwrap();
+        assert!(!run.checkpoint.successful(), "{access}");
+        assert_eq!(adapters(&owner), ["first"], "{access}");
+        assert!(restarts(&run.checkpoint).is_empty(), "{access}");
+        assert_eq!(run.checkpoint.nodes[0].state, NodeState::Failed, "{access}");
+
+        // The retried attempt ended with its custody unproved: nothing follows.
+        let mut owner = Owner {
+            observations: [
+                stopped("a/1", transport),
+                terminal(
+                    "a/2",
+                    GraphAttemptOutcome::OtherFailure,
+                    Some(StopCause::Lost),
+                    None,
+                ),
+                done("b/1"),
+            ]
+            .into(),
+            ..Default::default()
+        };
+        let run = advance(&document, &mut owner, &mut journal(&document)).unwrap();
+        assert!(!run.checkpoint.successful(), "{access}");
+        assert_eq!(adapters(&owner), ["first", "first"], "{access}");
+    }
+}
+
+/// The retry of a dropped connection does not depend on a second route: the
+/// only route of a writer or a reader gets its one fresh attempt, and a second
+/// drop, with nowhere else to go, goes to the chair rather than a third try.
+// Spec: docs/specs/run.md#what-follows-a-stop
+#[test]
+fn a_dropped_connection_on_the_only_route_is_retried_once_for_writers_and_readers() {
+    let fresh = NextStep::SameRoute {
+        continuation: provenant_records::Continuation::Fresh,
+    };
+    let dropped = |reference: &str| {
+        terminal(
+            reference,
+            GraphAttemptOutcome::Unclassified,
+            Some(StopCause::ProviderTransport),
+            None,
+        )
+    };
+    for access in ["worktree_write", "read_only"] {
+        let mut document = document(access, serde_json::Value::Null);
+        document.nodes[0].routes = Some(vec![serde_json::from_value(route("first")).unwrap()]);
+        let mut owner = Owner {
+            observations: [dropped("a/1"), done("a/2")].into(),
+            ..Default::default()
+        };
+        let run = advance(&document, &mut owner, &mut journal(&document)).unwrap();
+        assert!(run.checkpoint.successful(), "{access}");
+        assert_eq!(adapters(&owner), ["first", "first"], "{access}");
+        assert_eq!(
+            restarts(&run.checkpoint),
+            [(StopCause::ProviderTransport, fresh)],
+            "{access}"
+        );
+
+        let mut owner = Owner {
+            observations: [dropped("a/1"), dropped("a/2"), done("a/3")].into(),
+            ..Default::default()
+        };
+        let run = advance(&document, &mut owner, &mut journal(&document)).unwrap();
+        assert!(!run.checkpoint.successful(), "{access}");
+        assert_eq!(adapters(&owner), ["first", "first"], "{access}");
+    }
+}
+
 #[test]
 fn a_depleted_writer_moves_to_a_new_route_at_once_in_its_worktree() {
     for cause in [

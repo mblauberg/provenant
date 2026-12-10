@@ -1463,13 +1463,7 @@ mod tests {
     }
     #[test]
     fn accepts_absolute_directories() {
-        assert!(
-            fields(&[
-                "/Users/a/p/.agent-run/locks",
-                "/Volumes/x/.build/cargo-wave"
-            ])
-            .is_empty()
-        );
+        assert!(fields(&["/Users/a/p/shared/locks", "/Volumes/x/.build/cargo-wave"]).is_empty());
         assert!(fields(&[]).is_empty());
     }
     #[test]

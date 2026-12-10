@@ -589,9 +589,9 @@ node_prompt_bytes = 262144
 #[test]
 fn protocol_mismatch_keeps_both_versions_and_the_cli_code() {
     let failure = super::peer_failure(
-        "workshop",
+        "studio",
         &super::PeerError::ProtocolMismatch {
-            peer: "workshop".into(),
+            peer: "studio".into(),
             remote: 1,
             expected: provenant_fabric_runtime::hosts::PROTOCOL,
         },
@@ -600,7 +600,7 @@ fn protocol_mismatch_keeps_both_versions_and_the_cli_code() {
     assert_eq!(
         failure.error.to_string(),
         format!(
-            "peer workshop speaks protocol 1, this host expects protocol {}; upgrade both",
+            "peer studio speaks protocol 1, this host expects protocol {}; upgrade both",
             provenant_fabric_runtime::hosts::PROTOCOL
         )
     );
@@ -810,15 +810,15 @@ fn peer_host_resolves_a_label_or_a_configured_host_id_only()
     )?;
     let host = provenant_core::HostId::parse(&"b".repeat(32))?;
     context.config.peers.insert(
-        "workshop".into(),
+        "studio".into(),
         Peer {
             host,
-            destination: "workshop".into(),
+            destination: "studio".into(),
             remote_executable: None,
             connect_timeout_seconds: 10,
         },
     );
-    assert_eq!(context.peer_host("workshop"), Some(host));
+    assert_eq!(context.peer_host("studio"), Some(host));
     assert_eq!(context.peer_host(&host.to_string()), Some(host));
     assert_eq!(context.peer_host("elsewhere"), None);
     assert_eq!(context.peer_host(&"c".repeat(32)), None);

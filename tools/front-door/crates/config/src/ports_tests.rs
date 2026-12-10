@@ -1134,10 +1134,10 @@ fn invalid_prepare_argv_is_invalid_port() {
 
     // A declared program is accepted; arguments after it are free-form.
     let mut table = PortTable::builtin();
-    table.build.prepare.push(vec![
-        "node".to_owned(),
-        "tools/ensure-generated.mjs".to_owned(),
-    ]);
+    table
+        .build
+        .prepare
+        .push(vec!["node".to_owned(), "scripts/generate.mjs".to_owned()]);
     assert!(table.validate().is_ok());
 }
 
@@ -1513,7 +1513,7 @@ fn port_declaration_warnings_rule_over_every_port_leaf() {
     std::fs::write(
         obsolete.join("ports.json"),
         serde_json::to_vec(&serde_json::json!({
-            "build": {"prepare": [["node", "tools/ensure-generated.mjs"]]},
+            "build": {"prepare": [["node", "scripts/generate.mjs"]]},
             "verify": {"base": "origin/main"},
         }))
         .unwrap(),

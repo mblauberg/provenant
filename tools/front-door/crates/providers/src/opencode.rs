@@ -1168,6 +1168,41 @@ fn retry_events(error: RetryError, attempt: Option<u64>) -> Vec<E> {
     }
 }
 
+/// OpenCode's wording for a lasting local-store fault: the disk under its
+/// SQLite database is full or failing, or the database file is damaged. Matched
+/// on an error that carries no status, so a provider answer never reads as a
+/// host fault. Contention is not here: `database is locked` clears on its own,
+/// and a bare `Failed to execute statement` names neither a cause nor a lasting
+/// fault (OpenCode drops the SQLite message beneath it), so both keep the
+/// single retry an unclassified error gets. Add a marker only for wording that
+/// a retry on the same route cannot clear.
+const LOCAL_STORE_MARKERS: &[&str] = &[
+    "database or disk is full",
+    "no space left on device",
+    "enospc",
+    "disk i/o error",
+    "database disk image is malformed",
+];
+
+/// Split an error with no kind and no status by what the message says: a
+/// lasting local-store fault (a host fault), a dropped connection (transient,
+/// the provider's) or neither. The store markers are checked first, so a
+/// message naming both is the host's fault; the transport wording is owned by
+/// `core::retry`.
+fn unknown_error(message: String) -> E {
+    let lowered = message.to_lowercase();
+    if LOCAL_STORE_MARKERS
+        .iter()
+        .any(|marker| lowered.contains(marker))
+    {
+        E::StoreFailed { message }
+    } else if provenant_core::retry::is_transport_drop(&message) {
+        E::TransportLost { message }
+    } else {
+        E::Unclassified { message }
+    }
+}
+
 fn decode(bytes: &[u8]) -> Result<Vec<E>, ProviderError> {
     Ok(match wire::<Event>(bytes)? {
         // OpenCode emits completed text parts, but can drop the final
@@ -1279,10 +1314,11 @@ fn decode(bytes: &[u8]) -> Result<Vec<E>, ProviderError> {
                 && !auth
                 && !limited
             {
-                let message = error
-                    .message
-                    .unwrap_or_else(|| "unclassified provider error".into());
-                E::Unclassified { message }
+                unknown_error(
+                    error
+                        .message
+                        .unwrap_or_else(|| "unclassified provider error".into()),
+                )
             } else {
                 E::Error
             };

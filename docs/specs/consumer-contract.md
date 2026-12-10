@@ -67,6 +67,45 @@ names. There are no new refusals and no multi-remote workflows.
 - Spec: `docs/specs/run-git.md#one-resolved-forge-context-per-command`
 - Owner: `crates/config/src/forge.rs`, `crates/config/src/ports.rs`
 
+### Lane paths and dependency preparation are declared, not compiled in
+
+The one repository path compiled into lane access is `.provenant/scratch`, the
+primary checkout's untracked scratch, which writer lanes read. Every other
+repository directory a lane must see is the repository's own host-scope declaration,
+per project and empty by default: `domains.lanes.projects.{project}.read_paths`
+(read-only for that project's writers) or
+`domains.lanes.projects.{project}.shared_paths` (read-write for them).
+Both take existing paths only, refuse Git, credential, protected and executable
+paths, and show each entry's key in the launch receipt's `project_paths`;
+`read_paths` also refuses a symlinked entry, and an entry that `shared_paths`
+already covers resolves to the shared grant. A directory name that earlier
+layouts used, such as `.agent-run`, carries no grant and no Git-transport
+classification unless declared; `read_paths` is the replacement for its old
+read grant. A directory a lane can write is never trusted for host Git
+configuration or programs, so each declared `shared_paths` entry and each
+`writer_writes` entry (the project's list replacing the host's) is a lane root
+for the Git-transport guard, beside the worktrees; `read_paths` is not, since a
+lane cannot write there. A `~/` entry counts under both the account's home and
+the launch `HOME` when they differ, and with neither available the guard
+refuses instead of dropping the entry. For dependencies, `build.prepare` is the one mechanism
+for a worktree it prepared: the receipt it leaves in the worktree's private Git
+directory holds the digest of the effective declaration. A lane can write
+there, so the host reads the receipt bounded, without following a link and only
+as a regular file; a link, a FIFO or an oversized file means "not prepared". Any other writer
+worktree (one added with plain Git, or one whose step failed or predates the
+declaration) gets the fallback: with a pnpm lockfile and no completed install it
+receives `pnpm install --frozen-lockfile` on the host before its provider
+starts (`lanes.prepare_deps`), because a sandboxed lane cannot reach the
+network or the package store and a lockfile is a repository-neutral signal.
+Either way a writer worktree has its dependencies exactly one way. The skipped
+launch receipt names `build_prepare_ran` when the port wins.
+
+- Why: a repository must be able to read every grant and installer that applies to
+  it from its own declarations, and two installers in one worktree can race or
+  disagree on flags.
+- Owner: `crates/cli/src/run/provider/confinement.rs`, `crates/cli/src/run/provider/preparation.rs`,
+  `crates/confinement/src/transport.rs`, `crates/run/src/build/prepare.rs`
+
 ## Commands
 
 Command names may change freely, and an unknown command or flag fails with

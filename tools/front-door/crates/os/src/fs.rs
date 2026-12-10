@@ -119,8 +119,8 @@ impl provenant_core::PathResolver for SystemPathResolver {
 }
 
 /// Bind a captured root context, discovering actual Git markers and their
-/// private/common directories and existing workspace state roots. Installed
-/// release assets need not be checkouts; a pathname alone implies no live state.
+/// private/common directories. Installed release assets need not be checkouts;
+/// a pathname alone implies no live state.
 pub fn bind_roots(
     inputs: &provenant_core::RootInputs,
 ) -> std::result::Result<provenant_core::Roots, provenant_core::RootError> {
@@ -151,23 +151,6 @@ pub fn bind_roots(
         for path in metadata {
             if !inputs.git_metadata.contains(&path) {
                 inputs.git_metadata.push(path);
-            }
-        }
-    }
-    for workspace in &inputs.workspaces {
-        let state = workspace.join(".agent-run");
-        match std::fs::symlink_metadata(&state) {
-            Ok(_) => {
-                if !inputs.old_roots.contains(&state) {
-                    inputs.old_roots.push(state);
-                }
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(source) => {
-                return Err(provenant_core::RootError::Resolution {
-                    path: state,
-                    source,
-                });
             }
         }
     }

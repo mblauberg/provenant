@@ -663,6 +663,12 @@
         "default": [],
         "effect": "Existing paths shared read-write with this project's writers. Absolute, ~/ and primary-checkout-relative paths are accepted. Git, credential, protected and executable paths are omitted with a warning. Read-only lanes receive no additional writes."
       },
+      "projects.{project}.read_paths": {
+        "type": "string_list",
+        "allowed": "existing absolute, ~/ or checkout-relative paths",
+        "default": [],
+        "effect": "Existing paths this project's writers may read but not write: the replacement for a repository directory that earlier releases compiled in as a read grant. Absolute, ~/ and primary-checkout-relative paths are accepted. A symlinked entry, and Git, credential, protected and executable paths, are omitted with a warning. An entry that shared_paths already covers resolves to the shared_paths grant. Host configuration only; read-only lanes receive no additional reads."
+      },
       "projects.{project}.exec_roots": {
         "type": "string_list",
         "allowed": "directory paths relative to the primary checkout",
@@ -1414,8 +1420,8 @@
     "lanes.prepare_deps": {
       "type": "bool", "default": true, "status": "wired",
       "reader": "tools/front-door/crates/cli/src/run/provider/preparation.rs",
-      "effect": "Run pnpm install --frozen-lockfile on the host for a writer worktree with a pnpm lockfile and no completed install (node_modules/.modules.yaml), after head and route checks and before the provider starts.",
-      "trade_off": "false skips automatic dependency installation; the writer may then lack dependencies needed to work."
+      "effect": "Fallback for a writer worktree that build.prepare did not prepare: run pnpm install --frozen-lockfile on the host for a worktree with a pnpm lockfile and no completed install (node_modules/.modules.yaml), after head and route checks and before the provider starts. A worktree whose private Git directory holds the receipt of the current build.prepare declaration skips this step with reason build_prepare_ran; that port is its one dependency mechanism.",
+      "trade_off": "false skips the fallback install; a writer in a project without a build.prepare declaration may then lack dependencies needed to work."
     },
     "lanes.max_depth": {
       "strict": true,

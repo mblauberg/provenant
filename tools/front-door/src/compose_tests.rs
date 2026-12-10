@@ -252,19 +252,15 @@ pub(crate) fn read_only_dispatch_applies_bound_git_and_project_writes() -> Resul
             .join("projects")
             .join(context.project_id.to_string())
             .join("read-only.json");
-        let locks = rig.project.join(".worktrees/compose/.agent-run/locks");
+        let locks = rig.project.join(".worktrees/compose/shared/locks");
         fs::create_dir_all(&locks)?;
         if configured {
-            fs::write(policy, br#"{"readOnlyWritable":[".agent-run/locks"]}"#)?;
+            fs::write(policy, br#"{"readOnlyWritable":["shared/locks"]}"#)?;
         }
         let mode = if configured { "reader" } else { "reader-empty" };
         let attempt = dispatch(&rig, mode)?;
         let record = attempt_record(&rig, &attempt)?;
-        let expected: &[&str] = if configured {
-            &[".agent-run/locks"]
-        } else {
-            &[]
-        };
+        let expected: &[&str] = if configured { &["shared/locks"] } else { &[] };
         assert_eq!(record["read_only_writable"], serde_json::json!(expected));
         assert_eq!(locks.join("compose-lock").exists(), configured);
         if configured {
@@ -326,9 +322,9 @@ pub(crate) fn provider() -> Result {
             .map_err(|error| format!("common Git read: {error}"))?;
         denied(&primary.join(".git/config"))?;
         if prompt.ends_with("reader-empty") {
-            denied(&cwd.join(".agent-run/locks/compose-lock"))?;
+            denied(&cwd.join("shared/locks/compose-lock"))?;
         } else {
-            fs::write(cwd.join(".agent-run/locks/compose-lock"), b"lock")
+            fs::write(cwd.join("shared/locks/compose-lock"), b"lock")
                 .map_err(|error| format!("configured project write: {error}"))?;
         }
         denied(&cwd.join("outside-exception"))?;

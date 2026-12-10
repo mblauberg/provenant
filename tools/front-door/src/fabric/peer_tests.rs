@@ -14,20 +14,20 @@ mod host_aggregate_tests {
         let result = aggregate_host_readings(
             "status",
             vec![
-                ("workshop".into(), HostResult::Ok(json!({"count": 3}))),
+                ("studio".into(), HostResult::Ok(json!({"count": 3}))),
                 ("laptop".into(), HostResult::Unreachable),
             ],
         );
         assert_eq!(result.status, Outcome::Unavailable);
         assert!(result.data.partial);
         assert_eq!(result.data.hosts.len(), 2);
-        assert_eq!(result.data.hosts[0].host, "workshop");
+        assert_eq!(result.data.hosts[0].host, "studio");
         assert_eq!(result.data.hosts[1].status, Outcome::Unavailable);
         assert_eq!(result.warnings.len(), 1);
         assert_eq!(result.warnings[0].code.as_ref(), PEER_UNREACHABLE.as_str());
         assert_eq!(
             host_sections(&result.data),
-            "workshop: Ok count=3\nlaptop: Unavailable PEER_UNREACHABLE"
+            "studio: Ok count=3\nlaptop: Unavailable PEER_UNREACHABLE"
         );
     }
 
@@ -36,7 +36,7 @@ mod host_aggregate_tests {
         let result = aggregate_host_readings(
             "gc",
             vec![
-                ("workshop".into(), HostResult::Unreachable),
+                ("studio".into(), HostResult::Unreachable),
                 ("laptop".into(), HostResult::Unreachable),
             ],
         );
@@ -50,7 +50,7 @@ mod host_aggregate_tests {
         let result = aggregate_host_readings(
             "gc",
             vec![
-                ("workshop".into(), HostResult::Ok(json!({"ok": true}))),
+                ("studio".into(), HostResult::Ok(json!({"ok": true}))),
                 ("laptop".into(), HostResult::Failed("no space".into())),
                 ("desk".into(), HostResult::Unreachable),
             ],

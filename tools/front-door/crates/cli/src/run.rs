@@ -1656,11 +1656,25 @@ impl Registry<'_> {
                 reason.push_str("; capacity cooldown configuration unavailable");
             }
             decoded.reason = Some(reason);
-        } else if let Some(message) = events.iter().find_map(|event| match event {
-            ProviderEvent::Unclassified { message } => Some(message),
-            _ => None,
-        }) {
+        } else if !auth
+            && let Some((typed, message)) = events.iter().find_map(|event| match event {
+                ProviderEvent::Unclassified { message } => Some((None, message)),
+                // A dropped connection and a failed provider store keep their own
+                // typed cause, so the stop table (not the provider's text) decides
+                // what follows: one retry for the first, the chair for the second.
+                ProviderEvent::TransportLost { message } => {
+                    Some((Some(run::CauseKind::ProviderTransportLost), message))
+                }
+                ProviderEvent::StoreFailed { message } => {
+                    Some((Some(run::CauseKind::ProviderStoreFailed), message))
+                }
+                _ => None,
+            })
+        {
             decoded.outcome = run::Outcome::Unclassified;
+            if typed.is_some() {
+                decoded.cause = typed;
+            }
             // A diagnostic replaces the provider's untrusted text.
             let diagnosed = provenant_records::AdapterSpec::get(adapter.id())
                 .is_some_and(|spec| spec.launch.stdout_error_diagnostic)
@@ -1670,13 +1684,13 @@ impl Registry<'_> {
                     route.effort.as_deref(),
                 )
                 .is_some();
+            // The cause names itself; the provider's bounded text follows it
+            // unless a diagnostic replaced that text.
+            let label = typed.map_or("unclassified provider error", |cause| cause.detail());
             decoded.reason = Some(if message.is_empty() || diagnosed {
-                "unclassified provider error".into()
+                label.into()
             } else {
-                format!(
-                    "unclassified provider error: {}",
-                    provenant_core::bounded_line(message, 512)
-                )
+                format!("{label}: {}", provenant_core::bounded_line(message, 512))
             });
         }
         if provenant_records::AdapterSpec::get(adapter.id())
@@ -2088,7 +2102,6 @@ fn safe_cause(error: &run::RunError) -> Option<String> {
             | E::PublicationDiverged { .. }
             | E::PublicationConflict { .. }
             | E::PublicationUnrelated { .. }
-            | E::PublicationMergeDriver { .. }
             | E::PublicationRewound { .. }
             | E::Version(_)
             | E::OperationConflict
