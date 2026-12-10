@@ -1573,7 +1573,7 @@ fn writers_read_the_primary_checkouts_untracked_scratch() -> Result<(), Box<dyn 
         assert!(grants.iter().all(|grant| grant.scope == PathScope::Subtree));
         grants.into_iter().map(|grant| grant.path).collect()
     };
-    assert_eq!(paths(project_scratch_reads(root)), [scratch.clone()]);
+    assert_eq!(paths(project_scratch_reads(root)), vec![scratch.clone()]);
     // A link could point the grant anywhere.
     std::fs::remove_dir(&scratch)?;
     std::os::unix::fs::symlink("/", &scratch)?;
