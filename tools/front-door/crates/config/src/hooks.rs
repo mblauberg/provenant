@@ -575,6 +575,21 @@ const adapter = {adapter}
 const registrations = {rows}
 const compacted = new Set<string>()
 const started = new Set<string>()
+// A hook that failed is tried again on the next turn, up to this many times in all, so a
+// broken host is not spawned on every turn.
+const maxAttempts = 3
+const attempts = new Map<string, number>()
+
+// True once `key` is done: its hook succeeded, or failed `maxAttempts` times.
+function done(key: string, ok: boolean): boolean {{
+  const tries = (attempts.get(key) ?? 0) + 1
+  if (ok || tries >= maxAttempts) {{
+    attempts.delete(key)
+    return true
+  }}
+  attempts.set(key, tries)
+  return false
+}}
 
 function contextOf(value: any): string | undefined {{
   const context = value?.hookSpecificOutput?.additionalContext
@@ -588,7 +603,8 @@ function addSystem(event: any, text: string | undefined) {{
   event.system.push({{ type: "text", text }})
 }}
 
-async function invoke(action: string, eventName: string, payload: any, timeoutSeconds = 5): Promise<any | undefined> {{
+// `ok` is false when the hook did not run to a clean exit; a silent or unparsable success is still ok.
+async function invoke(action: string, eventName: string, payload: any, timeoutSeconds = 5): Promise<{{ ok: boolean, output?: any }}> {{
   let child: ReturnType<typeof Bun.spawn> | undefined
   try {{
     child = Bun.spawn([binary, "--state-dir", state, "hook", adapter, action], {{
@@ -611,17 +627,17 @@ async function invoke(action: string, eventName: string, payload: any, timeoutSe
     if (boundedDiagnostic) console.warn(`provenant hook ${{action}} diagnostic: ${{boundedDiagnostic}}`)
     if (status !== 0 || child.exitCode !== 0) {{
       console.warn(`provenant hook ${{action}} abstained (exit ${{status}})`)
-      return undefined
+      return {{ ok: false }}
     }}
-    if (action === "pre-compact") return text.trim() || undefined
-    try {{ return JSON.parse(text) }} catch (error) {{
+    if (action === "pre-compact") return {{ ok: true, output: text.trim() || undefined }}
+    try {{ return {{ ok: true, output: JSON.parse(text) }} }} catch (error) {{
       if (text.trim()) console.warn(`provenant hook ${{action}} returned invalid JSON: ${{String(error)}}`)
-      return undefined
+      return {{ ok: true }}
     }}
   }} catch (error) {{
     child?.kill()
     console.warn(`provenant hook ${{action}} abstained: ${{String(error)}}`)
-    return undefined
+    return {{ ok: false }}
   }}
 }}
 
@@ -665,7 +681,7 @@ export default Plugin.define({{
       sessionHooks.push(await ctx.session.hook("compaction", async (event: any) => {{
         const payload = await sessionPayload(ctx, event)
         if (!payload) return
-        const output = await invoke(preCompact.action, preCompact.event, payload, preCompact.timeout)
+        const {{ output }} = await invoke(preCompact.action, preCompact.event, payload, preCompact.timeout)
         addSystem(event, typeof output === "string" ? output : contextOf(output))
       }}))
     }}
@@ -691,14 +707,16 @@ export default Plugin.define({{
         if (needsStart || needsCompact) {{
           const payload = await sessionPayload(ctx, event)
           if (!payload) return
-          // One attempt per session: a failing or silent hook must not respawn on every turn.
+          // Mark the session only after its hook ran, so a failure is tried again next turn.
           if (needsStart) {{
-            started.add(sessionID)
-            addSystem(event, contextOf(await invoke(sessionStart.action, sessionStart.event, payload, sessionStart.timeout)))
+            const result = await invoke(sessionStart.action, sessionStart.event, payload, sessionStart.timeout)
+            if (done(`start:${{sessionID}}`, result.ok)) started.add(sessionID)
+            addSystem(event, contextOf(result.output))
           }}
           if (needsCompact) {{
-            compacted.delete(sessionID)
-            addSystem(event, contextOf(await invoke(compact.action, compact.event, {{ ...payload, source: "compact" }}, compact.timeout)))
+            const result = await invoke(compact.action, compact.event, {{ ...payload, source: "compact" }}, compact.timeout)
+            if (done(`compact:${{sessionID}}`, result.ok)) compacted.delete(sessionID)
+            addSystem(event, contextOf(result.output))
           }}
         }}
       }}))
@@ -923,14 +941,24 @@ mod tests {
     // OpenCode IDs carry capitals but a host session ID is lowercase, so the
     // plugin must encode every ID it sends; a raw one made each hook fail.
     #[test]
-    fn the_opencode_plugin_sends_encoded_session_ids_and_tries_each_start_once() {
+    fn the_opencode_plugin_sends_encoded_session_ids_and_retries_a_failed_hook_a_few_times() {
         let source = String::from_utf8(
             hook_plugin_source(Path::new("/bin/provenant"), Path::new("/state")).unwrap(),
         )
         .unwrap();
         assert!(source.contains("session_id: hostSession(sessionID)"));
         assert!(!source.contains("session_id: sessionID"));
-        let start = source.find("started.add(sessionID)").unwrap();
-        assert!(start < source.find("await invoke(sessionStart.action").unwrap());
+        // A session is marked only after its hook ran, and a failing one gives up after a few tries.
+        let invoked = source.find("await invoke(sessionStart.action").unwrap();
+        let marked = source.find("started.add(sessionID)").unwrap();
+        assert!(invoked < marked, "marked before the hook ran");
+        let compacted = source.find("await invoke(compact.action").unwrap();
+        assert!(compacted < source.find("compacted.delete(sessionID)").unwrap());
+        assert!(source.contains("const maxAttempts = 3"));
+        assert!(source.contains("if (ok || tries >= maxAttempts)"));
+        assert!(
+            source.contains("return { ok: false }"),
+            "a failed hook must report failure"
+        );
     }
 }

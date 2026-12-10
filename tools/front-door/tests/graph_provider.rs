@@ -5407,7 +5407,7 @@ fn run_graph_provider(rig: &TestRig, graph_id: &str, node: Value) -> Result<Valu
     run_graph_provider_with_wait(rig, graph_id, node, "5s")
 }
 
-// Spec: docs/specs/retry-owner.md#recovery-preserves-work-and-budget
+// Spec: docs/specs/agent-native.md#31-who-advances-a-graph
 // A detached launch is read by nobody and no tick runs: the supervisor that
 // settles the lane advances its graph, so the graph settles by itself.
 fn a_detached_graph_settles_without_a_reader_or_a_tick() -> Result {
@@ -5464,6 +5464,7 @@ fn a_detached_graph_settles_without_a_reader_or_a_tick() -> Result {
     Ok(())
 }
 
+// Spec: docs/specs/retry-owner.md#recovery-preserves-work-and-budget
 fn detached_graph_retry_reports_discarded_exclusion() -> Result {
     if !graph_fixture_available()? {
         return Ok(());

@@ -1021,3 +1021,51 @@ fn custody_is_host_owned_and_does_not_read_lane_writable_rows() {
         Some(record)
     );
 }
+
+// A mark lost to a crash or power cut leaves the settled record agreeing with the
+// pending token for good. The record's age, not a later mark, must end it.
+#[test]
+fn a_settled_answer_hint_expires_and_a_damaged_one_never_reads_clear() {
+    use crate::answer_hint::{CLEAR_MICROS, Hint, mark, read_at, settle, token};
+    let fixture = Fixture::new();
+    let root = &fixture.root;
+    let settled = root.as_path().join("hooks/answers/settled/chair");
+    mark(root, "chair");
+    settle(root, "chair", &token(root, "chair"));
+    let at: i64 = std::fs::read_to_string(&settled)
+        .unwrap()
+        .rsplit_once('\n')
+        .unwrap()
+        .1
+        .parse()
+        .unwrap();
+    assert_eq!(read_at(root, "chair", Some(at)), Hint::Clear);
+    assert_eq!(
+        read_at(root, "chair", Some(at + CLEAR_MICROS - 1)),
+        Hint::Clear
+    );
+    assert_eq!(
+        read_at(root, "chair", Some(at + CLEAR_MICROS)),
+        Hint::Unknown,
+        "expired"
+    );
+    assert_eq!(
+        read_at(root, "chair", Some(at - 1)),
+        Hint::Unknown,
+        "clock set back"
+    );
+    assert_eq!(read_at(root, "chair", None), Hint::Unknown, "no clock");
+    // Empty, torn, undated and misdated records are never trusted.
+    for damaged in [
+        "",
+        "
+",
+        &token(root, "chair"),
+        "1-2-3
+soon",
+        "1-2",
+    ] {
+        std::fs::write(&settled, damaged).unwrap();
+        assert_ne!(read_at(root, "chair", Some(at)), Hint::Clear, "{damaged:?}");
+    }
+}

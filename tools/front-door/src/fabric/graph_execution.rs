@@ -729,17 +729,17 @@ pub(crate) fn tick_graphs(
         if deadline.is_expired(SystemClock::new().mono_now()) {
             break;
         }
-        // A graph that advanced nothing on its last visits waits, growing to an
-        // hour, until its checkpoint changes. The pass spends its budget on the rest.
+        // A graph that advanced nothing on its last visit waits, for `REST_SECONDS`, until
+        // its checkpoint changes. The pass spends its budget on the rest. The stamp is
+        // taken before the visit, so a save during it ends the rest.
         let stamp = checkpoint_stamp(&resolved.roots.state, binding.project_id(), &id);
-        if cursor.is_resting(&key, now, &stamp) {
-            cursor.advance(&key, false);
+        if cursor.skip_if_resting(&key, now, &stamp) {
             rested = true;
             continue;
         }
         let subject_deadline = deadline.child(SystemClock::new().mono_now(), subject_budget);
         let retry_subject = std::cell::Cell::new(false);
-        let stuck = std::cell::Cell::new(false);
+        let noted = std::cell::Cell::new(crate::tick::Visit::Nothing);
         macro_rules! skip_subject {
             () => {{
                 cursor.advance(&key, false);
@@ -909,7 +909,8 @@ pub(crate) fn tick_graphs(
                         )?;
                         report.warnings.push(reason);
                     }
-                    stuck.set(true);
+                    // Restoring the worktree does not change the checkpoint.
+                    noted.set(crate::tick::Visit::Transient);
                     return Ok(false);
                 }
                 Err(error) => return Err(error.into()),
@@ -919,7 +920,7 @@ pub(crate) fn tick_graphs(
                 // A cancelled graph with nothing left to settle has nothing to advance.
                 if checkpoint.cancelled {
                     journal.clear_stale_pending()?;
-                    stuck.set(true);
+                    noted.set(crate::tick::Visit::Stuck);
                 }
                 return Ok(false);
             }
@@ -981,10 +982,14 @@ pub(crate) fn tick_graphs(
                 _ => Ok(false),
             }
         })();
-        let mut stalled = stuck.get();
+        let visit = match &result {
+            Ok(true) => crate::tick::Visit::Advanced,
+            Err(_) => crate::tick::Visit::Transient,
+            Ok(false) if retry_subject.get() => crate::tick::Visit::Busy,
+            Ok(false) => noted.get(),
+        };
         match result {
             Ok(true) => {
-                cursor.recover(&key);
                 report.advanced += 1;
                 if let Err(error) =
                     FileJournal::set_advance_note(&resolved.roots.state, project, &id, None)
@@ -1004,20 +1009,12 @@ pub(crate) fn tick_graphs(
                     );
                 }
                 report.errors.push(format!("{project}/{id}: {reason}"));
-                stalled = true;
             }
         }
-        // A graph that overran its own budget is not retried first, which would
-        // let it take every pass from the others.
-        if subject_deadline.is_expired(SystemClock::new().mono_now()) {
-            stalled = true;
-            retry_subject.set(false);
-        }
-        if stalled {
-            let stamp = checkpoint_stamp(&resolved.roots.state, project, &id);
-            cursor.rest(&key, now, stamp);
-        }
-        cursor.advance(&key, retry_subject.get());
+        // A graph that overran its budget with nothing to show rests, so it cannot take
+        // every pass from the others; one that advanced is retried first.
+        let overran = subject_deadline.is_expired(SystemClock::new().mono_now());
+        cursor.finish(&key, now, stamp, visit, overran);
         if let Err(error) =
             crate::tick::publish(&directory, "cursor-graphs.json", "tick-cursor", &cursor)
         {

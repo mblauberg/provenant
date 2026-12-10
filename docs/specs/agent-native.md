@@ -64,7 +64,7 @@ Scopes used below: H host, P project, R route, T template, L launch, O owning la
 
 Issues: #4104 residue, #4105–#4107.
 
-A graph advances without the tick when something touches it. The holder that settles a lane advances its graph, `--no-wait` included. A `wait` or inline `run` advances it on every wake-up. A read (`result`, a named `status`, `output`) advances it only when its recorded state shows it is behind. A graph whose holder has died, and that nobody waits on or reads, waits for the tick, which visits it at most every five minutes after a failed visit. The `wake` below is the one routine all of these share.
+A graph advances without the tick when something touches it. The holder that settles a lane advances its graph, `--no-wait` included. A `wait` or inline `run` advances it on every wake-up. A read (`result`, a named `status`, `output`) advances it only when its recorded state shows it is behind. A graph whose holder has died, and that nobody waits on or reads, waits for the tick, which visits it at most every five minutes after a visit that advanced nothing. The `wake` below is the one routine all of these share.
 
 **Wake.** The signature is `progress::wake(subject: WakeSubject, reason: WakeReason, deadline: Deadline) -> WakeOutcome`.
 - `WakeSubject` is `Graph{project,id}` or `QueueItem{project,queue,item}`.
@@ -92,7 +92,7 @@ The steps run in this fixed order and are shared by tick:
 | Caps | Task budget, then the per-subject cap, then each I/O call. |
 | Blocking I/O | Git and forge calls run as bounded subprocesses through the existing process runner, with `timeout = remaining`. Filesystem work stays in-process and is checked between subjects. |
 | Overrun | A task whose worker outlives its deadline reports `over_budget`. It keeps its single-flight lease until the worker actually ends, so the next tick sees `Busy` and never runs the task twice. |
-| Fairness cursor | Persisted per task as the last visited `(project, subject)`. It advances past each visited subject whether it was `Advanced`, `Busy`, `Skipped`, `OverBudget` or failed. A subject that was `Busy` is retried first on the next pass. A subject that failed, overran its own budget or found its worktree missing rests for 5 minutes, ending early when its checkpoint is saved; a rest dated more than 5 minutes ahead (a clock that moved back) is ignored. A cancelled graph with nothing left to settle has its pending marker cleared. |
+| Fairness cursor | Persisted per task as the last visited `(project, subject)`. It advances past each visited subject whether it was `Advanced`, `Busy`, `Skipped`, `OverBudget` or failed. A subject that was `Busy`, or that advanced and then overran its own budget, is retried first on the next pass; a subject that advanced is never rested. A subject that advanced nothing rests for 5 minutes (one that failed or found its worktree missing, which can clear without any change to its checkpoint, for 1 minute). A rest ends early when the checkpoint is saved, judged against its stamp taken before the visit, so a save during the visit counts; a rest dated more than 5 minutes ahead (a clock that moved back) is ignored. A cancelled graph with nothing left to settle has its pending marker cleared. |
 
 **Tick.** `tick` keeps its `TaskResult` (`src/tick.rs:49`) and gains a `TickTask` registry.
 - **Tasks:** `settlement`, `graphs` (wakes each due subject, oldest wake first, from the cursor), `forge_events`, `gc` (dispatch only) and `steward`.

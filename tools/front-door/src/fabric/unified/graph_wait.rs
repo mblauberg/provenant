@@ -663,6 +663,22 @@ pub(in crate::fabric) fn reader_wake_scope(
     })
 }
 
+/// The scope a lane's wake of `subject` may run at. A graph is woken only when its recorded
+/// state shows it is behind, as for any read; any other subject has no such record to read.
+pub(in crate::fabric) fn lane_wake_scope(
+    context: &Context,
+    clock: &SystemClock,
+    cancel: &CancelToken,
+    subject: &provenant_records::progress::WakeSubjectRef,
+) -> Option<WakeScope> {
+    match subject {
+        provenant_records::progress::WakeSubjectRef::Graph { id, .. } => {
+            reader_wake_scope(context, clock, cancel, id)
+        }
+        _ => Some(WakeScope::Local),
+    }
+}
+
 /// Resolve the reader's progress policy and bound a wake by its configured cap.
 fn reader_wake_budget(
     roots: &provenant_core::Roots,
@@ -1210,16 +1226,9 @@ pub(crate) fn read_lane_graph(
         if input["op"] == "wake" {
             let subject: provenant_records::progress::WakeSubjectRef =
                 serde_json::from_value(input["subject"].clone())?;
-            let scope = match &subject {
-                provenant_records::progress::WakeSubjectRef::Graph { id, .. } => {
-                    let Some(scope) =
-                        reader_wake_scope(&factory.context, &factory.clock, cancel, id)
-                    else {
-                        return Ok(crate::fabric::progress::WakeOutcome::Idle.to_value());
-                    };
-                    scope
-                }
-                _ => WakeScope::Local,
+            let Some(scope) = lane_wake_scope(&factory.context, &factory.clock, cancel, &subject)
+            else {
+                return Ok(crate::fabric::progress::WakeOutcome::Idle.to_value());
             };
             let Some(budget) =
                 reader_wake_budget(&factory.context.roots, &factory.clock, budget, scope)

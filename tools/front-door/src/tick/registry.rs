@@ -122,8 +122,25 @@ struct Rest {
     seen: String,
 }
 
-/// How long a subject that advanced nothing is left alone.
+/// How long a subject that advanced nothing is left alone, and the shorter wait after a
+/// failure that may clear with no change to its record (a missing worktree restored).
 pub(crate) const REST_SECONDS: u64 = 300;
+pub(crate) const TRANSIENT_REST_SECONDS: u64 = 60;
+
+/// What a visit to a subject came to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Visit {
+    /// It made progress, however long that took.
+    Advanced,
+    /// It had nothing to do.
+    Nothing,
+    /// Another holder had it or the budget ran out first: try it first next pass.
+    Busy,
+    /// It can do nothing until its record changes.
+    Stuck,
+    /// A failure that may clear without any change to the record.
+    Transient,
+}
 
 impl Cursor {
     /// Retry-front first, then the remaining due subjects in due order.
@@ -159,19 +176,44 @@ impl Cursor {
         })
     }
 
-    /// Record a visit that advanced nothing.
-    pub(crate) fn rest(&mut self, key: &str, now: WallTime, seen: String) {
-        if let Some(until) = DurationMicros::from_seconds(REST_SECONDS)
-            .ok()
+    /// Pass over a subject that is resting, so the pass spends its budget on the rest.
+    pub(crate) fn skip_if_resting(&mut self, key: &str, now: WallTime, seen: &str) -> bool {
+        let resting = self.is_resting(key, now, seen);
+        if resting {
+            self.advance(key, false);
+        }
+        resting
+    }
+
+    /// Close a visit. `seen` is the record's stamp taken before the visit, so a change
+    /// made during it ends the rest at once. Only a visit that advanced nothing rests: one
+    /// that made progress and overran its budget is retried first, as is one that was Busy.
+    pub(crate) fn finish(
+        &mut self,
+        key: &str,
+        now: WallTime,
+        seen: String,
+        visit: Visit,
+        overran: bool,
+    ) {
+        let (rest, retry) = match (visit, overran) {
+            (Visit::Advanced, overran) => (None, overran),
+            (_, true) => (Some(REST_SECONDS), false),
+            (Visit::Busy, false) => (None, true),
+            (Visit::Nothing, false) => (None, false),
+            (Visit::Stuck, false) => (Some(REST_SECONDS), false),
+            (Visit::Transient, false) => (Some(TRANSIENT_REST_SECONDS), false),
+        };
+        if visit == Visit::Advanced {
+            self.resting.remove(key);
+        }
+        if let Some(until) = rest
+            .and_then(|seconds| DurationMicros::from_seconds(seconds).ok())
             .and_then(|rest| now.checked_add(rest).ok())
         {
             self.resting.insert(key.to_owned(), Rest { until, seen });
         }
-    }
-
-    /// A visit advanced the subject, so it no longer rests.
-    pub(crate) fn recover(&mut self, key: &str) {
-        self.resting.remove(key);
+        self.advance(key, retry);
     }
 
     /// Drop waits for subjects that are no longer pending, so the file stays small.
@@ -453,18 +495,17 @@ mod tests {
                 if room == 0 {
                     break;
                 }
-                if cursor.is_resting(&key, now, "same") {
-                    cursor.advance(&key, false);
+                if cursor.skip_if_resting(&key, now, "same") {
                     continue;
                 }
                 room -= 1;
                 *visits.entry(key.clone()).or_default() += 1;
-                if key == "0" {
-                    cursor.rest(&key, now, "same".into());
+                let visit = if key == "0" {
+                    Visit::Transient
                 } else {
-                    cursor.recover(&key);
-                }
-                cursor.advance(&key, false);
+                    Visit::Advanced
+                };
+                cursor.finish(&key, now, "same".into(), visit, false);
             }
         }
         assert!(visits["0"] <= 8, "{visits:?}");
@@ -472,7 +513,7 @@ mod tests {
             assert!(visits[key] >= 20, "{visits:?}");
         }
         let now = after(40 * 60);
-        cursor.rest("0", now, "before".into());
+        cursor.finish("0", now, "before".into(), Visit::Stuck, false);
         assert!(cursor.is_resting("0", now, "before"));
         assert!(!cursor.is_resting("0", now, "after"));
         assert!(!cursor.is_resting("0", after(40 * 60 + REST_SECONDS), "before"));
@@ -480,6 +521,55 @@ mod tests {
         assert!(!cursor.is_resting("0", after(30 * 60), "before"));
         cursor.forget_but(&["1".into()]);
         assert!(!cursor.is_resting("0", now, "before"));
+    }
+    // Only a visit that advanced nothing rests; progress is never held back, and a save
+    // made during a visit ends its rest because the stamp is the one taken before it.
+    #[test]
+    fn only_a_visit_that_advanced_nothing_rests() {
+        let now = WallTime::from_micros(1_000_000_000_000).unwrap();
+        let after = |seconds: u64| {
+            now.checked_add(DurationMicros::from_seconds(seconds).unwrap())
+                .unwrap()
+        };
+        let due = ["a".to_owned(), "k".to_owned()];
+        let finished = |visit, overran| {
+            let mut cursor = Cursor::default();
+            cursor.finish("k", now, "s".into(), visit, overran);
+            let retried = cursor.order(&due)[0] == "k";
+            (cursor, retried)
+        };
+        for (visit, overran, rests, retried) in [
+            (Visit::Advanced, true, false, true),
+            (Visit::Advanced, false, false, false),
+            (Visit::Busy, false, false, true),
+            (Visit::Nothing, false, false, false),
+            (Visit::Stuck, false, true, false),
+            (Visit::Transient, false, true, false),
+            (Visit::Busy, true, true, false),
+            (Visit::Nothing, true, true, false),
+        ] {
+            let (cursor, was_retried) = finished(visit, overran);
+            assert_eq!(
+                cursor.is_resting("k", now, "s"),
+                rests,
+                "{visit:?} {overran}"
+            );
+            assert_eq!(was_retried, retried, "{visit:?} {overran}");
+        }
+        let (cursor, _) = finished(Visit::Stuck, false);
+        assert!(cursor.is_resting("k", after(REST_SECONDS - 1), "s"));
+        assert!(!cursor.is_resting("k", after(REST_SECONDS), "s"));
+        let (cursor, _) = finished(Visit::Transient, false);
+        assert!(cursor.is_resting("k", after(TRANSIENT_REST_SECONDS - 1), "s"));
+        assert!(!cursor.is_resting("k", after(TRANSIENT_REST_SECONDS), "s"));
+        assert!(TRANSIENT_REST_SECONDS < REST_SECONDS);
+        // The record changed during the visit: its stamp no longer matches, so no rest.
+        let (cursor, _) = finished(Visit::Stuck, true);
+        assert!(!cursor.is_resting("k", now, "saved during the visit"));
+        // Progress clears an earlier rest.
+        let (mut cursor, _) = finished(Visit::Stuck, false);
+        cursor.finish("k", after(1), "s".into(), Visit::Advanced, false);
+        assert!(!cursor.is_resting("k", after(1), "s"));
     }
     #[test]
     fn task_summary_contains_every_registry_entry() {

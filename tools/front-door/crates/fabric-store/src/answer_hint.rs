@@ -5,12 +5,18 @@
 //!
 //! Each `mark` writes a fresh token to `pending/<session>`. A scan reads the token
 //! before it starts and, only if it succeeded and found nothing, records that token
-//! in `settled/<session>`. The session reads clear while the two agree, so an answer
-//! queued during the scan (a new token) or a scan that failed leaves it pending.
+//! and the time in `settled/<session>`. The session reads clear while the two agree
+//! and the record is under a minute old, so an answer queued during the scan (a new
+//! token) or a scan that failed leaves it pending. The age bounds every cause of a
+//! stale clear at once: a mark that never landed after a crash or power loss, a torn
+//! or empty file, a clock set back. The next hook after it expires scans again.
 use provenant_core::StateRoot;
 use std::{fs, path::PathBuf};
 
 const DIRECTORY: &str = "hooks/answers";
+
+/// How long a settled hint is trusted before a hook scans again.
+pub const CLEAR_MICROS: i64 = 60_000_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Hint {
@@ -49,10 +55,38 @@ pub fn token(root: &StateRoot, session: &str) -> String {
     read_token(root, "pending", session).unwrap_or_default()
 }
 
+fn wall_micros() -> Option<i64> {
+    use provenant_core::Clock as _;
+    provenant_os::clock::SystemClock::new()
+        .wall_now()
+        .ok()
+        .map(|now| now.as_micros())
+}
+
+/// The token and time of a settled record; `None` for an empty, torn or foreign file.
+fn parse_settled(text: &str) -> Option<(&str, i64)> {
+    let (token, at) = text.rsplit_once('\n')?;
+    Some((token, at.parse().ok()?))
+}
+
 pub fn read(root: &StateRoot, session: &str) -> Hint {
+    read_at(root, session, wall_micros())
+}
+
+/// `read` at a given wall time in microseconds; `None` when the clock is unreadable.
+pub fn read_at(root: &StateRoot, session: &str, now: Option<i64>) -> Hint {
     let pending = token(root, session);
-    match read_token(root, "settled", session) {
-        Some(settled) if settled == pending => Hint::Clear,
+    let settled = read_token(root, "settled", session);
+    match settled.as_deref().and_then(parse_settled) {
+        Some((token, at)) if token == pending => {
+            // Clear only inside the window; a record dated ahead of now is a clock set back.
+            let age = now.map(|now| now.saturating_sub(at));
+            if age.is_some_and(|age| (0..CLEAR_MICROS).contains(&age)) {
+                Hint::Clear
+            } else {
+                Hint::Unknown
+            }
+        }
         _ if pending.is_empty() => Hint::Unknown,
         _ => Hint::Pending,
     }
@@ -80,5 +114,7 @@ pub fn mark(root: &StateRoot, session: &str) {
 /// Record that a scan which began at `token` succeeded and found nothing, so later
 /// hooks may skip it until the next `mark`.
 pub fn settle(root: &StateRoot, session: &str, token: &str) {
-    write_token(root, "settled", session, token);
+    if let Some(now) = wall_micros() {
+        write_token(root, "settled", session, &format!("{token}\n{now}"));
+    }
 }

@@ -1417,3 +1417,48 @@ fn a_timed_out_complete_wait_keeps_its_last_known_line() {
     assert!(complete[0].contains("pending_names=build"), "{complete:?}");
     assert!(pr_timeout_details(&source(false), &[Some(reading)]).is_empty());
 }
+
+// The baseline is taken before the preflight read, so a checkpoint saved during it
+// counts as moved when the worker starts instead of waiting for the 60 s reconcile.
+#[test]
+fn a_graph_saved_after_the_baseline_is_reread_at_once() {
+    use provenant_core::{ProjectId, RootInputs};
+    use provenant_fabric_runtime::graph::FileJournal;
+    use provenant_os::fs::SystemPathResolver;
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let mut inputs = RootInputs::new(base.join("home"), base.join("assets"));
+    inputs.state_dir = Some(base.join("state"));
+    let state = inputs.resolve(&SystemPathResolver).unwrap().state;
+    let project = ProjectId::from_bytes([4; 16]);
+    let save = |name: &str, bytes: &[u8]| {
+        let path = FileJournal::observation_paths(&state, project, name).unwrap()[1].clone();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, bytes).unwrap();
+    };
+    let target = |name: &str| {
+        Source::Graph(provenant_cli::Target {
+            name: name.into(),
+            node: None,
+            attempt: None,
+        })
+    };
+    save("alpha", b"{}");
+    save("beta", b"{}");
+    let sources = vec![(0, target("alpha")), (1, target("beta"))];
+    let names = ["alpha".to_owned(), "beta".to_owned()];
+    let mut stamps = baseline_stamps(&state, Some(project), &names);
+    assert!(moved_graph_indices(&state, Some(project), &sources, &mut stamps).is_empty());
+    save("beta", b"{\"saved\":\"during the preflight\"}");
+    assert_eq!(
+        moved_graph_indices(&state, Some(project), &sources, &mut stamps),
+        vec![1]
+    );
+    assert!(moved_graph_indices(&state, Some(project), &sources, &mut stamps).is_empty());
+    // A graph the baseline never saw is read once rather than trusted.
+    let mut stamps = baseline_stamps(&state, Some(project), &names[..1]);
+    assert_eq!(
+        moved_graph_indices(&state, Some(project), &sources, &mut stamps),
+        vec![1]
+    );
+}

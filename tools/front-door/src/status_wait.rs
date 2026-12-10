@@ -1262,8 +1262,41 @@ pub(crate) fn checkpoint_stamp(
     Some((meta.len(), meta.modified().ok()))
 }
 
+/// The stamps of the named graphs now: the baseline a later `moved_graphs` compares against.
+fn baseline_stamps(
+    state: &provenant_core::StateRoot,
+    project: Option<provenant_core::ProjectId>,
+    names: &[String],
+) -> std::collections::BTreeMap<String, Option<(u64, Option<SystemTime>)>> {
+    let Some(project) = project else {
+        return Default::default();
+    };
+    names
+        .iter()
+        .map(|name| (name.clone(), checkpoint_stamp(state, project, name)))
+        .collect()
+}
+
+/// The indices of `sources` whose graph was saved since `stamps` was taken, and `stamps`
+/// brought up to date. A graph the baseline never saw counts as moved.
+fn moved_graph_indices(
+    state: &provenant_core::StateRoot,
+    project: Option<provenant_core::ProjectId>,
+    sources: &[(usize, Source)],
+    stamps: &mut std::collections::BTreeMap<String, Option<(u64, Option<SystemTime>)>>,
+) -> Vec<usize> {
+    let moved = moved_graphs(state, project, sources, stamps);
+    sources
+        .iter()
+        .filter(
+            |(_, source)| matches!(source, Source::Graph(target) if moved.contains(&target.name)),
+        )
+        .map(|(index, _)| *index)
+        .collect()
+}
+
 /// The graphs among `sources` whose checkpoint file changed since `stamps` last saw it,
-/// by length and modification time. The first call, with empty `stamps`, takes the baseline.
+/// by length and modification time. A graph `stamps` has no entry for counts as moved.
 fn moved_graphs(
     state: &provenant_core::StateRoot,
     project: Option<provenant_core::ProjectId>,
@@ -1861,8 +1894,16 @@ pub(crate) fn run(
     let project_error = project.as_ref().err().cloned();
     let mut pending_index_error = None;
     let mut observation_path_error = None;
+    // The graphs a wake will compare against, stamped before the first status read so a
+    // checkpoint saved from here on is seen as moved.
+    let mut baseline_names: Vec<String> = Vec::new();
     let event_paths = match project {
         Ok((project, _)) if !command.targets.is_empty() => {
+            baseline_names = command
+                .targets
+                .iter()
+                .map(|target| target.name.clone())
+                .collect();
             let paths = command
                 .targets
                 .iter()
@@ -1889,6 +1930,7 @@ pub(crate) fn run(
                         .into_iter()
                         .take(settings.max_targets as usize)
                         .collect::<Vec<_>>();
+                    baseline_names.clone_from(&names);
                     match names
                         .iter()
                         .map(|name| graph_observation_paths(&resolved.roots.state, project, name))
@@ -1910,6 +1952,7 @@ pub(crate) fn run(
         }
         _ => Vec::new(),
     };
+    let baseline = baseline_stamps(&resolved.roots.state, project_id, &baseline_names);
     let setup_fallback = project_error
         .or(pending_index_error)
         .or(observation_path_error);
@@ -2312,10 +2355,16 @@ pub(crate) fn run(
             std::thread::Builder::new()
                 .stack_size(provenant_fabric_runtime::graph::GRAPH_STACK_BYTES)
                 .spawn_scoped(scope, move || {
-                // A wake rereads only graphs whose own checkpoint was saved; the baseline
-                // is taken before the first read, so a save during it is not missed.
-                let mut stamps = std::collections::BTreeMap::new();
-                moved_graphs(&state_root, project_id, &graph_sources, &mut stamps);
+                // A wake rereads only graphs whose own checkpoint was saved. The baseline
+                // predates the preflight read and the PR lookups, so a save during them is
+                // read at once rather than at the next 60 s reconcile.
+                let mut stamps = baseline;
+                let mut initial_reads = initial_reads;
+                for index in moved_graph_indices(&state_root, project_id, &graph_sources, &mut stamps) {
+                    if pending.contains(&index) && !initial_reads.contains(&index) {
+                        initial_reads.push(index);
+                    }
+                }
                 let mut last_graph_reconcile = Instant::now();
                 let mut session = None;
                 let mut observation_history = observation_history;

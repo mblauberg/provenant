@@ -536,6 +536,156 @@ mod graph_writer_admission_tests {
         Ok(())
     }
 
+    // The read gate: a read verb, and a lane's wake, stop at the recorded state, so a graph whose
+    // running lane the run store still shows live is left alone. A wait or the tick does not
+    // stop there. The graph's worktree is gone so that a wake that gets past the gate ends at a
+    // typed refusal instead of advancing anything.
+    // Spec: docs/specs/agent-native.md#31-who-advances-a-graph
+    #[test]
+    fn a_read_wake_stops_at_the_recorded_state_and_a_waiting_one_does_not()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::progress::{WakeOutcome, WakeReason};
+        use super::unified::graph_wait::{WakeScope, lane_wake_scope, wake_graph_for_reader};
+        use provenant_fabric_runtime::graph::{self, GraphJournal};
+
+        struct Launched(provenant_core::ActorId, String);
+        impl graph::AttemptOwner for Launched {
+            type Error = std::convert::Infallible;
+            fn worktree_layout(&self) -> provenant_config::WorktreeLayoutPort {
+                provenant_config::PortTable::builtin().worktree_layout
+            }
+            fn actor(&self) -> String {
+                self.0.to_string()
+            }
+            fn observe_or_start(
+                &mut self,
+                _: &graph::AttemptKey,
+                _: graph::NodeInput<'_>,
+                _: &graph::GraphRoute,
+                _: graph::AccessMode,
+                _: Option<&str>,
+                _: graph::Replay<'_>,
+            ) -> Result<graph::AttemptObservation, Self::Error> {
+                Ok(graph::AttemptObservation::Pending {
+                    attempt_ref: Some(self.1.clone()),
+                })
+            }
+        }
+        struct Free;
+        impl WorkerObserver for Free {
+            fn observe_roots(
+                &self,
+                roots: &[PathBuf],
+            ) -> std::collections::BTreeMap<PathBuf, provenant_confinement::worktrees::Occupancy>
+            {
+                roots
+                    .iter()
+                    .cloned()
+                    .map(|root| (root, provenant_confinement::worktrees::Occupancy::Available))
+                    .collect()
+            }
+        }
+        let rig = crate::worktree_tests::support::TestRig::new()?;
+        let roots = crate::roots::child(&rig.home, &rig.project, rig.state.clone())?;
+        let factory = Factory {
+            context: Context::open(roots.clone(), &rig.home, &rig.project)?,
+            project_attribution: false,
+            clock: SystemClock,
+            backoff: ThreadPause,
+            executor: SystemExecutor::new(1)?,
+            home: rig.home.clone(),
+            cwd: rig.project.clone(),
+            assets: rig.project.clone(),
+            host_launch: None,
+            workers: &Free,
+        };
+        let cancel = CancelToken::new();
+        let budget = WaitBudget::cli(factory.clock.mono_now(), 30)?;
+        let mut document: graph::GraphDocument = serde_json::from_value(serde_json::json!({
+            "schema_version": 1, "graph_id": "gated", "nodes": [
+                {"id":"one","prompt":"one","access":"read_only","route":{"adapter":"fixture","model":"fixture/model"}}
+            ]
+        }))?;
+        graph::patch::submission(
+            &mut document,
+            "submit:gated",
+            &factory.context.config.graph.limits,
+            factory.context.port_table.worktree_layout.clone(),
+        )?;
+        let project = factory.context.identity.project;
+        let attempt = provenant_core::AttemptId::from_bytes([7; 16]);
+        let mut journal = graph::FileJournal::open(
+            &roots.state,
+            project,
+            &document.graph_id,
+            budget,
+            &cancel,
+            &factory.clock,
+        )?;
+        journal.bind(graph::GraphExecution {
+            peer_origin_context: None,
+            peer_submission_digest: None,
+            requester_path: None,
+            extra: Default::default(),
+            bases: None,
+            directory: rig.project.join("gone"),
+            document: document.clone(),
+        })?;
+        graph::advance_with_budget(
+            &document,
+            &mut Launched(
+                factory.context.identity.inbox.actor,
+                format!("{}/{attempt}", factory.context.identity.host),
+            ),
+            &mut journal,
+            &Default::default(),
+            &Default::default(),
+        )?;
+        drop(journal);
+        let wake = |reason| wake_graph_for_reader(&factory, "gated", reason, budget, &cancel);
+        for reason in [
+            WakeReason::Status,
+            WakeReason::Output,
+            WakeReason::Result,
+            WakeReason::Lane,
+        ] {
+            assert_eq!(wake(reason), WakeOutcome::Idle, "{reason:?}");
+        }
+        for reason in [
+            WakeReason::Wait,
+            WakeReason::Tick,
+            WakeReason::InlineRun,
+            WakeReason::PullRequest,
+        ] {
+            assert_eq!(
+                wake(reason),
+                WakeOutcome::Skipped {
+                    code: "WAKE_CONTEXT_UNAVAILABLE".into()
+                },
+                "{reason:?}"
+            );
+        }
+        // A lane's wake takes the same gate for a graph and none for another subject.
+        let graph_subject = provenant_records::progress::WakeSubjectRef::Graph {
+            project,
+            id: "gated".into(),
+        };
+        let queue_subject = provenant_records::progress::WakeSubjectRef::QueueItem {
+            project,
+            queue: "q".into(),
+            item: "i".into(),
+        };
+        assert_eq!(
+            lane_wake_scope(&factory.context, &factory.clock, &cancel, &graph_subject),
+            None
+        );
+        assert_eq!(
+            lane_wake_scope(&factory.context, &factory.clock, &cancel, &queue_subject),
+            Some(WakeScope::Local)
+        );
+        Ok(())
+    }
+
     #[test]
     fn writer_contention_is_typed_separately_from_permanent_refusals() {
         let lock = |path: &str| {

@@ -20,7 +20,7 @@ use std::{
 
 mod registry;
 mod steward;
-pub(crate) use registry::Cursor;
+pub(crate) use registry::{Cursor, Visit};
 use registry::{TaskDef, TaskLeases};
 
 const DAY_SECONDS: u64 = 86_400;
