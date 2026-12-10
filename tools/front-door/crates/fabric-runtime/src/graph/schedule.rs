@@ -2142,10 +2142,21 @@ pub(super) fn advance_schedule<R: AttemptOwner, J: GraphJournal>(
                     {
                         continue 'schedule;
                     }
+                    // An accepted attempt is only observed, never launched, so it
+                    // opens no launch window. begin_launch still runs: it sets the
+                    // owner's per-call writer budget.
+                    let observing =
+                        checkpoint.nodes[node_index]
+                            .attempts
+                            .last()
+                            .is_some_and(|last| {
+                                last.state != AttemptState::Terminal && last.attempt_ref.is_some()
+                            });
                     if let Some(deadline) = owner
                         .begin_launch(node.access, prior)
                         .map_err(GraphError::Run)?
                         && prior.is_none()
+                        && !observing
                     {
                         checkpoint.nodes[node_index].launch_retry = Some(LaunchRetry {
                             extra: Default::default(),

@@ -1108,6 +1108,8 @@ struct AcceptedOwner {
     /// Whether a timed-out or uncertain launch is a peer submission.
     peer: bool,
     now: Option<provenant_core::WallTime>,
+    /// The deadline `begin_launch` hands out when none is sealed, as a host owner does.
+    window: Option<provenant_core::WallTime>,
 }
 impl AttemptOwner for AcceptedOwner {
     type Error = crate::coordination::facade::FacadeError;
@@ -1123,6 +1125,13 @@ impl AttemptOwner for AcceptedOwner {
     fn submission_unresolved(&self, _: &GraphAttempt, error: &Self::Error) -> bool {
         use crate::coordination::facade::FacadeError;
         self.peer && matches!(error, FacadeError::Timeout | FacadeError::LaunchUnknown { .. })
+    }
+    fn begin_launch(
+        &mut self,
+        _: AccessMode,
+        deadline: Option<provenant_core::WallTime>,
+    ) -> Result<Option<provenant_core::WallTime>, Self::Error> {
+        Ok(deadline.or(self.window))
     }
     fn observe_or_start(
         &mut self,
@@ -1144,6 +1153,65 @@ impl AttemptOwner for AcceptedOwner {
         }
         self.reads.remove(0)
     }
+}
+
+#[test]
+fn observing_an_accepted_attempt_opens_no_launch_window_and_saves_nothing_new() {
+    #[derive(Default)]
+    struct SavedLog {
+        latest: Option<GraphCheckpoint>,
+        saved: Vec<GraphCheckpoint>,
+    }
+    impl GraphJournal for SavedLog {
+        type Error = Infallible;
+        fn load(&mut self, graph_id: &str) -> Result<Option<GraphCheckpoint>, Self::Error> {
+            Ok(self
+                .latest
+                .clone()
+                .filter(|checkpoint| checkpoint.graph_id == graph_id))
+        }
+        fn save(&mut self, checkpoint: &GraphCheckpoint) -> Result<(), Self::Error> {
+            self.latest = Some(checkpoint.clone());
+            self.saved.push(checkpoint.clone());
+            Ok(())
+        }
+    }
+    let pending = || {
+        Ok(AttemptObservation::Pending {
+            attempt_ref: Some("peer/accepted".into()),
+        })
+    };
+    let document = graph(vec![node("one", route("first"))]);
+    // The owner hands out a launch deadline whenever none is sealed, so only
+    // the scheduler decides whether a pass opens a launch window.
+    let mut owner = AcceptedOwner {
+        reads: (0..4).map(|_| pending()).collect(),
+        now: Some(at(0)),
+        window: Some(at(3600)),
+        ..Default::default()
+    };
+    let mut journal = SavedLog::default();
+    advance(&document, &mut owner, &mut journal).unwrap();
+    advance(&document, &mut owner, &mut journal).unwrap();
+    let settled = journal.latest.clone().unwrap();
+    assert!(settled.nodes[0].attempts[0].attempt_ref.is_some());
+    assert!(settled.nodes[0].launch_retry.is_none());
+    // Further passes only observe the accepted attempt: no save differs from
+    // the checkpoint they started with, so a waiter watching it is not woken.
+    journal.saved.clear();
+    for _ in 0..3 {
+        advance(&document, &mut owner, &mut journal).unwrap();
+    }
+    assert_eq!(owner.stored.len(), 5, "every pass observed once");
+    assert!(
+        journal.saved.iter().all(|saved| *saved == settled),
+        "an observation changed the checkpoint: {:?}",
+        journal
+            .saved
+            .iter()
+            .map(|saved| saved.nodes[0].launch_retry.clone())
+            .collect::<Vec<_>>()
+    );
 }
 
 #[test]

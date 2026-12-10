@@ -623,7 +623,10 @@ fn watching_the_checkpoint_observes_publication_after_the_precommit_event_log() 
     assert!(paths.contains(&checkpoint));
     let mut watcher = Watcher::subscribe(&[checkpoint]).unwrap();
 
-    journal.save(&fixture.checkpoint).unwrap();
+    // An identical save publishes nothing, so the watcher needs a real change.
+    let mut changed = fixture.checkpoint.clone();
+    changed.nodes[0].advance_note = Some("changed".into());
+    journal.save(&changed).unwrap();
 
     assert_eq!(
         store
@@ -642,6 +645,87 @@ fn watching_the_checkpoint_observes_publication_after_the_precommit_event_log() 
         watcher.wait(Duration::from_secs(2)).unwrap(),
         WaitOutcome::Changed
     );
+}
+
+#[test]
+fn a_repeated_identical_save_publishes_nothing_and_a_real_change_does() {
+    use std::os::unix::fs::MetadataExt;
+    let temp = crate::test_support::tempdir().unwrap();
+    std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let base = std::fs::canonicalize(temp.path()).unwrap();
+    let inputs = provenant_test_support::root_inputs(&base).unwrap();
+    let root = StateRoot::resolve(&inputs, &SystemPathResolver).unwrap();
+    let project = ProjectId::from_bytes([1; 16]);
+    let clock = SystemClock::new();
+    let cancel = CancelToken::new();
+    let budget = WaitBudget::cli(clock.mono_now(), 5).unwrap();
+    let mut fixture: StoredCheckpoint = stored_fixture();
+    fixture.checkpoint.nodes[0].state = NodeState::Running;
+    let mut journal = FileJournal::open(&root, project, "g-test", budget, &cancel, &clock).unwrap();
+    journal.bind(fixture.execution.clone()).unwrap();
+    journal.save(&fixture.checkpoint).unwrap();
+    let directory = journal.directory.current_path().unwrap();
+    let marker = directory.join("pending").join("g-test.pending");
+    let published = [
+        directory.join(journal.checkpoint_name()),
+        directory.join("graph-g-test.reserved"),
+        directory.join(super::journal::events::name("g-test")),
+    ];
+    // Identity, modification time and bytes: a rewrite changes at least one.
+    let stamp = || {
+        published
+            .iter()
+            .map(|path| {
+                let metadata = std::fs::metadata(path).unwrap();
+                (
+                    metadata.ino(),
+                    metadata.mtime(),
+                    metadata.mtime_nsec(),
+                    std::fs::read(path).unwrap(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let before = stamp();
+    assert!(marker.is_file(), "a running graph is pending");
+
+    for _ in 0..3 {
+        super::journal::CHECKPOINT_DECODES.with(|count| count.set(0));
+        journal.save(&fixture.checkpoint).unwrap();
+        assert_eq!(
+            super::journal::CHECKPOINT_DECODES.with(|count| count.get()),
+            2,
+            "one validation decode and one load of the stored checkpoint"
+        );
+        assert!(
+            stamp() == before,
+            "an unchanged save rewrote a published file"
+        );
+    }
+
+    // An interrupted publication converges: a lost marker is restored.
+    std::fs::remove_file(&marker).unwrap();
+    journal.save(&fixture.checkpoint).unwrap();
+    assert!(marker.is_file());
+    assert!(stamp() == before);
+
+    // A real change still publishes the checkpoint and its event.
+    fixture.checkpoint.nodes[0].state = NodeState::Succeeded;
+    journal.save(&fixture.checkpoint).unwrap();
+    let after = stamp();
+    assert_ne!(after[0].3, before[0].3, "the checkpoint was not rewritten");
+    assert!(
+        after[2].3.len() > before[2].3.len(),
+        "no event was appended"
+    );
+    assert!(!marker.exists(), "a settled graph is not pending");
+
+    // A stale marker beside an unchanged settled checkpoint is removed.
+    let settled = stamp();
+    std::fs::write(&marker, b"1").unwrap();
+    journal.save(&fixture.checkpoint).unwrap();
+    assert!(!marker.exists());
+    assert!(stamp() == settled);
 }
 
 #[test]

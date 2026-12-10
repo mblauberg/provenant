@@ -1933,6 +1933,32 @@ impl FileJournal {
             .atomic_write(&name, ".graph-name.", b"reserved\n", PublishMode::Replace)?
             .require_durable()
             .map_err(JournalError::DurabilityUnconfirmed)?;
+        self.check_peer_origin(true)
+    }
+
+    /// Finish a save whose checkpoint equals the stored one. Nothing is
+    /// published, but the effects an interrupted publication may have left
+    /// undone converge: the pending marker agrees with the stored state, and
+    /// the directory is synced, so a repeated save never claims a durability
+    /// an earlier `DurabilityUnconfirmed` save lacked.
+    fn confirm_unchanged(&self, stored: &StoredCheckpoint) -> Result<(), JournalError> {
+        self.check_peer_origin(false)?;
+        let markers = open_or_create(&self.directory, OsStr::new("pending"))?;
+        if stored_pending(stored) {
+            if !entry_exists(&markers, &pending_marker_name(&self.graph_id))? {
+                write_pending_marker(&markers, &self.graph_id)?;
+            }
+        } else {
+            remove_pending_marker(&markers, &self.graph_id)?;
+        }
+        self.directory
+            .sync()
+            .map_err(JournalError::DurabilityUnconfirmed)
+    }
+
+    /// Refuse a peer-origin key that differs from the retained one. With
+    /// `publish`, a missing retained key is written; without it the check only reads.
+    fn check_peer_origin(&self, publish: bool) -> Result<(), JournalError> {
         if let Some(origin) = self
             .execution
             .as_ref()
@@ -1949,6 +1975,9 @@ impl FileJournal {
                     }
                 }
                 Err(error) if error.is_not_found() => {
+                    if !publish {
+                        return Ok(());
+                    }
                     let bytes = CanonicalV1::bytes(&origin)?;
                     self.directory
                         .atomic_write(
@@ -1963,7 +1992,9 @@ impl FileJournal {
                 Err(error) => return Err(error.into()),
             }
             #[cfg(test)]
-            inject_crash(CrashPoint::PeerOrigin);
+            if publish {
+                inject_crash(CrashPoint::PeerOrigin);
+            }
         }
         Ok(())
     }
@@ -2073,8 +2104,20 @@ impl GraphJournal for FileJournal {
             if bytes.as_bytes().len() as u64 > MAX_CHECKPOINT_BYTES {
                 return Err(JournalError::TooLarge);
             }
-            self.reserve_name()?;
             let previous = load_checkpoint(&self.directory, &self.graph_id)?;
+            // A save that changes nothing publishes nothing: no event, no
+            // rewritten checkpoint or reservation, no observation. A waiter
+            // watches those files, so rewriting them wakes the waiter that
+            // read them. The reservation is already in place, because a
+            // stored checkpoint exists only after its first publication.
+            if previous.as_ref().is_some_and(|previous| {
+                previous.schema_version == stored.schema_version
+                    && previous.digest == stored.digest
+                    && previous.extra == stored.extra
+            }) {
+                return self.confirm_unchanged(&stored);
+            }
+            self.reserve_name()?;
             events::append_changes(
                 &self.directory,
                 &self.graph_id,
