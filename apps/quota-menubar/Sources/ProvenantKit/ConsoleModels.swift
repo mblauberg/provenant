@@ -196,15 +196,7 @@ public struct Trace: Decodable, Equatable, Sendable {
     public let run: String?
 }
 
-public struct LinkedRequest: Decodable, Equatable, Sendable, Identifiable {
-    public let id: String
-    public let revision: UInt64?
-    public let state: String?
-    public let title: String?
-}
-
 public struct DetailCoverage: Decodable, Equatable, Sendable {
-    public let linkedInboxRequests: String?
     public let nested: String?
     public let peer: String?
 }
@@ -224,14 +216,12 @@ public struct AttemptDetail: Decodable, Equatable, Sendable {
     public let usageCoverage: UsageCoverage?
     public let trace: Trace?
     public let artifacts: [Artifact]?
-    public let linkedInboxRequests: [LinkedRequest]?
     public let coverage: DetailCoverage?
 
     public var isFound: Bool { status == "found" }
 }
 
 public struct OverviewCounts: Decodable, Equatable, Sendable {
-    public let needsYou: UInt64?
     public let running: UInt64?
     public let attention: UInt64?
 }
@@ -250,7 +240,6 @@ public enum CoverageNotice: Equatable, Hashable, Sendable {
 }
 
 public struct OverviewCoverage: Decodable, Equatable, Sendable {
-    public let inbox: String?
     public let runs: String?
     public let nestedRuns: String?
     public let scope: String?
@@ -258,10 +247,6 @@ public struct OverviewCoverage: Decodable, Equatable, Sendable {
     /// What the overview could not see, as plain phrases at the right level.
     public var notices: [CoverageNotice] {
         var result: [CoverageNotice] = []
-        if let inbox, inbox != "complete", inbox != "empty" {
-            result.append(inbox == "partial" ? .info("Some requests may be missing from these counts.")
-                          : .warning("Inbox requests are unavailable here."))
-        }
         if let runs, runs != "complete", runs != "empty" {
             result.append(runs == "partial" ? .info("Some runs may be missing from these counts.")
                           : .warning("Run state is unavailable here."))
@@ -274,14 +259,6 @@ public struct OverviewCoverage: Decodable, Equatable, Sendable {
         guard nestedRuns == "unavailable" else { return nil }
         return "Nested runs are not included here."
     }
-}
-
-public struct NeedsYouEntry: Decodable, Equatable, Sendable, Identifiable {
-    public let id: String
-    public let title: String
-    public let chairSessionId: String?
-    public let projectId: String?
-    public let projectLabel: String?
 }
 
 /// `console overview` (data version 2). A null count means the CLI could not count it.
@@ -308,7 +285,6 @@ public struct OverviewLane: Decodable, Equatable, Sendable, Identifiable {
 public struct Overview: Decodable, Equatable, Sendable {
     public let counts: OverviewCounts
     public let coverage: OverviewCoverage
-    public let needsYou: [NeedsYouEntry]
     public let lanes: [OverviewLane]
 }
 
@@ -458,7 +434,6 @@ public struct QuotaHistory: Decodable, Equatable, Sendable {
 /// The owner's change generations. A nil part is unknown, never zero.
 public struct Generations: Decodable, Equatable, Sendable {
     public var epoch: UInt64?
-    public var inbox: UInt64?
     public var board: UInt64?
     public var chair: UInt64?
     public var quota: UInt64?
@@ -470,7 +445,7 @@ public struct Generations: Decodable, Equatable, Sendable {
     /// The JSON object `console changes --since` takes: every key present, unknown parts null.
     public var sinceArgument: String {
         func part(_ key: String, _ value: UInt64?) -> String { "\"\(key)\":\(value.map(String.init) ?? "null")" }
-        return "{" + [part("epoch", epoch), part("inbox", inbox), part("board", board), part("chair", chair),
+        return "{" + [part("epoch", epoch), part("board", board), part("chair", chair),
                       part("quota", quota), part("configuration", configuration), part("runs", runs)].joined(separator: ",") + "}"
     }
 }
@@ -480,7 +455,6 @@ public struct ChangedScopes: Decodable, Equatable, Sendable {
     public let board: Bool?
     public let chair: Bool?
     public let configuration: Bool?
-    public let inbox: Bool?
     public let quota: Bool?
     public let runs: Bool?
 }

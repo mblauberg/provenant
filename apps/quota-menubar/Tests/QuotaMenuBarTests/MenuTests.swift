@@ -153,57 +153,27 @@ final class MenuTests: XCTestCase {
         XCTAssertEqual(rows.filter(\.hidden).map(\.shortcut), ["r", "q"])
     }
 
-    func testOverviewLeadsWithThreeRequestsAndUsefulLabels() throws {
+    func testOverviewLeadsWithLanesAndUsefulLabels() throws {
         let json = """
         {"schema_version":2,"command":"console overview","status":"ok","data":{
-          "needs_you":[
-            {"id":"1","title":"First","project_label":"Project","task_label":null,"created_at":"2026-01-01T00:00:00Z"},
-            {"id":"2","title":"Second","project_label":null,"task_label":null},
-            {"id":"3","title":"Third","project_label":"Other","task_label":null},
-            {"id":"4","title":"Fourth","project_label":null,"task_label":null}],
           "lanes":[{"task_label":"task","key":{"graph":"build-menu","node":"task","attempt":1},"project_label":"Project","state":"running","attention":false,"attempt_id":"abc","queued_at":"2026-01-01T00:00:00Z"},
                    {"task_label":null,"key":{"graph":"review-menu","node":"task--writer","attempt":2},"project_label":null,"state":"terminal","attention":true}],
-          "counts":{"needs_you":4,"running":1,"attention":1},
-          "coverage":{"scope":"local","inbox":"partial","runs":"complete","nested_runs":"unavailable"}}}
+          "counts":{"running":1,"attention":1},
+          "coverage":{"scope":"local","runs":"complete","nested_runs":"unavailable"}}}
         """
         let overview = try ConsoleOverview.decode(Data(json.utf8))
         let report = try fixture()
         let menu = QuotaMenu.entries(report: report, error: nil, updatedAt: nil, refreshing: false,
                                      stateRoot: URL(fileURLWithPath: "/tmp"), now: report.generatedAt, overview: overview)
-        XCTAssertTrue(menu.contains(.header("At least 4 needs you")))
+        XCTAssertTrue(menu.contains(.header("1 running · 1 attention")))
         let rows = items(menu)
-        XCTAssertEqual(Array(rows.prefix(3).map(\.title)), ["First", "Second", "Third"])
-        XCTAssertTrue(rows[0].subtitle?.hasPrefix("Project · ") == true)
-        XCTAssertEqual(rows[0].action, .open(try XCTUnwrap(URL(string: "provenant-console://request/1"))))
         XCTAssertEqual(rows.first { $0.title == "build-menu" }?.action, .open(try XCTUnwrap(URL(string: "provenant-console://attempt/abc"))))
-        XCTAssertNil(rows[1].subtitle)
         XCTAssertTrue(rows.first { $0.title == "build-menu" }?.subtitle?.hasPrefix("Project · Running · ") == true)
         XCTAssertEqual(rows.first { $0.title == "review-menu · task--writer · attempt 2" }?.subtitle, "Needs attention")
-        XCTAssertTrue(menu.contains(.note("1 more · use provenant inbox", nil)))
-        XCTAssertTrue(menu.contains(.note("Local inbox: partial", .orange)))
         let failed = QuotaMenu.overviewEntries(overview, error: "offline", updatedAt: report.generatedAt, now: report.generatedAt)
-        XCTAssertFalse(items(failed).contains { $0.title == "First" })
-        XCTAssertLessThan(try XCTUnwrap(rows.firstIndex { $0.title == "First" }),
+        XCTAssertFalse(items(failed).contains { $0.title == "build-menu" })
+        XCTAssertLessThan(try XCTUnwrap(rows.firstIndex { $0.title == "build-menu" }),
                           try XCTUnwrap(rows.firstIndex { $0.title == "Claude" }))
-    }
-
-    func testInboxCountReflectsCoverageAndNull() throws {
-        func heading(_ coverage: String, _ count: Int?) -> String? {
-            let overview = ConsoleOverview(needsYou: [], lanes: [],
-                counts: .init(needsYou: count, running: 0, attention: 0),
-                coverage: .init(scope: "local", inbox: coverage, runs: "complete", nestedRuns: "unavailable"))
-            return QuotaMenu.overviewEntries(overview, error: nil, updatedAt: nil, now: Date()).compactMap {
-                if case .header(let title) = $0 { title } else { nil }
-            }.first
-        }
-        XCTAssertEqual(heading("complete", 0), "0 needs you")
-        XCTAssertEqual(heading("partial", 2), "At least 2 needs you")
-        XCTAssertEqual(heading("partial", nil), "Needs you unavailable")
-        XCTAssertEqual(heading("unavailable", nil), "Needs you unavailable")
-        XCTAssertEqual(heading("incompatible", nil), "Needs you unavailable")
-        // An inconsistent response must never make an unavailable source look complete.
-        XCTAssertEqual(heading("unavailable", 2), "Needs you unavailable")
-        XCTAssertEqual(heading("incompatible", 2), "Needs you unavailable")
     }
 
     func testSpentAccountsAreFolded() throws {
@@ -213,19 +183,19 @@ final class MenuTests: XCTestCase {
         XCTAssertEqual(items(try XCTUnwrap(spent.submenu)).map(\.title), ["Antigravity"])
     }
 
-    func testUnavailableOverviewIsNotAnEmptyInbox() throws {
+    func testUnavailableOverviewIsReportedWithoutLanes() throws {
         let menu = QuotaMenu.overviewEntries(nil, error: "failed", updatedAt: nil, now: Date())
         XCTAssertEqual(items(menu).first?.title, "Overview unavailable")
-        XCTAssertFalse(menu.contains(.header("0 needs you")))
+        XCTAssertFalse(menu.contains { if case .header = $0 { true } else { false } })
     }
 
     func testObservationShortfallAndReadFailureBothRemainVisible() {
-        let overview = ConsoleOverview(needsYou: [], lanes: [],
-            counts: .init(needsYou: 0, running: 0, attention: 0),
-            coverage: .init(scope: "local", inbox: "complete", runs: "complete", nestedRuns: "unavailable"))
+        let overview = ConsoleOverview(lanes: [],
+            counts: .init(running: 0, attention: 0),
+            coverage: .init(scope: "local", runs: "complete", nestedRuns: "unavailable"))
         let menu = QuotaMenu.overviewEntries(overview, error: "read failed", updatedAt: Date(timeIntervalSince1970: 0),
                                              now: Date(timeIntervalSince1970: 60), observationError: "Watch limit reached")
-        XCTAssertFalse(menu.contains(.header("0 needs you")))
+        XCTAssertFalse(menu.contains { if case .header = $0 { true } else { false } })
         XCTAssertNotNil(items(menu).first { $0.title == "Overview unavailable" })
         XCTAssertEqual(items(menu).first { $0.title == "Overview observation limited" }?.subtitle, "Watch limit reached")
     }

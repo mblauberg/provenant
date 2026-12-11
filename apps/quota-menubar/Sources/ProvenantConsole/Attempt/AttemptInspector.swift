@@ -2,7 +2,7 @@ import ProvenantDesign
 import ProvenantKit
 import SwiftUI
 
-/// Attempt detail in the window's inspector: status, routes, timings, usage, artifacts, linked requests, and the
+/// Attempt detail in the window's inspector: status, routes, timings, usage, artifacts, and the
 /// text of the result or prompt.
 struct AttemptInspector: View {
     @Bindable var console: ConsoleModel
@@ -29,7 +29,7 @@ struct AttemptInspector: View {
     }
 
     private func found(_ detail: AttemptDetail) -> some View {
-        let now = console.inbox.displayNow
+        let now = console.displayNow
         let heading = console.heading(detail.laneId.attemptId)
         return ScrollView {
             VStack(alignment: .leading, spacing: Space.large) {
@@ -44,7 +44,6 @@ struct AttemptInspector: View {
                 timings(detail.timings, now: now)
                 usage(detail)
                 artifacts(detail.artifacts ?? [])
-                linked(detail.linkedInboxRequests ?? [])
                 outputSection
                 trace(detail)
             }
@@ -100,23 +99,6 @@ struct AttemptInspector: View {
                     }
                     .accessibilityElement(children: .combine)
                     .accessibilityLabel("\(artifact.name), \(artifact.present ? "present" : "not present")")
-                }
-            }
-        }
-    }
-
-    @ViewBuilder private func linked(_ requests: [LinkedRequest]) -> some View {
-        if !requests.isEmpty {
-            Block("Linked requests") {
-                ForEach(requests) { request in
-                    Button {
-                        console.inbox.show(.all)
-                        console.inbox.selection = request.id
-                        console.show(.inbox)
-                    } label: {
-                        Label(request.title ?? request.id, systemImage: "tray")
-                    }
-                    .buttonStyle(.link)
                 }
             }
         }

@@ -4,7 +4,7 @@ import ProvenantKit
 import SwiftUI
 
 /// `provenant-console --render <screen> <out.png> --fixtures <dir> [--dark] [--now ISO] [--size WxH] [--scale N]`
-/// draws a screen offscreen from recorded CLI output, without running the CLI. `screen` is `overview`, `inbox`,
+/// draws a screen offscreen from recorded CLI output, without running the CLI. `screen` is `overview`,
 /// `runs`, `tree`, `detail` (the attempt inspector on its own: an offscreen window cannot draw the live inspector pane), `quota`, `chairs` or `search`. The fixtures
 /// directory holds the recordings in `Tests/ProvenantTestSupport/Fixtures`. Without `--now`, the clock is the
 /// newest observation in those recordings: it stays deterministic but never puts a saved session in the future.
@@ -83,13 +83,12 @@ enum Render {
     @MainActor struct Job {
         let screen: String, output: String, fixtures: URL, dark: Bool, now: Date, size: NSSize, scale: Int
 
-        /// The recording for a command: `console board` reads `console-board.json`, `inbox` reads `inbox-console.json`.
+        /// The recording for a command: `console board` reads `console-board.json`.
         func client() -> CLIClient {
             CLIClient { arguments, _ in
                 let name: String
                 switch arguments.first {
                 case "console", "quota": name = arguments.prefix(2).joined(separator: "-")
-                case "inbox": name = "inbox-console"
                 default: name = arguments.first ?? ""
                 }
                 let isOutput = arguments.first == "output"
@@ -107,7 +106,6 @@ enum Render {
             for destination in Destination.numbered { await console.load(destination) }
             switch screen {
             case "overview": console.select(.overview)
-            case "inbox": console.select(.inbox(.all))
             case "runs": console.select(.runs)
             case "tree":
                 console.select(.runs)
