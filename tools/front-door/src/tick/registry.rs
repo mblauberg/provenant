@@ -329,7 +329,9 @@ pub(super) fn run_tasks<V: TickTask + 'static>(
                                     .stack_size(provenant_fabric_runtime::graph::GRAPH_STACK_BYTES)
                                     .spawn(move || {
                                         let _guard = guard;
-                                        let started = clock.mono_now();
+                                        // The worker may outlive this call (an overrunning task), so it
+                                        // measures its own elapsed time rather than borrowing the clock.
+                                        let started = std::time::Instant::now();
                                         let cpu_started =
                                             provenant_os::sys::resources::thread_cpu_micros();
                                         let result =
@@ -337,10 +339,10 @@ pub(super) fn run_tasks<V: TickTask + 'static>(
                                                 || task.run(TaskContext { wall, deadline }),
                                             ));
                                         let cost = Cost {
-                                            wall_micros: clock
-                                                .mono_now()
-                                                .as_micros()
-                                                .saturating_sub(started.as_micros()),
+                                            wall_micros: u64::try_from(
+                                                started.elapsed().as_micros(),
+                                            )
+                                            .unwrap_or(u64::MAX),
                                             cpu_micros:
                                                 provenant_os::sys::resources::thread_cpu_micros()
                                                     .saturating_sub(cpu_started),
