@@ -22,8 +22,6 @@ struct OverviewView: View {
         let counts = snapshot.overview.counts
         return VStack(spacing: 0) {
             HStack(alignment: .top, spacing: Space.large) {
-                Metric(Self.count(counts.needsYou ?? UInt64(snapshot.needsYou.count)), "Needs you", symbol: "tray.full",
-                       tone: snapshot.needsYou.isEmpty ? .neutral : .caution)
                 Metric(Self.count(counts.running), "Running", symbol: "bolt.horizontal", tone: .active)
                 Metric(Self.count(counts.attention), "Needs attention", symbol: "exclamationmark.triangle",
                        tone: (counts.attention ?? 0) > 0 ? .caution : .neutral)
@@ -42,15 +40,6 @@ struct OverviewView: View {
 
     private func list(_ snapshot: OverviewSnapshot) -> some View {
         List {
-            Section("Needs you") {
-                if snapshot.needsYou.isEmpty {
-                    Text("Nothing is waiting on you.").foregroundStyle(.secondary)
-                }
-                ForEach(snapshot.needsYou) { row in
-                    Button { open(row) } label: { NeedsYouLine(row: row) }
-                        .buttonStyle(.plain)
-                }
-            }
             Section("Lanes in progress") {
                 if snapshot.overview.lanes.isEmpty {
                     Text(Self.lanesMessage(snapshot.overview.coverage.runs))
@@ -68,12 +57,6 @@ struct OverviewView: View {
         .listStyle(.inset)
     }
 
-    private func open(_ row: NeedsYouRow) {
-        console.inbox.show(.all)
-        console.inbox.selection = row.id
-        console.show(.inbox)
-    }
-
     /// Only an unreadable store hides run state. `partial` still reports a
     /// valid lower bound, and `empty` is a fresh host with no lanes. A missing
     /// coverage value is unknown state, so it reads as unavailable.
@@ -89,25 +72,3 @@ struct OverviewView: View {
     static func count(_ value: UInt64?) -> String { value.map(String.init) ?? "–" }
 }
 
-private struct NeedsYouLine: View {
-    let row: NeedsYouRow
-
-    var body: some View {
-        HStack(spacing: Space.small) {
-            Image(systemName: row.blocking ? "exclamationmark.octagon.fill" : "questionmark.bubble")
-                .foregroundStyle(row.blocking ? Color.orange : Color.secondary)
-                .frame(width: 20)
-                .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(row.title)
-                Text([row.kind?.title, row.blocking ? "Blocking" : nil, row.project].compactMap { $0 }.joined(separator: " · "))
-                    .font(.caption).foregroundStyle(.secondary)
-            }
-            Spacer(minLength: 0)
-            Image(systemName: "chevron.right").font(.caption).foregroundStyle(.tertiary).accessibilityHidden(true)
-        }
-        .contentShape(Rectangle())
-        .accessibilityElement(children: .combine)
-        .accessibilityHint("Opens the request in the Inbox")
-    }
-}

@@ -9,7 +9,6 @@ import ProvenantKit
 final class ConsoleModel {
     /// The one CLI client the screens and the change watcher share, so the CLI is looked up once.
     let client: ConsoleClient
-    let inbox: InboxModel
     let overview: OverviewModel
     let runs: RunsModel
     let quota: QuotaPanelModel
@@ -19,18 +18,14 @@ final class ConsoleModel {
 
     private(set) var item: SidebarItem
     var inspectorShown = false
-    /// Whether the Inbox row shows its filters and projects.
-    var inboxExpanded = true
-    var searchScope: SearchScope = .requests {
-        didSet { if searchScope != oldValue { syncInboxSearch() } }
-    }
-    var searchText = "" {
-        didSet { if searchText != oldValue { syncInboxSearch() } }
-    }
-    /// True while the system search field is open. Navigation keys stand aside for typing.
-    var searching = false {
-        didSet { inbox.searching = searching }
-    }
+    var searchScope: SearchScope = .results
+    var searchText = ""
+    /// True while the system search field is open.
+    var searching = false
+    private let clock: () -> Date
+
+    /// The clock the screens use for relative ages. It is the injected `now`, never a timer.
+    var displayNow: Date { clock() }
 
     /// Destinations whose data is older than the last known change, or was never read.
     private(set) var stale = Set(Destination.allCases)
@@ -40,10 +35,10 @@ final class ConsoleModel {
     var destination: Destination { item.destination }
 
     init(cli: CLIClient = CLIClient(), now: @escaping () -> Date = { .now }, defaults: UserDefaults? = nil) {
-        let console = ConsoleClient(cli: cli), inboxClient = InboxClient(cli: cli)
+        let console = ConsoleClient(cli: cli)
         client = console
-        inbox = InboxModel(client: inboxClient, now: now)
-        overview = OverviewModel(console: console, inbox: inboxClient, now: now)
+        clock = now
+        overview = OverviewModel(console: console, now: now)
         runs = RunsModel(client: console, now: now)
         quota = QuotaPanelModel(client: console, now: now)
         chairs = ChairsModel(client: console, now: now)
@@ -65,33 +60,18 @@ final class ConsoleModel {
     /// then await one fresh read before selecting the linked row.
     private func updateSelection(_ item: SidebarItem) -> Destination? {
         self.item = item
-        // Request search belongs to the Inbox; elsewhere the field defaults to searching results.
-        if item.destination == .inbox { if searchScope != .requests, searchText.isEmpty { searchScope = .requests } }
-        else if item.destination != .search, searchScope == .requests { searchScope = .results }
-        if case .inbox(let scope) = item { inbox.show(scope) }
         if item.destination != .search { defaults?.set(item.destination.rawValue, forKey: Self.defaultsKey) }
         return stale.contains(item.destination) ? item.destination : nil
     }
 
     func show(_ destination: Destination) {
-        // Returning to the Inbox keeps the filter or project the person chose there.
-        if destination == .inbox, self.destination == .inbox { return }
-        select(destination == .inbox ? .inbox(inbox.scope) : SidebarItem(destination))
+        select(SidebarItem(destination))
     }
 
     /// Opens the inspector on an attempt.
     func showAttempt(_ id: String) {
         inspectorShown = true
         Task { await attempt.show(id) }
-    }
-
-    /// Opens a live request from a menu-bar link against a fresh inbox read.
-    func openRequest(_ id: String) async {
-        searchText = ""
-        stale.insert(.inbox)
-        _ = updateSelection(.inbox(.all))
-        await load(.inbox)
-        if inbox.visibleRequests.contains(where: { $0.id == id }) { inbox.selection = id }
     }
 
     /// Opens an attempt in the inspector and brings its Runs context forward.
@@ -116,7 +96,6 @@ final class ConsoleModel {
     var refreshing: Bool {
         switch destination {
         case .overview: overview.reader.loading
-        case .inbox: inbox.refreshing
         case .runs: runs.isLoading
         case .quota: quota.reader.loading
         case .chairs: chairs.reader.loading
@@ -128,7 +107,6 @@ final class ConsoleModel {
         stale.remove(destination)
         switch destination {
         case .overview: await overview.refresh()
-        case .inbox: await inbox.refresh()
         case .runs: await runs.refresh()
         case .quota: await quota.refresh()
         case .chairs: await chairs.refresh()
@@ -141,7 +119,6 @@ final class ConsoleModel {
     func apply(_ changes: ChangedScopes) {
         func moved(_ value: Bool?) -> Bool { value != false }
         var hit = Set<Destination>()
-        if moved(changes.inbox) { hit.formUnion([.inbox, .overview]) }
         if moved(changes.runs) || moved(changes.board) { hit.formUnion([.runs, .overview, .search]) }
         if moved(changes.chair) { hit.insert(.chairs) }
         if moved(changes.quota) { hit.insert(.quota) }
@@ -153,23 +130,14 @@ final class ConsoleModel {
 
     // MARK: Search
 
-    /// Return in the search field. Request search is live already; prompt and result search read the CLI.
+    /// Return in the search field. Prompt and result search read the CLI.
     func submitSearch() {
-        guard let part = searchScope.part else {
-            if destination != .inbox { select(.inbox(inbox.scope)) }
-            return
-        }
         guard !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         select(.search)
-        Task { await search.run(searchText, part: part) }
+        Task { await search.run(searchText, part: searchScope.part) }
     }
 
     func beginSearch() { searching = true }
-
-    /// Request search narrows the Inbox as it is typed; the other scopes leave it alone.
-    private func syncInboxSearch() {
-        inbox.searchText = searchScope == .requests ? searchText : ""
-    }
 }
 
 extension ConsoleModel {

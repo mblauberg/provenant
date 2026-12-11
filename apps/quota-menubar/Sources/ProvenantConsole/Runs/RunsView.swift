@@ -79,7 +79,7 @@ struct RunsView: View {
                 .disabled(runs.mode == .tree)
             Spacer(minLength: Space.small)
             if runs.isLoading { ProgressView().controlSize(.mini).accessibilityLabel("Refreshing") }
-            else if let at = runs.board.loadedAt { Text("Updated \(Stamp.relative(at, now: console.inbox.displayNow))") }
+            else if let at = runs.board.loadedAt { Text("Updated \(Stamp.relative(at, now: console.displayNow))") }
         }
         .font(.caption)
         .foregroundStyle(.secondary)

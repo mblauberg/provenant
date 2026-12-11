@@ -40,7 +40,7 @@ paths, fixed timestamps) and passes it to the same pure projection functions
 in `provenant_cli::console::projection` that the owner commands call. This
 includes row, node, edge, artifact, timing, filter, snapshot and result-evidence
 projection, including sealed Git diagnostics on full results; sessions and projects use their real wire types. The envelope is
-the real `CommandResult` wire type. Quota, inbox and answer fixtures re-serialise
+the real `CommandResult` wire type. Quota fixtures re-serialise
 their real wire types directly. No console projection row is hand-written in
 the generator, and no live CLI capture belongs in the checkout. Regenerate
 after any wire or projection change from the repository
@@ -69,8 +69,8 @@ swift build
 ```
 
 The menu render approximates native menu chrome. The observation benchmark and
-its usage are in `Fixtures/bench/hook.py`; use disposable state when measuring
-answer delivery.
+its usage are in `Fixtures/bench/hook.py`; use disposable state when running
+it.
 
 ## Start at login
 

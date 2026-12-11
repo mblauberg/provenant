@@ -115,7 +115,7 @@ enum QuotaMenu {
             .separator,
             .item(MenuItemSpec(title: "Refresh", icon: .symbol("arrow.clockwise"), enabled: !refreshing, action: .refresh)),
             .item(MenuItemSpec(title: "Open Console",
-                               subtitle: consoleURL == nil ? "Console is not installed yet · use provenant inbox" : nil,
+                               subtitle: consoleURL == nil ? "Console is not installed yet" : nil,
                                icon: .symbol("macwindow"), enabled: consoleURL != nil,
                                action: consoleURL == nil ? nil : .openConsole)),
             .item(MenuItemSpec(title: "Settings", icon: .symbol("slider.horizontal.3"), submenu:
@@ -147,27 +147,8 @@ enum QuotaMenu {
                                 observationError: String? = nil) -> [MenuEntry] {
         var entries: [MenuEntry] = []
         if let overview, error == nil {
-            let requests = overview.needsYou.filter { request in
-                guard let date = Stamp.parse(request.deadline) else { return true }
-                return date > now
-            }
-            let count: String
-            switch (overview.coverage.inbox, overview.counts.needsYou.map { max(0, $0 - (overview.needsYou.count - requests.count)) }) {
-            case ("complete", .some(let value)): count = "\(value) needs you"
-            case ("partial", .some(let value)): count = "At least \(value) needs you"
-            default: count = "Needs you unavailable"
-            }
-            entries += [.separator, .header(count)]
-            entries += requests.prefix(3).map { request in
-                let context = [request.projectLabel, request.taskLabel, age(request.createdAt, now: now)].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
-                return .item(MenuItemSpec(title: clip(request.title ?? "Untitled request"), subtitle: context.isEmpty ? nil : clip(context),
-                                          icon: .mark("questionmark", .blue), action: target("request", request.id)))
-            }
-            if requests.count > 3 {
-                entries.append(.note("\(requests.count - 3) more · use provenant inbox", nil))
-            }
+            entries.append(.separator)
             if overview.coverage.runs != "complete" { entries.append(.note("Local runs: \(overview.coverage.runs)", .orange)) }
-            if overview.coverage.inbox != "complete" { entries.append(.note("Local inbox: \(overview.coverage.inbox)", .orange)) }
             if !overview.lanes.isEmpty {
                 let running = overview.counts.running.map(String.init) ?? "?"
                 let attention = overview.counts.attention.map(String.init) ?? "?"

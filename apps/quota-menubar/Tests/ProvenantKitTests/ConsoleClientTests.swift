@@ -22,9 +22,6 @@ final class ConsoleClientTests: XCTestCase {
         let overview = try await console.overview()
         XCTAssertEqual(overview.counts.running, 0)
         XCTAssertEqual(overview.counts.attention, 0)
-        XCTAssertEqual(overview.counts.needsYou, 1)
-        XCTAssertEqual(overview.needsYou.map(\.title), ["Review console"])
-        XCTAssertEqual(overview.needsYou.first?.projectLabel, "project")
         // Nested runs are out of scope by design: a quiet footnote, never a coverage warning.
         XCTAssertEqual(overview.coverage.notices, [])
         XCTAssertEqual(overview.coverage.nestedRunsFootnote, "Nested runs are not included here.")
@@ -36,12 +33,12 @@ final class ConsoleClientTests: XCTestCase {
             decoder.keyDecodingStrategy = .convertFromSnakeCase
             return try decoder.decode(OverviewCoverage.self, from: Data(json.utf8))
         }
-        let partial = try coverage(#"{"inbox":"complete","runs":"partial","nested_runs":"unavailable"}"#)
+        let partial = try coverage(#"{"runs":"partial","nested_runs":"unavailable"}"#)
         XCTAssertEqual(partial.notices, [.info("Some runs may be missing from these counts.")])
         XCTAssertEqual(partial.nestedRunsFootnote, "Nested runs are not included here.")
-        let unavailable = try coverage(#"{"inbox":"complete","runs":"unavailable","nested_runs":"unavailable"}"#)
+        let unavailable = try coverage(#"{"runs":"unavailable","nested_runs":"unavailable"}"#)
         XCTAssertEqual(unavailable.notices, [.warning("Run state is unavailable here.")])
-        let complete = try coverage(#"{"inbox":"complete","runs":"complete","nested_runs":"unavailable"}"#)
+        let complete = try coverage(#"{"runs":"complete","nested_runs":"unavailable"}"#)
         XCTAssertTrue(complete.notices.isEmpty)
     }
 
@@ -49,8 +46,8 @@ final class ConsoleClientTests: XCTestCase {
         let decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase
         let json = #"""
-        {"coverage":{"inbox":"complete","runs":"complete","nested_runs":"unavailable","scope":"local"},
-         "counts":{},"needs_you":[],
+        {"coverage":{"runs":"complete","nested_runs":"unavailable","scope":"local"},
+         "counts":{},
          "lanes":[{"project_id":"p","project_label":"P","attempt_id":"a1","task_label":"task",
                    "key":{"attempt":1,"graph":"lane-default","node":"task","project":"p"},
                    "state":"running","attention":false},
@@ -249,13 +246,12 @@ final class ConsoleClientTests: XCTestCase {
         let (console, replay) = client([(["console", "changes"], "console-changes", 0)])
         let first = try await console.changes()
         XCTAssertNil(first.changed.runs)
-        XCTAssertNil(first.changed.inbox)
         XCTAssertEqual(first.generations.board, 14)
         XCTAssertEqual(first.generations.epoch, 6872134465275348)
         _ = try await console.changes(since: first.generations)
         XCTAssertEqual(replay.recorded[0], ["console", "changes", "--json"])
         XCTAssertEqual(replay.recorded[1][3],
-                       #"{"epoch":6872134465275348,"inbox":14,"board":14,"chair":2,"quota":null,"configuration":null,"runs":null}"#)
+                       #"{"epoch":6872134465275348,"board":14,"chair":2,"quota":null,"configuration":null,"runs":null}"#)
     }
 
     func testChangesAfterARunWriteMoveBoardAndRuns() async throws {

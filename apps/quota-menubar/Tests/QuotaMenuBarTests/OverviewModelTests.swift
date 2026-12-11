@@ -11,8 +11,8 @@ final class OverviewModelTests: XCTestCase {
         var uptime: TimeInterval = 0
         let model = QuotaModel(overviewReader: { _, completion in reads.append(completion) },
                                schedule: { scheduled.append(($0, $1)) }, now: { now }, uptime: { uptime })
-        let good = ConsoleOverview(needsYou: [], lanes: [], counts: .init(needsYou: 0, running: 0, attention: 0),
-                                   coverage: .init(scope: "local", inbox: "complete", runs: "complete", nestedRuns: "unavailable"))
+        let good = ConsoleOverview(lanes: [], counts: .init(running: 0, attention: 0),
+                                   coverage: .init(scope: "local", runs: "complete", nestedRuns: "unavailable"))
 
         model.refreshLanes(force: true)
         model.refreshLanes(force: true)
@@ -45,8 +45,8 @@ final class OverviewModelTests: XCTestCase {
         var uptime: TimeInterval = 0
         let model = QuotaModel(overviewReader: { _, completion in reads.append(completion) },
                                schedule: { scheduled.append(($0, $1)) }, uptime: { uptime }, panelOpen: false)
-        let overview = ConsoleOverview(needsYou: [], lanes: [], counts: .init(needsYou: 0, running: 0, attention: 0),
-                                       coverage: .init(scope: "local", inbox: "complete", runs: "complete", nestedRuns: "unavailable"))
+        let overview = ConsoleOverview(lanes: [], counts: .init(running: 0, attention: 0),
+                                       coverage: .init(scope: "local", runs: "complete", nestedRuns: "unavailable"))
         model.refreshLanes(force: true)
         reads.removeFirst()((nil, .success(overview)))
         // Activity while the menu is closed waits for the closed floor, measured from the last read.
@@ -121,8 +121,8 @@ final class OverviewModelTests: XCTestCase {
         var starts: [TimeInterval] = []
         let model = QuotaModel(overviewReader: { _, completion in starts.append(uptime); reads.append(completion) },
             schedule: { delay, work in jobs.append((uptime + delay, work)) }, uptime: { uptime })
-        let overview = ConsoleOverview(needsYou: [], lanes: [], counts: .init(needsYou: 0, running: 0, attention: 0),
-            coverage: .init(scope: "local", inbox: "complete", runs: "complete", nestedRuns: "unavailable"))
+        let overview = ConsoleOverview(lanes: [], counts: .init(running: 0, attention: 0),
+            coverage: .init(scope: "local", runs: "complete", nestedRuns: "unavailable"))
         model.refreshLanes(force: true)
         // Activity every 100 ms repeatedly invalidates both idle and in-flight reads.
         for step in 1...51 {
@@ -153,9 +153,9 @@ final class OverviewModelTests: XCTestCase {
         uptime = 60
         model.retryFailedOverview()
         XCTAssertEqual(reads.count, 1)
-        reads.removeFirst()((nil, .success(.init(needsYou: [], lanes: [],
-            counts: .init(needsYou: 0, running: 0, attention: 0),
-            coverage: .init(scope: "local", inbox: "complete", runs: "complete", nestedRuns: "unavailable")))))
+        reads.removeFirst()((nil, .success(.init(lanes: [],
+            counts: .init(running: 0, attention: 0),
+            coverage: .init(scope: "local", runs: "complete", nestedRuns: "unavailable")))))
         model.retryFailedOverview()
         XCTAssertTrue(reads.isEmpty)
         model.stop()
