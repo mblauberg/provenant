@@ -270,10 +270,18 @@ pub(in crate::graph) fn validate_checkpoint<R: Error + 'static, J: Error + 'stat
                     .head
                     .as_deref()
                     .is_none_or(|head| head.parse::<provenant_core::GitOid>().is_ok())
-                && progress.state == NodeState::Blocked;
+                // A CI timeout waits for checks and keeps the node Running;
+                // every other park settles it.
+                && match progress.state {
+                    NodeState::Running => {
+                        park.reason == provenant_records::graph::ParkReason::CiUnavailable
+                    }
+                    NodeState::Blocked => true,
+                    _ => false,
+                };
             if !valid {
                 return Err(bad(
-                    "delivery park intent must match the graph and a blocked node",
+                    "delivery park intent must match the graph and the node's state",
                 ));
             }
             true

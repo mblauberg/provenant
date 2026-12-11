@@ -160,16 +160,24 @@ pub fn migrate(
     if from == to {
         return Ok(record);
     }
-    match (from, to) {
-        (3, 4) => migrate_3_4(&mut record)?,
-        (4, 5) => migrate_4_5(&mut record)?,
-        _ => return Err(JournalError::BadEnvelope),
+    if from > to {
+        return Err(JournalError::BadEnvelope);
     }
-    let mut stored: StoredCheckpoint =
-        serde_json::from_value(record).map_err(|_| JournalError::BadEnvelope)?;
-    stored.schema_version = to;
-    stored.digest = checkpoint_digest(&stored.checkpoint, &stored.execution)?.to_string();
-    serde_json::to_value(stored).map_err(|_| JournalError::BadEnvelope)
+    // Apply one version at a time and re-encode between steps: a later step
+    // reads the shape the earlier one produced, as the store cut-over does.
+    for step in from..to {
+        match step {
+            3 => migrate_3_4(&mut record)?,
+            4 => migrate_4_5(&mut record)?,
+            _ => return Err(JournalError::BadEnvelope),
+        }
+        let mut stored: StoredCheckpoint =
+            serde_json::from_value(record).map_err(|_| JournalError::BadEnvelope)?;
+        stored.schema_version = step + 1;
+        stored.digest = checkpoint_digest(&stored.checkpoint, &stored.execution)?.to_string();
+        record = serde_json::to_value(stored).map_err(|_| JournalError::BadEnvelope)?;
+    }
+    Ok(record)
 }
 
 fn migrate_3_4(record: &mut serde_json::Value) -> Result<(), JournalError> {
@@ -281,10 +289,11 @@ fn rename_loop_ask_closed(value: &mut serde_json::Value) {
         serde_json::Value::String(text) if text == "loop_ask_closed" => {
             *text = "loop_paused".into();
         }
-        serde_json::Value::Object(object) => {
-            if object.get("kind").and_then(serde_json::Value::as_str) == Some("loop_ask_closed") {
-                object.insert("kind".into(), "loop_paused".into());
-            }
+        serde_json::Value::Object(object)
+            if object.get("kind").and_then(serde_json::Value::as_str)
+                == Some("loop_ask_closed") =>
+        {
+            object.insert("kind".into(), "loop_paused".into());
         }
         _ => {}
     }

@@ -66,7 +66,12 @@ fn tick_reports_unreadable_once_until_bytes_change_and_advances_another_graph()
     let plan_digest = graph::graph_plan_digest(&document)?.to_string();
     let mut checkpoint: graph::GraphCheckpoint = serde_json::from_value(serde_json::json!({
         "schema_version":2, "graph_id":"b-good", "plan_digest":plan_digest,
-        "nodes":[{"id":"choose","state":"succeeded","worktree":null,"attempts":[]}]
+        "nodes":[{"id":"choose","state":"succeeded","worktree":null,"attempts":[{
+            "key":{"graph_id":"b-good","node_id":"choose","route_index":0,"attempt":1},
+            "launched":true, "route":{"adapter":"fixture","model":"fixture/model"},
+            "state":"terminal", "attempt_ref":null, "launch_actor":"chair",
+            "outcome":"succeeded"
+        }]}]
     }))?;
     // A queued steer keeps the graph pending without any live work.
     let work_key = provenant_records::WorkKey::new(project, "b-good", "choose", 1)?;
@@ -120,7 +125,12 @@ fn tick_reports_unreadable_once_until_bytes_change_and_advances_another_graph()
         claude_config: None,
         codex_home: None,
     };
-    let first = tick_graphs(&resolved, now, &FreeWorkers, provenant_core::Deadline::at(provenant_core::MonoTime::from_micros(u64::MAX)))?;
+    let first = tick_graphs(
+        &resolved,
+        now,
+        &FreeWorkers,
+        provenant_core::Deadline::at(provenant_core::MonoTime::from_micros(u64::MAX)),
+    )?;
     assert_eq!(first.errors.len(), 1, "{:?}", first.errors);
     assert!(first.errors[0].contains("a-bad"));
     assert_eq!(first.advanced, 1);
@@ -130,18 +140,38 @@ fn tick_reports_unreadable_once_until_bytes_change_and_advances_another_graph()
     // Spec: docs/specs/state.md#graph-checkpoints-cover-persisted-text
     // The same unreadable bytes are reported once; later ticks skip them quietly
     // and the other graph is still visited without error.
-    let second = tick_graphs(&resolved, now, &FreeWorkers, provenant_core::Deadline::at(provenant_core::MonoTime::from_micros(u64::MAX)))?;
+    let second = tick_graphs(
+        &resolved,
+        now,
+        &FreeWorkers,
+        provenant_core::Deadline::at(provenant_core::MonoTime::from_micros(u64::MAX)),
+    )?;
     assert!(second.errors.is_empty(), "{:?}", second.errors);
     assert_eq!(second.advanced, 0);
-    let third = tick_graphs(&resolved, now, &FreeWorkers, provenant_core::Deadline::at(provenant_core::MonoTime::from_micros(u64::MAX)))?;
+    let third = tick_graphs(
+        &resolved,
+        now,
+        &FreeWorkers,
+        provenant_core::Deadline::at(provenant_core::MonoTime::from_micros(u64::MAX)),
+    )?;
     assert!(third.errors.is_empty(), "{:?}", third.errors);
     assert_eq!(third.advanced, 0);
     // Changed bytes are a new observation and are reported again, once.
     std::fs::write(directory.join("graph-a-bad.json"), b"invalid json, changed")?;
-    let changed = tick_graphs(&resolved, now, &FreeWorkers, provenant_core::Deadline::at(provenant_core::MonoTime::from_micros(u64::MAX)))?;
+    let changed = tick_graphs(
+        &resolved,
+        now,
+        &FreeWorkers,
+        provenant_core::Deadline::at(provenant_core::MonoTime::from_micros(u64::MAX)),
+    )?;
     assert_eq!(changed.errors.len(), 1, "{:?}", changed.errors);
     assert!(changed.errors[0].contains("a-bad"));
-    let after = tick_graphs(&resolved, now, &FreeWorkers, provenant_core::Deadline::at(provenant_core::MonoTime::from_micros(u64::MAX)))?;
+    let after = tick_graphs(
+        &resolved,
+        now,
+        &FreeWorkers,
+        provenant_core::Deadline::at(provenant_core::MonoTime::from_micros(u64::MAX)),
+    )?;
     assert!(after.errors.is_empty(), "{:?}", after.errors);
     let good = graph::FileJournal::read_checkpoint(&roots.state, project, "b-good")?
         .ok_or("missing good graph")?;
@@ -218,7 +248,12 @@ fn tick_dispatches_waiting_node_without_a_deadline() -> Result<(), Box<dyn std::
         claude_config: None,
         codex_home: None,
     };
-    let tick = tick_graphs(&resolved, clock.wall_now()?, &FreeWorkers, provenant_core::Deadline::at(provenant_core::MonoTime::from_micros(u64::MAX)))?;
+    let tick = tick_graphs(
+        &resolved,
+        clock.wall_now()?,
+        &FreeWorkers,
+        provenant_core::Deadline::at(provenant_core::MonoTime::from_micros(u64::MAX)),
+    )?;
     assert_eq!(tick.advanced, 1, "{:?}", tick.errors);
     let factory = Factory {
         context,
@@ -648,7 +683,8 @@ fn accepted_attempt_observes_stable_host_after_alias_is_renamed()
     let route =
         serde_json::from_value(serde_json::json!({"adapter":"fixture","model":"fixture/model"}))?;
     let node = || graph::NodeInput {
-        writer_dirty_preflight: false, review_launch: false,
+        writer_dirty_preflight: false,
+        review_launch: false,
         attachments: &[],
         worktree: None,
         fixture: None,

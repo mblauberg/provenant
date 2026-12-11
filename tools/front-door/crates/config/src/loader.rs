@@ -348,6 +348,15 @@ fn land_names_retired_ask(item: &Item) -> bool {
     })
 }
 
+/// Whether `path` names the fabric land policy table.
+fn is_land_table(path: &[String]) -> bool {
+    path.len() == 4
+        && path[0] == "domains"
+        && path[1] == "fabric"
+        && path[2] == "graph"
+        && path[3] == "land"
+}
+
 fn merge_table(
     target: &mut dyn toml_edit::TableLike,
     source: &dyn toml_edit::TableLike,
@@ -2030,6 +2039,14 @@ impl Overrides<'_> {
     ) {
         for (key, value) in user.iter() {
             path.push(key.into());
+            // The land policy's compiled default map is empty, so the typed
+            // projection cannot name a retired value inside it. Classify the
+            // raw table first; the whole table falls back to its defaults.
+            if is_land_table(path) && land_names_retired_ask(value) {
+                self.issue(path, "retired.land_ask");
+                path.pop();
+                continue;
+            }
             if self.replace_tables.contains(&path.join(".")) && table(value).is_some() {
                 let prefix = format!("{}.", path.join("."));
                 self.origins.retain(|name, _| !name.starts_with(&prefix));

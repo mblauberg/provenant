@@ -197,7 +197,7 @@ pub const CONSUMER_ENV: &[EnvVar] = &[
         AGENT_LABEL,
         LaneOrCaller,
         Evolving,
-        "The agent name inbox, fabric and checkpoint writes are attributed to: `lane-<attempt>` in a lane. A caller may set it to name itself.",
+        "The agent name Fabric mail and checkpoint writes are attributed to: `lane-<attempt>` in a lane. A caller may set it to name itself.",
         "every lane; when a caller leaves it unset the harness identity applies",
     ),
     var(

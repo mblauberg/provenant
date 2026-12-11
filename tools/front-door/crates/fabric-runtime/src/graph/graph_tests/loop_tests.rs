@@ -774,7 +774,7 @@ fn loop_composite_review_pins_each_repaired_commit() {
         commit: Some(commit.to_owned()),
         settlement_class: Some(provenant_records::run::SettlementClass::Completed),
         stop: None,
-    cause: None,
+        cause: None,
     };
     let mut owner = FakeOwner {
         observations: [
@@ -2027,7 +2027,7 @@ fn commit_terminal(commit: &str) -> AttemptObservation {
         commit: Some(commit.to_owned()),
         settlement_class: Some(provenant_records::run::SettlementClass::Completed),
         stop: None,
-    cause: None,
+        cause: None,
     }
 }
 
@@ -2570,7 +2570,8 @@ fn round_one_rereview_uses_verified_delta_or_widens_before_lens_selection() {
     let repaired_head = "a".repeat(40);
     document.review_base = Some(original_base.clone());
     document.schema_version = 2;
-    document.nodes[0] = serde_json::from_value(ledger_initial_review(Some(&original_head))).unwrap();
+    document.nodes[0] =
+        serde_json::from_value(ledger_initial_review(Some(&original_head))).unwrap();
     let check = serde_json::from_value(serde_json::json!({
         "id":"check","kind":"composite","access":"read_only","depends_on":["fix"],
         "source":{"type":"node","node":"fix"},
@@ -2727,10 +2728,7 @@ fn later_repair_round_uses_latest_raising_lenses() {
             serde_json::json!({"schema_version":1,"findings":findings})
         )
     };
-    let initial_security = block(
-        vec![raised("F0", "security", "boundary", "open")],
-        "FAIL",
-    );
+    let initial_security = block(vec![raised("F0", "security", "boundary", "open")], "FAIL");
     let correctness_closes = block(
         vec![raised("F1", "correctness", "constraint", "closed")],
         "FAIL",
@@ -2770,7 +2768,11 @@ fn later_repair_round_uses_latest_raising_lenses() {
     assert!(
         run.checkpoint.successful(),
         "{:?}",
-        owner.calls.iter().map(|c| c.0.node_id.clone()).collect::<Vec<_>>()
+        owner
+            .calls
+            .iter()
+            .map(|c| c.0.node_id.clone())
+            .collect::<Vec<_>>()
     );
     let calls: Vec<_> = owner
         .calls
@@ -2789,7 +2791,12 @@ fn later_repair_round_uses_latest_raising_lenses() {
             "repair--r2--check--security"
         ],
         "{:?}",
-        run.checkpoint.nodes.iter().filter(|n| n.state != NodeState::Skipped).map(|n| (&n.id, n.state)).collect::<Vec<_>>()
+        run.checkpoint
+            .nodes
+            .iter()
+            .filter(|n| n.state != NodeState::Skipped)
+            .map(|n| (&n.id, n.state))
+            .collect::<Vec<_>>()
     );
 }
 
@@ -3226,6 +3233,9 @@ fn compiled_repair_design_continuation_keeps_the_original_writer() {
         "id":"initial","access":"read_only","depends_on":["implement"],"prompt":"review","route":{"alias":"senior"},"require_findings":true
     })).unwrap();
     let mut document = review_repair_document();
+    // The compiled `review-repair` body carries a typed repair-scope gate,
+    // which is a version-2 field.
+    document.schema_version = 2;
     document.nodes = vec![GraphNode::composite(
         "delivery".into(),
         vec![],
@@ -3258,7 +3268,7 @@ fn compiled_repair_design_continuation_keeps_the_original_writer() {
         commit: Some("1".repeat(40)),
         settlement_class: Some(provenant_records::run::SettlementClass::Completed),
         stop: None,
-    cause: None,
+        cause: None,
     };
     let mut owner = repair_reviews(&[
         &finding,
@@ -3661,7 +3671,11 @@ fn compiled_repair_rechecks_new_panel_lens_after_the_next_fix() {
     assert!(
         run.checkpoint.successful(),
         "{:?} {:?}",
-        owner.calls.iter().map(|c| c.0.node_id.clone()).collect::<Vec<_>>(),
+        owner
+            .calls
+            .iter()
+            .map(|c| c.0.node_id.clone())
+            .collect::<Vec<_>>(),
         run.checkpoint
             .nodes
             .iter()

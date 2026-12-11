@@ -977,7 +977,7 @@ fn a_store_at_nineteen_migrates_to_twenty_and_drops_the_human_inbox() {
         store
             .db
             .execute(
-                "INSERT INTO coordination_operations VALUES(?1,?2,'actor',?3,'null')",
+                "INSERT INTO coordination_operations (project,id,actor,request,result) VALUES(?1,?2,'actor',?3,X'6e756c6c')",
                 params![project().to_string(), id, request],
             )
             .unwrap();
@@ -992,7 +992,7 @@ fn a_store_at_nineteen_migrates_to_twenty_and_drops_the_human_inbox() {
         store
             .db
             .execute(
-                "INSERT INTO peer_operations VALUES(?1,?2,'actor','sha256:aa',?3,?4,?5)",
+                "INSERT INTO peer_operations (project,id,actor,digest,phase,request,response) VALUES(?1,?2,'actor','sha256:aa',?3,?4,?5)",
                 params![
                     project().to_string(),
                     id,

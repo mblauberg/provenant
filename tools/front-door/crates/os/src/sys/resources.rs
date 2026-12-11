@@ -42,6 +42,30 @@ pub fn thread_cpu_micros() -> u64 {
     (usage.tv_sec.max(0) as u64) * 1_000_000 + (usage.tv_nsec.max(0) as u64) / 1_000
 }
 
+/// Resolution of the thread CPU clock in microseconds, at least one. A sampled
+/// delta can differ from the wall interval by up to this much.
+pub fn thread_cpu_resolution_micros() -> u64 {
+    clock_resolution_micros(libc::CLOCK_THREAD_CPUTIME_ID)
+}
+
+/// Resolution of the monotonic wall clock in microseconds, at least one.
+pub fn monotonic_resolution_micros() -> u64 {
+    clock_resolution_micros(libc::CLOCK_MONOTONIC)
+}
+
+fn clock_resolution_micros(clock: libc::clockid_t) -> u64 {
+    let mut resolution = std::mem::MaybeUninit::<libc::timespec>::zeroed();
+    // SAFETY: resolution is writable storage for one timespec; clock_getres
+    // keeps no pointer to it.
+    if unsafe { libc::clock_getres(clock, resolution.as_mut_ptr()) } != 0 {
+        return 1;
+    }
+    // SAFETY: a successful clock_getres filled the record.
+    let resolution = unsafe { resolution.assume_init() };
+    ((resolution.tv_sec.max(0) as u64) * 1_000_000 + (resolution.tv_nsec.max(0) as u64) / 1_000)
+        .max(1)
+}
+
 /// CPU milliseconds this process and its reaped children have used.
 pub fn cpu_millis() -> u64 {
     let used = |who| {

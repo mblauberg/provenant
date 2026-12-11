@@ -690,7 +690,16 @@ mod tests {
         .unwrap();
         assert!(outcomes[0].cost.wall_micros >= 10_000);
         assert!(outcomes[0].cost.cpu_micros > 0);
-        assert!(outcomes[0].cost.cpu_micros <= outcomes[0].cost.wall_micros);
+        // Thread CPU and wall come from different clocks, so each sampled
+        // delta carries up to one tick of its clock's resolution.
+        let resolution = provenant_os::sys::resources::thread_cpu_resolution_micros()
+            .saturating_add(provenant_os::sys::resources::monotonic_resolution_micros());
+        assert!(
+            outcomes[0].cost.cpu_micros <= outcomes[0].cost.wall_micros.saturating_add(resolution),
+            "cpu {} exceeds wall {} beyond clock resolution {resolution}",
+            outcomes[0].cost.cpu_micros,
+            outcomes[0].cost.wall_micros
+        );
     }
     #[test]
     fn task_summary_contains_every_registry_entry() {

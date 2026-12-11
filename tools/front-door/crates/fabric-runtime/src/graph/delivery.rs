@@ -73,6 +73,14 @@ pub(super) fn park_delivery_transition<R: AttemptOwner, J: GraphJournal>(
     let transition_id =
         delivery_operation("delivery-park", "park", &identity).map_err(GraphError::Canonical)?;
 
+    // A CI timeout with checks still pending is a wait, not a block: the node
+    // stays Running so its dependants keep their place while the observation
+    // replays. Every other park settles the node.
+    let park_state = if reason == provenant_records::graph::ParkReason::CiUnavailable {
+        NodeState::Running
+    } else {
+        NodeState::Blocked
+    };
     if let Some(existing) = checkpoint.nodes[node_index].delivery_park.as_ref() {
         if existing.transition_id != transition_id {
             return Err(GraphError::BadCheckpoint {
@@ -80,8 +88,8 @@ pub(super) fn park_delivery_transition<R: AttemptOwner, J: GraphJournal>(
                 invariant: "one graph node cannot replace a persisted delivery park transition",
             });
         }
-        if checkpoint.nodes[node_index].state != NodeState::Blocked {
-            checkpoint.nodes[node_index].state = NodeState::Blocked;
+        if checkpoint.nodes[node_index].state != park_state {
+            checkpoint.nodes[node_index].state = park_state;
             wake::refresh_wake(checkpoint);
             journal.save(checkpoint).map_err(GraphError::Journal)?;
         }
@@ -97,7 +105,7 @@ pub(super) fn park_delivery_transition<R: AttemptOwner, J: GraphJournal>(
         head: head.map(str::to_owned),
         evidence: bounded_evidence,
     });
-    checkpoint.nodes[node_index].state = NodeState::Blocked;
+    checkpoint.nodes[node_index].state = park_state;
     wake::refresh_wake(checkpoint);
     journal.save(checkpoint).map_err(GraphError::Journal)
 }

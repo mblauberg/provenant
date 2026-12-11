@@ -1,9 +1,11 @@
 -- Retire the human inbox. Its tables and indexes go (dropping a table drops
--- its indexes); child tables first so the foreign keys stay satisfied.
-DROP TABLE human_answer_outbox;
-DROP TABLE human_answers;
-DROP TABLE human_request_history;
-DROP TABLE human_requests;
+-- its indexes); child tables first so the foreign keys stay satisfied. IF
+-- EXISTS because the current base has already retired them, while a v19 store
+-- still has them.
+DROP TABLE IF EXISTS human_answer_outbox;
+DROP TABLE IF EXISTS human_answers;
+DROP TABLE IF EXISTS human_request_history;
+DROP TABLE IF EXISTS human_requests;
 -- Replay rows for the retired operation tag: asks, answers, closures,
 -- acknowledgements and the pre-control steer/chair-message rows. A row is only
 -- readable by replaying the same frozen request, so dropping them loses no
