@@ -60,12 +60,11 @@ pub fn hosts(globals: &provenant_cli::Globals, workers: &'static dyn WorkerObser
     }
 }
 fn peer_read_only(action: &PeerAction) -> bool {
-    use provenant_fabric_runtime::{control::ControlInput, inbox::InboxInput};
+    use provenant_fabric_runtime::control::ControlInput;
     match action {
         PeerAction::ConsoleBoard { .. }
         | PeerAction::ConsoleTree { .. }
         | PeerAction::ConsoleDetail { .. }
-        | PeerAction::ConsoleInbox { .. }
         | PeerAction::Doctor { .. }
         | PeerAction::Receipt { .. } => true,
         PeerAction::HostRead {
@@ -91,13 +90,6 @@ fn peer_read_only(action: &PeerAction) -> bool {
             ..
         } => false,
         PeerAction::Control { .. } => true,
-        PeerAction::Inbox { input, .. } => !matches!(
-            input,
-            InboxInput::Answer {
-                operation_id: Some(_),
-                ..
-            }
-        ),
         _ => false,
     }
 }
@@ -539,33 +531,6 @@ fn project_peer_output_with(
 
 const MAX_GRAPH_STEER_SUPERSEDED: usize = 32;
 
-fn peer_inbox_execute(
-    factory: &Factory,
-    input: provenant_fabric_runtime::inbox::InboxInput,
-    cancel: &CancelToken,
-) -> Result<provenant_fabric_runtime::inbox::InboxResult, provenant_fabric_runtime::inbox::InboxError>
-{
-    let context = &factory.context;
-    provenant_fabric_runtime::inbox::execute(
-        &context.roots.state,
-        &context.identity,
-        &context.config,
-        context.in_lane,
-        &factory.clock,
-        input,
-        cancel,
-        &|work, call| {
-            provenant_cli::inbox::resolve_work(
-                &context.roots.state,
-                context.identity.project,
-                work,
-                call.clock,
-                call.cancel,
-            )
-        },
-    )
-}
-
 /// Execute a control a peer sent for one of this host's graph attempts. Only a
 /// verified graph steer reaches here, so any other control is refused.
 fn peer_control_execute(
@@ -864,49 +829,6 @@ pub fn peer(
                     },
                 }
             }
-            PeerAction::Inbox { input, .. } => {
-                use provenant_fabric_runtime::inbox::{InboxInput, InboxReply};
-                if matches!(
-                    input,
-                    InboxInput::Close { .. } | InboxInput::Acknowledge { .. }
-                ) {
-                    PeerResult::Inbox {
-                        data: InboxReply::Error {
-                            extra: Default::default(),
-                            code: "OWNER_LOCAL_ONLY".into(),
-                            message: format!(
-                                "inbox owner {}: run this operation on the owner host or from the owning chair session",
-                                context.identity.host
-                            ),
-                        },
-                        extra: Default::default(),
-                    }
-                } else {
-                    let result = if matches!(input, InboxInput::Ask { .. })
-                        || (input.is_mutation() && input.operation_id().is_none())
-                    {
-                        Err(provenant_fabric_runtime::inbox::InboxError::Invalid(
-                            "peer operation",
-                        ))
-                    } else {
-                        peer_inbox_execute(&peer_factory, input.clone(), &cancel)
-                    };
-                    PeerResult::Inbox {
-                        data: match result {
-                            Ok(result) => InboxReply::Ok {
-                                extra: Default::default(),
-                                result: Box::new(result),
-                            },
-                            Err(error) => InboxReply::Error {
-                                extra: Default::default(),
-                                code: error.code().into(),
-                                message: error.to_string(),
-                            },
-                        },
-                        extra: Default::default(),
-                    }
-                }
-            }
             PeerAction::Control { input, .. } => {
                 use provenant_fabric_runtime::control::{ControlInput, ControlReply};
                 let graph_steer = matches!(
@@ -1045,26 +967,6 @@ pub fn peer(
                             },
                             extra: Default::default(),
                         },
-                    }
-                }
-            }
-            PeerAction::ConsoleInbox { state, limit, .. } => {
-                let error = |error| PeerResult::Error {
-                    data: provenant_fabric_runtime::hosts::PeerResultError {
-                        extra: Default::default(),
-                        error,
-                    },
-                    extra: Default::default(),
-                };
-                if *limit > context.config.limits.page_rows {
-                    error(FacadeError::field("limit"))
-                } else {
-                    match provenant_cli::inbox::console_inbox_page(&context.roots, *state, *limit) {
-                        Ok(data) => PeerResult::Console {
-                            data,
-                            extra: Default::default(),
-                        },
-                        Err(_) => error(FacadeError::StateCorrupt),
                     }
                 }
             }

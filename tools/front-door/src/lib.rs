@@ -103,30 +103,6 @@ fn identity() -> Result<VersionInfo, Box<dyn std::error::Error>> {
         config_schema_version: provenant_config::CONFIG_SCHEMA_VERSION,
     })
 }
-fn human_inbox(
-    command: provenant_cli::inbox::HumanCommand,
-    path: &str,
-    globals: &provenant_cli::Globals,
-) -> u8 {
-    match roots::resolve(globals, Workspace::Project, Product::Required) {
-        Ok(resolved) => provenant_cli::inbox::run(
-            command,
-            path,
-            globals,
-            &resolved.roots,
-            &resolved.home,
-            &resolved.project,
-        ),
-        Err(error) => fail(
-            path,
-            Outcome::Error,
-            "ROOT",
-            &error.to_string(),
-            REPAIR_ROOT,
-            globals,
-        ),
-    }
-}
 fn control(
     command: provenant_cli::steer::ControlCommand,
     path: &str,

@@ -564,20 +564,6 @@ fn priority_selection_failure_uses_compiled_default() -> TestResult {
             Some(provenant_records::run::DEFAULT_BUILD_HEAVY_PRIORITY)
         )]
     );
-    let key = store.record(id, &call)?.key;
-    let selector = WorkSelector {
-        project: store.context.project_id,
-        graph: key.graph().to_owned(),
-        node: Some(key.node().to_owned()),
-        attempt: Some(id),
-        repository: None,
-        head: None,
-    };
-    let host = store.context.state_root.clone();
-    assert_eq!(
-        validate_work(&host, &selector, &call)?,
-        WorkCoverage::Verified
-    );
     assert_eq!(terminal(&store, id, &call)?, Outcome::Rejected);
     Ok(())
 }

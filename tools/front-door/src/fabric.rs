@@ -340,97 +340,6 @@ pub struct BoundFacade<'a> {
     factory: &'a Factory,
 }
 impl BoundFacade<'_> {
-    /// Route a human inbox operation to its owner host: this host answers
-    /// locally, a configured peer answers through the peer wire.
-    pub(crate) fn inbox_owner(
-        &mut self,
-        input: provenant_fabric_runtime::inbox::InboxInput,
-        host: Option<String>,
-        budget: WaitBudget,
-        cancel: &CancelToken,
-    ) -> Result<provenant_fabric_runtime::inbox::InboxResult, ServiceError> {
-        use provenant_fabric_runtime::inbox::{InboxInput, InboxReply};
-
-        if let Some(result) = queue_controls::handle_inbox_control(
-            self.factory,
-            input.clone(),
-            host.clone(),
-            budget,
-            cancel,
-        )
-        .map_err(ServiceError::from)?
-        {
-            return Ok(result);
-        }
-
-        let ctx = &self.factory.context;
-        let Some(host) =
-            host.filter(|host| host != "local" && host != &ctx.identity.host.to_string())
-        else {
-            return self.inbox_local(input, cancel).map_err(Into::into);
-        };
-        let error = |code: &str, message: String| ServiceError::InboxOwner {
-            code: code.into(),
-            message,
-        };
-        let remote =
-            Context::open_read_only(ctx.roots.clone(), &self.factory.home, &self.factory.cwd)
-                .map_err(|failure| error("inbox_unavailable", failure.to_string()))?;
-        if matches!(
-            input,
-            InboxInput::Close { .. } | InboxInput::Acknowledge { .. }
-        ) {
-            return Err(error(
-                "OWNER_LOCAL_ONLY",
-                format!(
-                    "inbox owner {host}: run this operation on the owner host or from the owning chair session"
-                ),
-            ));
-        }
-        let target = remote.peer_host(&host).ok_or_else(|| {
-            error(
-                "owner_unavailable",
-                format!("inbox owner {host} is not configured"),
-            )
-        })?;
-        match remote.peer(
-            &self.factory.clock,
-            target,
-            PeerAction::Inbox {
-                extra: Default::default(),
-                input,
-            },
-            budget,
-            cancel,
-        ) {
-            Ok(PeerResult::Inbox {
-                data: InboxReply::Ok { result, .. },
-                ..
-            }) => Ok(*result),
-            Ok(PeerResult::Inbox {
-                data: InboxReply::Error { code, message, .. },
-                ..
-            }) => Err(error(&code, message)),
-            Ok(_) => Err(error(
-                "UNSUPPORTED_OWNER",
-                "peer does not support inbox operations".into(),
-            )),
-            Err(failure) => {
-                let code = match *failure.error {
-                    FacadeError::LaunchUnknown { .. } => "ambiguous_outcome",
-                    FacadeError::PeerVersion | FacadeError::PeerProtocolMismatch { .. } => {
-                        "UNSUPPORTED_OWNER"
-                    }
-                    _ => "owner_unavailable",
-                };
-                Err(error(
-                    code,
-                    failure.detail.unwrap_or_else(|| failure.error.to_string()),
-                ))
-            }
-        }
-    }
-
     /// Route a lane control to the host that owns its target: this host
     /// delivers locally, a configured peer through the peer wire.
     pub(crate) fn control_owner(
@@ -509,36 +418,6 @@ impl BoundFacade<'_> {
                 ))
             }
         }
-    }
-
-    /// Run a human inbox operation on this host.
-    fn inbox_local(
-        &self,
-        input: provenant_fabric_runtime::inbox::InboxInput,
-        cancel: &CancelToken,
-    ) -> Result<
-        provenant_fabric_runtime::inbox::InboxResult,
-        provenant_fabric_runtime::inbox::InboxError,
-    > {
-        let ctx = &self.factory.context;
-        provenant_fabric_runtime::inbox::execute(
-            &ctx.roots.state,
-            &ctx.identity,
-            &ctx.config,
-            ctx.in_lane,
-            &self.factory.clock,
-            input,
-            cancel,
-            &|work, call| {
-                provenant_cli::inbox::resolve_work(
-                    &ctx.roots.state,
-                    ctx.identity.project,
-                    work,
-                    call.clock,
-                    call.cancel,
-                )
-            },
-        )
     }
 }
 

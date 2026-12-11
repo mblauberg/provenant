@@ -109,30 +109,8 @@ fn console_catalogues_use_registered_labels_and_saved_summaries() -> Result {
     assert_eq!(session["record"]["summary"]["now"], "Implementing console");
     assert!(session.get("summary").is_none());
     fixture(&rig, "sessions", &sessions)?;
-    let draft = rig.root.join("request.json");
-    std::fs::write(
-        &draft,
-        serde_json::to_vec(&json!({
-            "kind":"decision", "title":"Review console", "body":"Review request",
-            "blocking":true, "options":[], "recommended_option_id":null, "proceeding_with":null
-        }))?,
-    )?;
-    cli(
-        &rig,
-        &[
-            "ask",
-            "--file",
-            draft.to_str().ok_or("path")?,
-            "--session",
-            "console-chair",
-        ],
-    )?;
     let overview = cli(&rig, &["console", "overview"])?;
     assert_eq!(overview["data"]["schema_version"], 2);
-    let attention = &overview["data"]["needs_you"][0];
-    assert_eq!(attention["title"], "Review console");
-    assert_eq!(attention["project_label"], "project");
-    assert!(attention.get("task_label").is_none());
     fixture(&rig, "overview", &overview)?;
     let board = cli(&rig, &["console", "board"])?;
     assert_eq!(board["data"]["schema_version"], 3);

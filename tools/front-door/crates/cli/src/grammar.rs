@@ -205,17 +205,11 @@ pub enum Command {
         #[arg(long, catalog_u32_range = 1..=i32::MAX as i64)]
         root: Option<u32>,
     },
-    /// Post a human decision, assumption or question
-    Ask(crate::inbox::Ask),
-    /// List, inspect, close and acknowledge human requests
-    Inbox(Box<crate::inbox::Inbox>),
     /// Share append-only observations with project lanes
     #[command(subcommand)]
     Notes(crate::notes::Notes),
     /// Declare this lane's result to the host-bound journal
     Declare(crate::declaration::DeclareArgs),
-    /// Answer a request using the revision you saw
-    Answer(Box<crate::inbox::Answer>),
     /// Register and list provider accounts
     #[command(subcommand)]
     Accounts(crate::accounts::Accounts),

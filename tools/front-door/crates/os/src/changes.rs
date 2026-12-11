@@ -124,7 +124,6 @@ fn bump_applied(state_dir: &Path, scopes: &[Scope]) -> io::Result<bool> {
     }
     for scope in scopes {
         let value = match scope {
-            Scope::Inbox => &mut generations.inbox,
             Scope::Board => &mut generations.board,
             Scope::Chair => &mut generations.chair,
             Scope::Quota => &mut generations.quota,
@@ -201,7 +200,7 @@ mod tests {
             for _ in 0..4 {
                 threads.spawn(|| {
                     for _ in 0..10 {
-                        if bump_applied(path, &[Scope::Inbox]).unwrap() {
+                        if bump_applied(path, &[Scope::Board]).unwrap() {
                             applied.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         }
                     }
@@ -211,10 +210,10 @@ mod tests {
         let first = read(path).unwrap();
         let applied = applied.into_inner();
         assert!(applied > 0);
-        assert_eq!(first.inbox, Some(applied));
+        assert_eq!(first.board, Some(applied));
         std::fs::remove_file(path.join(FILE_NAME)).unwrap();
         assert!(read(path).unwrap().epoch.is_none());
-        bump(path, Scope::Inbox).unwrap();
+        bump(path, Scope::Board).unwrap();
         assert_ne!(read(path).unwrap().epoch, first.epoch);
     }
 
@@ -222,16 +221,16 @@ mod tests {
     fn signal_bump_scopes_bumps_several_in_one_lock() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path();
-        bump_scopes(path, &[Scope::Inbox, Scope::Board]).unwrap();
+        bump_scopes(path, &[Scope::Board, Scope::Chair]).unwrap();
         let first = read(path).unwrap();
-        assert_eq!(first.inbox, Some(1));
         assert_eq!(first.board, Some(1));
-        assert_eq!(first.chair, None);
+        assert_eq!(first.chair, Some(1));
+        assert_eq!(first.quota, None);
         // A second bump increments both again.
-        bump_scopes(path, &[Scope::Inbox, Scope::Board]).unwrap();
+        bump_scopes(path, &[Scope::Board, Scope::Chair]).unwrap();
         let second = read(path).unwrap();
-        assert_eq!(second.inbox, Some(2));
         assert_eq!(second.board, Some(2));
+        assert_eq!(second.chair, Some(2));
     }
 
     #[test]
@@ -244,19 +243,19 @@ mod tests {
         let signal = path.join(FILE_NAME);
 
         std::os::unix::fs::symlink(&target, &signal).unwrap();
-        bump(path, Scope::Inbox).unwrap();
+        bump(path, Scope::Board).unwrap();
         let first = read(path).unwrap();
-        assert_eq!(first.inbox, Some(1));
+        assert_eq!(first.board, Some(1));
         assert_eq!(std::fs::read(&target).unwrap(), b"untouched");
 
         std::fs::set_permissions(&signal, std::fs::Permissions::from_mode(0o664)).unwrap();
         assert!(read(path).unwrap().epoch.is_none());
-        bump(path, Scope::Inbox).unwrap();
+        bump(path, Scope::Board).unwrap();
         assert_eq!(std::fs::read(&target).unwrap(), b"untouched");
         let mode = std::fs::metadata(&signal).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
         let replaced = read(path).unwrap();
-        assert_eq!(replaced.inbox, Some(1));
+        assert_eq!(replaced.board, Some(1));
         assert_ne!(replaced.epoch, first.epoch);
     }
 
@@ -272,10 +271,10 @@ mod tests {
             hard_link.is_ok(),
             "hard-link fixture capability is required: {hard_link:?}"
         );
-        bump(path, Scope::Inbox).unwrap();
+        bump(path, Scope::Board).unwrap();
         assert_eq!(std::fs::read(&target).unwrap(), b"untouched");
         let replaced = read(path).unwrap();
-        assert_eq!(replaced.inbox, Some(1));
+        assert_eq!(replaced.board, Some(1));
         let links = std::os::unix::fs::MetadataExt::nlink(&std::fs::metadata(&signal).unwrap());
         assert_eq!(links, 1);
     }
@@ -284,15 +283,15 @@ mod tests {
     fn busy_signal_reads_as_unknown_and_bump_skips_it() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path();
-        bump(path, Scope::Inbox).unwrap();
+        bump(path, Scope::Board).unwrap();
         let held = File::open(path.join(FILE_NAME)).unwrap();
         held.lock().unwrap();
         assert!(read(path).unwrap().epoch.is_none());
         // The bounded wait expires and the bump is skipped, not failed.
-        bump(path, Scope::Board).unwrap();
+        bump(path, Scope::Chair).unwrap();
         drop(held);
         let after = read(path).unwrap();
-        assert_eq!(after.inbox, Some(1));
-        assert_eq!(after.board, None);
+        assert_eq!(after.board, Some(1));
+        assert_eq!(after.chair, None);
     }
 }

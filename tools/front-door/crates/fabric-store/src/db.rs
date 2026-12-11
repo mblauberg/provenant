@@ -53,15 +53,13 @@ pub struct Store {
     pub(crate) db: Connection,
     pub(crate) state_root: StateRoot,
     database_path: std::path::PathBuf,
-    /// Sessions whose answer hint is written once the enclosing commit lands.
-    pub(crate) answered: std::cell::RefCell<Vec<String>>,
     // SQLite supports movable connections, but Fabric requires worker ownership.
     _owner: PhantomData<Rc<()>>,
 }
 
 /// What a committed write tells change watchers. A writer must choose: a write
 /// a person or the board can see, or one only machinery reads.
-pub(crate) const VISIBLE: &[Scope] = &[Scope::Inbox, Scope::Board];
+pub(crate) const VISIBLE: &[Scope] = &[Scope::Board];
 pub(crate) const SILENT: &[Scope] = &[];
 impl Store {
     /// No creation, migration, journal changes or retries. WAL and shared memory
@@ -69,7 +67,7 @@ impl Store {
     /// Filesystem calls are blocking. The deadline is checked between steps;
     /// callers needing a hard bound must run this off-thread with a timeout.
     pub fn open_read_only(root: &StateRoot, deadline: std::time::Instant) -> Result<Option<Self>> {
-        Self::open_local_delivery(root, deadline, false)
+        Self::open_bounded_database(root, deadline, false, "fabric.sqlite3", true)
     }
 
     /// Release the initial snapshot for a long-lived lane reader. Each SQL
@@ -82,22 +80,6 @@ impl Store {
         self.db.execute_batch("ROLLBACK")?;
         self.db.progress_handler(0, None::<fn() -> bool>)?;
         Ok(self)
-    }
-
-    /// Open an existing store for bounded hook delivery updates.
-    pub fn open_hook_delivery(
-        root: &StateRoot,
-        deadline: std::time::Instant,
-    ) -> Result<Option<Self>> {
-        Self::open_local_delivery(root, deadline, true)
-    }
-
-    pub(crate) fn open_local_delivery(
-        root: &StateRoot,
-        deadline: std::time::Instant,
-        writable: bool,
-    ) -> Result<Option<Self>> {
-        Self::open_bounded_database(root, deadline, writable, "fabric.sqlite3", true)
     }
 
     pub(crate) fn open_read_only_host(
@@ -115,7 +97,7 @@ impl Store {
         database: &str,
         read_only_wal: bool,
     ) -> Result<Option<Self>> {
-        crate::local_delivery::before(deadline)?;
+        before(deadline)?;
         let open = || -> Result<Directory> {
             let state = Directory::open_anchor(root.as_path())?;
             private(&state, root.as_path())?;
@@ -162,11 +144,10 @@ impl Store {
             db,
             state_root: root.clone(),
             database_path,
-            answered: Default::default(),
             _owner: PhantomData,
         };
         check_version(&store.db)?;
-        crate::local_delivery::before(deadline)?;
+        before(deadline)?;
         Ok(Some(store))
     }
 
@@ -212,7 +193,6 @@ impl Store {
             db,
             state_root: root.clone(),
             database_path,
-            answered: Default::default(),
             _owner: PhantomData,
         })
     }
@@ -357,16 +337,12 @@ impl Store {
             db,
             state_root: root.clone(),
             database_path: db_path,
-            answered: Default::default(),
             _owner: PhantomData,
         })
     }
     /// Called after commit. The signal is a hint, so a failure never fails the write.
     pub(crate) fn signal_changes(&self, scopes: &[Scope]) {
         provenant_os::changes::hint(self.state_root.as_path(), scopes);
-        for session in self.answered.take() {
-            crate::answer_hint::mark(&self.state_root, &session);
-        }
     }
     pub(crate) fn write<T>(
         &self,
@@ -384,6 +360,14 @@ impl Store {
         tx.commit()?;
         self.signal_changes(scopes);
         Ok(value)
+    }
+}
+#[allow(clippy::disallowed_methods)]
+fn before(deadline: std::time::Instant) -> Result<()> {
+    if std::time::Instant::now() >= deadline {
+        Err(Error::Busy)
+    } else {
+        Ok(())
     }
 }
 fn private(directory: &Directory, path: &std::path::Path) -> Result<()> {

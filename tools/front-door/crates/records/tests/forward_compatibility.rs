@@ -1,5 +1,5 @@
 //! Newer record fields must survive canonical byte and digest round trips.
-use provenant_records::{inbox, run, workflow, *};
+use provenant_records::{run, workflow, *};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
@@ -191,34 +191,6 @@ fn receipt() -> Value {
         "authors":[{"kind":"agent","actor_id":ID,"route":observed_provenance()}],"risk":risk(),
         "review_attempts":[],"decision":accepted_decision(),"created_at":10,"updated_at":10})
 }
-fn request_work() -> Value {
-    json!({"graph":"g","node":null,"repository":absolute_path(),"head":null})
-}
-fn request_option() -> Value {
-    json!({"id":"continue","label":"Continue","description":"Proceed"})
-}
-fn replacement() -> Value {
-    json!({"id":ID,"expect_revision":1})
-}
-fn request_draft() -> Value {
-    json!({"supersedes":replacement(),"deadline":NOW,"work":request_work(),"kind":"question",
-        "title":"Decision","body":"Proceed?","blocking":true,"options":[request_option()],
-        "recommended_option_id":"continue","proceeding_with":null})
-}
-fn human_request() -> Value {
-    json!({"schema_version":1,"id":ID,"revision":1,"operation_id":"operation",
-        "created_at":NOW,"updated_at":NOW,"project_id":ID,"owner_host":ID,
-        "chair_session_id":"session","chair_actor":ID,"request":request_draft(),
-        "state":"open","answer_id":null,"closure_reason":null})
-}
-fn human_answer() -> Value {
-    json!({"schema_version":1,"id":ID,"request_id":ID,"request_revision":1,"action":"reply",
-        "text":"Yes","actor":ID,"source_host":ID,"channel":"cli","answered_at":NOW,"operation_id":"operation"})
-}
-fn answer_delivery() -> Value {
-    json!({"schema_version":1,"answer_id":ID,"target_host":ID,"target_session":"session",
-        "target_actor":ID,"transport":"fabric_mail","message_id":ID,"state":"queued","attempts":0})
-}
 fn release_file() -> Value {
     json!({"path":path(),"digest":digest(),"bytes":1,"mode":384})
 }
@@ -292,17 +264,6 @@ cases! {
     artifact_ref_preserves_digest: ArtifactRef => json!({"path":path(),"digest":digest()});
     trace_preserves_digest: Trace => json!({"host":ID,"run":ID,"attempt":ID});
     record_header_preserves_digest: RecordHeader => json!({"schema_version":1});
-
-    answer_target_preserves_digest: inbox::AnswerTarget => json!({"host":ID,"project":ID,"session":"session","actor":ID});
-    answer_offer_preserves_digest: inbox::AnswerOffer => json!({"answer":human_answer(),"delivery":answer_delivery()});
-    request_option_preserves_digest: inbox::RequestOption => request_option();
-    request_work_preserves_digest: inbox::RequestWork => request_work();
-    request_replacement_preserves_digest: inbox::RequestReplacement => replacement();
-    request_draft_preserves_digest: inbox::RequestDraft => request_draft();
-    human_request_preserves_digest: inbox::HumanRequest => human_request();
-    human_answer_preserves_digest: inbox::HumanAnswer => human_answer();
-    answer_delivery_preserves_digest: inbox::AnswerDelivery => answer_delivery();
-    inbox_item_preserves_digest: inbox::InboxItem => json!({"request":human_request(),"answer":human_answer(),"delivery":answer_delivery(),"history":[human_request()]});
 
     risk_factors_preserve_digest: workflow::RiskFactors => risk_factors();
     evidence_ref_preserves_digest: workflow::EvidenceRef => evidence();

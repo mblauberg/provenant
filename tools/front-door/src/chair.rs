@@ -623,15 +623,7 @@ fn summary_run(command: ChairSummary, globals: &Globals) -> u8 {
                                 session: session.clone(),
                             })?;
                     let summary = parse_summary(&checkpoint.markdown)?;
-                    let comparison = summary.as_ref().map(|value| {
-                        provenant_cli::console::summary_comparison(
-                            &resolved.roots,
-                            project,
-                            session,
-                            &value.needs_you,
-                        )
-                    });
-                    Ok(json!({"summary": summary, "comparison": comparison}))
+                    Ok(json!({"summary": summary}))
                 }
             }
             ChairSummary::Update {

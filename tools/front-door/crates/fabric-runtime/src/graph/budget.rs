@@ -95,18 +95,6 @@ pub(super) fn structural_limit(
 
 pub(super) type BudgetExtensionError = refusal::ExtensionCause;
 
-impl BudgetExtensionError {
-    pub(super) fn code(&self) -> &'static str {
-        use refusal::ExtensionRule;
-        match self.rule {
-            ExtensionRule::Syntax => "budget_extension_syntax",
-            ExtensionRule::Key => "budget_extension_key",
-            ExtensionRule::Value => "budget_extension_value",
-            _ => "budget_extension_unconfigured",
-        }
-    }
-}
-
 pub(super) fn apply_extension(
     budget: &mut crate::config::GraphBudget,
     extension: &str,

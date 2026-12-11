@@ -8,7 +8,6 @@ use crate::coordination::{
     ClaimInput, CoordinationApi, CoordinationError, CoordinationService, EventsInput, MailInput,
     Mutation,
 };
-use crate::inbox::InboxError;
 use crate::relay::MAX_WAIT_SECONDS;
 use provenant_core::{CancelToken, OperationId, WaitBudget, WaitTransport};
 use serde_json::Value;
@@ -287,10 +286,6 @@ pub enum ServiceError {
     /// A refusal relayed from the host that owns the control's target.
     #[error("{message}")]
     ControlOwner { code: String, message: String },
-    #[error(transparent)]
-    Inbox(#[from] InboxError),
-    #[error("{message}")]
-    InboxOwner { code: String, message: String },
     #[error("{source}")]
     Mutation {
         operation_id: OperationId,
@@ -318,10 +313,7 @@ impl ServiceError {
         match self {
             Self::Mutation { source, .. } => source.code(),
             Self::Control(error) => error.code(),
-            Self::Inbox(error) => error.code(),
-            Self::ControlOwner { code, .. }
-            | Self::InboxOwner { code, .. }
-            | Self::Cli { code, .. }
+            Self::ControlOwner { code, .. } | Self::Cli { code, .. }
                 if !code.is_empty()
                     && code.len() <= 128
                     && code
@@ -330,7 +322,7 @@ impl ServiceError {
             {
                 code
             }
-            Self::ControlOwner { .. } | Self::InboxOwner { .. } | Self::Cli { .. } => "CLI_FAILED",
+            Self::ControlOwner { .. } | Self::Cli { .. } => "CLI_FAILED",
             Self::Invalid(_) => "invalid_input",
             Self::Coordination(error) => error.code(),
             Self::Facade(error) => error.code(),
@@ -394,8 +386,7 @@ impl ServiceError {
             Self::Coordination(CoordinationError::Store(crate::StoreError::Invalid(field))) => {
                 value["field"] = serde_json::json!(provenant_records::diagnostic::safe_text(field))
             }
-            Self::Control(ControlError::Invalid(field))
-            | Self::Inbox(InboxError::Invalid(field)) => {
+            Self::Control(ControlError::Invalid(field)) => {
                 value["field"] = serde_json::json!(field);
             }
             Self::Cli { data, .. } => {

@@ -217,7 +217,7 @@ fn session_start_warns_once_only_when_disk_is_below_headroom() -> Result {
 }
 
 #[test]
-fn chair_session_hooks_are_silent_in_lanes_and_the_answer_guard_stays_active() -> Result {
+fn chair_session_hooks_are_silent_in_lanes() -> Result {
     let mut rig = TestRig::new()?;
     binding(&rig)?;
 

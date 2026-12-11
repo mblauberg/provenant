@@ -68,7 +68,7 @@ pub(super) fn malformed_delivery_evidence_error(code: Option<&str>) -> bool {
 
 /// A composite delivery-review boundary has no attempt settlement to own its
 /// evidence failure. Treat failed coverage and partial or unparseable aggregate
-/// evidence as malformed so the graph can park the boundary through the inbox.
+/// evidence as malformed so the graph can park the boundary.
 /// A complete, parseable FAIL remains a review decision and can route to repair.
 pub(super) fn malformed_composite_delivery_evidence(
     node: &PlannedNode,

@@ -139,7 +139,6 @@ pub(super) fn read(roots: &Roots, id: &str) -> Result<Value, Error> {
         .into_iter()
         .flatten(),
     );
-    let (linked_inbox_requests, inbox_coverage) = super::detail_inbox::read(roots, &record);
     let finished_at = match &record.state {
         provenant_run::AttemptState::Terminal { finished_at, .. } => {
             serde_json::to_value(finished_at).map_err(|_| Error::Encode)?
@@ -171,9 +170,7 @@ pub(super) fn read(roots: &Roots, id: &str) -> Result<Value, Error> {
         &timing,
         &artifacts,
         &as_value(&record.delivery)?,
-        &linked_inbox_requests,
         nested_coverage,
-        inbox_coverage,
     ))
 }
 

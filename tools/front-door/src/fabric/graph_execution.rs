@@ -1641,7 +1641,7 @@ impl Factory {
             })?
         {
             return Ok(unreadable_snapshot(
-                "Unreadable graph record retired. Identifiable attempts and inbox requests were cancelled; unidentifiable work and writer fences require inspection.".into(),
+                "Unreadable graph record retired. Identifiable attempts were cancelled; unidentifiable work and writer fences require inspection.".into(),
             ));
         }
         let cancel_request = match &input {

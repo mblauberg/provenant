@@ -10,7 +10,6 @@ use provenant_fabric_runtime::{
         AttemptState, DeliveryReviewDisposition, FileJournal, GraphJournal, LiveGraph, NodeState,
         PendingGraphSteer, QueueControlReceipt, patch,
     },
-    inbox::{InboxInput, InboxResult},
 };
 use provenant_records::{CanonicalV1, graph::ParkReason};
 use serde::{Deserialize, Serialize};
@@ -1538,30 +1537,6 @@ fn retry_failed_gates(
         )?;
     }
     Ok(())
-}
-
-/// A queue control no longer rides an inbox answer: `accept` is carried on
-/// `retry --queue-control accept`. An answer that still names one is refused
-/// here rather than silently ignoring it.
-pub(super) fn handle_inbox_control(
-    _factory: &Factory,
-    input: InboxInput,
-    _host: Option<String>,
-    _budget: WaitBudget,
-    _cancel: &CancelToken,
-) -> Result<Option<InboxResult>, FacadeError> {
-    if matches!(
-        &input,
-        InboxInput::Answer {
-            queue_control: Some(_),
-            ..
-        }
-    ) {
-        return Err(refusal(
-            "accept must use retry GRAPH --queue-control accept --review-node NODE --review-head OID --brief REASON",
-        ));
-    }
-    Ok(None)
 }
 
 pub(super) fn reconcile_pending(

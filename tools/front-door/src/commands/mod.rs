@@ -31,7 +31,6 @@ mod gc;
 mod help;
 mod hook;
 mod hosts;
-mod inbox;
 mod init;
 mod install;
 mod internal;
@@ -91,7 +90,6 @@ pub static DOMAINS: &[&Domain] = &[
     &help::DOMAIN,
     &hook::DOMAIN,
     &hosts::DOMAIN,
-    &inbox::DOMAIN,
     &init::DOMAIN,
     &install::DOMAIN,
     &internal::DOMAIN,
