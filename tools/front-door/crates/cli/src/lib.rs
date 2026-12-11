@@ -3619,7 +3619,7 @@ mod tests {
                 ..
             }
         ));
-        invalid(&["hook", "claude", "post-tool-use", "--json"]);
+        invalid(&["hook", "claude", "session-start", "--json"]);
         invalid(&["internal", "supervise", "--json"]);
         invalid(&["-h"]);
         invalid(&["status", "--lim", "1"]);

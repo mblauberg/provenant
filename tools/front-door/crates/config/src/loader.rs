@@ -144,11 +144,6 @@ fn config_warning(path: &Path, finding: &Finding) -> provenant_records::Warning 
 }
 
 pub(crate) fn warn_config(path: &Path, finding: &Finding) {
-    // The command edge reads settings for usage attribution before dispatching
-    // the hook; those advisories are not the operator's to act on.
-    if is_answer_delivery_hook(std::env::args_os().skip(1)) {
-        return;
-    }
     provenant_records::warning::warn(config_warning(path, finding));
 }
 
@@ -157,9 +152,6 @@ pub(crate) fn warn_unknown_input_once(
     _bytes: &[u8],
     warning: &InputWarning,
 ) -> bool {
-    if is_answer_delivery_hook(std::env::args_os().skip(1)) {
-        return false;
-    }
     use provenant_records::warning::{CONFIG_KEY_IGNORED, Warning};
     provenant_records::warning::warn(
         Warning::new(
@@ -175,16 +167,6 @@ pub(crate) fn warn_unknown_input_once(
         .once_per_change(),
     );
     true
-}
-
-fn is_answer_delivery_hook(args: impl IntoIterator<Item = std::ffi::OsString>) -> bool {
-    let mut words = args.into_iter();
-    words.any(|word| word == "hook")
-        && words.any(|word| {
-            provenant_records::HookAction::ALL.iter().any(|action| {
-                action.is_answer_delivery() && word.to_str() == Some(action.command())
-            })
-        })
 }
 
 /// Validate changed domain sections strictly through their owning validators.
@@ -2822,20 +2804,6 @@ mod warning_tests {
         assert_eq!(warnings[0].code.as_ref(), CONFIG_KEY_IGNORED.0);
         assert_eq!(warnings[0].dedup, Dedup::PerChange);
         Ok(())
-    }
-
-    #[test]
-    fn answer_delivery_hook_arguments_are_identified() {
-        let claude = provenant_records::Harness::Claude.spec().identity.name;
-        for command in [
-            provenant_records::HookAction::PreToolUse.command(),
-            provenant_records::HookAction::PostToolUse.command(),
-        ] {
-            assert!(is_answer_delivery_hook(
-                ["--json", "hook", claude, command].map(Into::into)
-            ));
-        }
-        assert!(!is_answer_delivery_hook(["config", "show"].map(Into::into)));
     }
 
     #[derive(Clone, Debug, Default, Serialize, Deserialize)]

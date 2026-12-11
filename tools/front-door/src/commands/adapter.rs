@@ -171,7 +171,6 @@ fn human(value: &Value) -> String {
             lines.push("  native".to_owned());
             for (label, key) in [
                 ("hooks", "hooks"),
-                ("answer delivery", "answer_delivery"),
                 ("precompact context", "precompact_context"),
                 ("instructions", "instructions"),
             ] {

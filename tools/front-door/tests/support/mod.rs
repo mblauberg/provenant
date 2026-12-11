@@ -453,8 +453,6 @@ impl TestRig {
                 ("PROVENANT_AGENT_LABEL", "fixture"),
                 // Disposable state: skip the per-sync storage-device flush.
                 ("PROVENANT_DURABILITY", "relaxed"),
-                // Debug hooks otherwise miss the 50 ms delivery budget under CI load.
-                ("PROVENANT_TEST_ANSWER_BUDGET_MS", "1000"),
             ]
             .map(|(k, v)| (k.into(), v.into())),
         )

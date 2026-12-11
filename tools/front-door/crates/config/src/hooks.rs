@@ -18,7 +18,7 @@ struct HookIdentity {
     command: String,
 }
 
-fn registrations_for(harnesses: &[Harness], lane: bool) -> Vec<HookRegistration> {
+pub fn registrations(harnesses: &[Harness]) -> Vec<HookRegistration> {
     harnesses
         .iter()
         .filter_map(|harness| {
@@ -42,15 +42,6 @@ fn registrations_for(harnesses: &[Harness], lane: bool) -> Vec<HookRegistration>
                         else {
                             return None;
                         };
-                        // Shell and tool policy belongs to the outer lane
-                        // confinement. Answer delivery abstains in a lane, so
-                        // registering it there adds no capability.
-                        if lane && action.is_answer_delivery() {
-                            return None;
-                        }
-                        if action.is_answer_delivery() && !install.native.answer_delivery.value {
-                            return None;
-                        }
                         if matches!(
                             action,
                             HookAction::ChairPrompt
@@ -74,9 +65,6 @@ fn registrations_for(harnesses: &[Harness], lane: bool) -> Vec<HookRegistration>
         })
         .flatten()
         .collect()
-}
-pub fn registrations(harnesses: &[Harness]) -> Vec<HookRegistration> {
-    registrations_for(harnesses, false)
 }
 
 fn hook_command(
@@ -220,8 +208,9 @@ pub(crate) fn path(bytes: &[u8], selector: &str) -> Result<Option<Vec<String>>, 
     let identity = read_identity(selector)?;
     let protocol = protocol(&identity)?;
     let root: Value = decode_jsonc(Cursor::new(bytes), Limits::CONFIG)?;
-    let action = action(&identity)?;
-    let root_name = format!("provenant-{}", action.command());
+    // The selector's action spelling names the root even when this release no
+    // longer declares that action, so a retired leaf still resolves for removal.
+    let root_name = format!("provenant-{}", identity.action);
     let mut found = None;
     let mut count = 0;
     let events = match protocol {
@@ -315,8 +304,8 @@ pub(crate) fn set(
     let path = path.iter().map(String::as_str).collect::<Vec<_>>();
     let mut out = splice::set(bytes, &path, value)?;
     if value.is_none() {
-        let action = action(&identity)?;
-        let root_name = format!("provenant-{}", action.command());
+        // As in `path`, a retired action still names its root for cleanup.
+        let root_name = format!("provenant-{}", identity.action);
         match protocol {
             HookProtocol::CommandGroups { .. } => {
                 let group_path = &path[..3];
@@ -449,29 +438,11 @@ pub(crate) fn register(
     let mut changes = Vec::new();
     let mut owned = Vec::new();
     let mut relinquished_modified = false;
-    let declared_actions: BTreeSet<HookAction> = targets
-        .hook_specs
-        .iter()
-        .filter(|spec| spec.harness == harness)
-        .map(|spec| spec.action)
-        .collect();
     let inherited_actions: BTreeSet<HookAction> = inherited
         .iter()
         .filter_map(|selector| read_identity(selector).ok())
         .filter(|old| old.harness == harness.spec().identity.name)
         .filter_map(|old| action(&old).ok())
-        .collect();
-    // An upgrade can retire an action and declare its replacement. The receipt
-    // still owns the retired leaf, so its declared replacement inherits that
-    // ownership; without this a plain upgrade (no explicit `--hooks on`) would
-    // silently lose the replacement. Transfer only to the declared replacement:
-    // transferring to the whole declared set would re-add a managed leaf the
-    // user deleted by hand, which the ownership contract promises to respect.
-    let replacements: BTreeSet<HookAction> = inherited_actions
-        .iter()
-        .filter(|old| !declared_actions.contains(*old))
-        .filter_map(|old| old.declared_replacement())
-        .filter(|replacement| declared_actions.contains(replacement))
         .collect();
     for spec in targets.hook_specs.iter().filter(|spec| {
         spec.harness == harness && !matches!(spec.protocol, HookProtocol::OpenCodePlugin)
@@ -482,9 +453,7 @@ pub(crate) fn register(
             .and_then(Value::as_str)
             .ok_or(InstallError::InvalidConfig("hook command"))?;
         let sel = selector(spec, command)?;
-        let was_owned = follows_siblings
-            || inherited_actions.contains(&spec.action)
-            || replacements.contains(&spec.action);
+        let was_owned = follows_siblings || inherited_actions.contains(&spec.action);
         if !targets.hooks && !was_owned {
             continue;
         }
@@ -518,7 +487,7 @@ pub(crate) fn register(
 
 fn render_settings(harness: Harness, binary: &Path, state: &Path) -> Result<Value, InstallError> {
     let mut settings = b"{}\n".to_vec();
-    for spec in registrations_for(&[harness], true) {
+    for spec in registrations(&[harness]) {
         if matches!(spec.protocol, HookProtocol::OpenCodePlugin) {
             continue;
         }
@@ -547,7 +516,7 @@ pub fn hook_plugin_source(binary: &Path, state: &Path) -> Result<Vec<u8>, Instal
     let state = state
         .to_str()
         .ok_or(InstallError::InvalidConfig("hook state root must be UTF-8"))?;
-    let rows = registrations_for(&[Harness::Opencode], true)
+    let rows = registrations(&[Harness::Opencode])
         .into_iter()
         .map(|spec| {
             json!({
@@ -754,7 +723,6 @@ mod tests {
 
     fn declared(
         harness: Harness,
-        lane: bool,
     ) -> Vec<(HookAction, &'static str, Option<&'static str>, Option<u64>)> {
         let spec = harness.spec();
         let Some(install) = spec.install else {
@@ -773,13 +741,11 @@ mod tests {
                 else {
                     return None;
                 };
-                if (!spec.launch.chair_switch
+                if !spec.launch.chair_switch
                     && matches!(
                         action,
                         HookAction::ChairPrompt | HookAction::ChairStart | HookAction::ChairStop
-                    ))
-                    || (action.is_answer_delivery()
-                        && (lane || !install.native.answer_delivery.value))
+                    )
                 {
                     return None;
                 }
@@ -800,7 +766,7 @@ mod tests {
                 continue;
             }
             let native = registrations(&[adapter.id]);
-            let declared_native = declared(adapter.id, false);
+            let declared_native = declared(adapter.id);
             assert_eq!(
                 native.len(),
                 declared_native.len(),
@@ -825,34 +791,9 @@ mod tests {
                 );
             }
 
-            let lane = registrations_for(&[adapter.id], true);
-            let declared_lane = declared(adapter.id, true);
-            assert_eq!(
-                lane.len(),
-                declared_lane.len(),
-                "{} lane",
-                adapter.identity.name
-            );
-            for (action, event, matcher, timeout) in declared_lane {
-                assert_eq!(
-                    lane.iter()
-                        .filter(|row| {
-                            row.action == action
-                                && row.event == event
-                                && row.matcher == matcher
-                                && row.timeout_seconds == timeout
-                        })
-                        .count(),
-                    1,
-                    "{} lane {:?}",
-                    adapter.identity.name,
-                    action
-                );
-            }
-
             if matches!(install.hook_protocol, Some(HookProtocol::OpenCodePlugin)) {
                 let source = String::from_utf8(hook_plugin_source(binary, state).unwrap()).unwrap();
-                for row in &lane {
+                for row in &native {
                     let encoded = serde_json::to_string(&json!({
                         "action": row.action.command(),
                         "event": row.event,
@@ -867,22 +808,10 @@ mod tests {
                         row.action
                     );
                 }
-                for action in HookAction::ALL
-                    .iter()
-                    .copied()
-                    .filter(|action| action.is_answer_delivery())
-                {
-                    assert!(
-                        !source.contains(&format!("\"action\":\"{}\"", action.command())),
-                        "{} {:?}",
-                        adapter.identity.name,
-                        action
-                    );
-                }
             } else {
                 let settings = lane_hook_settings(adapter.id, binary, state).unwrap();
                 let bytes = serde_json::to_vec(&settings).unwrap();
-                for row in &lane {
+                for row in &native {
                     let value =
                         hook_value(row, binary, state, crate::DEFAULT_HOOK_TIMEOUT_SECS).unwrap();
                     let command = value.get("command").and_then(Value::as_str).unwrap();
@@ -915,26 +844,6 @@ mod tests {
         assert_eq!(
             crate::hook_budget(17),
             std::time::Duration::from_millis(10200)
-        );
-    }
-
-    #[test]
-    fn claude_answer_delivery_is_registered_only_after_the_tool() {
-        let rows = registrations(&[Harness::Claude]);
-        assert!(
-            rows.iter()
-                .any(|row| { row.action == HookAction::PostToolUse && row.event == "PostToolUse" }),
-            "{rows:?}"
-        );
-        assert!(
-            rows.iter()
-                .all(|row| !(row.action.is_answer_delivery() && row.event == "PreToolUse")),
-            "{rows:?}"
-        );
-        assert!(
-            registrations_for(&[Harness::Codex], false)
-                .iter()
-                .any(|row| row.action == HookAction::PreToolUse && row.event == "PreToolUse")
         );
     }
 

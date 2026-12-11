@@ -453,7 +453,7 @@ fn uninstall_keeps_hook_siblings_and_groups_with_extra_keys() {
     // A user hook beside the owned leaf of a group the head install creates.
     bytes = crate::splice::set(
         &bytes,
-        &["hooks", "PostToolUse", "0", "hooks", "1"],
+        &["hooks", "WorktreeCreate", "0", "hooks", "1"],
         Some(&foreign),
     )
     .unwrap();
@@ -473,7 +473,7 @@ fn uninstall_keeps_hook_siblings_and_groups_with_extra_keys() {
     assert_eq!(
         settings["hooks"],
         serde_json::json!({
-            "PostToolUse": [{"hooks": [foreign]}],
+            "WorktreeCreate": [{"hooks": [foreign]}],
             "PreCompact": [{"hooks": [], "user": true}],
             "SessionStart": [sibling],
         })
@@ -1211,10 +1211,16 @@ fn inherited_hook_refresh_tracks_event_identity_and_removes_the_old_leaf() {
         .unwrap()
         .entries
         .into_iter()
-        .find(|entry| entry.selector.starts_with("hook:") && entry.selector.contains("PostToolUse"))
+        .find(|entry| entry.selector.starts_with("hook:") && entry.selector.contains("PreCompact"))
         .unwrap();
     f.targets.hooks = false; // Omitted --hooks inherits the recorded target.
-    f.targets.hook_specs[0].event = "ChangedEvent";
+    let index = f
+        .targets
+        .hook_specs
+        .iter()
+        .position(|spec| spec.action == HookAction::PreCompact)
+        .unwrap();
+    f.targets.hook_specs[index].event = "ChangedEvent";
     install(&f.plan(), &context, &mut Reporter::default(), &Smoke, false).unwrap();
     assert!(
         crate::hooks::get(&fs::read(&hook).unwrap(), &old.selector)
@@ -1237,11 +1243,12 @@ fn inherited_hook_refresh_tracks_event_identity_and_removes_the_old_leaf() {
     );
 }
 
-/// Claude answer delivery moved from PreToolUse to PostToolUse. An upgrade
-/// removes the old owned leaf from settings it manages even when the receipt
-/// still records it, and registers the replacement.
+/// An upgrade removes a managed hook leaf the new release no longer declares
+/// from settings it manages, even when the receipt still records it, and
+/// leaves neighbouring settings -- declared leaves and foreign hooks alike --
+/// alone.
 #[test]
-fn upgrade_removes_the_retired_claude_pre_tool_answer_hook() {
+fn upgrade_removes_a_hook_leaf_the_release_no_longer_declares() {
     let mut f = Fixture::new();
     f.targets.harnesses = Targets::new(
         f.targets.roots.clone(),
@@ -1257,22 +1264,24 @@ fn upgrade_removes_the_retired_claude_pre_tool_answer_hook() {
     let ctx = context(&clock, &cancel);
     install(&f.plan(), &ctx, &mut Reporter::default(), &Smoke, false).unwrap();
     let hook = f.targets.harnesses[0].hook_file.clone().unwrap();
-    let (retired, delivered, delivered_value) = seed_retired_claude_answer_hook(&f, &hook);
+    let (retired, declared, declared_value, foreign) = seed_retired_claude_hook_leaf(&f, &hook);
 
     install(&f.plan(), &ctx, &mut Reporter::default(), &Smoke, false).unwrap();
     let bytes = fs::read(&hook).unwrap();
     let settings = String::from_utf8(bytes.clone()).unwrap();
-    assert!(!settings.contains("\"PreToolUse\""), "{settings}");
+    assert!(!settings.contains("\"PostToolUse\""), "{settings}");
     assert_eq!(
         crate::hooks::get(&bytes, &retired).unwrap(),
         None,
         "{settings}"
     );
     assert_eq!(
-        crate::hooks::get(&bytes, &delivered).unwrap(),
-        Some(delivered_value),
+        crate::hooks::get(&bytes, &declared).unwrap(),
+        Some(declared_value),
         "{settings}"
     );
+    let document: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(document["hooks"]["ForeignEvent"], foreign, "{settings}");
     let receipt = read_receipt(&f.targets).unwrap().unwrap();
     assert!(
         receipt
@@ -1284,10 +1293,10 @@ fn upgrade_removes_the_retired_claude_pre_tool_answer_hook() {
 }
 
 /// The same upgrade without an explicit `--hooks on` keeps the recorded
-/// ownership: the retired leaf is removed and its replacement registered, so
-/// native answer delivery is never silently lost.
+/// ownership: the retired leaf is removed while declared leaves stay
+/// registered, so inherited hooks are never silently lost.
 #[test]
-fn upgrade_without_hooks_on_registers_the_replacement_claude_answer_hook() {
+fn upgrade_without_hooks_on_removes_the_retired_leaf_and_keeps_declared_ones() {
     let mut f = Fixture::new();
     f.targets.harnesses = Targets::new(
         f.targets.roots.clone(),
@@ -1303,115 +1312,31 @@ fn upgrade_without_hooks_on_registers_the_replacement_claude_answer_hook() {
     let ctx = context(&clock, &cancel);
     install(&f.plan(), &ctx, &mut Reporter::default(), &Smoke, false).unwrap();
     let hook = f.targets.harnesses[0].hook_file.clone().unwrap();
-    let (retired, delivered, delivered_value) = seed_retired_claude_answer_hook(&f, &hook);
+    let (retired, declared, declared_value, foreign) = seed_retired_claude_hook_leaf(&f, &hook);
 
     f.targets.hooks = false; // Omission keeps the recorded ownership.
     install(&f.plan(), &ctx, &mut Reporter::default(), &Smoke, false).unwrap();
     let bytes = fs::read(&hook).unwrap();
     let settings = String::from_utf8(bytes.clone()).unwrap();
-    assert!(!settings.contains("\"PreToolUse\""), "{settings}");
+    assert!(!settings.contains("\"PostToolUse\""), "{settings}");
     assert_eq!(
         crate::hooks::get(&bytes, &retired).unwrap(),
         None,
         "{settings}"
     );
     assert_eq!(
-        crate::hooks::get(&bytes, &delivered).unwrap(),
-        Some(delivered_value),
+        crate::hooks::get(&bytes, &declared).unwrap(),
+        Some(declared_value),
         "{settings}"
     );
+    let document: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(document["hooks"]["ForeignEvent"], foreign, "{settings}");
     let receipt = read_receipt(&f.targets).unwrap().unwrap();
     assert!(
         receipt
             .entries
             .iter()
-            .any(|entry| entry.selector == delivered),
-        "{receipt:?}"
-    );
-    assert!(
-        receipt
-            .entries
-            .iter()
-            .all(|entry| entry.selector != retired),
-        "{receipt:?}"
-    );
-}
-
-/// A retired action hands ownership only to its declared replacement, not to
-/// the whole declared set. A managed leaf the user deleted by hand must stay
-/// deleted, while answer delivery's replacement is still registered.
-#[test]
-fn upgrade_without_hooks_on_keeps_a_managed_leaf_the_user_removed() {
-    let mut f = Fixture::new();
-    f.targets.harnesses = Targets::new(
-        f.targets.roots.clone(),
-        &f.home,
-        &[Harness::Claude],
-        std::sync::Arc::new(provenant_records::policy::Policy::default()),
-    )
-    .harnesses;
-    f.targets.hooks = true;
-    f.targets.hook_specs = crate::hooks::registrations(&[Harness::Claude]);
-    let clock = SystemClock::new();
-    let cancel = CancelToken::new();
-    let ctx = context(&clock, &cancel);
-    install(&f.plan(), &ctx, &mut Reporter::default(), &Smoke, false).unwrap();
-    let hook = f.targets.harnesses[0].hook_file.clone().unwrap();
-    let (retired, delivered, delivered_value) = seed_retired_claude_answer_hook(&f, &hook);
-
-    // The user deletes a different managed leaf. The receipt still lists it,
-    // but the settings file no longer holds its value.
-    let removed = f
-        .targets
-        .hook_specs
-        .iter()
-        .find(|spec| spec.harness == Harness::Claude && spec.action == HookAction::PreCompact)
-        .unwrap();
-    let removed_value = crate::hooks::value(removed, &f.targets).unwrap();
-    let removed_selector =
-        crate::hooks::selector(removed, removed_value["command"].as_str().unwrap()).unwrap();
-    let settings = fs::read(&hook).unwrap();
-    fs::write(
-        &hook,
-        crate::hooks::set(&settings, &removed_selector, None).unwrap(),
-    )
-    .unwrap();
-    assert!(
-        crate::hooks::get(&fs::read(&hook).unwrap(), &removed_selector)
-            .unwrap()
-            .is_none()
-    );
-
-    f.targets.hooks = false; // Omission keeps the recorded ownership.
-    install(&f.plan(), &ctx, &mut Reporter::default(), &Smoke, false).unwrap();
-    let bytes = fs::read(&hook).unwrap();
-    let settings = String::from_utf8(bytes.clone()).unwrap();
-    // The declared replacement is registered under the transferred ownership.
-    assert_eq!(
-        crate::hooks::get(&bytes, &delivered).unwrap(),
-        Some(delivered_value),
-        "{settings}"
-    );
-    // The leaf the user removed is not re-added.
-    assert!(
-        crate::hooks::get(&bytes, &removed_selector)
-            .unwrap()
-            .is_none(),
-        "{settings}"
-    );
-    let receipt = read_receipt(&f.targets).unwrap().unwrap();
-    assert!(
-        receipt
-            .entries
-            .iter()
-            .any(|entry| entry.selector == delivered),
-        "{receipt:?}"
-    );
-    assert!(
-        receipt
-            .entries
-            .iter()
-            .all(|entry| entry.selector != removed_selector),
+            .any(|entry| entry.selector == declared),
         "{receipt:?}"
     );
     assert!(
@@ -1424,50 +1349,49 @@ fn upgrade_without_hooks_on_keeps_a_managed_leaf_the_user_removed() {
 }
 
 /// Rewrite a freshly installed Claude settings file and receipt into the shape
-/// an install from before the answer-delivery move left behind: the owned
-/// `PreToolUse` leaf present, the `PostToolUse` leaf absent. The settings JSON
-/// is written directly because the retired event no longer exists among the
-/// declared registrations. Returns the retired selector, the delivered
-/// selector and the delivered value.
-fn seed_retired_claude_answer_hook(
+/// an install from a release that declared a tool hook left behind: an owned
+/// `PostToolUse` leaf the current release no longer declares, beside a foreign
+/// hook the upgrade must leave alone. The settings JSON and selector are
+/// written directly because the retired action no longer exists among the
+/// declared registrations. Returns the retired selector, a declared leaf's
+/// selector and value, and the foreign neighbour's value.
+fn seed_retired_claude_hook_leaf(
     f: &Fixture,
     hook: &Path,
-) -> (String, String, serde_json::Value) {
-    let retired = HookRegistration {
-        harness: Harness::Claude,
-        action: HookAction::PreToolUse,
-        protocol: HookProtocol::CommandGroups {
-            timeout_unit: provenant_records::HookTimeoutUnit::Seconds,
-        },
-        event: "PreToolUse",
-        matcher: None,
-        timeout_seconds: None,
-    };
-    let retired_value = crate::hooks::value(&retired, &f.targets).unwrap();
-    let retired_selector =
-        crate::hooks::selector(&retired, retired_value["command"].as_str().unwrap()).unwrap();
-    let delivered = f
+) -> (String, String, serde_json::Value, serde_json::Value) {
+    let declared = f
         .targets
         .hook_specs
         .iter()
-        .find(|spec| spec.harness == Harness::Claude && spec.action == HookAction::PostToolUse)
+        .find(|spec| spec.harness == Harness::Claude && spec.action == HookAction::PreCompact)
         .unwrap();
-    let delivered_value = crate::hooks::value(delivered, &f.targets).unwrap();
-    let delivered_selector =
-        crate::hooks::selector(delivered, delivered_value["command"].as_str().unwrap()).unwrap();
+    let declared_value = crate::hooks::value(declared, &f.targets).unwrap();
+    let declared_selector =
+        crate::hooks::selector(declared, declared_value["command"].as_str().unwrap()).unwrap();
+    let mut retired_value = declared_value.clone();
+    let retired_command = retired_value["command"]
+        .as_str()
+        .unwrap()
+        .replace("pre-compact", "post-tool-use");
+    retired_value["command"] = serde_json::json!(retired_command);
+    let retired_selector = format!(
+        "hook:{}",
+        serde_json::json!({
+            "harness": "claude",
+            "action": "post-tool-use",
+            "event": "PostToolUse",
+            "matcher": serde_json::Value::Null,
+            "command": retired_command,
+        })
+    );
+    let foreign = serde_json::json!([{"hooks": [{"type": "command", "command": "user hook"}]}]);
 
     let mut settings: serde_json::Value = serde_json::from_slice(&fs::read(hook).unwrap()).unwrap();
-    settings["hooks"]["PreToolUse"] = serde_json::json!([{"hooks": [retired_value.clone()]}]);
-    settings["hooks"]
-        .as_object_mut()
-        .unwrap()
-        .remove("PostToolUse");
+    settings["hooks"]["PostToolUse"] = serde_json::json!([{"hooks": [retired_value.clone()]}]);
+    settings["hooks"]["ForeignEvent"] = foreign.clone();
     fs::write(hook, serde_json::to_vec(&settings).unwrap()).unwrap();
 
     let mut receipt = read_receipt(&f.targets).unwrap().unwrap();
-    receipt
-        .entries
-        .retain(|entry| entry.selector != delivered_selector);
     receipt.entries.push(OwnedEntry {
         extra: Default::default(),
         path: AbsolutePath::new(hook).unwrap(),
@@ -1479,7 +1403,7 @@ fn seed_retired_claude_answer_hook(
         },
     });
     fs::write(f.receipt(), provenant_records::encode(&receipt).unwrap()).unwrap();
-    (retired_selector, delivered_selector, delivered_value)
+    (retired_selector, declared_selector, declared_value, foreign)
 }
 
 #[test]
@@ -1510,7 +1434,7 @@ fn edited_inherited_hook_is_relinquished_but_explicit_on_names_recovery() {
             .entries
             .into_iter()
             .find(|entry| {
-                entry.selector.starts_with("hook:") && entry.selector.contains("PostToolUse")
+                entry.selector.starts_with("hook:") && entry.selector.contains("PreCompact")
             })
             .unwrap();
         let mut edited = crate::hooks::get(&fs::read(&hook).unwrap(), &entry.selector)
@@ -1557,7 +1481,7 @@ fn edited_inherited_hook_is_relinquished_but_explicit_on_names_recovery() {
                     .entries
                     .iter()
                     .any(|owned| owned.selector.starts_with("hook:")
-                        && owned.selector.contains("PostToolUse"))
+                        && owned.selector.contains("PreCompact"))
             );
             assert!(
                 receipt
@@ -4033,7 +3957,7 @@ fn claude_config_dirs_accumulate_and_uninstall_removes_only_the_selected_dir() {
         dir.join("skills/example").is_symlink()
             && dir.join("CLAUDE.md").is_symlink()
             && fs::read_to_string(dir.join("settings.json"))
-                .is_ok_and(|text| text.contains("post-tool-use"))
+                .is_ok_and(|text| text.contains("pre-compact"))
     };
     let inspect = |targets: &Targets| {
         inspect_install(targets, None, "fixture-target", &Smoke, &CancelToken::new())
@@ -4093,7 +4017,7 @@ fn claude_config_dirs_accumulate_and_uninstall_removes_only_the_selected_dir() {
     assert!(
         !fs::read_to_string(alternate.join("settings.json"))
             .unwrap()
-            .contains("post-tool-use")
+            .contains("pre-compact")
     );
     let receipt = read_receipt(&claude(None)).unwrap().unwrap();
     assert_eq!(receipt.harness_targets.len(), 1);
@@ -4525,7 +4449,7 @@ fn live_harness_json_rewrite_between_preview_and_apply_is_retried() {
     assert!(reporter.previews <= JSON_DRIFT_RETRIES + 1);
     let merged = fs::read_to_string(f.home.join(".claude/settings.json")).unwrap();
     assert!(merged.contains("startups"), "{merged}");
-    assert!(merged.contains("post-tool-use"), "{merged}");
+    assert!(merged.contains("pre-compact"), "{merged}");
 }
 #[test]
 fn json_rewrite_retries_are_bounded_and_other_drift_still_refuses() {
