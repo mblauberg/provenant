@@ -2723,7 +2723,6 @@ pub(crate) fn unified_graph_steer(
                 Ok(provenant_fabric_runtime::control::ControlResult::Control { receipt }) => {
                     return Ok(SteerResult::Queued(json!({"receipts":[receipt]})));
                 }
-                Ok(_) => return Err(FacadeError::StateCorrupt.into()),
                 Err(error) if super::steer::steer_delivery_unavailable(&error) => {}
                 Err(error) if super::steer::steer_session_unavailable(&error) => {
                     return Ok(SteerResult::SessionUnavailable(error.to_string()));

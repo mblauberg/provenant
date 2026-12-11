@@ -285,7 +285,6 @@ pub(super) fn dispatch_pending_steers(
         factory.context.identity.inbox = original_address;
         let receipt = match delivered {
             Ok(ControlResult::Control { receipt }) => receipt,
-            Ok(_) => return Err(FacadeError::StateCorrupt.into()),
             Err(error) if steer_delivery_unavailable(&error) => continue,
             Err(_) => {
                 checkpoint

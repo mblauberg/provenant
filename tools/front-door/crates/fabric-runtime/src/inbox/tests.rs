@@ -1,4 +1,5 @@
 use super::*;
+use provenant_core::AttemptId;
 use provenant_core::{HostId, MonoTime, PathResolver, ProjectId, RootInputs, TestClock, WallTime};
 use std::{
     io,
