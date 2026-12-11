@@ -122,6 +122,11 @@ fn eligible_step(job: &Job) -> bool {
 }
 
 /// Remove lane-specific environment and install the slot's stable inputs.
+///
+/// Only `TMPDIR` uses the short alias to the slot's real `tmp` directory
+/// (`short_temporary`), so socket paths under it fit `sun_path`; staging,
+/// snapshots and resets keep the real path. The alias resolves to `slot.tmp`
+/// and falls back to it when unavailable, as it does for a lane temporary.
 pub fn job_env(
     env: &[(OsString, OsString)],
     context: &BuildContext,
@@ -151,9 +156,14 @@ pub fn job_env(
         })
         .cloned()
         .collect();
+    let tmpdir = if slot.tmp.is_dir() {
+        crate::short_temporary::ensure(&slot.tmp).unwrap_or_else(|| slot.tmp.clone())
+    } else {
+        slot.tmp.clone()
+    };
     for (k, v) in [
         ("CARGO_TARGET_DIR", slot.target.as_os_str()),
-        ("TMPDIR", slot.tmp.as_os_str()),
+        ("TMPDIR", tmpdir.as_os_str()),
         ("HOME", context.host_home.as_os_str()),
         ("CARGO_HOME", context.cargo_home.as_os_str()),
         ("PATH", context.host_path.as_os_str()),
@@ -595,5 +605,65 @@ mod tests {
             !a.iter()
                 .any(|(k, _)| k == "GIT_INDEX_FILE" || k == "PWD" || k == "PROVENANT_LANE")
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn slot_tmpdir_is_the_short_alias_and_resolves_to_slot_tmp() {
+        use std::os::unix::ffi::OsStrExt as _;
+
+        // `sun_path` is the part of `sockaddr_un` after the family field; a
+        // socket path must fit it with its NUL terminator.
+        let sun_path_capacity =
+            std::mem::size_of::<libc::sockaddr_un>() - std::mem::size_of::<libc::sa_family_t>();
+        let temp = tempfile::tempdir().unwrap();
+        let home = std::fs::canonicalize(temp.path()).unwrap().join("home");
+        let slot = super::super::slots::SlotPaths::new(&home, "project", 0);
+        std::fs::create_dir_all(&slot.tmp).unwrap();
+        crate::short_temporary::use_parent_in_tests(Path::new("/private/tmp"));
+        let context = BuildContext {
+            project: "/project".into(),
+            project_key: "p".into(),
+            worktree: "/lane/a".into(),
+            attempt: None,
+            sandboxed: false,
+            git: None,
+            port: provenant_config::PortTable::builtin().build,
+            strategy_source: provenant_records::Layer::Default,
+            host_home: "/home".into(),
+            rustup_home: None,
+            cargo_home: "/cargo".into(),
+            host_path: "/bin".into(),
+            verify_base: None,
+        };
+        let env = job_env(&[], &context, &slot);
+        let tmpdir = env
+            .iter()
+            .find(|(key, _)| key == "TMPDIR")
+            .map(|(_, value)| Path::new(value).to_path_buf())
+            .expect("TMPDIR is installed");
+        // Cleanup runs on every exit, so a failed assertion leaks no link
+        // into the shared system directory.
+        struct Unlink<'a>(&'a Path);
+        impl Drop for Unlink<'_> {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(self.0);
+            }
+        }
+        let _unlink = Unlink(&tmpdir);
+        assert_ne!(tmpdir, slot.tmp, "TMPDIR is the alias, not the long path");
+        assert_eq!(
+            std::fs::canonicalize(&tmpdir).unwrap(),
+            std::fs::canonicalize(&slot.tmp).unwrap(),
+            "the alias resolves to the real slot tmp"
+        );
+        let socket = tmpdir.join("deep/nested/x.sock");
+        assert!(
+            socket.as_os_str().len() < sun_path_capacity,
+            "{} leaves no room in sun_path ({sun_path_capacity} bytes)",
+            socket.display()
+        );
+        crate::short_temporary::remove(&slot.tmp);
+        assert!(std::fs::symlink_metadata(&tmpdir).is_err());
     }
 }

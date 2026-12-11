@@ -72,7 +72,8 @@ pub fn slot_target(home: &Path, project_key: &str, index: u64) -> PathBuf {
     slot_root(home, project_key, index).join("target")
 }
 
-/// Slot temporary directory.
+/// Slot temporary directory. This is the real directory host staging uses;
+/// a slot job's `TMPDIR` is the short alias to it (see `rust::job_env`).
 pub fn slot_tmp(home: &Path, project_key: &str, index: u64) -> PathBuf {
     slot_root(home, project_key, index).join("tmp")
 }
