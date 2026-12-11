@@ -1104,14 +1104,17 @@ impl StoreCutover {
                     |error| MigrationError::new(format!("graph store cut-over: {error}")),
                 )?;
                 report.changed.extend(graphs.changed);
-                report.warnings.extend(graphs.unverified.into_iter().map(|graph| {
-                    Warning::new(
-                        MIGRATION_STEP_FAILED,
-                        format!("graph checkpoint {graph} was left unmigrated: its digest does not verify"),
-                        warning::detected_source(MIGRATION_STEP_FAILED),
-                    )
-                    .subject(graph)
-                }));
+                report
+                    .warnings
+                    .extend(graphs.unverified.into_iter().map(|graph| {
+                        let code = &graphs.unverified_codes[&graph];
+                        Warning::new(
+                            MIGRATION_STEP_FAILED,
+                            format!("graph checkpoint {graph} was left unmigrated: {code}"),
+                            warning::detected_source(MIGRATION_STEP_FAILED),
+                        )
+                        .subject(graph)
+                    }));
             }
             Self::Run => {
                 provenant_run::lease_migrate::migrate_database(state_root).map_err(|error| {

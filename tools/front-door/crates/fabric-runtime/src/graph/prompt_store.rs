@@ -140,12 +140,11 @@ pub(super) fn rehydrate<'a>(
     if !bytes.windows(marker.len()).any(|window| window == marker) {
         return Ok(Cow::Borrowed(bytes));
     }
-    let mut value: Value = serde_json::from_slice(bytes)
-        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+    let mut value: Value = serde_json::from_slice(bytes).map_err(|_| JournalError::BadEnvelope)?;
     rehydrate_value(directory, id, &mut value)?;
     serde_json::to_vec(&value)
         .map(Cow::Owned)
-        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error).into())
+        .map_err(|_| JournalError::BadEnvelope)
 }
 
 /// Copy and verify every prompt blob for a graph into its retirement archive.
@@ -240,6 +239,8 @@ fn read_text(directory: &Directory, id: &str, digest: &str) -> Result<String, Jo
         .map_err(|error| {
             if error.is_not_found() {
                 JournalError::BadEnvelope
+            } else if matches!(error, FsError::TooLarge { .. }) {
+                JournalError::TooLarge
             } else {
                 error.into()
             }

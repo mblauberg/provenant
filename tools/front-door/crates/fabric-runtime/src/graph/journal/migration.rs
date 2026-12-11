@@ -1,12 +1,9 @@
+use super::super::wake;
 use super::super::{CanonicalV1, Directory, Limits, LockMode, PublishMode, prompt_store};
-use super::super::{
-    NodeState, plans, validate_checkpoint, validate_flat_plan, validate_replay_plan, wake,
-};
 use super::{
     CHECKPOINT_SCHEMA_VERSION, JournalError, MAX_CHECKPOINT_BYTES, MAX_CHECKPOINT_MEMBERS,
     StoredCheckpoint, checkpoint_digest, checkpoint_file_name, read_checkpoint_bytes,
 };
-use super::{plan_digest, replay_limits};
 use std::ffi::{OsStr, OsString};
 
 pub(in crate::graph) fn migrate_checkpoint_bytes(bytes: &[u8]) -> Result<Vec<u8>, JournalError> {
@@ -23,8 +20,13 @@ pub(in crate::graph) fn migrate_checkpoint_bytes(bytes: &[u8]) -> Result<Vec<u8>
         .and_then(serde_json::Value::as_u64);
     if version == Some(CHECKPOINT_SCHEMA_VERSION) || !matches!(version, Some(2) | Some(3) | Some(4))
     {
-        // Current records pass through; unknown versions are left for the
-        // strict decoder to reject with their own version error.
+        // A current record needs no write, but still uses the shared reader
+        // validation. Unsupported versions are named unverified by the store.
+        let graph_id = value
+            .pointer("/checkpoint/graph_id")
+            .and_then(serde_json::Value::as_str)
+            .ok_or(JournalError::BadEnvelope)?;
+        super::decode_checkpoint_limited(bytes, graph_id, bytes.len() as u64)?.validated_view()?;
         return Ok(bytes.to_vec());
     }
     let mut value = value;
@@ -68,44 +70,8 @@ pub(in crate::graph) fn migrate_checkpoint_bytes(bytes: &[u8]) -> Result<Vec<u8>
     )?;
     let mut stored: StoredCheckpoint =
         serde_json::from_value(value).map_err(|_| JournalError::BadEnvelope)?;
-    for node in &mut stored.checkpoint.nodes {
-        if node.state == NodeState::Running
-            && node.delivery_park.as_ref().is_some_and(|park| {
-                park.reason != provenant_records::graph::ParkReason::CiUnavailable
-            })
-        {
-            node.state = NodeState::Blocked;
-        }
-    }
     wake::refresh_wake(&mut stored.checkpoint);
-    let limits = replay_limits();
-    let document = &stored.execution.document;
-    let (base, _) =
-        validate_replay_plan(document, &limits).map_err(|_| JournalError::InvalidTopology)?;
-    let digest = plan_digest(&base)?.to_string();
-    plans::validate_persisted_topology(
-        document,
-        &stored.checkpoint.extensions,
-        &stored.checkpoint.expansions,
-        &limits,
-    )
-    .map_err(|_| JournalError::InvalidTopology)?;
-    let expanded = plans::expand(
-        document,
-        &stored.checkpoint.extensions,
-        &stored.checkpoint.expansions,
-        &limits,
-    )
-    .map_err(|_| JournalError::InvalidTopology)?;
-    let (plan, _) =
-        validate_flat_plan(&expanded, &limits).map_err(|_| JournalError::InvalidTopology)?;
-    validate_checkpoint::<std::convert::Infallible, JournalError>(
-        document,
-        &stored.checkpoint,
-        &plan,
-        &digest,
-    )
-    .map_err(|_| JournalError::BadEnvelope)?;
+    stored.validated_view()?;
     stored.digest = checkpoint_digest(&stored.checkpoint, &stored.execution)?.to_string();
     Ok(CanonicalV1::bytes(&stored)?.as_bytes().to_vec())
 }
@@ -116,20 +82,21 @@ fn migrate_checkpoint_2_3(mut value: serde_json::Value) -> Result<serde_json::Va
             object.entry(new.to_owned()).or_insert(value);
         }
     }
-    let nodes = value
-        .pointer_mut("/checkpoint/nodes")
-        .and_then(serde_json::Value::as_array_mut)
-        .ok_or(JournalError::BadEnvelope)?;
-    for node in nodes {
-        let node = node.as_object_mut().ok_or(JournalError::BadEnvelope)?;
-        rename(node, "advance_error_code", "advance_code");
-        rename(node, "advance_error", "advance_note");
-        if node.get("advance_code").and_then(serde_json::Value::as_str)
-            == Some("writer_declared_stop")
-        {
-            node.insert("advance_code".into(), "declared_stop".into());
-        }
-    }
+    walk_progress_values(
+        value
+            .get_mut("checkpoint")
+            .ok_or(JournalError::BadEnvelope)?,
+        &mut |node| {
+            rename(node, "advance_error_code", "advance_code");
+            rename(node, "advance_error", "advance_note");
+            if node.get("advance_code").and_then(serde_json::Value::as_str)
+                == Some("writer_declared_stop")
+            {
+                node.insert("advance_code".into(), "declared_stop".into());
+            }
+            Ok(())
+        },
+    )?;
     let execution = value
         .get_mut("execution")
         .and_then(serde_json::Value::as_object_mut)
@@ -204,45 +171,57 @@ pub fn migrate(
     Ok(record)
 }
 
+/// Visit every progress-shaped value under the checkpoint, independent of its
+/// location: live nodes, recursive dependency snapshots and retired expansions.
+/// Requiring the progress identity/state/attempt fields excludes plan nodes and
+/// result projections (whose plain-text warnings must stay plain text).
+fn walk_progress_values(
+    value: &mut serde_json::Value,
+    rewrite: &mut impl FnMut(
+        &mut serde_json::Map<String, serde_json::Value>,
+    ) -> Result<(), JournalError>,
+) -> Result<(), JournalError> {
+    match value {
+        serde_json::Value::Object(object) => {
+            if object.contains_key("id")
+                && object.contains_key("state")
+                && object.contains_key("attempts")
+            {
+                rewrite(object)?;
+            }
+            for value in object.values_mut() {
+                walk_progress_values(value, rewrite)?;
+            }
+        }
+        serde_json::Value::Array(values) => {
+            for value in values {
+                walk_progress_values(value, rewrite)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 fn migrate_3_4(record: &mut serde_json::Value) -> Result<(), JournalError> {
-    // A string warning is only converted on a progress record. Other fields
-    // also named `warnings` (for example a result projection) are plain text
-    // by contract and must keep their strings.
-    fn type_progress_warnings(progress: &mut serde_json::Value) -> Result<(), JournalError> {
-        let nodes = progress.as_array_mut().ok_or(JournalError::BadEnvelope)?;
-        for node in nodes {
-            let node = node.as_object_mut().ok_or(JournalError::BadEnvelope)?;
-            let Some(warnings) = node.get_mut("warnings") else {
-                continue;
-            };
-            let warnings = warnings.as_array_mut().ok_or(JournalError::BadEnvelope)?;
-            for warning in warnings {
-                if let Some(message) = warning.as_str() {
-                    *warning = serde_json::json!({
-                        "code": "LEGACY_WARNING",
-                        "message": message,
-                        "source": { "layer": "default" }
-                    });
+    walk_progress_values(
+        record
+            .get_mut("checkpoint")
+            .ok_or(JournalError::BadEnvelope)?,
+        &mut |node| {
+            if let Some(warnings) = node.get_mut("warnings") {
+                for warning in warnings.as_array_mut().ok_or(JournalError::BadEnvelope)? {
+                    if let Some(message) = warning.as_str() {
+                        *warning = serde_json::json!({
+                            "code": "LEGACY_WARNING", "message": message,
+                            "source": { "layer": "default" }
+                        });
+                    }
                 }
             }
-        }
-        Ok(())
-    }
-    let nodes = record
-        .pointer_mut("/checkpoint/nodes")
-        .ok_or(JournalError::BadEnvelope)?;
-    type_progress_warnings(nodes)?;
-    if let Some(expansions) = record.pointer_mut("/checkpoint/expansions") {
-        let expansions = expansions.as_array_mut().ok_or(JournalError::BadEnvelope)?;
-        for expansion in expansions {
-            if let Some(nodes) = expansion.pointer_mut("/nodes") {
-                type_progress_warnings(nodes)?;
-            }
-            if let Some(progress) = expansion.pointer_mut("/retired/progress") {
-                type_progress_warnings(progress)?;
-            }
-        }
-    }
+            Ok(())
+        },
+    )?;
 
     fn rewrite_sealed_values(value: &mut serde_json::Value) {
         match value {
@@ -342,12 +321,14 @@ fn migrate_4_5(record: &mut serde_json::Value) -> Result<(), JournalError> {
             park.remove("request_id");
             park.remove("operation_id");
         }
-        if let Some(disposition) = node
-            .get_mut("delivery_review_disposition")
-            .and_then(serde_json::Value::as_object_mut)
+        if node.get("state").and_then(serde_json::Value::as_str) == Some("running")
+            && node
+                .get("delivery_park")
+                .and_then(|park| park.get("reason"))
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|reason| reason != "ci_unavailable")
         {
-            disposition.remove("request_id");
-            disposition.remove("answer_id");
+            node.insert("state".into(), "blocked".into());
         }
         for field in ["loop_cause", "loop_pause_code"] {
             if let Some(value) = node.get_mut(field) {
@@ -374,62 +355,40 @@ fn migrate_4_5(record: &mut serde_json::Value) -> Result<(), JournalError> {
         Ok(())
     }
 
-    /// A review disposition stored beside an expansion keeps the same ids.
-    fn migrate_disposition(value: &mut serde_json::Value) {
-        if let Some(disposition) = value.as_object_mut() {
-            disposition.remove("request_id");
-            disposition.remove("answer_id");
-        }
-    }
-
-    fn migrate_expansion(expansion: &mut serde_json::Value) -> Result<(), JournalError> {
-        let expansion = expansion.as_object_mut().ok_or(JournalError::BadEnvelope)?;
-        if let Some(disposition) = expansion.get_mut("delivery_review_disposition") {
-            migrate_disposition(disposition);
-        }
-        if let Some(retired) = expansion
-            .get_mut("retired")
-            .and_then(serde_json::Value::as_object_mut)
-        {
-            if let Some(progress) = retired
-                .get_mut("progress")
-                .and_then(serde_json::Value::as_array_mut)
-            {
-                for node in progress {
-                    let node = node.as_object_mut().ok_or(JournalError::BadEnvelope)?;
-                    migrate_progress(node)?;
+    // Expansions also retain dispositions outside their progress copies.
+    fn migrate_dispositions(value: &mut serde_json::Value) {
+        match value {
+            serde_json::Value::Object(object) => {
+                if let Some(disposition) = object
+                    .get_mut("delivery_review_disposition")
+                    .and_then(serde_json::Value::as_object_mut)
+                {
+                    disposition.remove("request_id");
+                    disposition.remove("answer_id");
+                }
+                for value in object.values_mut() {
+                    migrate_dispositions(value);
                 }
             }
-            if let Some(expansion) = retired.get_mut("expansion") {
-                migrate_expansion(expansion)?;
+            serde_json::Value::Array(values) => {
+                for value in values {
+                    migrate_dispositions(value);
+                }
             }
+            _ => {}
         }
-        Ok(())
     }
-
+    let checkpoint = record
+        .get_mut("checkpoint")
+        .ok_or(JournalError::BadEnvelope)?;
+    walk_progress_values(checkpoint, &mut migrate_progress)?;
+    migrate_dispositions(checkpoint);
     let checkpoint = record
         .get_mut("checkpoint")
         .and_then(serde_json::Value::as_object_mut)
         .ok_or(JournalError::BadEnvelope)?;
     for field in ["asks", "ask_actor", "pause_asks"] {
         checkpoint.remove(field);
-    }
-    if let Some(nodes) = checkpoint
-        .get_mut("nodes")
-        .and_then(serde_json::Value::as_array_mut)
-    {
-        for node in nodes {
-            let node = node.as_object_mut().ok_or(JournalError::BadEnvelope)?;
-            migrate_progress(node)?;
-        }
-    }
-    if let Some(expansions) = checkpoint
-        .get_mut("expansions")
-        .and_then(serde_json::Value::as_array_mut)
-    {
-        for expansion in expansions {
-            migrate_expansion(expansion)?;
-        }
     }
     if let Some(pause) = checkpoint
         .get_mut("pause")
@@ -456,21 +415,36 @@ fn migrate_4_5(record: &mut serde_json::Value) -> Result<(), JournalError> {
 }
 
 /// What a graph-store cut-over did: the checkpoints it rewrote, and the ones it
-/// left in place because their digests do not verify.
+/// left in place because their contents could not be migrated or validated.
 #[derive(Debug, Default)]
 pub struct StoreMigration {
     pub changed: Vec<String>,
     pub unverified: Vec<String>,
+    pub unverified_codes: std::collections::BTreeMap<String, String>,
+}
+
+impl StoreMigration {
+    fn record_unverified(&mut self, graph: String, error: &JournalError) {
+        self.unverified_codes
+            .insert(graph.clone(), error.code().to_owned());
+        self.unverified.push(graph);
+    }
+}
+
+/// Content errors belong to one graph. Only store access/durability errors
+/// abort the cut-over, leaving the migration marker for the next pass.
+fn store_failure(error: &JournalError) -> bool {
+    matches!(
+        error.root_cause(),
+        JournalError::Io(_) | JournalError::Filesystem(_) | JournalError::DurabilityUnconfirmed(_)
+    )
 }
 
 /// One cut-over for the graph store. Each checkpoint is transformed under its
 /// own journal lock. The marker makes an interrupted pass resumable, and a
-/// record already at `to` is skipped without a write. A checkpoint whose
-/// digest does not verify, or whose sealed plan holds a retired node kind,
-/// cannot be migrated faithfully, and the reader already reports it
-/// unreadable, so it keeps its bytes and is named in `unverified` instead of
-/// failing every other graph's cut-over. Any other failure refuses the whole
-/// pass before anything is written.
+/// record already at `to` is skipped without a write. A graph that cannot be
+/// migrated or validated keeps its bytes and is named with its error code in
+/// `unverified_codes`. Only I/O, locking and durability failures abort the pass.
 pub fn migrate_store(state_root: &std::path::Path) -> Result<StoreMigration, JournalError> {
     let graphs = state_root.join("fabric").join("graphs");
     let mut changed = StoreMigration::default();
@@ -503,16 +477,22 @@ pub fn migrate_store(state_root: &std::path::Path) -> Result<StoreMigration, Jou
             };
             let lock_name = format!("graph-{id}.lock");
             let guard = directory.try_lock(OsStr::new(&lock_name), LockMode::Exclusive)?;
-            let Some(bytes) = read_checkpoint_bytes(&directory, id)? else {
-                continue;
-            };
-            let inline = prompt_store::rehydrate(&directory, id, &bytes)?;
-            let migrated = match migrate_checkpoint_bytes(&inline) {
-                Err(JournalError::BadDigest | JournalError::RetiredNodeKind) => {
-                    changed.unverified.push(format!("{project_name}/{text}"));
+            let migration = (|| {
+                let Some(bytes) = read_checkpoint_bytes(&directory, id)? else {
+                    return Ok(None);
+                };
+                let inline = prompt_store::rehydrate(&directory, id, &bytes)?.into_owned();
+                let migrated = migrate_checkpoint_bytes(&inline)?;
+                Ok(Some((inline, migrated)))
+            })();
+            let (inline, migrated) = match migration {
+                Ok(Some(pair)) => pair,
+                Ok(None) => continue,
+                Err(error) if !store_failure(&error) => {
+                    changed.record_unverified(format!("{project_name}/{text}"), &error);
                     continue;
                 }
-                migrated => migrated?,
+                Err(error) => return Err(error),
             };
             if migrated.as_slice() != &*inline {
                 prepared.push((
@@ -530,13 +510,24 @@ pub fn migrate_store(state_root: &std::path::Path) -> Result<StoreMigration, Jou
     let result = (|| -> Result<(), JournalError> {
         for (path, project_name, text, id, _guard, migrated) in prepared {
             let directory = Directory::open_anchor(&path)?;
-            let mut value: serde_json::Value =
-                serde_json::from_slice(&migrated).map_err(|_| JournalError::BadEnvelope)?;
-            prompt_store::externalise(&directory, &id, &mut value)?;
-            let compact = CanonicalV1::bytes(&value)?;
-            if compact.as_bytes().len() as u64 > MAX_CHECKPOINT_BYTES {
-                return Err(JournalError::TooLarge);
-            }
+            let compact = (|| {
+                let mut value: serde_json::Value =
+                    serde_json::from_slice(&migrated).map_err(|_| JournalError::BadEnvelope)?;
+                prompt_store::externalise(&directory, &id, &mut value)?;
+                let compact = CanonicalV1::bytes(&value)?;
+                if compact.as_bytes().len() as u64 > MAX_CHECKPOINT_BYTES {
+                    return Err(JournalError::TooLarge);
+                }
+                Ok(compact)
+            })();
+            let compact = match compact {
+                Ok(compact) => compact,
+                Err(error) if !store_failure(&error) => {
+                    changed.record_unverified(format!("{project_name}/{text}"), &error);
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
             directory
                 .atomic_write(
                     &checkpoint_file_name(&id),

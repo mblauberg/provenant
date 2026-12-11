@@ -1,5 +1,45 @@
 use super::*;
 
+/// Restore only the validation view: persisted cancellation fences retain their
+/// stored shape and attempt custody. Execution owns the transient projections.
+pub(in crate::graph) fn validated_checkpoint_view<R: Error + 'static, J: Error + 'static>(
+    document: &GraphDocument,
+    checkpoint: &GraphCheckpoint,
+    bases: Option<GraphBaseBinding>,
+    plan: &PlannedGraph,
+    digest: &str,
+) -> Result<GraphCheckpoint, GraphError<R, J>> {
+    let mut view = checkpoint.clone();
+    hydrate_checkpoint(&mut view, document, bases);
+    restore_cancelled_nodes(&mut view)
+        .map_err(|(node, invariant)| GraphError::BadCheckpoint { node, invariant })?;
+    // Parent cancellation keeps the admission fence in storage, while validation
+    // checks the original progress and retained attempt evidence.
+    for node in &mut view.nodes {
+        if node
+            .skip_reason
+            .as_deref()
+            .is_some_and(|reason| reason.starts_with("parent "))
+            && let Some(state) = node.cancelled_from.take()
+        {
+            node.state = state;
+            node.skip_reason = None;
+        }
+    }
+    wake::refresh_wake(&mut view);
+    validate_checkpoint(document, &view, plan, digest)?;
+    Ok(view)
+}
+
+pub(in crate::graph) fn hydrate_checkpoint(
+    checkpoint: &mut GraphCheckpoint,
+    document: &GraphDocument,
+    bases: Option<GraphBaseBinding>,
+) {
+    checkpoint.bases = bases;
+    checkpoint.subject = document.subject.clone();
+}
+
 pub(in crate::graph) fn validate_checkpoint<R: Error + 'static, J: Error + 'static>(
     document: &GraphDocument,
     checkpoint: &GraphCheckpoint,

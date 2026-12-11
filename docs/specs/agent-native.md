@@ -439,9 +439,10 @@ One cut-over per store per batch.
 
 **Store-owned transforms.**
 - Each store owner exposes `fn migrate(from: u64, to: u64, record) -> Result<record>`, which is pure and deterministic, plus a `migrate_store()` that runs it under that store's own lock.
-  - Graph journal: `journal.rs:2313`, which rehydrates, re-externalises and re-digests.
+  - Graph journal: `journal::migration`, which rehydrates, re-externalises and re-digests.
   - Queue registry: `queue_registry.rs:259` (`REGISTRY_SCHEMA`).
   - Config: a knob rewrite.
+- Graph progress transforms visit every `NodeProgress` copy, including recursive dependency snapshots and retired expansions. Runtime advancement and migration validate the same prepared view: execution bases and subject are hydrated, graph and parent cancellation are restored only in the view, and wake deadlines are refreshed before checkpoint validation. Migration persists the normalised stored representation, retaining cancellation fences.
 - Each store writes `migrating-<to>` before it starts and `schema_version=<to>` after. A store found with `migrating-<to>` resumes the transform, which is idempotent per record.
 
 **Cut-over** by `provenant upgrade`, which already moves every host in one run:
@@ -457,7 +458,7 @@ One cut-over per store per batch.
 | Batch | Store | Transform |
 |---|---|---|
 | 1 | config | `lanes.isolation=shared` becomes `lanes.read_source=live`; `private` is dropped, because the destination rules replace it. `lanes.pr=never` set by the user is kept. Persisted source tags (`shipped_default`, `bundled` and `builtin` become `default`; `dispatch` becomes `launch`). Pending landing records written in the landing policy's pre-2.9 vocabulary (detected by a legacy-only name: `bundled`, `repository`, `target_rule` or `invocation`) map `bundled` to `default`, `repository` to `project`, `project` to `host_project`, `target_rule` to `route` and `invocation` to `launch`; other records keep their layers. |
-| 1 | graph | `NodeProgress.warnings`: each string becomes `Warning{code: LEGACY_WARNING, message}`. Sealed `accept_inconclusive_without_blocking = true` becomes sealed `accept_below = blocking`, and `false` becomes `off`. Sealed `lanes.isolation` becomes `read_source` as in the config row. Source tags as in the config row. The retired `handoff_refused` cause becomes `launch_handoff_refused`, as the run and fabric stores' own steps already rename it. A checkpoint whose digest does not verify keeps its bytes and is reported as a cut-over warning, because the reader already treats it as unreadable; any other failure refuses the whole store before anything is written. |
+| 1 | graph | `NodeProgress.warnings`: each string becomes `Warning{code: LEGACY_WARNING, message}`. Sealed `accept_inconclusive_without_blocking = true` becomes sealed `accept_below = blocking`, and `false` becomes `off`. Sealed `lanes.isolation` becomes `read_source` as in the config row. Source tags as in the config row. The retired `handoff_refused` cause becomes `launch_handoff_refused`, as the run and fabric stores' own steps already rename it. A graph that cannot migrate or validate keeps its bytes and is reported as unverified with its error code; other graphs still migrate. Only store I/O, lock, marker and durability failures abort the pass. |
 | 1 | run store | Each sealed `writer-owned.json` (`WriterOwnership{lane_owned, owner}`, `crates/run/src/writer.rs:4216`) is rewritten to `lease.json` (`WorktreeLease{holder, since, sharing: Inherit}`). An unowned record has no lease. The lease state is derived from the holder's attempt state, not stored, so a terminal holder is already a lapsed lease. |
 | 2 | queue | Header 2 becomes 3. `baseline_head` is the item's current recorded head, with `baseline_source = migrated`. `generation` is 0, there is no hold, and the items' `FindingLedger` starts empty, with existing findings imported as open. |
 

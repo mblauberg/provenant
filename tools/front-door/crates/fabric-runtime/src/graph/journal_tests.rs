@@ -3445,32 +3445,88 @@ fn v4_checkpoint_cut_over_retires_asks_and_inbox_receipts() {
             "answer_id":"hra-1"
         }}
     });
+    checkpoint["nodes"][0]["warnings"] = serde_json::json!([
+        {"code":"MIGRATION_TEST", "message":"typed warning", "source":{"layer":"default"}}
+    ]);
+    // The same progress may survive under nested dependency snapshots and
+    // retired expansions. Keep ordinary result warnings as plain text.
+    let mut progress = checkpoint["nodes"][0].clone();
+    progress["outputs"] = serde_json::json!({"warnings":["result warning"]});
+    let mut snapshot = progress.clone();
+    snapshot["settled_dependency_snapshots"] = serde_json::json!({"reader":progress.clone()});
+    checkpoint["nodes"][0]["settled_dependency_snapshots"] = serde_json::json!({"reader":snapshot});
+    checkpoint["expansions"] = serde_json::json!([{
+        "source":"reader", "nodes":[],
+        "retired":{"reason":"redo", "progress":[progress.clone()],
+            "expansion":{"source":"reader", "nodes":[],
+                "retired":{"reason":"prior redo", "progress":[progress],
+                    "expansion":{"source":"reader", "nodes":[]}}}}
+    }]);
     // Exercise the complete legacy shape as a raw transform. Some fields belong
     // to different node kinds, so this synthetic combination is not a valid plan.
+    let progress_paths = [
+        "/checkpoint/nodes/0",
+        "/checkpoint/nodes/0/settled_dependency_snapshots/reader",
+        "/checkpoint/nodes/0/settled_dependency_snapshots/reader/settled_dependency_snapshots/reader",
+        "/checkpoint/expansions/0/retired/progress/0",
+        "/checkpoint/expansions/0/retired/expansion/retired/progress/0",
+    ];
     for version in 2..CHECKPOINT_SCHEMA_VERSION {
         let mut legacy = value.clone();
         legacy["schema_version"] = version.into();
+        for path in progress_paths {
+            let node = legacy.pointer_mut(path).unwrap();
+            if version < 4 {
+                node["warnings"] = serde_json::json!(["legacy warning"]);
+            }
+            if version == 2 {
+                node["advance_error_code"] = "writer_declared_stop".into();
+                node["advance_error"] = "waiting".into();
+            }
+        }
         let transformed = migrate(version, CHECKPOINT_SCHEMA_VERSION, legacy).unwrap();
-        let node = &transformed["checkpoint"]["nodes"][0];
-        assert!(node["delivery_park"].get("request_id").is_none());
-        assert!(node["delivery_park"].get("operation_id").is_none());
-        assert!(
-            node["delivery_review_disposition"]
-                .get("request_id")
-                .is_none()
-        );
-        assert!(
-            node["delivery_review_disposition"]
-                .get("answer_id")
-                .is_none()
-        );
+        for path in progress_paths {
+            let node = transformed.pointer(path).unwrap();
+            assert_eq!(
+                node["warnings"][0]["code"],
+                if version < 4 {
+                    "LEGACY_WARNING"
+                } else {
+                    "MIGRATION_TEST"
+                }
+            );
+            if version == 2 {
+                assert_eq!(node["advance_code"], "declared_stop");
+                assert_eq!(node["advance_note"], "waiting");
+                assert!(node.get("advance_error_code").is_none());
+                assert!(node.get("advance_error").is_none());
+            }
+            assert_eq!(node["delivery_park"]["transition_id"], "park-1");
+            assert!(node["delivery_park"].get("request_id").is_none());
+            assert!(node["delivery_park"].get("operation_id").is_none());
+            assert!(
+                node["delivery_review_disposition"]
+                    .get("request_id")
+                    .is_none()
+            );
+            assert!(
+                node["delivery_review_disposition"]
+                    .get("answer_id")
+                    .is_none()
+            );
+            assert_eq!(
+                node["loop_cause"],
+                serde_json::json!({"kind":"loop_paused"})
+            );
+            assert_eq!(node["loop_pause_code"], "loop_paused");
+            assert_eq!(node["land"]["policy"], "chair");
+            assert!(node["land"]["authorised_by"].get("ask_id").is_none());
+        }
         assert_eq!(
-            node["loop_cause"],
-            serde_json::json!({"kind":"loop_paused"})
+            transformed["checkpoint"]["nodes"][0]["settled_dependency_snapshots"]["reader"]["outputs"]
+                ["warnings"],
+            serde_json::json!(["result warning"]),
         );
-        assert_eq!(node["loop_pause_code"], "loop_paused");
-        assert_eq!(node["land"]["policy"], "chair");
-        assert!(node["land"]["authorised_by"].get("ask_id").is_none());
         let intent =
             &transformed["checkpoint"]["delivery_queue_controls"]["intents"]["queue-control-op"];
         assert_eq!(intent["phase"], "pending");
@@ -3571,6 +3627,7 @@ fn older_checkpoint_fixtures_migrate_to_runtime_invariants() {
                 let migrated = journal::migrate_checkpoint_bytes(bytes.as_bytes())
                     .unwrap_or_else(|error| panic!("version {version}, park {reason:?}: {error}"));
                 let stored = decode_checkpoint(&migrated, "g-test").unwrap();
+                stored.validated_view().unwrap();
                 let document = &stored.execution.document;
                 let limits = plans::generous();
                 let (base, _) = validate_replay_plan(document, &limits).unwrap();
@@ -3591,6 +3648,14 @@ fn older_checkpoint_fixtures_migrate_to_runtime_invariants() {
                 )
                 .unwrap();
                 if let Some(reason) = reason {
+                    assert_eq!(
+                        stored.checkpoint.nodes[0]
+                            .delivery_park
+                            .as_ref()
+                            .unwrap()
+                            .transition_id,
+                        "park"
+                    );
                     assert_eq!(
                         stored.checkpoint.nodes[0].state,
                         if reason == ParkReason::CiUnavailable {
@@ -3694,3 +3759,10 @@ fn a_newer_store_version_is_refused_by_the_reader() {
     let bytes = CanonicalV1::bytes(&value).unwrap().as_bytes().to_vec();
     assert!(decode_checkpoint(&bytes, "g-test").is_err());
 }
+
+#[path = "journal_ask_state_tests.rs"]
+mod ask_state_migration;
+#[path = "journal_cutover_isolation_tests.rs"]
+mod cutover_isolation;
+#[path = "journal_migration_view_tests.rs"]
+mod migration_views;

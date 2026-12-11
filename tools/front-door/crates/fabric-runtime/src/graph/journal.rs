@@ -2635,8 +2635,11 @@ fn decode_verified_checkpoint(
     }
 
     let mut stored = stored;
-    stored.checkpoint.bases = stored.execution.bases;
-    stored.checkpoint.subject = stored.execution.document.subject.clone();
+    hydrate_checkpoint(
+        &mut stored.checkpoint,
+        &stored.execution.document,
+        stored.execution.bases,
+    );
     Ok(stored)
 }
 
@@ -2650,6 +2653,45 @@ pub(super) struct StoredCheckpoint {
     pub(super) digest: String,
     pub(super) checkpoint: GraphCheckpoint,
     pub(super) execution: GraphExecution,
+}
+
+impl StoredCheckpoint {
+    /// Cut-over validates the same prepared view as runtime advancement.
+    /// It never changes the stored cancellation representation.
+    pub(super) fn validated_view(&self) -> Result<GraphCheckpoint, JournalError> {
+        let document = &self.execution.document;
+        let limits = replay_limits();
+        let (base, _) =
+            validate_replay_plan(document, &limits).map_err(|_| JournalError::InvalidTopology)?;
+        let digest = plan_digest(&base)?.to_string();
+        plans::validate_persisted_topology(
+            document,
+            &self.checkpoint.extensions,
+            &self.checkpoint.expansions,
+            &limits,
+        )
+        .map_err(|_| JournalError::InvalidTopology)?;
+        let expanded = plans::expand(
+            document,
+            &self.checkpoint.extensions,
+            &self.checkpoint.expansions,
+            &limits,
+        )
+        .map_err(|_| JournalError::InvalidTopology)?;
+        let (plan, _) =
+            validate_flat_plan(&expanded, &limits).map_err(|_| JournalError::InvalidTopology)?;
+        validated_checkpoint_view::<std::convert::Infallible, JournalError>(
+            document,
+            &self.checkpoint,
+            self.execution.bases,
+            &plan,
+            &digest,
+        )
+        .map_err(|error| match error {
+            GraphError::PlanChanged => JournalError::BadDigest,
+            _ => JournalError::BadEnvelope,
+        })
+    }
 }
 
 /// Review settlements and graph-specific sources that could not be read.

@@ -3308,24 +3308,13 @@ fn advance_inner<R: AttemptOwner, J: GraphJournal>(
 
     let mut checkpoint = match stored {
         Some(checkpoint) => {
-            let mut validation = checkpoint.clone();
-            restore_cancelled_nodes(&mut validation)
-                .map_err(|(node, invariant)| GraphError::BadCheckpoint { node, invariant })?;
-            // Cancellation retains attempt custody evidence. Validate the
-            // original state without reopening the actual admission fence.
-            for node in &mut validation.nodes {
-                if node
-                    .skip_reason
-                    .as_deref()
-                    .is_some_and(|reason| reason.starts_with("parent "))
-                    && let Some(state) = node.cancelled_from.take()
-                {
-                    node.state = state;
-                    node.skip_reason = None;
-                }
-            }
-            wake::refresh_wake(&mut validation);
-            validate_checkpoint(document, &validation, &plan, &plan_digest)?;
+            validated_checkpoint_view::<R::Error, J::Error>(
+                document,
+                &checkpoint,
+                checkpoint.bases,
+                &plan,
+                &plan_digest,
+            )?;
             checkpoint
         }
         None => {

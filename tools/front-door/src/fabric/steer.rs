@@ -200,6 +200,12 @@ pub(super) fn dispatch_pending_steers(
         .pending_steers
         .validate()
         .map_err(|_| FacadeError::StateCorrupt)?;
+    if refuse_pending_steers_for_settled_graph(checkpoint) {
+        journal.save(checkpoint)?;
+        return Ok(vec![
+            "a queued steer was refused because its graph has settled".into(),
+        ]);
+    }
     let pending: Vec<_> = checkpoint
         .pending_steers
         .iter()
@@ -309,6 +315,29 @@ pub(super) fn dispatch_pending_steers(
         journal.save(checkpoint)?;
     }
     Ok(warnings)
+}
+
+/// Refuse graph-scoped steers once every node has settled. Attempt liveness is
+/// deliberately irrelevant here: a settled node cannot receive another steer.
+fn refuse_pending_steers_for_settled_graph(checkpoint: &mut GraphCheckpoint) -> bool {
+    if checkpoint.nodes.is_empty() || checkpoint.nodes.iter().any(|node| !node.state.settled()) {
+        return false;
+    }
+    let pending: Vec<_> = checkpoint
+        .pending_steers
+        .iter()
+        .filter(|(_, steer)| steer.refusal.is_none())
+        .map(|(key, _)| key.clone())
+        .collect();
+    if pending.is_empty() {
+        return false;
+    }
+    for key in pending {
+        checkpoint
+            .pending_steers
+            .refuse(&key, PendingSteerRefusal::TargetChanged);
+    }
+    true
 }
 
 /// A `--now` steer for a running attempt with no retained session is a terminal
@@ -758,6 +787,7 @@ pub(super) fn context_attempt_matches(
 )]
 mod tests {
     use super::*;
+    use provenant_fabric_runtime::graph::{PendingGraphSteer, PendingSteerRefusal};
 
     #[test]
     fn run_continuations_preserve_identity_and_advance_one_ordinal() {
@@ -784,6 +814,82 @@ mod tests {
         assert!(!context_attempt_matches(None, 3, false));
         assert!(context_attempt_matches(None, 3, true));
         assert!(!context_attempt_matches(Some(2), 3, true));
+    }
+
+    #[test]
+    fn settled_blocked_node_refuses_all_steers_without_using_its_live_attempt() {
+        let project = provenant_core::ProjectId::from_bytes([3; 16]);
+        let operation = provenant_core::OperationId::parse("blocked-settled-steer").unwrap();
+        let second_operation =
+            provenant_core::OperationId::parse("blocked-settled-steer-second").unwrap();
+        let work_key = WorkKey::new(project, "settled-graph", "blocked", 1).unwrap();
+        let mut checkpoint: GraphCheckpoint = serde_json::from_value(serde_json::json!({
+            "schema_version":2,
+            "graph_id":"settled-graph",
+            "plan_digest":"fixture",
+            "nodes":[{
+                "id":"blocked",
+                "state":"blocked",
+                "worktree":null,
+                "advance_code":"observation_refused",
+                "advance_note":"observation stopped",
+                "attempts":[{
+                    "key":{"graph_id":"settled-graph","node_id":"blocked","route_index":0,"attempt":1},
+                    "launched":true,
+                    "route":{"alias":"senior"},
+                    "state":"running",
+                    "attempt_ref":"local/17",
+                    "outcome":null,
+                    "launch_actor":"fixture-actor"
+                }]
+            }]
+        }))
+        .unwrap();
+        let pending = PendingGraphSteer {
+            operation_id: operation.clone(),
+            caller_operation_id: None,
+            work_key: work_key.clone(),
+            graph_context: provenant_fabric_runtime::control::GraphSteerContext {
+                launch_actor: provenant_core::ActorId::from_bytes([4; 16]),
+                launch_operation: provenant_core::OperationId::parse("blocked-launch").unwrap(),
+                origin_work_key: work_key,
+            },
+            requester_host: provenant_core::HostId::from_bytes([5; 16]),
+            requester_agent: "chair".into(),
+            requester_actor: provenant_core::ActorId::from_bytes([4; 16]),
+            text: "continue".into(),
+            now: false,
+            refusal: None,
+        };
+        checkpoint
+            .pending_steers
+            .enqueue(operation.to_string(), pending.clone())
+            .unwrap();
+        let mut second = pending;
+        second.operation_id = second_operation.clone();
+        checkpoint
+            .pending_steers
+            .enqueue(second_operation.to_string(), second)
+            .unwrap();
+
+        assert!(refuse_pending_steers_for_settled_graph(&mut checkpoint));
+        assert!(!checkpoint.pending_steers.has_pending());
+        for operation in [operation, second_operation] {
+            let queued = checkpoint.pending_steers.get(operation.as_str()).unwrap();
+            assert_eq!(queued.refusal, Some(PendingSteerRefusal::TargetChanged));
+        }
+        assert_eq!(
+            checkpoint.nodes[0].state,
+            provenant_fabric_runtime::graph::NodeState::Blocked
+        );
+        assert_eq!(
+            checkpoint.nodes[0].attempts[0].state,
+            GraphAttemptState::Running
+        );
+        assert_eq!(
+            checkpoint.nodes[0].attempts[0].attempt_ref.as_deref(),
+            Some("local/17")
+        );
     }
 }
 

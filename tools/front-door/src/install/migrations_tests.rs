@@ -883,7 +883,8 @@ leaf_source = "dispatch"
         let (applied, warnings) = provenant_records::warning::capture(|| run(path).expect("cutover"));
         assert!(applied.contains(&"batch1-graph-store-cutover".to_owned()));
         assert!(
-            warnings.iter().any(|warning| warning.message.contains("graph-g-old.json")),
+            warnings.iter().any(|warning| warning.message.contains("graph-g-old.json")
+                && warning.message.contains("bad_digest")),
             "{warnings:?}"
         );
         assert_eq!(std::fs::read(&checkpoint).expect("read checkpoint"), bytes);
