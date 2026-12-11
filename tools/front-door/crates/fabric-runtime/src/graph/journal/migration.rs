@@ -525,11 +525,39 @@ fn store_failure(error: &JournalError) -> bool {
     )
 }
 
-/// One cut-over for the graph store. Each checkpoint is transformed under its
-/// own journal lock. The marker makes an interrupted pass resumable, and a
-/// record already at `to` is skipped without a write. A graph that cannot be
-/// migrated or validated keeps its bytes and is named with its error code in
-/// `unverified_codes`. Only I/O, locking and durability failures abort the pass.
+/// The install receipt id of the graph-store cut-over. It names the schema
+/// version it migrates to, so each checkpoint version bump runs its cut-over
+/// once instead of matching the receipt of an earlier one.
+/// A test pins that it ends with the current version.
+pub const GRAPH_STORE_CUTOVER_ID: &str = "graph-store-cutover-v5";
+
+/// An older checkpoint read by a reader is migrated in memory through the
+/// same transform the cut-over persists, so no reader depends on the cut-over
+/// having run. Current bytes pass through unparsed beyond their version.
+pub(super) fn upgrade_on_read(bytes: &[u8]) -> Result<std::borrow::Cow<'_, [u8]>, JournalError> {
+    #[derive(serde::Deserialize)]
+    struct Version {
+        schema_version: Option<u64>,
+    }
+    let version = serde_json::from_slice::<Version>(bytes)
+        .ok()
+        .and_then(|version| version.schema_version);
+    match version {
+        Some(version) if (2..CHECKPOINT_SCHEMA_VERSION).contains(&version) => {
+            Ok(std::borrow::Cow::Owned(migrate_checkpoint_bytes(bytes)?))
+        }
+        _ => Ok(std::borrow::Cow::Borrowed(bytes)),
+    }
+}
+
+/// One cut-over for the graph store. Each checkpoint is migrated and written
+/// under its own journal lock, which is released before the next graph, so a
+/// live store needs no quiescence and no pass holds more than one lock. A
+/// graph whose lock is busy, or that cannot be migrated or validated, keeps
+/// its bytes and is named with its error code in `unverified_codes`; readers
+/// still migrate it in memory, and its next save persists the current form.
+/// The marker makes an interrupted pass resumable. Only I/O and durability
+/// failures abort the pass.
 pub fn migrate_store(state_root: &std::path::Path) -> Result<StoreMigration, JournalError> {
     let graphs = state_root.join("fabric").join("graphs");
     let mut changed = StoreMigration::default();
@@ -539,7 +567,7 @@ pub fn migrate_store(state_root: &std::path::Path) -> Result<StoreMigration, Jou
         Err(error) => return Err(error.into()),
     };
     let marker = graphs.join(format!("migrating-{CHECKPOINT_SCHEMA_VERSION}"));
-    let mut prepared = Vec::new();
+    std::fs::write(&marker, b"")?;
     for project in entries {
         let project = project?;
         if !project.file_type()?.is_dir() {
@@ -560,73 +588,48 @@ pub fn migrate_store(state_root: &std::path::Path) -> Result<StoreMigration, Jou
             else {
                 continue;
             };
-            let lock_name = format!("graph-{id}.lock");
-            let guard = directory.try_lock(OsStr::new(&lock_name), LockMode::Exclusive)?;
-            let migration = (|| {
-                let Some(bytes) = read_checkpoint_bytes(&directory, id)? else {
-                    return Ok(None);
-                };
-                let inline = prompt_store::rehydrate(&directory, id, &bytes)?.into_owned();
-                let migrated = migrate_checkpoint_bytes(&inline)?;
-                Ok(Some((inline, migrated)))
-            })();
-            let (inline, migrated) = match migration {
-                Ok(Some(pair)) => pair,
-                Ok(None) => continue,
-                Err(error) if !store_failure(&error) => {
-                    changed.record_unverified(format!("{project_name}/{text}"), &error);
-                    continue;
+            let graph = format!("{project_name}/{text}");
+            match migrate_one(&directory, id) {
+                Ok(true) => changed.changed.push(graph),
+                Ok(false) => {}
+                Err(error) if !store_failure(&error) || error.is_lock_timeout() => {
+                    changed.record_unverified(graph, &error);
                 }
                 Err(error) => return Err(error),
-            };
-            if migrated.as_slice() != &*inline {
-                prepared.push((
-                    project.path(),
-                    project_name.clone(),
-                    text.to_owned(),
-                    id.to_owned(),
-                    guard,
-                    migrated,
-                ));
             }
         }
     }
-    std::fs::write(&marker, b"")?;
-    let result = (|| -> Result<(), JournalError> {
-        for (path, project_name, text, id, _guard, migrated) in prepared {
-            let directory = Directory::open_anchor(&path)?;
-            let compact = (|| {
-                let mut value: serde_json::Value =
-                    serde_json::from_slice(&migrated).map_err(|_| JournalError::BadEnvelope)?;
-                prompt_store::externalise(&directory, &id, &mut value)?;
-                let compact = CanonicalV1::bytes(&value)?;
-                if compact.as_bytes().len() as u64 > MAX_CHECKPOINT_BYTES {
-                    return Err(JournalError::TooLarge);
-                }
-                Ok(compact)
-            })();
-            let compact = match compact {
-                Ok(compact) => compact,
-                Err(error) if !store_failure(&error) => {
-                    changed.record_unverified(format!("{project_name}/{text}"), &error);
-                    continue;
-                }
-                Err(error) => return Err(error),
-            };
-            directory
-                .atomic_write(
-                    &checkpoint_file_name(&id),
-                    ".graph-migrate.",
-                    compact.as_bytes(),
-                    PublishMode::Replace,
-                )?
-                .require_durable()
-                .map_err(JournalError::DurabilityUnconfirmed)?;
-            changed.changed.push(format!("{project_name}/{text}"));
-        }
-        Ok(())
-    })();
-    result?;
     std::fs::remove_file(&marker)?;
     Ok(changed)
+}
+
+/// Migrate one checkpoint under its journal lock; true when it was rewritten.
+fn migrate_one(directory: &Directory, id: &str) -> Result<bool, JournalError> {
+    let lock_name = format!("graph-{id}.lock");
+    let _guard = directory.try_lock(OsStr::new(&lock_name), LockMode::Exclusive)?;
+    let Some(bytes) = read_checkpoint_bytes(directory, id)? else {
+        return Ok(false);
+    };
+    let inline = prompt_store::rehydrate(directory, id, &bytes)?.into_owned();
+    let migrated = migrate_checkpoint_bytes(&inline)?;
+    if migrated.as_slice() == inline.as_slice() {
+        return Ok(false);
+    }
+    let mut value: serde_json::Value =
+        serde_json::from_slice(&migrated).map_err(|_| JournalError::BadEnvelope)?;
+    prompt_store::externalise(directory, id, &mut value)?;
+    let compact = CanonicalV1::bytes(&value)?;
+    if compact.as_bytes().len() as u64 > MAX_CHECKPOINT_BYTES {
+        return Err(JournalError::TooLarge);
+    }
+    directory
+        .atomic_write(
+            &checkpoint_file_name(id),
+            ".graph-migrate.",
+            compact.as_bytes(),
+            PublishMode::Replace,
+        )?
+        .require_durable()
+        .map_err(JournalError::DurabilityUnconfirmed)?;
+    Ok(true)
 }

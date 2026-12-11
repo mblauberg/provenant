@@ -4,7 +4,7 @@ mod migration;
 mod names;
 #[cfg(test)]
 pub(super) use migration::migrate_checkpoint_bytes;
-pub use migration::{migrate, migrate_store};
+pub use migration::{GRAPH_STORE_CUTOVER_ID, migrate, migrate_store};
 mod guidance;
 pub use guidance::{
     UnreadableCheckpointNotice, unreadable_graph_explanation, unreadable_graph_guidance,
@@ -1734,6 +1734,7 @@ impl FileJournal {
                 .map_err(|error| error.for_graph(graph_id))?;
             let recovered = bytes.as_deref().and_then(|bytes| {
                 let bytes = prompt_store::rehydrate(directory, graph_id, bytes).ok()?;
+                let bytes = migration::upgrade_on_read(&bytes).ok()?;
                 decode_verified_checkpoint(&bytes, graph_id, bytes.len() as u64).ok()
             });
             cleanup(recovered.as_ref().map(|stored| &stored.checkpoint))?;
@@ -2456,6 +2457,7 @@ pub(super) fn decode_checkpoint_in(
     graph_id: &str,
 ) -> Result<StoredCheckpoint, JournalError> {
     let bytes = prompt_store::rehydrate(directory, graph_id, bytes)?;
+    let bytes = migration::upgrade_on_read(&bytes)?;
     decode_checkpoint_limited(&bytes, graph_id, bytes.len() as u64)
 }
 

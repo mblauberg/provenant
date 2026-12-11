@@ -1088,9 +1088,16 @@ enum StoreCutover {
 }
 
 impl StoreCutover {
+    /// Run and config cut-overs rewrite shared stores, so they wait for every
+    /// store lock to clear. The graph cut-over locks one graph at a time and
+    /// runs beside live lanes.
+    fn needs_quiescence(&self) -> bool {
+        !matches!(self, Self::Graph)
+    }
+
     fn id(&self) -> &'static str {
         match self {
-            Self::Graph => "batch1-graph-store-cutover",
+            Self::Graph => provenant_fabric_runtime::graph::GRAPH_STORE_CUTOVER_ID,
             Self::Run => "batch1-run-store-cutover",
             Self::Config => "batch1-config-store-cutover",
         }
@@ -1147,22 +1154,28 @@ impl StoreCutover {
     }
 }
 
-/// Run every pending step against the state root and return every recorded id.
-pub(super) fn cutover_pending(state_root: &Path) -> Result<bool, String> {
+/// The cut-over steps the install receipt does not yet record.
+fn pending_cutovers(state_root: &Path) -> Result<Vec<StoreCutover>, String> {
     let applied = read_receipt(state_root)?
         .map(|receipt| receipt.migrations)
         .unwrap_or_default();
-    Ok([
-        StoreCutover::Graph.id(),
-        StoreCutover::Run.id(),
-        StoreCutover::Config.id(),
-    ]
-    .iter()
-    .any(|id| !applied.iter().any(|applied| applied == id)))
+    Ok(
+        [StoreCutover::Graph, StoreCutover::Run, StoreCutover::Config]
+            .into_iter()
+            .filter(|step| !applied.iter().any(|id| id == step.id()))
+            .collect(),
+    )
 }
 
+pub(super) fn cutover_pending(state_root: &Path) -> Result<bool, String> {
+    Ok(!pending_cutovers(state_root)?.is_empty())
+}
+
+/// Run every pending step against the state root and return every recorded id.
 pub(super) fn run(state_root: &Path) -> Result<Vec<String>, (&'static str, String)> {
-    if cutover_pending(state_root).map_err(|error| ("UPGRADE_MIGRATION_FAILED", error))? {
+    let pending =
+        pending_cutovers(state_root).map_err(|error| ("UPGRADE_MIGRATION_FAILED", error))?;
+    if pending.iter().any(StoreCutover::needs_quiescence) {
         quiesce(state_root, quiesce_seconds(state_root)).map_err(|error| {
             let message = error.to_string();
             let code = if message.contains("UPGRADE_NOT_QUIESCENT") {
@@ -1172,20 +1185,20 @@ pub(super) fn run(state_root: &Path) -> Result<Vec<String>, (&'static str, Strin
             };
             (code, message)
         })?;
+    }
+    if !pending.is_empty() {
         let mut applied = read_receipt(state_root)
             .map_err(|error| ("UPGRADE_MIGRATION_FAILED", error))?
             .map(|receipt| receipt.migrations)
             .unwrap_or_default();
-        for step in [StoreCutover::Graph, StoreCutover::Run, StoreCutover::Config] {
-            if applied.iter().any(|id| id == step.id()) {
-                continue;
-            }
+        for step in pending {
             let report = step
                 .apply(state_root)
                 .map_err(|error| ("UPGRADE_MIGRATION_FAILED", error.to_string()))?;
             // A cut-over warning names a record it deliberately left as it
-            // was (an unverified graph checkpoint), so the step is still
-            // recorded: rerunning it would leave the same record again.
+            // was (an unverified or busy graph checkpoint), so the step is
+            // still recorded: readers migrate such a graph in memory and its
+            // next save persists the current form.
             for message in report.warnings {
                 warning::warn(message);
             }

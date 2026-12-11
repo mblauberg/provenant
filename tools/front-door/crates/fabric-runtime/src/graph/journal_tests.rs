@@ -3345,8 +3345,34 @@ fn v3_checkpoint_cut_over_types_warnings_and_renames_sealed_settings() {
             .join(format!("migrating-{CHECKPOINT_SCHEMA_VERSION}"))
             .exists()
     );
-    std::fs::write(&path, valid).unwrap();
+    std::fs::write(&path, &valid).unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    // A reader migrates an older checkpoint in memory, so no reader depends
+    // on the cut-over having run, and reading writes nothing.
+    let budget = WaitBudget::cli(clock.mono_now(), 5).unwrap();
+    let mut journal = FileJournal::open(&root, project, "g-test", budget, &cancel, &clock).unwrap();
+    assert!(
+        journal.load("g-test").unwrap().is_some(),
+        "older checkpoint reads"
+    );
+    drop(journal);
+    assert_eq!(std::fs::read(&path).unwrap(), valid);
+
+    // A graph whose journal lock a live lane holds keeps its bytes and is
+    // named; the pass neither waits nor aborts.
+    let graph_dir = Directory::open_anchor(path.parent().unwrap()).unwrap();
+    let holder = graph_dir
+        .try_lock(OsStr::new("graph-g-test.lock"), LockMode::Exclusive)
+        .unwrap();
+    let busy = migrate_store(root.as_path()).unwrap();
+    assert!(busy.changed.is_empty(), "{busy:?}");
+    assert_eq!(
+        busy.unverified,
+        vec![format!("{project}/graph-g-test.json")]
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), valid);
+    drop(holder);
 
     let changed = migrate_store(root.as_path()).unwrap();
     assert_eq!(changed.changed.len(), 1, "{changed:?}");
@@ -3766,3 +3792,14 @@ mod ask_state_migration;
 mod cutover_isolation;
 #[path = "journal_migration_view_tests.rs"]
 mod migration_views;
+
+/// The install receipt records the graph cut-over by an id naming the schema
+/// version it migrates to, so a version bump is never matched by the receipt
+/// of an earlier cut-over.
+#[test]
+fn graph_store_cutover_id_names_the_current_schema_version() {
+    assert!(
+        GRAPH_STORE_CUTOVER_ID.ends_with(&format!("-v{CHECKPOINT_SCHEMA_VERSION}")),
+        "{GRAPH_STORE_CUTOVER_ID}"
+    );
+}
