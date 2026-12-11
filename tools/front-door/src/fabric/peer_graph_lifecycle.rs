@@ -1,5 +1,6 @@
 #[allow(unused_imports)]
 use super::*;
+use provenant_fabric_runtime::graph::GraphJournal as _;
 
 #[test]
 fn graph_factory_reopens_the_retained_directory() -> Result<(), Box<dyn std::error::Error>> {

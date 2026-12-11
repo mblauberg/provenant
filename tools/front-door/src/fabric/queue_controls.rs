@@ -1,5 +1,5 @@
 //! Revisioned compositions for controls on durable delivery queue items.
-use super::{BoundFacade, FacadeError, Factory};
+use super::{FacadeError, Factory};
 use crate::fabric::owner::graph_journal_error;
 use provenant_core::{CancelToken, Clock, OperationId, WaitBudget};
 pub(super) use provenant_fabric_runtime::graph::queue_control::{Action, Metadata};
