@@ -1,1 +1,1 @@
-Provenant 2.14.0 removes the human inbox. `ask`, `inbox` and `answer` are gone, and graphs no longer post requests: they pause or settle blocked with a typed cause, which you resume with `retry` or end with `stop`. Upgrade every host together, and export open requests with the old binary first (see Breaking changes). The supervisor tick also does less idle work and reports what each task costs.
+Provenant 2.14.1 fixes graphs that 2.14.0 could not read. Install it on every host that runs 2.14.0; running lanes need not stop.
