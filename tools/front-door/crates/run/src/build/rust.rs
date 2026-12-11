@@ -610,8 +610,6 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn slot_tmpdir_is_the_short_alias_and_resolves_to_slot_tmp() {
-        use std::os::unix::ffi::OsStrExt as _;
-
         // `sun_path` is the part of `sockaddr_un` after the family field; a
         // socket path must fit it with its NUL terminator.
         let sun_path_capacity =
