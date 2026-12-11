@@ -70,7 +70,7 @@ mod prompt_store;
 mod prompt_text;
 mod queue_adoption;
 pub mod queue_control;
-pub use queue_control::QueueControlLedger;
+pub use queue_control::{QueueControlLedger, QueueControlReceipt};
 pub mod relay;
 mod repair;
 mod schedule;
