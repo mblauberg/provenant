@@ -646,13 +646,18 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let leases = TaskLeases::new(temp.path().to_owned());
         let clock = provenant_os::clock::SystemClock;
-        let task = TaskDef::new("graphs", true, DurationMicros::from_seconds(5), |_| {
-            let deadline = std::time::Instant::now() + Duration::from_millis(10);
-            while std::time::Instant::now() < deadline {
-                std::hint::spin_loop();
-            }
-            TaskResult::sample(crate::tick::test_wall())
-        });
+        let task = TaskDef::new(
+            "graphs",
+            true,
+            DurationMicros::from_seconds(5).unwrap(),
+            |_| {
+                let deadline = std::time::Instant::now() + Duration::from_millis(10);
+                while std::time::Instant::now() < deadline {
+                    std::hint::spin_loop();
+                }
+                TaskResult::sample(crate::tick::test_wall())
+            },
+        );
         let outcomes = run_tasks(
             vec![task],
             1,
