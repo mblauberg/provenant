@@ -22,6 +22,11 @@ pub type Step<'a> = dyn FnMut(&mut Reaction, &mut Saver<'_>) -> std::result::Res
 /// A notice is an outcome for the chair to read, never an instruction.
 pub const NOTICE_BYTES: usize = 300;
 
+/// The reactions whose observation was never indexed: completed rows of this
+/// project whose payload does not record it. The existence check and the
+/// requeue name the same rows.
+const UNINDEXED_OBSERVATION: &str = "project=?1 AND pending=0 AND coalesce(json_extract(CAST(payload AS TEXT),'$.observation_done'),0)=0";
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Reaction {
     pub schema_version: u64,
@@ -201,10 +206,23 @@ impl RunStore {
     /// Restore the observation reaction for retained settlements predating the
     /// journal index, including rows whose other reactions already completed.
     pub fn requeue_unindexed_observations(&self, call: &Request<'_>) -> Result<usize> {
-        self.write(call, |tx| Ok(tx.execute(
-            "UPDATE reactions SET pending=1 WHERE project=?1 AND pending=0 AND coalesce(json_extract(CAST(payload AS TEXT),'$.observation_done'),0)=0",
+        call.check()?;
+        // Most projects have nothing to restore; do not open a write
+        // transaction for an UPDATE that would match no row.
+        let unindexed: bool = self.db.query_row(
+            &format!("SELECT EXISTS(SELECT 1 FROM reactions WHERE {UNINDEXED_OBSERVATION})"),
             params![self.context.project_id.to_string()],
-        )?))
+            |row| row.get(0),
+        )?;
+        if !unindexed {
+            return Ok(0);
+        }
+        self.write(call, |tx| {
+            Ok(tx.execute(
+                &format!("UPDATE reactions SET pending=1 WHERE {UNINDEXED_OBSERVATION}"),
+                params![self.context.project_id.to_string()],
+            )?)
+        })
     }
 
     /// Whether the attempt still owes reactions.

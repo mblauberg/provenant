@@ -131,7 +131,10 @@ so a slow forge page delays only `forge_events` and a slow graph delays only
 single-flight lease until the worker actually ends: a worker that outlives its
 budget reports `over_budget`, and a second tick that finds the lease held
 reports `busy` rather than running the task twice. A fairness cursor orders
-due subjects with busy or over-budget visits first on the next pass. `tick
+due subjects with busy or over-budget visits first on the next pass; a subject
+that is waiting for a future deadline rests until then, capped at the same
+five-minute rest. Each task row reports its wall and thread CPU time in
+microseconds, so a pass's cost can be measured. `tick
 --task` limits a pass to named tasks; `notice_batch_flush` and `quota_refresh`
 are no longer reported.
 

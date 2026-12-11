@@ -4249,6 +4249,18 @@ impl RunStore {
             provenant_os::exec::spawn_detached,
         )
     }
+    /// Whether this project has an attempt settlement may still owe:
+    /// nonterminal, or terminal with temporary data retained. It is the gate
+    /// before a census, reap or writable open on an otherwise idle project.
+    pub fn has_reapable_attempts(&self, call: &Request<'_>) -> Result<bool> {
+        call.check()?;
+        Ok(self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM attempts WHERE project=?1 AND (terminal=0 OR tmp_retained=1))",
+            params![self.context.project_id.to_string()],
+            |row| row.get(0),
+        )?)
+    }
+
     /// Continue independent launcher/temporary recovery when host census is
     /// unavailable. Without durable exit evidence, Running attempts remain
     /// Unknown and are not queued.

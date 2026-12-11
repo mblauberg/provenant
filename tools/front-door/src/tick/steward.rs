@@ -12,6 +12,22 @@ struct Schedule {
     next_at: Option<WallTime>,
 }
 
+impl Schedule {
+    /// Whether the cadence allows a sweep now. While it does not, `queue` can
+    /// only report a live generation as running or leave it alone.
+    fn due(&self, now: WallTime) -> bool {
+        self.next_at.is_none_or(|deadline| now >= deadline)
+    }
+}
+
+fn read_schedule(directory: &Directory) -> Result<Schedule, String> {
+    match directory.read_bounded("schedule.json".as_ref(), 64 * 1024) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|error| error.to_string()),
+        Err(error) if error.is_not_found() => Ok(Schedule::default()),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
 fn save(directory: &Directory, schedule: &Schedule) -> Result<(), String> {
     directory
         .atomic_write(
@@ -46,11 +62,7 @@ fn queue(
         Err(error) => return Err(error.to_string()),
     };
     let now = clock.wall_now().map_err(|error| error.to_string())?;
-    let mut schedule: Schedule = match directory.read_bounded("schedule.json".as_ref(), 64 * 1024) {
-        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|error| error.to_string())?,
-        Err(error) if error.is_not_found() => Schedule::default(),
-        Err(error) => return Err(error.to_string()),
-    };
+    let mut schedule = read_schedule(directory)?;
     if let Some(operation) = &schedule.operation
         && live(operation)?
     {
@@ -216,6 +228,26 @@ pub(super) fn run(
         if deadline.is_expired(SystemClock.mono_now()) {
             return Err("tick steward deadline elapsed".into());
         }
+        // Read the schedule before building a factory: a repository whose
+        // cadence has not come costs one file read, not a context and graph
+        // factory. A non-Git workspace has no path-derived identity and takes
+        // the ordinary route.
+        if let Some(project) = provenant_config::project_id_for_path(&repository.directory) {
+            let directory = provenant_config::private_directory(
+                &resolved
+                    .roots
+                    .state
+                    .as_path()
+                    .join("tick/steward")
+                    .join(project.to_string()),
+                true,
+            )
+            .map_err(|error| error.to_string())?;
+            let now = SystemClock.wall_now().map_err(|error| error.to_string())?;
+            if !read_schedule(&directory)?.due(now) {
+                return Ok("not_due");
+            }
+        }
         let globals = Globals {
             project: Some(repository.directory.clone()),
             state_dir: Some(resolved.roots.state.as_path().to_owned()),
@@ -283,6 +315,32 @@ mod tests {
     use super::*;
     use provenant_core::{MonoTime, TestClock};
     use std::cell::RefCell;
+
+    // Small: a future cadence is decided from the schedule alone.
+    #[test]
+    fn a_future_schedule_is_not_due_before_any_factory() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = std::fs::canonicalize(temp.path()).unwrap();
+        let directory = provenant_config::private_directory(&path, true).unwrap();
+        let now = WallTime::from_micros(1_000_000).unwrap();
+        let later = now
+            .checked_add(DurationMicros::from_seconds(60).unwrap())
+            .unwrap();
+        assert!(
+            read_schedule(&directory).unwrap().due(now),
+            "no schedule is due"
+        );
+        save(
+            &directory,
+            &Schedule {
+                next_at: Some(later),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!read_schedule(&directory).unwrap().due(now));
+        assert!(read_schedule(&directory).unwrap().due(later));
+    }
 
     // Small: cancellation retains pause text after all attempts have settled.
     #[test]
