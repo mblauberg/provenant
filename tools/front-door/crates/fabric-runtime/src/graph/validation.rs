@@ -1517,4 +1517,6 @@ pub(super) fn validate_expanded_rows<R: Error + 'static, J: Error + 'static>(
 }
 
 mod checkpoint;
-pub(super) use checkpoint::{hydrate_checkpoint, validate_checkpoint, validated_checkpoint_view};
+#[cfg(test)]
+pub(super) use checkpoint::validate_checkpoint;
+pub(super) use checkpoint::{hydrate_checkpoint, validated_checkpoint_view};

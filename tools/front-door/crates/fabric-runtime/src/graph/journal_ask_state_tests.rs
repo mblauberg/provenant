@@ -192,7 +192,7 @@ fn loop_ask_closed_cause_rewrites_in_live_progress_and_a_dependency_snapshot() {
     let mut stored = stored_for_document(loop_document());
     let limits = plans::generous();
     let expanded = plans::expand(&stored.execution.document, &[], &[], &limits).unwrap();
-    let (plan, positions) = validate_flat_plan(&expanded, &limits).unwrap();
+    let (_, positions) = validate_flat_plan(&expanded, &limits).unwrap();
     stored.checkpoint.nodes[positions["upstream"]].state = NodeState::Blocked;
     let cycle = &mut stored.checkpoint.nodes[positions["cycle"]];
     cycle.state = NodeState::Blocked;

@@ -82,7 +82,13 @@ fn cutover_isolates_every_graph_content_failure_and_reports_its_code() {
         assert_eq!(report.unverified, vec![bad_name.clone()], "{code}");
         assert_eq!(report.unverified_codes[&bad_name], code);
         assert_eq!(std::fs::read(&bad).unwrap(), bytes, "{code}");
-        let stored = decode_checkpoint(&std::fs::read(&good).unwrap(), "g-test").unwrap();
+        // The cut-over stores prompts out of line, so read through the store.
+        let stored = decode_checkpoint_in(
+            &Directory::open_anchor(&directory).unwrap(),
+            &std::fs::read(&good).unwrap(),
+            "g-test",
+        )
+        .unwrap();
         stored.validated_view().unwrap();
         assert!(
             !temp

@@ -333,9 +333,10 @@ fn refuse_pending_steers_for_settled_graph(checkpoint: &mut GraphCheckpoint) -> 
         return false;
     }
     for key in pending {
-        checkpoint
-            .pending_steers
-            .refuse(&key, PendingSteerRefusal::TargetChanged);
+        checkpoint.pending_steers.refuse(
+            &key,
+            provenant_fabric_runtime::graph::PendingSteerRefusal::TargetChanged,
+        );
     }
     true
 }

@@ -132,6 +132,7 @@ fn publication_record() -> StoredCheckpoint {
     writer.attempts = vec![writer_attempt.clone()];
     writer.outputs = Some(NodeOutputs {
         branch: Some(branch.into()),
+        schema_version: 2,
         commit: Some(source_head.into()),
         ..Default::default()
     });
@@ -140,7 +141,7 @@ fn publication_record() -> StoredCheckpoint {
         kind: provenant_records::graph::HygieneOutcomeKind::Clean,
         before_head: Some(source_head.into()),
         after_head: Some(source_head.into()),
-        handoff: Some("format complete".into()),
+        handoff: None,
     };
     let hygiene = &mut checkpoint.nodes[positions["hygiene"]];
     hygiene.state = NodeState::Succeeded;
@@ -149,11 +150,12 @@ fn publication_record() -> StoredCheckpoint {
     hygiene.delivery_hygiene = Some(DeliveryHygieneProgress {
         operation_id: "hygiene-op".into(),
         input_head: source_head.into(),
-        handoff: Some("format complete".into()),
+        handoff: None,
         outcome: Some(clean.clone()),
     });
     hygiene.outputs = Some(NodeOutputs {
         branch: Some(branch.into()),
+        schema_version: 2,
         commit: Some(source_head.into()),
         hygiene: Some(clean),
         ..Default::default()
