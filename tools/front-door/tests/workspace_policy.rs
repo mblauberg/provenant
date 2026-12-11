@@ -412,7 +412,18 @@ fn source_roots() -> Vec<PathBuf> {
         !roots.is_empty(),
         "workspace-policy.json scope.source_roots is empty"
     );
-    roots.iter().map(|path| root.join(path.as_str())).collect()
+    roots
+        .iter()
+        .map(|path| {
+            let path = root.join(path.as_str());
+            assert!(
+                path.exists(),
+                "workspace-policy.json source root {} does not exist",
+                path.display()
+            );
+            path
+        })
+        .collect()
 }
 
 fn check_fixture_git_sources(path: &Path, pattern: &regex::Regex) -> Result<(), Box<dyn Error>> {
@@ -2210,7 +2221,7 @@ fn production_files_stay_within_their_line_ceilings() -> Result<(), Box<dyn Erro
         rust_sources(&path, &mut sources)?;
     }
     let mut violations = Vec::new();
-    let mut production = 0usize;
+    let mut production = std::collections::BTreeSet::new();
     for path in sources {
         let relative = path
             .strip_prefix(root)
@@ -2220,7 +2231,7 @@ fn production_files_stay_within_their_line_ceilings() -> Result<(), Box<dyn Erro
         if is_test_source(&relative) {
             continue;
         }
-        production += 1;
+        production.insert(relative.clone());
         let lines = fs::read_to_string(&path)?.lines().count();
         let ceiling = ceilings
             .iter()
@@ -2235,8 +2246,21 @@ fn production_files_stay_within_their_line_ceilings() -> Result<(), Box<dyn Erro
         }
     }
     assert!(
-        production > 0,
+        !production.is_empty(),
         "the workspace policy scope selects no production file"
+    );
+    // The overrides are an expectation independent of the scope: each names a
+    // production file, so a dropped or mistyped root, or a stale override,
+    // fails here instead of quietly shrinking the scan.
+    let unscanned: Vec<_> = ceilings
+        .iter()
+        .filter(|(file, _)| !production.contains(file))
+        .map(|(file, _)| file.as_str())
+        .collect();
+    assert!(
+        unscanned.is_empty(),
+        "line-ceiling overrides name files the scope did not scan as production:\n{}",
+        unscanned.join("\n")
     );
     assert!(
         violations.is_empty(),

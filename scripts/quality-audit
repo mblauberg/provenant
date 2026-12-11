@@ -110,6 +110,10 @@ def load_scope(root: Path = ROOT) -> dict:
         raise SystemExit(f"{POLICY_PATH}: scope.rust_extension must be a string")
     if not scope.get("source_roots"):
         raise SystemExit(f"{POLICY_PATH}: scope.source_roots is missing or empty")
+    base = (root / POLICY_PATH).parent
+    missing = [item for item in scope["source_roots"] if not (base / item).exists()]
+    if missing:
+        raise SystemExit(f"{POLICY_PATH}: source roots do not exist: {', '.join(missing)}")
     return scope
 
 
