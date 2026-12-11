@@ -108,7 +108,7 @@ fn tick_reports_unreadable_once_until_bytes_change_and_advances_another_graph()
         directory: rig.project.clone(),
         document: document.clone(),
     })?;
-    journal.save(&checkpoint)?;
+    provenant_fabric_runtime::graph::GraphJournal::save(&mut journal, &checkpoint)?;
     drop(journal);
     let directory = roots
         .state
@@ -353,7 +353,7 @@ fn graph_wait_observes_settlement_and_budget() -> Result<(), Box<dyn std::error:
         document,
     })?;
     journal.prepare_fixture_checkpoint(&mut checkpoint)?;
-    journal.save(&checkpoint)?;
+    provenant_fabric_runtime::graph::GraphJournal::save(&mut journal, &checkpoint)?;
     drop(journal);
     let clock = TestClock::new(WallTime::from_unix_seconds(0)?, MonoTime::from_micros(0));
     let observe = || {
@@ -416,7 +416,7 @@ fn graph_wait_observes_settlement_and_budget() -> Result<(), Box<dyn std::error:
         &cancel,
         &factory.clock,
     )?;
-    journal.save(&checkpoint)?;
+    provenant_fabric_runtime::graph::GraphJournal::save(&mut journal, &checkpoint)?;
     drop(journal);
     let pause = Advance {
         clock: &clock,
@@ -483,7 +483,7 @@ fn graph_cancel_persists_reason_and_skips_pending_node() -> Result<(), Box<dyn s
         document,
     })?;
     journal.prepare_fixture_checkpoint(&mut checkpoint)?;
-    journal.save(&checkpoint)?;
+    provenant_fabric_runtime::graph::GraphJournal::save(&mut journal, &checkpoint)?;
     drop(journal);
     let cancelled = factory.graph(
         GraphInput::Cancel {
