@@ -37,7 +37,7 @@ pub(super) const SUMMARY_INSTRUCTION: &str = concat!(
     "The verbatim tail after this summary is newer than this summary; where they disagree, the tail wins. ",
     "List waits in flight (handle, what each blocks) instead of re-deriving them. ",
     "Do not replay user messages already saved as rulings in the checkpoint; cite them as 'see checkpoint Intent'. ",
-    "Drop items untouched for 24 h unless they are owner asks; move them to the tracker. ",
+    "Drop items untouched for 24 h unless they are open owner questions; move them to the tracker. ",
     "Keep the summary under 12k characters."
 );
 

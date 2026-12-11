@@ -288,8 +288,7 @@ pub enum HookTimeoutUnit {
 macro_rules! hook_actions {
     ($( $action:ident => $command:literal ),+ $(,)?) => {
         /// Provenant hook handler independent of a provider's wire event name.
-        /// Ordered by declaration so it can key the managed-hook sets that
-        /// decide which retired leaves transfer ownership.
+        /// Ordered by declaration.
         #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
         pub enum HookAction { $( $action, )+ }
         impl HookAction {
@@ -297,29 +296,10 @@ macro_rules! hook_actions {
             pub const fn command(self) -> &'static str {
                 match self { $( Self::$action => $command, )+ }
             }
-            /// Answer delivery is the only use of a tool hook. Which native
-            /// event carries it is per adapter; neither event grants policy.
-            pub const fn is_answer_delivery(self) -> bool {
-                matches!(self, Self::PreToolUse | Self::PostToolUse)
-            }
-            /// The action declared to replace `self` when a release retires the
-            /// native event that carried it. Answer delivery is the only
-            /// identity that has moved between events; other actions have no
-            /// replacement and are simply dropped when retired. A retired leaf's
-            /// ownership transfers to this action and no other.
-            pub const fn declared_replacement(self) -> Option<Self> {
-                match self {
-                    Self::PreToolUse => Some(Self::PostToolUse),
-                    Self::PostToolUse => Some(Self::PreToolUse),
-                    _ => None,
-                }
-            }
         }
     };
 }
 hook_actions! {
-    PreToolUse => "pre-tool-use",
-    PostToolUse => "post-tool-use",
     PreCompact => "pre-compact",
     Compact => "compact",
     ChairPrompt => "chair-prompt",
@@ -349,7 +329,6 @@ pub enum HookEvent {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NativeCapabilities {
     pub hooks: AdapterFact<bool>,
-    pub answer_delivery: AdapterFact<bool>,
     /// Whether a pre-compaction response reaches the model's context.
     pub precompact_context: AdapterFact<bool>,
     pub instructions: AdapterFact<bool>,
@@ -383,15 +362,6 @@ const CHAIR_HOOKS_NOT_APPLICABLE: &str =
 const CHAIR_HOOKS_SOURCE: &str =
     "AdapterSpec.launch.chair_switch in crates/records/src/adapters.rs";
 const CLAUDE_HOOK_EVENTS: &[HookEvent] = &[
-    // Claude Code treats a failed PreToolUse hook as a refusal of the tool.
-    // Answer delivery offers untrusted inbox data and needs no such authority,
-    // so it runs after the tool through PostToolUse's additionalContext.
-    HookEvent::Supported {
-        action: HookAction::PostToolUse,
-        event: "PostToolUse",
-        matcher: None,
-        timeout_seconds: None,
-    },
     HookEvent::Supported {
         action: HookAction::PreCompact,
         event: "PreCompact",
@@ -448,14 +418,6 @@ const CLAUDE_HOOK_EVENTS: &[HookEvent] = &[
     },
 ];
 const CODEX_HOOK_EVENTS: &[HookEvent] = &[
-    // Codex keeps its declared PreToolUse answer-delivery mapping: this release
-    // has no verified non-blocking Codex event that carries additionalContext.
-    HookEvent::Supported {
-        action: HookAction::PreToolUse,
-        event: "PreToolUse",
-        matcher: None,
-        timeout_seconds: None,
-    },
     HookEvent::Supported {
         action: HookAction::PreCompact,
         event: "PreCompact",
@@ -507,11 +469,6 @@ const CODEX_HOOK_EVENTS: &[HookEvent] = &[
     },
 ];
 const CURSOR_HOOK_EVENTS: &[HookEvent] = &[
-    HookEvent::Unsupported {
-        action: HookAction::PreToolUse,
-        reason: "Cursor preToolUse does not accept Provenant's additionalContext answer response",
-        source: "https://cursor.com/docs/hooks#pretooluse",
-    },
     HookEvent::Supported {
         action: HookAction::PreCompact,
         event: "preCompact",
@@ -563,11 +520,6 @@ const CURSOR_HOOK_EVENTS: &[HookEvent] = &[
 ];
 const AGY_HOOK_EVENTS: &[HookEvent] = &[
     HookEvent::Unsupported {
-        action: HookAction::PreToolUse,
-        reason: "Antigravity PreToolUse returns a tool decision and argument overwrite, not Provenant's additionalContext answer response",
-        source: "https://antigravity.google/docs/hooks#input-and-output-contract",
-    },
-    HookEvent::Unsupported {
         action: HookAction::PreCompact,
         reason: "Antigravity exposes no pre-compaction event",
         source: "https://antigravity.google/docs/hooks#supported-events",
@@ -616,11 +568,6 @@ const AGY_HOOK_EVENTS: &[HookEvent] = &[
     },
 ];
 const OPENCODE_HOOK_EVENTS: &[HookEvent] = &[
-    HookEvent::Unsupported {
-        action: HookAction::PreToolUse,
-        reason: "OpenCode tool.execute.before hooks cannot inject additional context into the active session",
-        source: "https://opencode.ai/docs/build/plugins/server#tool-execution",
-    },
     HookEvent::Supported {
         action: HookAction::PreCompact,
         event: "session.compaction",
@@ -1520,7 +1467,6 @@ adapter_specs! { $;
             hook_settings_arg: Some("--settings"),
             native: NativeCapabilities {
                 hooks: AdapterFact::supported(),
-                answer_delivery: AdapterFact::supported(),
                 precompact_context: AdapterFact::supported(),
                 instructions: AdapterFact::supported(),
             },
@@ -1667,7 +1613,6 @@ adapter_specs! { $;
             hook_settings_arg: None,
             native: NativeCapabilities {
                 hooks: AdapterFact::supported(),
-                answer_delivery: AdapterFact::supported(),
                 precompact_context: AdapterFact::unsupported("Codex PreCompact accepts only a systemMessage UI notice, not model context", "https://developers.openai.com/codex/hooks"),
                 instructions: AdapterFact::supported(),
             },
@@ -1806,7 +1751,6 @@ adapter_specs! { $;
             hook_settings_arg: None,
             native: NativeCapabilities {
                 hooks: AdapterFact::supported(),
-                answer_delivery: AdapterFact::unsupported("Cursor preToolUse does not accept the additionalContext response used by Provenant answer delivery", "https://cursor.com/docs/hooks#pretooluse"),
                 precompact_context: AdapterFact::unsupported("Cursor preCompact accepts only user_message output shown to the user, not model context", "https://cursor.com/docs/hooks#precompact"),
                 instructions: AdapterFact::unsupported("Cursor global instructions are settings-managed; AGENTS.md is project-root scoped", "https://docs.cursor.com/context/rules-for-ai"),
             },
@@ -1949,7 +1893,6 @@ adapter_specs! { $;
             hook_settings_arg: None,
             native: NativeCapabilities {
                 hooks: AdapterFact::supported(),
-                answer_delivery: AdapterFact::unsupported("Antigravity PreToolUse returns a tool decision and argument overwrite, not injected context", "https://antigravity.google/docs/hooks#input-and-output-contract"),
                 precompact_context: AdapterFact::unsupported("Antigravity exposes no PreCompact event", "https://antigravity.google/docs/hooks#supported-events"),
                 instructions: AdapterFact::supported(),
             },
@@ -2093,7 +2036,6 @@ adapter_specs! { $;
             hook_settings_arg: None,
             native: NativeCapabilities {
                 hooks: AdapterFact::supported(),
-                answer_delivery: AdapterFact::unsupported("OpenCode tool.execute.before hooks cannot inject additional context into the active session", "https://opencode.ai/docs/build/plugins/server#tool-execution"),
                 precompact_context: AdapterFact::supported(),
                 instructions: AdapterFact::supported(),
             },

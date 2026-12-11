@@ -382,7 +382,6 @@ fn network_name(value: NetworkAccess) -> &'static str {
 fn native(install: HarnessInstall) -> Value {
     json!({
         "hooks": bool_declaration(install.native.hooks),
-        "answer_delivery": bool_declaration(install.native.answer_delivery),
         "precompact_context": bool_declaration(install.native.precompact_context),
         "instructions": bool_declaration(install.native.instructions),
     })
@@ -702,8 +701,8 @@ fn bool_cell(value: AdapterFact<bool>, label: &str, notes: &mut Vec<String>) -> 
 /// Static declarations only: no host state, no compatibility table, no samples.
 pub fn markdown() -> String {
     let mut notes = Vec::new();
-    let header = "| Adapter | Model | Effort | Image input | Resume | Write | Network | Default network | Lane | Chair | Terminal event | Answering model | Usage attribution | Live input | Session reference | Hooks | Answer delivery | Precompact context | Instructions |";
-    let separator = "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|";
+    let header = "| Adapter | Model | Effort | Image input | Resume | Write | Network | Default network | Lane | Chair | Terminal event | Answering model | Usage attribution | Live input | Session reference | Hooks | Precompact context | Instructions |";
+    let separator = "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|";
     let mut rows = Vec::new();
     for spec in ADAPTER_SPECS {
         let launch = &spec.capabilities.launch;
@@ -745,22 +744,10 @@ pub fn markdown() -> String {
             ));
         }
         let native = spec.install.map_or_else(
-            || {
-                [
-                    "-".to_owned(),
-                    "-".to_owned(),
-                    "-".to_owned(),
-                    "-".to_owned(),
-                ]
-            },
+            || ["-".to_owned(), "-".to_owned(), "-".to_owned()],
             |install| {
                 [
                     bool_cell(install.native.hooks, "hooks", &mut notes),
-                    bool_cell(
-                        install.native.answer_delivery,
-                        "answer delivery",
-                        &mut notes,
-                    ),
                     bool_cell(
                         install.native.precompact_context,
                         "precompact context",
@@ -771,7 +758,7 @@ pub fn markdown() -> String {
             },
         );
         rows.push(format!(
-            "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
+            "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
             spec.identity.name,
             bool_cell(launch.model, "model", &mut notes),
             bool_cell(launch.effort, "effort", &mut notes),
@@ -798,7 +785,6 @@ pub fn markdown() -> String {
             native[0],
             native[1],
             native[2],
-            native[3],
         ));
     }
     let mut lines = vec![

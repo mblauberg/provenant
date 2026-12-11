@@ -656,7 +656,6 @@ mod tests {
             };
             for support in [
                 install.native.instructions,
-                install.native.answer_delivery,
                 install.native.precompact_context,
             ] {
                 if support.value {
