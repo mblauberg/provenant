@@ -10,7 +10,8 @@ use std::process::{Child, Command};
 
 /// Cadence allowance for a full census followed by durable tracking publication.
 /// Native census acquisition is entry-bounded, not time-bounded. The allowance
-/// spans the watched thirty-second backstop of a default cadence.
+/// spans the main loop's watched thirty-second backstop of a default cadence;
+/// retained custody keeps the five-second cadence, so it never governs this.
 pub fn census_publication_cadence() -> std::time::Duration {
     std::time::Duration::from_millis(
         crate::guardian::WATCHED_FULL_CENSUS_INTERVAL_MS + crate::guardian::TRACKING_INTERVAL_MS,

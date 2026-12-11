@@ -1936,8 +1936,11 @@ fn escapee_is_ended_with_no_child_registry_and_a_present_holder(root: &Path) -> 
     drop(stream);
     Ok(())
 }
-/// Half the five-second full-census backstop: a retained guardian that
-/// misses the last blocker's exit wakes only on that backstop.
+/// Half the five-second observation backstop retained custody keeps while
+/// its writer release is outstanding. The last blocker's exit must reach the
+/// guardian by its exit event — or, when the exit beat watch registration,
+/// by the registration round's missed-event report forcing a prompt look —
+/// never by a backstop wake, which alone could take the full five seconds.
 #[cfg(target_os = "macos")]
 const RELEASE_AFTER_LAST_BLOCKER: Duration = Duration::from_millis(2_500);
 /// Start a lane whose sandbox escapee outlives cleanup and may not be stopped,

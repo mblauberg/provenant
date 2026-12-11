@@ -998,9 +998,10 @@ impl Driver<'_> {
     }
 
     /// Exit and fork filters for every identity that can still block
-    /// settlement. Returns whether all of them are watched (dead identities
-    /// need no filter) and whether one was found gone at registration, an
-    /// exit no event will report.
+    /// settlement. Returns whether every registration succeeded and whether
+    /// an event was missed at registration: a filter added (a fork before it
+    /// was registered sent no event) or a PID found gone (its exit sent no
+    /// event). Either leaves the set unproven until a clean round.
     pub(super) fn watch_retained_processes(&mut self) -> (bool, bool) {
         let pids: std::collections::BTreeSet<i64> = self
             .tracked
@@ -1011,8 +1012,8 @@ impl Driver<'_> {
             .map(|identity| identity.pid)
             .collect();
         match self.reactor.watch_processes(&pids) {
-            Ok(watches) => (watches.failures == 0, watches.gone),
-            Err(_) => (false, false),
+            Ok(watches) => (watches.failures == 0, watches.added || watches.gone),
+            Err(_) => (false, true),
         }
     }
 }

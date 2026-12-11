@@ -43,20 +43,16 @@ fn event_bursts_coalesce_census_walks_and_failures_request_a_full_scan() {
 }
 
 /// An idle lane gets a census eventually, with no repeated walk before its
-/// full-scan backstop is due. While watches are healthy the backstop is
-/// thirty seconds; a lost watch reverts to the five-second cadence.
-/// Event-driven work can still request a walk at the walk rate.
+/// full-scan backstop is due. While the watch set is proven complete the
+/// backstop is the long watched interval; while it is not, the short fallback
+/// cadence applies. Event-driven work can still request a walk at the walk
+/// rate.
 #[test]
 fn idle_lane_census_walks_respect_the_full_backstop() {
-    const { assert!(super::WATCHED_FULL_CENSUS_INTERVAL_MS == 30_000) };
-    const { assert!(super::FULL_CENSUS_INTERVAL_MS == 5_000) };
     const { assert!(super::WATCHED_FULL_CENSUS_INTERVAL_MS > super::FULL_CENSUS_INTERVAL_MS) };
     let cadence = super::CensusCadence::default();
-    for (healthy, expected) in [
-        (true, super::WATCHED_FULL_CENSUS_INTERVAL_MS),
-        (false, super::FULL_CENSUS_INTERVAL_MS),
-    ] {
-        let interval = super::full_census_interval_ms(cadence, healthy);
+    for (complete, expected) in [(true, cadence.watched_full_ms), (false, cadence.full_ms)] {
+        let interval = super::full_census_interval_ms(cadence, complete);
         assert_eq!(interval, expected);
         let mut last_walk = None;
         let mut last_full = None;
@@ -77,7 +73,7 @@ fn idle_lane_census_walks_respect_the_full_backstop() {
         );
     }
     let watched = super::full_census_interval_ms(cadence, true);
-    // A failure forces a full census now; a healthy lane waits the backstop.
+    // A failure forces a full census now; a proven-complete lane waits the backstop.
     assert!(super::census_full_due(0, Some(0), true, watched));
     assert!(!super::census_full_due(0, Some(0), false, watched));
     assert!(super::census_full_due(watched, Some(0), false, watched));
@@ -98,6 +94,35 @@ fn idle_lane_census_walks_respect_the_full_backstop() {
     ));
     assert!(!super::census_turn_due(0, Some(0), Some(0), false, watched));
     assert!(super::census_turn_due(0, None, None, false, watched));
+}
+
+/// The watched backstop applies only while the watch set is proven complete.
+/// Every failure or missed-event flag, alone or combined, selects the short
+/// fallback cadence. Distinct cadence fields pin the mapping, not today's
+/// constants.
+#[test]
+fn only_a_proven_complete_watch_set_selects_the_watched_backstop() {
+    const { assert!(super::WATCHED_FULL_CENSUS_INTERVAL_MS > super::FULL_CENSUS_INTERVAL_MS) };
+    let cadence = super::CensusCadence {
+        full_ms: 7,
+        watched_full_ms: 70,
+        tracking_ms: 1,
+    };
+    // (watch_unavailable, event_failed, reactor_failed, census_retry, missed_event)
+    for flags in 0_u32..32 {
+        let set = |bit: u32| flags & (1 << bit) != 0;
+        let complete = super::watch_set_complete(set(0), set(1), set(2), set(3), set(4));
+        assert_eq!(complete, flags == 0, "flags {flags:#05b}");
+        assert_eq!(
+            super::full_census_interval_ms(cadence, complete),
+            if complete {
+                cadence.watched_full_ms
+            } else {
+                cadence.full_ms
+            },
+            "flags {flags:#05b}",
+        );
+    }
 }
 
 #[test]
@@ -223,27 +248,25 @@ fn retained_custody_idles_on_events_instead_of_repeating_cleanup() {
         wakes <= window / super::RETAINED_OBSERVE_MS + 1,
         "{wakes} wakes"
     );
-    // Healthy exit watches stretch looks to the thirty-second full-census
-    // backstop; a lost watch keeps the one-second observation cadence.
-    assert_eq!(
-        super::RetainedSchedule {
-            watched: true,
-            ..Default::default()
-        }
-        .observation_interval(),
-        super::WATCHED_FULL_CENSUS_INTERVAL_MS
-    );
-    assert_eq!(
-        super::RetainedSchedule {
-            watched: false,
-            ..Default::default()
-        }
-        .observation_interval(),
-        super::RETAINED_OBSERVE_MS
-    );
+    // Healthy exit watches keep looks at the five-second full-census backstop
+    // retained custody keeps while its writer release is outstanding; a lost
+    // watch keeps the one-second observation cadence.
+    let watched_interval = super::RetainedSchedule {
+        watched: true,
+        ..Default::default()
+    }
+    .observation_interval();
+    let unwatched_interval = super::RetainedSchedule {
+        watched: false,
+        ..Default::default()
+    }
+    .observation_interval();
+    assert_eq!(watched_interval, super::FULL_CENSUS_INTERVAL_MS);
+    assert_eq!(unwatched_interval, super::RETAINED_OBSERVE_MS);
+    assert!(watched_interval > unwatched_interval);
     let (escalations, observations, _) = drive_retained(window, true, None);
     assert_eq!(escalations, stops);
-    assert!(observations + escalations <= window / super::WATCHED_FULL_CENSUS_INTERVAL_MS + stops);
+    assert!(observations + escalations <= window / super::FULL_CENSUS_INTERVAL_MS + stops);
 }
 
 #[test]
@@ -268,16 +291,14 @@ fn retained_custody_looks_promptly_after_an_event_but_never_faster_than_the_walk
     assert_eq!(schedule.wait_ms(2_000), 0);
     assert_eq!(schedule.next(2_000), super::RetainedStep::Observe);
     assert!(!schedule.process_event);
-    // The next deadline is the escalation backstop, sooner than the
-    // thirty-second watched observation backstop from this look.
-    assert_eq!(
-        schedule.wait_ms(2_000),
-        super::RETAINED_ESCALATION_MS - 2_000
-    );
+    // The next deadline is the five-second retained observation backstop
+    // from this look, sooner than the escalation backstop.
+    assert_eq!(schedule.wait_ms(2_000), super::FULL_CENSUS_INTERVAL_MS);
     assert_eq!(
         schedule.observation_interval(),
-        super::WATCHED_FULL_CENSUS_INTERVAL_MS
+        super::FULL_CENSUS_INTERVAL_MS
     );
+    assert!(schedule.observation_interval() > super::RETAINED_OBSERVE_MS);
 }
 
 /// A fake retained stop that counts censuses (looks) and waits.

@@ -82,12 +82,17 @@ fn census_fallback_notice(fallback: bool, recorded: &mut bool) -> Option<&'stati
 }
 
 // Bound live walks to the former 10 Hz census rate, even during fork storms.
-// While every known identity carries a healthy fork/exit watch, the full
-// host census is only a backstop and an idle lane reaches it every thirty
-// seconds; process events still trigger a scoped walk at the walk rate. A
-// missed or overflowed event, failed watch registration or failed reactor
-// falls back to the five-second cadence and forces a full census on that
-// turn. Cleanup and exit never read the backstop: they always census fresh.
+// While the watch set is proven complete — every known identity carries a
+// healthy fork/exit watch and no event has been missed — the full host census
+// is only a backstop and an idle lane reaches it every thirty seconds;
+// process events still trigger a scoped walk at the walk rate. A missed event
+// (overflow, a fork or exit that sent no event because it beat watch
+// registration, a failed watch or reactor) drops the lane to the five-second
+// cadence and forces a prompt full census until a registration round proves
+// the set complete again. Retained custody, whose writer release is
+// outstanding, keeps the five-second cadence throughout (see
+// `RetainedSchedule`). Cleanup and exit never read the backstop: they always
+// census fresh.
 const CENSUS_INTERVAL_MS: u64 = 100;
 pub(crate) const FULL_CENSUS_INTERVAL_MS: u64 = 5_000;
 pub(crate) const WATCHED_FULL_CENSUS_INTERVAL_MS: u64 = 30_000;
@@ -115,11 +120,13 @@ const SIGNALLED_RETRY_BUDGET_MS: u64 = 5_000;
 /// observed within a few seconds instead of waiting for several full backstops.
 #[derive(Clone, Copy, Debug)]
 pub struct CensusCadence {
-    /// Full-census backstop while a watch is unavailable, overflowed or the
-    /// reactor has failed.
+    /// Full-census backstop while the watch set is not proven complete: a
+    /// watch is unavailable, an event overflowed or was missed, the reactor
+    /// has failed, or a census retry is pending.
     pub full_ms: u64,
-    /// Full-census backstop while every known identity carries a healthy
-    /// fork/exit watch.
+    /// Full-census backstop while the watch set is proven complete. The main
+    /// idle loop only; retained custody keeps `full_ms` (see
+    /// `RetainedSchedule::observation_interval`).
     pub watched_full_ms: u64,
     pub tracking_ms: u64,
 }
@@ -168,8 +175,12 @@ enum RetainedStep {
 /// for authority that changes without an event (graph children settling).
 /// Between stops a signal-free check runs after a process event, at most at
 /// the census walk rate, or at the observation backstop: one second while a
-/// blocking identity is unwatched, or the thirty-second watched full-census
-/// backstop while every blocking identity is watched.
+/// blocking identity is unwatched or an event was missed at registration, or
+/// the five-second full-census backstop while every blocking identity is
+/// watched. Retained custody keeps the five-second backstop rather than the
+/// main loop's thirty-second watched one: settlement here is what releases
+/// the writer fence, so its latency stays bounded as it was before the idle
+/// backstop stretched.
 /// Repeating the whole stop every 100 ms kept a census, a sandbox probe per
 /// host process and a decode of every pending graph checkpoint running at
 /// 50 Hz for as long as a detached service lived (#3560).
@@ -210,9 +221,12 @@ impl RetainedSchedule {
         }
     }
 
+    /// Retained custody keeps the short full-census backstop while watched:
+    /// the writer fence it must release is outstanding, so the main loop's
+    /// thirty-second watched stretch does not apply here.
     fn observation_interval(&self) -> u64 {
         if self.watched {
-            WATCHED_FULL_CENSUS_INTERVAL_MS
+            FULL_CENSUS_INTERVAL_MS
         } else {
             RETAINED_OBSERVE_MS
         }
@@ -283,12 +297,28 @@ fn tracking_publication_due(
     })
 }
 
+/// Whether the kqueue watch set is proven complete: no failed registration,
+/// no failed or overflowed event, no failed reactor, no census retry pending
+/// and no missed event (a fork or exit that sent no event because it beat
+/// registration). The watched backstop applies only while this holds; any
+/// flag drops the lane to the short full-census cadence until a clean
+/// registration round proves the set complete again.
+fn watch_set_complete(
+    watch_unavailable: bool,
+    event_failed: bool,
+    reactor_failed: bool,
+    census_retry: bool,
+    missed_event: bool,
+) -> bool {
+    !watch_unavailable && !event_failed && !reactor_failed && !census_retry && !missed_event
+}
+
 /// The full-census backstop for this turn: the watched interval only while
-/// every watch is healthy, otherwise the short fallback cadence. A failure
-/// turn still forces a full census through `event_failure` in
+/// the watch set is proven complete, otherwise the short fallback cadence.
+/// A failure turn still forces a full census through `event_failure` in
 /// `census_full_due`; this chooses how long the next backstop may rest.
-fn full_census_interval_ms(cadence: CensusCadence, watches_healthy: bool) -> u64 {
-    if watches_healthy {
+fn full_census_interval_ms(cadence: CensusCadence, watch_set_complete: bool) -> u64 {
+    if watch_set_complete {
         cadence.watched_full_ms
     } else {
         cadence.full_ms
@@ -309,12 +339,12 @@ fn census_walk_due(now: u64, last_walk: Option<u64>) -> bool {
 }
 
 /// Whether this turn walks at all. Every known PID carries a fork and exit
-/// filter, so with healthy watches the tree can only change after an event;
-/// a walk with no event repeats the last one. An idle lane therefore walks
-/// only at the full backstop for this turn (`full_interval_ms`: thirty
-/// seconds while watches are healthy, five seconds after a lost watch). A
-/// pending event, a newly added watch, failed watches or a failed reactor
-/// keep the former 100 ms walk rate.
+/// filter, so with a proven-complete watch set the tree can only change after
+/// an event; a walk with no event repeats the last one. An idle lane therefore
+/// walks only at the full backstop for this turn (`full_interval_ms`: thirty
+/// seconds while the watch set is proven complete, five seconds while it is
+/// not). A pending event, a newly added watch, a missed event, failed watches
+/// or a failed reactor keep the former 100 ms walk rate.
 fn census_turn_due(
     now: u64,
     last_walk: Option<u64>,
@@ -1516,6 +1546,7 @@ impl Driver<'_> {
         let mut last_census_ms: Option<u64> = None;
         let mut scoped_fallback_recorded = false;
         let mut census_event_pending = false;
+        let mut census_missed_event = false;
         let mut census_event_failed = false;
         let mut census_reactor_failed = false;
         let mut reactor_warning_recorded = false;
@@ -1907,15 +1938,21 @@ impl Driver<'_> {
             // Process events wake the scoped tree and provider-group walk, at
             // most every 100 ms. Without an event nothing watched has forked
             // or exited, so an idle lane walks only at the full backstop:
-            // thirty seconds while watches are healthy, five seconds after a
-            // lost watch. The backstop never gates cleanup, which always
-            // censuses fresh. Failed events, overflow, failed watches or a
-            // racing walk require a full scan on this turn.
-            let watches_healthy = !process_watch_unavailable
-                && !census_event_failed
-                && !census_reactor_failed
-                && !census_retry;
-            let full_interval_ms = full_census_interval_ms(cadence, watches_healthy);
+            // thirty seconds while the watch set is proven complete, five
+            // seconds while it is not. A missed event (overflow, a fork or
+            // exit that sent no event, a failed watch or reactor) forces a
+            // full census — that turn, or the next walk when registration
+            // itself reports the miss — and holds the fast cadence until a
+            // clean registration round proves the set complete again. The
+            // backstop never gates cleanup, which always censuses fresh.
+            let watch_complete = watch_set_complete(
+                process_watch_unavailable,
+                census_event_failed,
+                census_reactor_failed,
+                census_retry,
+                census_missed_event,
+            );
+            let full_interval_ms = full_census_interval_ms(cadence, watch_complete);
             if census_turn_due(
                 now,
                 last_census_ms,
@@ -1924,13 +1961,15 @@ impl Driver<'_> {
                     || census_event_failed
                     || census_reactor_failed
                     || process_watch_unavailable
-                    || census_retry,
+                    || census_retry
+                    || census_missed_event,
                 full_interval_ms,
             ) {
                 last_census_ms = Some(now);
                 census_event_pending = false;
-                let event_fallback =
-                    std::mem::take(&mut census_event_failed) || process_watch_unavailable;
+                let event_fallback = std::mem::take(&mut census_event_failed)
+                    || process_watch_unavailable
+                    || census_missed_event;
                 let full_due =
                     census_full_due(now, last_full_census_ms, event_fallback, full_interval_ms);
                 let (mut census, mut fallback) = if full_due {
@@ -1957,10 +1996,17 @@ impl Driver<'_> {
                             process_watch_unavailable = watches.failures != 0;
                             // Close the gap between observing a process and
                             // registering its filter: a fork or exit there
-                            // sends no event.
-                            census_event_pending |= watches.added || watches.gone;
+                            // sends no event. That miss holds the fast
+                            // cadence and forces a prompt full census until
+                            // a clean registration round proves the set
+                            // complete again.
+                            census_missed_event = watches.added || watches.gone;
+                            census_event_pending |= census_missed_event;
                         }
-                        Err(_) => process_watch_unavailable = true,
+                        Err(_) => {
+                            process_watch_unavailable = true;
+                            census_missed_event = true;
+                        }
                     }
                     if process_watch_unavailable {
                         if !full_due && !fallback {
@@ -2116,6 +2162,7 @@ impl Driver<'_> {
                 || census_reactor_failed
                 || process_watch_unavailable
                 || census_retry
+                || census_missed_event
             {
                 wait_ms = wait_ms.min(
                     last_census_ms
@@ -2434,11 +2481,13 @@ impl Driver<'_> {
                 cancel_pending |= event.cancel_changed;
                 cancel_watched &= !event.cancel_watch_failed;
                 if step != RetainedStep::Wait {
-                    let (watched, gone) = self.watch_retained_processes();
-                    schedule.watched = watched;
-                    // A blocker that exited after the look's census but
-                    // before its filter sends no event: look at once.
-                    schedule.process_event |= gone && !schedule.escalate_only;
+                    let (checked, missed) = self.watch_retained_processes();
+                    // A missed event at registration (a blocker that forked
+                    // or exited after the look's census but before its filter
+                    // sends no event) leaves the set unproven: unwatched
+                    // cadence plus a prompt look, until a clean round.
+                    schedule.watched = checked && !missed;
+                    schedule.process_event |= missed && !schedule.escalate_only;
                 }
                 // The old lock inode can be proven idle even after its name is
                 // removed. Leave the durable unresolved fence untouched.

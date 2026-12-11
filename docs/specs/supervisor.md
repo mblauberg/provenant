@@ -206,18 +206,26 @@ detaches cannot retain the lane's writer lease.
 
 ### Idle full-census backstop
 
-The full host census is a backstop, not the watch. While every known live
-identity carries a healthy kqueue fork/exit watch, an idle lane takes a full
-census at most every 30 seconds, and retained custody looks on the same
-backstop; process events still trigger a scoped walk at the 100 ms walk
-rate. A missed or overflowed event, a failed watch registration or a failed
-reactor falls back to the five-second full-census cadence and forces a full
-census on that turn. Cleanup, exit and quiescence proof never read the
-backstop: each pass takes a fresh full census, and release still needs two
-complete censuses showing no survivor.
-- Why: with healthy watches nothing watched can fork or exit silently, so
-  five-second host censuses per lane only re-proved the last proof; a lost
-  watch removes that reason and must shorten the backstop at once.
+The full host census is a backstop, not the watch. While the watch set is
+proven complete — every known live identity carries a healthy kqueue
+fork/exit watch and no event has been missed — an idle lane takes a full
+census at most every 30 seconds; process events still trigger a scoped
+walk at the 100 ms walk rate. Any missed event — an overflowed event, a
+fork or exit that sent no event because it beat watch registration, a
+failed watch registration or a failed reactor — forces a prompt full
+census (that turn, or the next walk when registration itself reports the
+miss) and drops the lane to the five-second full-census cadence until a
+full census re-registers every identity cleanly and the set is proven
+complete again. Retained custody looks on the five-second backstop
+throughout: its writer release is outstanding, so it never takes the
+thirty-second stretch, and a missed event there drops it to the one-second
+observation cadence with a prompt look. Cleanup, exit and quiescence proof
+never read the backstop: each pass takes a fresh full census, and release
+still needs two complete censuses showing no survivor.
+- Why: with a proven-complete watch set nothing watched can fork or exit
+  silently, so five-second host censuses per lane only re-proved the last
+  proof; a missed event removes that proof and must shorten the backstop
+  at once.
 - Owner: `crates/supervisor/src/guardian.rs`,
   `crates/supervisor/src/guardian/cleanup.rs`
 
@@ -285,8 +293,8 @@ descriptor paths grant no signal authority.
 ### Retention is bounded and event-driven
 
 While retaining unresolved custody the guardian blocks on process, cancellation
-and signal events, with the watched full-census backstop above bounding its
-timer-only looks. Its reactor latches every
+and signal events, with the retained five-second observation backstop above
+bounding its timer-only looks. Its reactor latches every
 kqueue edge until the loop that acts on it takes it, and a supervisor signal
 stays visible to every later loop. A supervisor signal during cleanup or
 retention gets one more bounded stop (TERM, grace, KILL); then the guardian ends

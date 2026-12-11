@@ -1304,9 +1304,11 @@ fn assert_terminal_outcome(
 }
 
 /// Terminal publication precedes the guardian's release of the reservation. The
-/// guardian notices a holder's exit by event and otherwise at its five-second
-/// full-census backstop, so the wait is an upper bound on that state change, not
-/// a pause: it returns the moment the reservation list is empty.
+/// guardian notices a holder's exit by event, a missed event falls back to the
+/// fast census cadence, and retained custody — the state with this release
+/// outstanding — keeps the five-second cadence throughout. Twenty seconds
+/// therefore bounds several backstops plus cleanup, not a pause: the wait
+/// returns the moment the reservation list is empty.
 const WRITER_RELEASE_BOUND: Duration = Duration::from_secs(20);
 
 pub(super) fn wait_for_writer_release(store: &provenant_run::RunStore) -> Result {
