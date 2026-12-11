@@ -300,7 +300,7 @@ fn worst_case_pending_steers() -> PendingSteerQueue {
                     operation_id: operation_id.clone(),
                     caller_operation_id: Some(operation_id.clone()),
                     work_key: work_key.clone(),
-                    graph_context: crate::inbox::GraphSteerContext {
+                    graph_context: crate::control::GraphSteerContext {
                         launch_actor: provenant_core::ActorId::from_bytes([3; 16]),
                         launch_operation: operation_id,
                         origin_work_key: work_key,
@@ -1473,7 +1473,7 @@ fn pending_steer_replay_keeps_work_and_requester_identity_until_receipt_commit()
         operation_id: operation_id.clone(),
         caller_operation_id: Some(provenant_core::OperationId::parse("caller-operation").unwrap()),
         work_key: work_key.clone(),
-        graph_context: crate::inbox::GraphSteerContext {
+        graph_context: crate::control::GraphSteerContext {
             launch_actor,
             launch_operation: operation_id.clone(),
             origin_work_key: work_key.clone(),
@@ -1494,7 +1494,7 @@ fn pending_steer_replay_keeps_work_and_requester_identity_until_receipt_commit()
     assert_eq!(
         queue.get(operation_id.as_str()).unwrap(),
         &pending,
-        "the graph WorkKey, authenticated launch context and original inbox actor remain bound",
+        "the graph WorkKey, authenticated launch context and original requester actor remain bound",
     );
     assert!(
         !queue
@@ -1504,7 +1504,7 @@ fn pending_steer_replay_keeps_work_and_requester_identity_until_receipt_commit()
     assert_eq!(
         queue.len(),
         1,
-        "an inbox replay cannot duplicate queued text"
+        "a control replay cannot duplicate queued text"
     );
     let mut escaped = PendingSteerQueue::default();
     for index in 0..MAX_PENDING_GRAPH_STEERS {
@@ -1535,7 +1535,7 @@ fn pending_steer_replay_keeps_work_and_requester_identity_until_receipt_commit()
     assert_eq!(removed.refusal, Some(PendingSteerRefusal::Unsupported));
     assert!(
         queue.is_empty(),
-        "the caller removes only after inbox receipt commit"
+        "the caller removes only after control receipt commit"
     );
 }
 
@@ -1561,7 +1561,7 @@ fn graph_status_never_serialises_pending_steer_text() {
                 operation_id: operation_id.clone(),
                 caller_operation_id: None,
                 work_key: work_key.clone(),
-                graph_context: crate::inbox::GraphSteerContext {
+                graph_context: crate::control::GraphSteerContext {
                     launch_actor: actor,
                     launch_operation: provenant_core::OperationId::parse("launch-operation")
                         .unwrap(),

@@ -2581,7 +2581,7 @@ fn a_numbered_target_reaches_its_recorded_attempt_through_the_journal()
     let checkpoint =
         FileJournal::read_status_checkpoint(&roots.state, project, "g")?.ok_or("checkpoint")?;
     assert_eq!(
-        provenant_cli::inbox::live_steer_reference(&checkpoint, &attempt),
+        provenant_cli::steer::live_steer_reference(&checkpoint, &attempt),
         Ok(format!("{g}/{a}").as_str())
     );
     // A node with no recorded attempt has no `#1`, and an unknown graph

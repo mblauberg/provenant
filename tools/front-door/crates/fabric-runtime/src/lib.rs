@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 pub mod chairs;
 pub mod config;
+pub mod control;
 pub mod coordination;
 pub mod custody;
 pub mod git_transport;

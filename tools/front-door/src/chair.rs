@@ -439,7 +439,7 @@ pub fn run(chair: Chair, globals: &Globals) -> u8 {
     let chair = match chair {
         Chair::Log(log) => return log_run(log, globals),
         Chair::Summary(summary) => return summary_run(summary, globals),
-        // Dispatched through the human inbox owner before reaching here.
+        // Dispatched through the control edge before reaching here.
         Chair::Message(_) => unreachable!(),
         chair => chair,
     };

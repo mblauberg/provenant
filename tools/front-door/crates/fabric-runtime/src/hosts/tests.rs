@@ -719,9 +719,9 @@ fn cross_host_response_projects_only_declared_text_fields() {
             protocol: PROTOCOL,
             host: remote,
             project: project_key(Path::new("/h")),
-            result: PeerResult::Inbox {
+            result: PeerResult::Control {
                 extra: Default::default(),
-                data: crate::inbox::InboxReply::Error {
+                data: crate::control::ControlReply::Error {
                     extra: Default::default(),
                     code: "submit-test".into(),
                     message: message.into(),

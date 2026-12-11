@@ -436,6 +436,13 @@ pub enum PeerAction {
         extra: provenant_records::ExtraFields,
         input: crate::inbox::InboxInput,
     },
+    /// One lane control (a steer or a chair message). Every control rides this
+    /// frame; a new control is a new `ControlInput` variant, not a new frame.
+    Control {
+        #[serde(flatten)]
+        extra: provenant_records::ExtraFields,
+        input: crate::control::ControlInput,
+    },
     ConsoleBoard {
         #[serde(flatten)]
         extra: provenant_records::ExtraFields,
@@ -627,6 +634,15 @@ peer_feature_protocols! {
             },
         }),
     ],
+    CONTROL_PROTOCOL = 21 => [
+        (Control, "control", PeerAction::Control {
+            extra: Default::default(),
+            input: crate::control::ControlInput::ChairMessage {
+                extra: Default::default(), session: "session".into(), text: "text".into(),
+                channel: provenant_records::control::InteractionChannel::Cli, operation_id: None,
+            },
+        }),
+    ],
     DOCTOR_PROTOCOL = 12 => [
         (Doctor, "doctor", PeerAction::Doctor { extra: Default::default() }),
     ],
@@ -710,6 +726,7 @@ impl PeerRequest {
     pub fn operation(&self) -> Option<OperationId> {
         match &self.action {
             PeerAction::Inbox { input, .. } => input.operation_id().cloned(),
+            PeerAction::Control { input, .. } => input.operation_id().cloned(),
             PeerAction::Coordination { operation_id, .. } => operation_id.clone(),
             PeerAction::CancelSubmission { operation_id, .. } => Some(operation_id.clone()),
             PeerAction::SessionHandoff { input, .. } => Some(input.operation_id.clone()),
@@ -883,6 +900,11 @@ pub enum PeerResult {
     },
     Inbox {
         data: crate::inbox::InboxReply,
+        #[serde(flatten)]
+        extra: provenant_records::ExtraFields,
+    },
+    Control {
+        data: crate::control::ControlReply,
         #[serde(flatten)]
         extra: provenant_records::ExtraFields,
     },
@@ -1425,6 +1447,7 @@ pub fn encode_peer_response(
     mut response: PeerResponse,
     projector: &provenant_confinement::publication::Projector,
 ) -> Result<Vec<u8>, PeerError> {
+    use crate::control::{ControlReply, ControlResult};
     use crate::inbox::{InboxReply, InboxResult};
     use crate::runs::RunResult;
     let mut texts = Vec::new();
@@ -1455,7 +1478,12 @@ pub fn encode_peer_response(
                         texts.extend(delivery.error.iter_mut());
                     }
                 }
-                InboxResult::Control { receipt } => texts.push(&mut receipt.reason),
+            },
+        },
+        PeerResult::Control { data, .. } => match data {
+            ControlReply::Error { message, .. } => texts.push(message),
+            ControlReply::Ok { result, .. } => match result.as_mut() {
+                ControlResult::Control { receipt } => texts.push(&mut receipt.reason),
             },
         },
         PeerResult::Run { data, .. } => match data.as_mut() {
@@ -1696,9 +1724,11 @@ pub fn encode_peer_request(request: &PeerRequest) -> Result<Vec<u8>, PeerError> 
             }
             crate::inbox::InboxInput::Answer { text, .. } => texts.extend(text.iter_mut()),
             crate::inbox::InboxInput::Close { reason, .. } => texts.push(reason),
-            crate::inbox::InboxInput::Steer { text, .. }
-            | crate::inbox::InboxInput::ChairMessage { text, .. } => texts.push(text),
             _ => {}
+        },
+        PeerAction::Control { input, .. } => match input {
+            crate::control::ControlInput::Steer { text, .. }
+            | crate::control::ControlInput::ChairMessage { text, .. } => texts.push(text),
         },
         PeerAction::Coordination { input, .. } => match input {
             CoordinationInput::Mail {

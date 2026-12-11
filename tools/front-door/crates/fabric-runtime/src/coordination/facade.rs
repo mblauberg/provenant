@@ -1613,13 +1613,13 @@ pub struct EventCoverage {
 /// composed in `src/fabric.rs`; calls are bounded and cancellable, while only
 /// the explicit run-cancel operation can stop a launched run.
 pub trait F3Facade {
-    fn inbox(
+    fn control(
         &mut self,
-        _input: crate::inbox::InboxInput,
+        _input: crate::control::ControlInput,
         _budget: WaitBudget,
         _cancel: &CancelToken,
-    ) -> Result<crate::inbox::InboxResult, crate::inbox::InboxError> {
-        Err(crate::inbox::InboxError::OwnerUnavailable)
+    ) -> Result<crate::control::ControlResult, crate::control::ControlError> {
+        Err(crate::control::ControlError::OwnerUnavailable)
     }
     fn refresh_events(
         &mut self,

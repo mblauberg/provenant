@@ -83,15 +83,8 @@ pub enum AnswerAction {
     Override,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum InteractionChannel {
-    Chat,
-    Console,
-    PhoneRemote,
-    Cli,
-    Unknown,
-}
+// Defined with the controls, which outlive the human requests. Removed with them.
+pub use crate::control::InteractionChannel;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RequestOption {
@@ -237,8 +230,6 @@ pub enum AnswerDeliveryState {
 pub enum AnswerTransport {
     FabricMail,
     ProviderHook,
-    /// Stored steering text supplied as the next turn to the same provider session.
-    ProviderContinuation,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

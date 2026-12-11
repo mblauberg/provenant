@@ -340,8 +340,8 @@ pub struct BoundFacade<'a> {
     factory: &'a Factory,
 }
 impl BoundFacade<'_> {
-    /// Route an inbox operation to its owner host: this host answers locally,
-    /// a configured peer answers through the peer wire.
+    /// Route a human inbox operation to its owner host: this host answers
+    /// locally, a configured peer answers through the peer wire.
     pub(crate) fn inbox_owner(
         &mut self,
         input: provenant_fabric_runtime::inbox::InboxInput,
@@ -367,7 +367,7 @@ impl BoundFacade<'_> {
         let Some(host) =
             host.filter(|host| host != "local" && host != &ctx.identity.host.to_string())
         else {
-            return self.inbox(input, budget, cancel).map_err(Into::into);
+            return self.inbox_local(input, cancel).map_err(Into::into);
         };
         let error = |code: &str, message: String| ServiceError::InboxOwner {
             code: code.into(),
@@ -393,18 +393,6 @@ impl BoundFacade<'_> {
                 format!("inbox owner {host} is not configured"),
             )
         })?;
-        if let InboxInput::Steer {
-            operation_id,
-            graph_context: Some(_),
-            ..
-        } = &input
-            && operation_id.is_none()
-        {
-            return Err(error(
-                "steer_target_refused",
-                "graph steer owner could not verify the accepted live attempt".into(),
-            ));
-        }
         match remote.peer(
             &self.factory.clock,
             target,
@@ -442,41 +430,98 @@ impl BoundFacade<'_> {
             }
         }
     }
-}
 
-impl F3Facade for BoundFacade<'_> {
-    fn inbox(
+    /// Route a lane control to the host that owns its target: this host
+    /// delivers locally, a configured peer through the peer wire.
+    pub(crate) fn control_owner(
         &mut self,
+        input: provenant_fabric_runtime::control::ControlInput,
+        host: Option<String>,
+        budget: WaitBudget,
+        cancel: &CancelToken,
+    ) -> Result<provenant_fabric_runtime::control::ControlResult, ServiceError> {
+        use provenant_fabric_runtime::control::{ControlInput, ControlReply};
+
+        let ctx = &self.factory.context;
+        let Some(host) =
+            host.filter(|host| host != "local" && host != &ctx.identity.host.to_string())
+        else {
+            return self.control(input, budget, cancel).map_err(Into::into);
+        };
+        let error = |code: &str, message: String| ServiceError::ControlOwner {
+            code: code.into(),
+            message,
+        };
+        let remote =
+            Context::open_read_only(ctx.roots.clone(), &self.factory.home, &self.factory.cwd)
+                .map_err(|failure| error("control_unavailable", failure.to_string()))?;
+        let target = remote.peer_host(&host).ok_or_else(|| {
+            error(
+                "owner_unavailable",
+                format!("control owner {host} is not configured"),
+            )
+        })?;
+        if let ControlInput::Steer {
+            operation_id,
+            graph_context: Some(_),
+            ..
+        } = &input
+            && operation_id.is_none()
+        {
+            return Err(error(
+                "steer_target_refused",
+                "graph steer owner could not verify the accepted live attempt".into(),
+            ));
+        }
+        match remote.peer(
+            &self.factory.clock,
+            target,
+            PeerAction::Control {
+                extra: Default::default(),
+                input,
+            },
+            budget,
+            cancel,
+        ) {
+            Ok(PeerResult::Control {
+                data: ControlReply::Ok { result, .. },
+                ..
+            }) => Ok(*result),
+            Ok(PeerResult::Control {
+                data: ControlReply::Error { code, message, .. },
+                ..
+            }) => Err(error(&code, message)),
+            Ok(_) => Err(error(
+                "UNSUPPORTED_OWNER",
+                "peer does not support control operations".into(),
+            )),
+            Err(failure) => {
+                let code = match *failure.error {
+                    FacadeError::LaunchUnknown { .. } => "ambiguous_outcome",
+                    FacadeError::PeerVersion | FacadeError::PeerProtocolMismatch { .. } => {
+                        "UNSUPPORTED_OWNER"
+                    }
+                    _ => "owner_unavailable",
+                };
+                Err(error(
+                    code,
+                    failure.detail.unwrap_or_else(|| failure.error.to_string()),
+                ))
+            }
+        }
+    }
+
+    /// Run a human inbox operation on this host.
+    fn inbox_local(
+        &self,
         input: provenant_fabric_runtime::inbox::InboxInput,
-        _budget: WaitBudget,
         cancel: &CancelToken,
     ) -> Result<
         provenant_fabric_runtime::inbox::InboxResult,
         provenant_fabric_runtime::inbox::InboxError,
     > {
         let ctx = &self.factory.context;
-        let edge = provenant_cli::run::Edge {
-            roots: &ctx.roots,
-            home: &self.factory.home,
-            assets: &self.factory.assets,
-            cwd: &self.factory.cwd,
-        };
-        let steer = |attempt: provenant_core::AttemptId,
-                     operation: &provenant_core::OperationId,
-                     text: &str,
-                     now: bool,
-                     call: &provenant_fabric_store::Request<'_>| {
-            provenant_cli::inbox::deliver_steer(
-                &edge,
-                &ctx.identity,
-                attempt,
-                operation,
-                text,
-                now,
-                call,
-            )
-        };
-        provenant_fabric_runtime::inbox::execute_with_steer(
+        provenant_fabric_runtime::inbox::execute(
             &ctx.roots.state,
             &ctx.identity,
             &ctx.config,
@@ -493,7 +538,51 @@ impl F3Facade for BoundFacade<'_> {
                     call.cancel,
                 )
             },
-            &|input, _| provenant_cli::inbox::resolve_control(&edge, &ctx.identity, input),
+        )
+    }
+}
+
+impl F3Facade for BoundFacade<'_> {
+    fn control(
+        &mut self,
+        input: provenant_fabric_runtime::control::ControlInput,
+        _budget: WaitBudget,
+        cancel: &CancelToken,
+    ) -> Result<
+        provenant_fabric_runtime::control::ControlResult,
+        provenant_fabric_runtime::control::ControlError,
+    > {
+        let ctx = &self.factory.context;
+        let edge = provenant_cli::run::Edge {
+            roots: &ctx.roots,
+            home: &self.factory.home,
+            assets: &self.factory.assets,
+            cwd: &self.factory.cwd,
+        };
+        let steer = |attempt: provenant_core::AttemptId,
+                     operation: &provenant_core::OperationId,
+                     text: &str,
+                     now: bool,
+                     call: &provenant_fabric_store::Request<'_>| {
+            provenant_cli::steer::deliver_steer(
+                &edge,
+                &ctx.identity,
+                attempt,
+                operation,
+                text,
+                now,
+                call,
+            )
+        };
+        provenant_fabric_runtime::control::execute(
+            &ctx.roots.state,
+            &ctx.identity,
+            &ctx.config,
+            ctx.in_lane,
+            &self.factory.clock,
+            input,
+            cancel,
+            &|input, _| provenant_cli::steer::resolve_control(&edge, &ctx.identity, input),
             Some(&steer),
         )
     }

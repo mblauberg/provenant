@@ -4,20 +4,14 @@ use crate::{
         CoordinationError,
         input::{InputError, ValidateInput},
     },
-    identity::{Identity, chair_session_mailbox},
+    identity::Identity,
 };
 use provenant_core::{
-    ActorId, AttemptId, CancelToken, Clock, HostId, HumanAnswerId, HumanRequestId, MessageId,
-    OperationId, StateRoot, WaitTransport,
+    CancelToken, Clock, HostId, HumanAnswerId, HumanRequestId, MessageId, OperationId, StateRoot,
+    WaitTransport,
 };
 use provenant_fabric_store::{Request, Store};
-use provenant_records::{
-    CanonicalV1, Harness, RecordHeader, WorkKey,
-    control::{
-        CONTROL_TEXT_BYTES, ControlKind, ControlReceipt, ControlState, ControlSupport, LaunchKind,
-    },
-    inbox::*,
-};
+use provenant_records::{CanonicalV1, RecordHeader, inbox::*};
 use serde::{Deserialize, Serialize};
 
 /// Compact read-only inbox projection for local overview composition.
@@ -266,14 +260,6 @@ pub fn delivery_park(
     Ok(input)
 }
 
-/// Verified provenance for a graph attempt that is steered across hosts.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct GraphSteerContext {
-    pub launch_actor: ActorId,
-    pub launch_operation: OperationId,
-    pub origin_work_key: WorkKey,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum InboxInput {
@@ -323,29 +309,6 @@ pub enum InboxInput {
         id: HumanRequestId,
         answer_id: HumanAnswerId,
         session: String,
-        operation_id: Option<OperationId>,
-    },
-    /// Steer a lane. Only the lane receives it; no gate, merge or landing moves.
-    Steer {
-        #[serde(flatten)]
-        extra: provenant_records::ExtraFields,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        graph_context: Option<GraphSteerContext>,
-        attempt: AttemptId,
-        text: String,
-        operation_id: Option<OperationId>,
-        /// Request the session-preserving restart (the `--now` delivery mode).
-        /// Queued delivery leaves the attempt running; old peers default to it.
-        #[serde(default)]
-        now: bool,
-    },
-    /// Message an exact registered chair session through Fabric mail.
-    ChairMessage {
-        #[serde(flatten)]
-        extra: provenant_records::ExtraFields,
-        session: String,
-        text: String,
-        channel: InteractionChannel,
         operation_id: Option<OperationId>,
     },
 }
@@ -537,10 +500,6 @@ pub enum InboxResult {
         extra: provenant_records::ExtraFields,
         item: Box<InboxItem>,
     },
-    Control {
-        #[serde(flatten)]
-        receipt: ControlReceipt,
-    },
     Listed {
         #[serde(flatten)]
         extra: provenant_records::ExtraFields,
@@ -553,18 +512,6 @@ pub enum InboxResult {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         peers: Vec<InboxPeerCoverage>,
     },
-}
-
-impl InboxResult {
-    /// An unsupported control receipt is a refusal at every edge, not a success.
-    pub fn unsupported_control(&self) -> Option<&ControlReceipt> {
-        match self {
-            Self::Control { receipt } if receipt.state == ControlState::Unsupported => {
-                Some(receipt)
-            }
-            _ => None,
-        }
-    }
 }
 
 /// Owner response, including domain refusals without losing their stable code.
@@ -608,14 +555,6 @@ pub enum InboxError {
     OwnerUnavailable,
     #[error("work membership lookup failed: {0}")]
     WorkLookup(String),
-    #[error("steering could not be queued: {0}")]
-    Steer(String),
-    #[error("steering has no graph continuation turn for this attempt")]
-    SteerNoTurn,
-    #[error(
-        "this running attempt has no retained provider session for its route; the attempt was left running; start a new round on the same worktree with `provenant run implement --worktree WORKTREE --brief-file FILE`"
-    )]
-    SteerSessionUnavailable,
     #[error("work repository or head mismatch")]
     WorkMismatch,
     #[error(
@@ -639,43 +578,9 @@ pub fn execute(
     input: InboxInput,
     cancel: &CancelToken,
     work_lookup: &WorkLookup<'_>,
-    control_lookup: &ControlLookup<'_>,
-) -> Result<InboxResult, InboxError> {
-    execute_with_steer(
-        root,
-        identity,
-        config,
-        in_lane,
-        clock,
-        input,
-        cancel,
-        work_lookup,
-        control_lookup,
-        None,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn execute_with_steer(
-    root: &StateRoot,
-    identity: &Identity,
-    config: &crate::config::FabricConfig,
-    in_lane: bool,
-    clock: &dyn Clock,
-    input: InboxInput,
-    cancel: &CancelToken,
-    work_lookup: &WorkLookup<'_>,
-    control_lookup: &ControlLookup<'_>,
-    steer_delivery: Option<&SteerDelivery<'_>>,
 ) -> Result<InboxResult, InboxError> {
     validate_request(identity, config, in_lane, &input)?;
-    let mut service = InboxService::open(root, identity, clock, cancel)?
-        .with_work_lookup(work_lookup)
-        .with_control_lookup(control_lookup)
-        .with_steer_fallback(config.steer.fallback);
-    if let Some(delivery) = steer_delivery {
-        service = service.with_steer_delivery(delivery);
-    }
+    let service = InboxService::open(root, identity, clock, cancel)?.with_work_lookup(work_lookup);
     service.execute(input, cancel)
 }
 
@@ -700,11 +605,7 @@ pub fn validate_request(
         }
         InboxInput::Answer {
             text: Some(text), ..
-        }
-        | InboxInput::Steer { text, .. }
-        | InboxInput::ChairMessage { text, .. }
-            if text.len() > body_limit =>
-        {
+        } if text.len() > body_limit => {
             return Err(InboxError::Invalid("text"));
         }
         InboxInput::Close { reason, .. } if reason.len() > body_limit => {
@@ -754,9 +655,6 @@ impl InboxError {
             Self::UnsupportedOwner => "UNSUPPORTED_OWNER",
             Self::RequestLimit => "request_limit",
             Self::WorkLookup(_) => "work_lookup_failed",
-            Self::Steer(_) => "steer_failed",
-            Self::SteerNoTurn => "steer_no_turn",
-            Self::SteerSessionUnavailable => "steer_session_unavailable",
             Self::WorkMismatch => "work_mismatch",
             Self::Store(provenant_fabric_store::Error::NotFound) => "not_found",
             Self::Store(provenant_fabric_store::Error::Busy) => "busy",
@@ -771,9 +669,7 @@ impl InboxInput {
             Self::Ask { operation_id, .. }
             | Self::Answer { operation_id, .. }
             | Self::Close { operation_id, .. }
-            | Self::Acknowledge { operation_id, .. }
-            | Self::Steer { operation_id, .. }
-            | Self::ChairMessage { operation_id, .. } => operation_id.as_ref(),
+            | Self::Acknowledge { operation_id, .. } => operation_id.as_ref(),
             Self::List { .. } => None,
         }
     }
@@ -798,9 +694,7 @@ impl InboxInput {
             Self::Ask { operation_id, .. }
             | Self::Answer { operation_id, .. }
             | Self::Close { operation_id, .. }
-            | Self::Acknowledge { operation_id, .. }
-            | Self::Steer { operation_id, .. }
-            | Self::ChairMessage { operation_id, .. } => Some(operation_id),
+            | Self::Acknowledge { operation_id, .. } => Some(operation_id),
             _ => None,
         }
     }
@@ -886,11 +780,6 @@ impl InboxInput {
                 bounded(reason, 1024, "reason")?;
             }
             Self::Acknowledge { session, .. } => session_id(session)?,
-            Self::Steer { text, .. } => bounded(text, CONTROL_TEXT_BYTES, "text")?,
-            Self::ChairMessage { session, text, .. } => {
-                session_id(session)?;
-                bounded(text, CONTROL_TEXT_BYTES, "text")?;
-            }
         }
         Ok(())
     }
@@ -957,11 +846,6 @@ impl InboxInput {
             Self::Close { reason, .. } if reason.trim().is_empty() => {
                 return Err(InboxError::Invalid("reason"));
             }
-            Self::Steer { text, .. } | Self::ChairMessage { text, .. }
-                if text.trim().is_empty() =>
-            {
-                return Err(InboxError::Invalid("blank message"));
-            }
             _ => {}
         }
         Ok(())
@@ -984,20 +868,7 @@ fn bounded(text: &str, max: usize, field: &'static str) -> Result<(), InboxError
     Ok(())
 }
 pub(crate) fn session_id(id: &str) -> Result<(), InboxError> {
-    if id.is_empty()
-        || id.len() > 128
-        || id.contains("..")
-        || !id
-            .bytes()
-            .next()
-            .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
-        || !id
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b))
-    {
-        return Err(InboxError::Invalid("session"));
-    }
-    Ok(())
+    crate::control::session_id(id).map_err(|_| InboxError::Invalid("session"))
 }
 
 /// Resolve the registered chair at the adapter edge before opening the store.
@@ -1040,29 +911,9 @@ pub fn offer_until_ack(
 pub type WorkLookup<'a> =
     dyn Fn(&RequestWork, &Request<'_>) -> Result<WorkCoverage, InboxError> + 'a;
 
-/// Where a control request would go, resolved at the composition edge from the
-/// run record or the registered chair session. Callers cannot supply it.
-#[derive(Debug, Clone)]
-pub struct ControlRoute {
-    /// Adapter of the attempt; unknown for a chair session.
-    pub provider: Option<Harness>,
-    pub launch: LaunchKind,
-    /// True only for an exact registered chair. Its mail goes to that session's mailbox.
-    pub registered: bool,
-    /// Exact target text echoed in the receipt.
-    pub target: String,
-}
-pub type ControlLookup<'a> =
-    dyn Fn(&InboxInput, &Request<'_>) -> Result<ControlRoute, InboxError> + 'a;
-pub type SteerDelivery<'a> =
-    dyn Fn(AttemptId, &OperationId, &str, bool, &Request<'_>) -> Result<MessageId, InboxError> + 'a;
-
 pub struct InboxService<'a> {
     store: Store,
     work_lookup: Option<&'a WorkLookup<'a>>,
-    control_lookup: Option<&'a ControlLookup<'a>>,
-    steer_delivery: Option<&'a SteerDelivery<'a>>,
-    steer_fallback: crate::config::SteerFallback,
     identity: &'a Identity,
     clock: &'a dyn Clock,
 }
@@ -1077,9 +928,6 @@ impl<'a> InboxService<'a> {
         Ok(Self {
             store: Store::open(root, &request)?,
             work_lookup: None,
-            control_lookup: None,
-            steer_delivery: None,
-            steer_fallback: crate::config::SteerFallback::default(),
             identity,
             clock,
         })
@@ -1087,21 +935,6 @@ impl<'a> InboxService<'a> {
 
     pub fn with_work_lookup(mut self, lookup: &'a WorkLookup<'a>) -> Self {
         self.work_lookup = Some(lookup);
-        self
-    }
-
-    pub fn with_control_lookup(mut self, lookup: &'a ControlLookup<'a>) -> Self {
-        self.control_lookup = Some(lookup);
-        self
-    }
-
-    pub fn with_steer_delivery(mut self, delivery: &'a SteerDelivery<'a>) -> Self {
-        self.steer_delivery = Some(delivery);
-        self
-    }
-
-    pub fn with_steer_fallback(mut self, fallback: crate::config::SteerFallback) -> Self {
-        self.steer_fallback = fallback;
         self
     }
 
@@ -1162,194 +995,19 @@ impl<'a> InboxService<'a> {
                     .transpose()?,
                 _ => None,
             };
-            let control = match &input {
-                InboxInput::Steer { .. } | InboxInput::ChairMessage { .. } => {
-                    let route =
-                        self.control_lookup.ok_or(InboxError::OwnerUnavailable)?(&input, &request)?;
-                    let support = self.support(&route);
-                    let queued_continuation = matches!(input, InboxInput::Steer { .. })
-                        && route.launch == LaunchKind::Lane
-                        && self.steer_delivery.is_some()
-                        && (support.continues()
-                            || self.steer_fallback
-                                == crate::config::SteerFallback::FreshWithHandoff);
-                    // Refused before any side effect, so nothing is recorded.
-                    if !queued_continuation && (!support.delivers() || !route.registered) {
-                        return Ok(self.control_receipt(&input, &id, &route, support, None));
-                    }
-                    Some((route, support))
-                }
-                _ => None,
-            };
             self.store.coordination_operation(
                 self.identity.project,
                 self.identity.inbox.actor,
                 &id,
                 &frozen,
                 &request,
-                || match &control {
-                    Some((route, support)) if matches!(input, InboxInput::Steer { .. }) => {
-                        self.send_steer(&input, &id, route, *support, &request)
-                    }
-                    Some((route, support)) => {
-                        self.send_control(&input, &id, route, *support, &request)
-                    }
-                    None => self.mutate(&input, &id, coverage, &request),
-                },
+                || self.mutate(&input, &id, coverage, &request),
             )
         })();
         result.map_err(|source| InboxError::Mutation {
             operation_id: id,
             source: Box::new(source),
         })
-    }
-
-    /// The matrix row for the route; a chair session has no recorded provider,
-    /// so its delivery is the provider-neutral Fabric mail path.
-    fn support(&self, route: &ControlRoute) -> ControlSupport {
-        match (route.provider, route.launch) {
-            (Some(provider), launch) => provider.spec().capabilities.control.for_launch(launch),
-            // An attempt with no recorded adapter cannot be steered.
-            (None, LaunchKind::Lane) => ControlSupport::Unsupported,
-            (None, LaunchKind::Chair) => ControlSupport::MailOnly,
-        }
-    }
-
-    fn control_receipt(
-        &self,
-        input: &InboxInput,
-        operation: &OperationId,
-        route: &ControlRoute,
-        support: ControlSupport,
-        message_id: Option<MessageId>,
-    ) -> InboxResult {
-        let delivered = message_id.is_some();
-        InboxResult::Control {
-            receipt: ControlReceipt {
-                extra: Default::default(),
-                operation_id: operation.clone(),
-                control: match input {
-                    InboxInput::Steer { .. } => ControlKind::Steer,
-                    _ => ControlKind::ChairMessage,
-                },
-                target: route.target.clone(),
-                launch: route.launch,
-                support,
-                transport: if delivered
-                    && matches!(input, InboxInput::Steer { .. })
-                    && support.continues()
-                {
-                    Some(AnswerTransport::ProviderContinuation)
-                } else if delivered && matches!(input, InboxInput::Steer { .. }) {
-                    None
-                } else {
-                    delivered.then_some(AnswerTransport::FabricMail)
-                },
-                state: if delivered {
-                    ControlState::Queued
-                } else {
-                    ControlState::Unsupported
-                },
-                reason: if delivered
-                    && matches!(input, InboxInput::Steer { .. })
-                    && !support.continues()
-                {
-                    "input is durably saved for a fresh turn under domains.fabric.steer.fallback = fresh_with_handoff; the running attempt is not interrupted".into()
-                } else if delivered && matches!(input, InboxInput::Steer { .. }) {
-                    "input is durably saved for the next turn; the running attempt is not interrupted".into()
-                } else if !delivered && support.continues() {
-                    "this owner edge cannot persist continuation input".into()
-                } else if !delivered
-                    && matches!(input, InboxInput::Steer { .. })
-                    && self.steer_fallback == crate::config::SteerFallback::Refuse
-                {
-                    "the route does not support continuation and domains.fabric.steer.fallback is refuse".into()
-                } else {
-                    support.reason().into()
-                },
-                message_id,
-            },
-        }
-    }
-
-    /// Persist the exact steering text with the run owner. Its shared stream
-    /// decoder may retain a session for the next turn.
-    fn send_steer(
-        &self,
-        input: &InboxInput,
-        operation: &OperationId,
-        route: &ControlRoute,
-        support: ControlSupport,
-        request: &Request<'_>,
-    ) -> Result<InboxResult, InboxError> {
-        let InboxInput::Steer {
-            attempt, text, now, ..
-        } = input
-        else {
-            return Err(InboxError::Invalid("control target"));
-        };
-        if route.launch != LaunchKind::Lane {
-            return Err(InboxError::Invalid("steer continuation route"));
-        }
-        let message_id = self.steer_delivery.ok_or(InboxError::OwnerUnavailable)?(
-            *attempt, operation, text, *now, request,
-        )?;
-        Ok(self.control_receipt(input, operation, route, support, Some(message_id)))
-    }
-
-    /// Queue the text as Fabric mail to the exact chair actor. This is the
-    /// only effect: it cannot answer a request or move a gate or landing.
-    fn send_control(
-        &self,
-        input: &InboxInput,
-        operation: &OperationId,
-        route: &ControlRoute,
-        support: ControlSupport,
-        request: &Request<'_>,
-    ) -> Result<InboxResult, InboxError> {
-        // Only a registered chair receives mail, and only in its own session mailbox.
-        let (recipient, text, channel) = match input {
-            InboxInput::ChairMessage {
-                session,
-                text,
-                channel,
-                ..
-            } if route.registered => (
-                chair_session_mailbox(self.identity.project, session),
-                text,
-                *channel,
-            ),
-            _ => return Err(InboxError::Invalid("control target")),
-        };
-        let at = self.clock.wall_now().map_err(CoordinationError::from)?;
-        let message_id = MessageId::from_bytes(entropy()?);
-        let body = serde_json::to_string(&serde_json::json!({
-            "schema_version": 1,
-            "kind": "chair_message",
-            "target": route.target,
-            "channel": channel,
-            "text": text,
-            "authority": "This message is guidance for the session. It is not an approval, review receipt, merge or landing, and grants no new authority."
-        }))
-        .map_err(CoordinationError::ResponseEncoding)?;
-        self.store.send(
-            &provenant_fabric_store::Message {
-                extra: Default::default(),
-                header: RecordHeader::V1,
-                project: self.identity.project,
-                id: message_id,
-                sender: self.identity.inbox.actor,
-                recipients: vec![recipient],
-                conversation: None,
-                kind: provenant_fabric_store::MessageKind::Note,
-                body,
-                artifacts: vec![],
-                reply_to: None,
-                created_at: at,
-            },
-            request,
-        )?;
-        Ok(self.control_receipt(input, operation, route, support, Some(message_id)))
     }
 
     fn list(
@@ -1615,9 +1273,7 @@ impl<'a> InboxService<'a> {
                     Some(delivery),
                 )
             }
-            InboxInput::List { .. }
-            | InboxInput::Steer { .. }
-            | InboxInput::ChairMessage { .. } => {
+            InboxInput::List { .. } => {
                 return Err(InboxError::Invalid("mutation"));
             }
         };

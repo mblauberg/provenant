@@ -1,12 +1,34 @@
 //! Provider control capabilities and the receipt for a queued control message.
 //! The matrix is data read from each adapter's declared row; nothing here
 //! confers workflow authority.
-use crate::{Harness, inbox::AnswerTransport};
+use crate::Harness;
 use provenant_core::{MessageId, OperationId};
 use serde::{Deserialize, Serialize};
 
 /// Longest steer or chair message text, in bytes.
 pub const CONTROL_TEXT_BYTES: usize = 4096;
+
+/// Where a person's message came from. A control records it; it never widens
+/// what the message may do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InteractionChannel {
+    Chat,
+    Console,
+    PhoneRemote,
+    Cli,
+    Unknown,
+}
+
+/// How a queued control message reaches its target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ControlTransport {
+    /// Left in the exact chair session's Fabric mailbox.
+    FabricMail,
+    /// Stored steering text supplied as the next turn to the same provider session.
+    ProviderContinuation,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -79,7 +101,7 @@ pub struct ControlCapability {
     pub provider: Harness,
     pub launch: LaunchKind,
     pub support: ControlSupport,
-    pub transport: Option<AnswerTransport>,
+    pub transport: Option<ControlTransport>,
     pub reason: &'static str,
     pub actions: Vec<ActionSupport>,
 }
@@ -105,9 +127,9 @@ pub fn control_capabilities() -> Vec<ControlCapability> {
                 launch,
                 support,
                 transport: if support.continues() {
-                    Some(AnswerTransport::ProviderContinuation)
+                    Some(ControlTransport::ProviderContinuation)
                 } else {
-                    support.delivers().then_some(AnswerTransport::FabricMail)
+                    support.delivers().then_some(ControlTransport::FabricMail)
                 },
                 reason: support.reason(),
                 actions: vec![
@@ -162,13 +184,13 @@ pub struct ControlReceipt {
     pub target: String,
     pub launch: LaunchKind,
     pub support: ControlSupport,
-    pub transport: Option<AnswerTransport>,
+    pub transport: Option<ControlTransport>,
     pub state: ControlState,
     pub reason: String,
     pub message_id: Option<MessageId>,
 }
 
-// Flattened into `InboxResult::Control`: a single-pass reader keeps that chain
+// Flattened into `ControlResult::Control`: a single-pass reader keeps that chain
 // at one flatten level while retaining unknown fields for round trips.
 crate::deserialize_with_extra!(ControlReceipt {
     extra: extra,
@@ -182,7 +204,7 @@ crate::deserialize_with_extra!(ControlReceipt {
         reason: String,
     }
     optional {
-        transport: Option<AnswerTransport>,
+        transport: Option<ControlTransport>,
         message_id: Option<MessageId>,
     }
 });
@@ -265,7 +287,7 @@ mod tests {
                     row.transport,
                     row.support
                         .continues()
-                        .then_some(AnswerTransport::ProviderContinuation)
+                        .then_some(ControlTransport::ProviderContinuation)
                 );
             }
         }

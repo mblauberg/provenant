@@ -1214,9 +1214,9 @@ impl Context {
                     },
                 ..
             } => Some(launch_actor),
-            PeerAction::Inbox {
+            PeerAction::Control {
                 input:
-                    provenant_fabric_runtime::inbox::InboxInput::Steer {
+                    provenant_fabric_runtime::control::ControlInput::Steer {
                         graph_context: Some(context),
                         ..
                     },

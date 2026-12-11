@@ -181,7 +181,7 @@ pub(super) fn verified_target(
 }
 
 /// Retry graph-scoped steers while the graph journal lock is held. A receipt
-/// commits the inbox operation before its queue entry is removed, so a crash in
+/// commits the control operation before its queue entry is removed, so a crash in
 /// between replays the same operation under the same requester actor.
 pub(super) fn dispatch_pending_steers(
     factory: &mut Factory,
@@ -190,9 +190,9 @@ pub(super) fn dispatch_pending_steers(
     budget: WaitBudget,
     cancel: &CancelToken,
 ) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    use provenant_fabric_runtime::control::{ControlInput, ControlResult};
     use provenant_fabric_runtime::graph::PendingSteerRefusal;
     use provenant_fabric_runtime::identity::Address;
-    use provenant_fabric_runtime::inbox::{InboxInput, InboxResult};
     use provenant_records::control::ControlState;
     use std::num::NonZeroU32;
 
@@ -255,7 +255,7 @@ pub(super) fn dispatch_pending_steers(
             .split_once('/')
             .ok_or(FacadeError::StateCorrupt)?;
         let remote = target.target.host != Some(factory.context.identity.host);
-        let input = InboxInput::Steer {
+        let input = ControlInput::Steer {
             extra: Default::default(),
             graph_context: remote.then(|| queued.graph_context.clone()),
             attempt: attempt.parse().map_err(|_| FacadeError::StateCorrupt)?,
@@ -277,14 +277,14 @@ pub(super) fn dispatch_pending_steers(
             );
             continue;
         }
-        let original_inbox = std::mem::replace(&mut factory.context.identity.inbox, address);
+        let original_address = std::mem::replace(&mut factory.context.identity.inbox, address);
         let delivered = {
             let mut facade = BoundFacade { factory };
-            facade.inbox_owner(input, Some(host.to_owned()), budget, cancel)
+            facade.control_owner(input, Some(host.to_owned()), budget, cancel)
         };
-        factory.context.identity.inbox = original_inbox;
+        factory.context.identity.inbox = original_address;
         let receipt = match delivered {
-            Ok(InboxResult::Control { receipt }) => receipt,
+            Ok(ControlResult::Control { receipt }) => receipt,
             Ok(_) => return Err(FacadeError::StateCorrupt.into()),
             Err(error) if steer_delivery_unavailable(&error) => continue,
             Err(_) => {
@@ -292,7 +292,7 @@ pub(super) fn dispatch_pending_steers(
                     .pending_steers
                     .refuse(&key, PendingSteerRefusal::OwnerRefused);
                 journal.save(checkpoint)?;
-                warnings.push("a queued steer was refused by its verified inbox owner".into());
+                warnings.push("a queued steer was refused by its verified control owner".into());
                 continue;
             }
         };
@@ -318,17 +318,17 @@ pub(super) fn dispatch_pending_steers(
 pub(super) fn steer_session_unavailable(
     error: &provenant_fabric_runtime::relay::ServiceError,
 ) -> bool {
-    use provenant_fabric_runtime::{inbox::InboxError, relay::ServiceError};
-    fn from_inbox(error: &InboxError) -> bool {
+    use provenant_fabric_runtime::{control::ControlError, relay::ServiceError};
+    fn from_control(error: &ControlError) -> bool {
         match error {
-            InboxError::Mutation { source, .. } => from_inbox(source),
-            InboxError::SteerSessionUnavailable => true,
+            ControlError::Mutation { source, .. } => from_control(source),
+            ControlError::SteerSessionUnavailable => true,
             _ => false,
         }
     }
     match error {
         ServiceError::Mutation { source, .. } => steer_session_unavailable(source),
-        ServiceError::Inbox(error) => from_inbox(error),
+        ServiceError::Control(error) => from_control(error),
         _ => false,
     }
 }
@@ -340,23 +340,23 @@ pub(super) fn steer_delivery_unavailable(
     // remote owner replies, so temporary custody contention stays queued.
     if matches!(
         error.code(),
-        "owner_unavailable" | "inbox_unavailable" | "ambiguous_outcome" | "busy" | "timeout"
+        "owner_unavailable" | "control_unavailable" | "ambiguous_outcome" | "busy" | "timeout"
     ) {
         return true;
     }
 
-    use provenant_fabric_runtime::{inbox::InboxError, relay::ServiceError};
+    use provenant_fabric_runtime::{control::ControlError, relay::ServiceError};
     match error {
         ServiceError::Mutation { source, .. } => steer_delivery_unavailable(source),
-        ServiceError::Inbox(InboxError::Mutation { source, .. }) => {
-            matches!(source.as_ref(), InboxError::OwnerUnavailable)
+        ServiceError::Control(ControlError::Mutation { source, .. }) => {
+            matches!(source.as_ref(), ControlError::OwnerUnavailable)
         }
-        ServiceError::InboxOwner { code, .. } => matches!(
+        ServiceError::ControlOwner { code, .. } => matches!(
             code.as_str(),
-            "owner_unavailable" | "inbox_unavailable" | "ambiguous_outcome"
+            "owner_unavailable" | "control_unavailable" | "ambiguous_outcome"
         ),
         ServiceError::FabricOwnerUnavailable => true,
-        ServiceError::Inbox(InboxError::OwnerUnavailable) => true,
+        ServiceError::Control(ControlError::OwnerUnavailable) => true,
         ServiceError::Facade(error) => matches!(
             error,
             FacadeError::OwnerUnavailable
@@ -802,7 +802,7 @@ mod retry_classification_tests {
         ] {
             let error = ServiceError::Mutation {
                 operation_id: provenant_core::OperationId::parse("queued-steer")?,
-                source: Box::new(ServiceError::InboxOwner {
+                source: Box::new(ServiceError::ControlOwner {
                     code: code.into(),
                     message: "fixture".into(),
                 }),

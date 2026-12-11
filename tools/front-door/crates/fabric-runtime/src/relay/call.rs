@@ -1,6 +1,7 @@
 //! Lane relay calls: the typed coordination requests a lane sends its host.
 //! The host binds sender identity itself; a call carries only the request.
 use crate::config::Limits;
+use crate::control::ControlError;
 pub use crate::coordination::facade::FacadeError;
 use crate::coordination::input::InputError;
 use crate::coordination::{
@@ -282,6 +283,11 @@ pub enum ServiceError {
         data: Value,
     },
     #[error(transparent)]
+    Control(#[from] ControlError),
+    /// A refusal relayed from the host that owns the control's target.
+    #[error("{message}")]
+    ControlOwner { code: String, message: String },
+    #[error(transparent)]
     Inbox(#[from] InboxError),
     #[error("{message}")]
     InboxOwner { code: String, message: String },
@@ -311,8 +317,11 @@ impl ServiceError {
     pub fn code(&self) -> &str {
         match self {
             Self::Mutation { source, .. } => source.code(),
+            Self::Control(error) => error.code(),
             Self::Inbox(error) => error.code(),
-            Self::InboxOwner { code, .. } | Self::Cli { code, .. }
+            Self::ControlOwner { code, .. }
+            | Self::InboxOwner { code, .. }
+            | Self::Cli { code, .. }
                 if !code.is_empty()
                     && code.len() <= 128
                     && code
@@ -321,7 +330,7 @@ impl ServiceError {
             {
                 code
             }
-            Self::InboxOwner { .. } | Self::Cli { .. } => "CLI_FAILED",
+            Self::ControlOwner { .. } | Self::InboxOwner { .. } | Self::Cli { .. } => "CLI_FAILED",
             Self::Invalid(_) => "invalid_input",
             Self::Coordination(error) => error.code(),
             Self::Facade(error) => error.code(),
@@ -385,7 +394,8 @@ impl ServiceError {
             Self::Coordination(CoordinationError::Store(crate::StoreError::Invalid(field))) => {
                 value["field"] = serde_json::json!(provenant_records::diagnostic::safe_text(field))
             }
-            Self::Inbox(InboxError::Invalid(field)) => {
+            Self::Control(ControlError::Invalid(field))
+            | Self::Inbox(InboxError::Invalid(field)) => {
                 value["field"] = serde_json::json!(field);
             }
             Self::Cli { data, .. } => {

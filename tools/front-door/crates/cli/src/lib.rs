@@ -47,6 +47,7 @@ pub mod notes;
 pub mod pr_body;
 pub mod provider_updates;
 mod render;
+pub mod steer;
 pub mod telemetry_args;
 pub mod telemetry_value;
 use clap::builder::ArgExt;

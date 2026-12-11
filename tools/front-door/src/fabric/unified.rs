@@ -2332,7 +2332,7 @@ fn steer_settled_setting(
 /// so the process sink sees the warning before `emit` collects it.
 fn settled_steer_result(
     factory: &super::Factory,
-    args: &provenant_cli::inbox::Steer,
+    args: &provenant_cli::steer::Steer,
     resolved: &Resolved,
     checkpoint: &provenant_fabric_runtime::graph::GraphCheckpoint,
     already_normalised: Option<String>,
@@ -2491,7 +2491,7 @@ fn steer_delivery_setting(factory: &super::Factory) -> (SteerMode, String) {
 /// Queue steering for one attempt. Steering a settled lane is handled by
 /// `settled_steer_result`; steering text is bounded at 4 KiB.
 pub(crate) fn unified_graph_steer(
-    args: &provenant_cli::inbox::Steer,
+    args: &provenant_cli::steer::Steer,
     globals: &provenant_cli::Globals,
     workers: &'static dyn WorkerObserver,
 ) -> u8 {
@@ -2676,7 +2676,7 @@ pub(crate) fn unified_graph_steer(
             |factory: &Factory,
              target: &super::steer::VerifiedTarget|
              -> Result<
-                provenant_fabric_runtime::inbox::InboxResult,
+                provenant_fabric_runtime::control::ControlResult,
                 provenant_fabric_runtime::relay::ServiceError,
             > {
                 let (host, id) = target
@@ -2684,12 +2684,12 @@ pub(crate) fn unified_graph_steer(
                     .split_once('/')
                     .ok_or(FacadeError::StateCorrupt)?;
                 let graph_context = (target.target.host != Some(factory.context.identity.host))
-                    .then(|| provenant_fabric_runtime::inbox::GraphSteerContext {
+                    .then(|| provenant_fabric_runtime::control::GraphSteerContext {
                         launch_actor: target.launch_actor,
                         launch_operation: target.launch_operation.clone(),
                         origin_work_key: target.work_key.clone(),
                     });
-                let input = provenant_fabric_runtime::inbox::InboxInput::Steer {
+                let input = provenant_fabric_runtime::control::ControlInput::Steer {
                     extra: Default::default(),
                     graph_context,
                     attempt: id.parse().map_err(|_| FacadeError::StateCorrupt)?,
@@ -2697,7 +2697,7 @@ pub(crate) fn unified_graph_steer(
                     operation_id: Some(operation_id.clone()),
                     now,
                 };
-                BoundFacade { factory }.inbox_owner(input, Some(host.into()), budget, &cancel)
+                BoundFacade { factory }.control_owner(input, Some(host.into()), budget, &cancel)
             };
         match super::steer::verified_target(&factory, &resolved, &current, budget, &cancel) {
             super::steer::TargetProof::Settled => {
@@ -2715,12 +2715,12 @@ pub(crate) fn unified_graph_steer(
                 ));
             }
             super::steer::TargetProof::Verified(target) => match send(&factory, &target) {
-                Ok(provenant_fabric_runtime::inbox::InboxResult::Control { receipt })
+                Ok(provenant_fabric_runtime::control::ControlResult::Control { receipt })
                     if receipt.state == provenant_records::control::ControlState::Unsupported =>
                 {
                     return Ok(SteerResult::Unsupported(receipt));
                 }
-                Ok(provenant_fabric_runtime::inbox::InboxResult::Control { receipt }) => {
+                Ok(provenant_fabric_runtime::control::ControlResult::Control { receipt }) => {
                     return Ok(SteerResult::Queued(json!({"receipts":[receipt]})));
                 }
                 Ok(_) => return Err(FacadeError::StateCorrupt.into()),
@@ -2729,16 +2729,16 @@ pub(crate) fn unified_graph_steer(
                     return Ok(SteerResult::SessionUnavailable(error.to_string()));
                 }
                 Err(error) if error.code() == "steer_no_turn" => return Ok(SteerResult::NoTurn),
-                Err(provenant_fabric_runtime::relay::ServiceError::InboxOwner { .. }) => {
+                Err(provenant_fabric_runtime::relay::ServiceError::ControlOwner { .. }) => {
                     return Ok(SteerResult::Refused(
-                        "the verified inbox owner refused steering",
+                        "the verified control owner refused steering",
                     ));
                 }
                 Err(error) => return Err(Box::new(error)),
             },
             super::steer::TargetProof::Unavailable => {}
         }
-        let context = provenant_fabric_runtime::inbox::GraphSteerContext {
+        let context = provenant_fabric_runtime::control::GraphSteerContext {
             launch_actor: current
                 .nodes
                 .iter()
@@ -2869,7 +2869,7 @@ pub(crate) fn unified_graph_steer(
             globals,
         ),
         Ok(SteerResult::Unsupported(receipt)) => {
-            let error = provenant_cli::inbox::unsupported_control_error(&receipt);
+            let error = provenant_cli::steer::unsupported_control_error(&receipt);
             let human = error.message.clone();
             let mut result = provenant_records::CommandResult::new(
                 "steer",

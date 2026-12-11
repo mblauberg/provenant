@@ -108,12 +108,12 @@ pub const EDGE_ERROR_CODES: &[EdgeErrorCode] = &[
     code(
         "OWNER_LOCAL_ONLY",
         CodeKind::Specific,
-        "The inbox owner must run this operation on the owner host or from the owning chair session.",
+        "The owner host must run this operation, or it must come from the owning chair session.",
     ),
     code(
         "UNSUPPORTED_OWNER",
         CodeKind::Specific,
-        "The peer does not support inbox operations.",
+        "The peer does not support this operation.",
     ),
     code(
         "CONSOLE_APP_UNAVAILABLE",

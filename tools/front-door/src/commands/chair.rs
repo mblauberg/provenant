@@ -49,8 +49,8 @@ fn run(inv: &Call) -> Result<Outcome, CommandError> {
     let globals = inv.globals;
     let command = inv.command.clone();
     let status = match command {
-        Command::Chair(provenant_cli::Chair::Message(args)) => crate::human_inbox(
-            provenant_cli::inbox::HumanCommand::ChairMessage(args),
+        Command::Chair(provenant_cli::Chair::Message(args)) => crate::control(
+            provenant_cli::steer::ControlCommand::ChairMessage(args),
             inv.leaf,
             globals,
         ),

@@ -128,6 +128,30 @@ fn human_inbox(
         ),
     }
 }
+fn control(
+    command: provenant_cli::steer::ControlCommand,
+    path: &str,
+    globals: &provenant_cli::Globals,
+) -> u8 {
+    match roots::resolve(globals, Workspace::Project, Product::Required) {
+        Ok(resolved) => provenant_cli::steer::run(
+            command,
+            path,
+            globals,
+            &resolved.roots,
+            &resolved.home,
+            &resolved.project,
+        ),
+        Err(error) => fail(
+            path,
+            Outcome::Error,
+            "ROOT",
+            &error.to_string(),
+            REPAIR_ROOT,
+            globals,
+        ),
+    }
+}
 /// Accounts by adapter, then the registered rows; none needs action.
 fn accounts_summary(settings: &provenant_providers::accounts::Settings) -> provenant_cli::Summary {
     let mut counts: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();

@@ -1845,7 +1845,7 @@ impl GateRunner for CheckGate {
 
 // ----- AlarmSink ---------------------------------------------------------
 
-/// Posts through the chair inbox (`provenant chair message`) when a chair
+/// Posts through the chair message control (`provenant chair message`) when a chair
 /// session is known; an alarm is always also written to standard error.
 pub struct ChairAlarms {
     project: PathBuf,
@@ -2959,16 +2959,19 @@ esac
     }
 
     #[test]
-    fn alarm_reaches_the_chair_inbox() {
+    fn alarm_reaches_the_chair_session_mailbox() {
         use provenant_core::{
             CancelToken, HostId, MonoTime, ProjectId, RootInputs, TestClock, WallTime,
         };
         use provenant_fabric_runtime::{
+            control::{ControlInput, ControlRoute, ControlService},
             identity::{Address, Identity, chair_session_mailbox},
-            inbox::{ControlRoute, InboxInput, InboxService},
         };
         use provenant_fabric_store::{Request, Store};
-        use provenant_records::{AbsolutePath, control::LaunchKind, inbox::InteractionChannel};
+        use provenant_records::{
+            AbsolutePath,
+            control::{InteractionChannel, LaunchKind},
+        };
         let dir = tempfile::tempdir().unwrap();
         let base = dir.path().canonicalize().unwrap();
         let mut inputs = RootInputs::new(base.join("home"), base.join("repo"));
@@ -2992,7 +2995,7 @@ esac
             MonoTime::from_micros(0),
         );
         let cancel = CancelToken::new();
-        let lookup = |_: &InboxInput, _: &Request<'_>| {
+        let lookup = |_: &ControlInput, _: &Request<'_>| {
             Ok(ControlRoute {
                 provider: None,
                 launch: LaunchKind::Chair,
@@ -3009,11 +3012,11 @@ esac
             Some("chair-a"),
             &alarm_text(&alarm),
             &mut |session, text| {
-                InboxService::open(&state, &identity, &clock, &cancel)
+                ControlService::open(&state, &identity, &clock, &cancel)
                     .unwrap()
                     .with_control_lookup(&lookup)
                     .execute(
-                        InboxInput::ChairMessage {
+                        ControlInput::ChairMessage {
                             extra: Default::default(),
                             session: session.into(),
                             text: text.into(),

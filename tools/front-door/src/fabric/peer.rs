@@ -60,7 +60,7 @@ pub fn hosts(globals: &provenant_cli::Globals, workers: &'static dyn WorkerObser
     }
 }
 fn peer_read_only(action: &PeerAction) -> bool {
-    use provenant_fabric_runtime::inbox::InboxInput;
+    use provenant_fabric_runtime::{control::ControlInput, inbox::InboxInput};
     match action {
         PeerAction::ConsoleBoard { .. }
         | PeerAction::ConsoleTree { .. }
@@ -82,14 +82,15 @@ fn peer_read_only(action: &PeerAction) -> bool {
         | PeerAction::Gc { .. } => false,
         PeerAction::HostRead { .. } => true,
         PeerAction::CancelSubmission { stop, .. } => !stop,
-        PeerAction::Inbox {
+        PeerAction::Control {
             input:
-                provenant_fabric_runtime::inbox::InboxInput::Steer {
+                ControlInput::Steer {
                     graph_context: Some(_),
                     ..
                 },
             ..
         } => false,
+        PeerAction::Control { .. } => true,
         PeerAction::Inbox { input, .. } => !matches!(
             input,
             InboxInput::Answer {
@@ -141,12 +142,12 @@ fn validate_graph_steer(
     factory: &Factory,
     owner: &BinaryRunOwner<'_>,
     request: &PeerRequest,
-    input: &provenant_fabric_runtime::inbox::InboxInput,
+    input: &provenant_fabric_runtime::control::ControlInput,
     budget: WaitBudget,
     cancel: &CancelToken,
 ) -> Result<(), FacadeError> {
-    use provenant_fabric_runtime::inbox::InboxInput;
-    let InboxInput::Steer {
+    use provenant_fabric_runtime::control::ControlInput;
+    let ControlInput::Steer {
         attempt: requested_attempt,
         operation_id: Some(_),
         graph_context: Some(graph_context),
@@ -540,28 +541,11 @@ const MAX_GRAPH_STEER_SUPERSEDED: usize = 32;
 
 fn peer_inbox_execute(
     factory: &Factory,
-    home: &Path,
-    cwd: &Path,
     input: provenant_fabric_runtime::inbox::InboxInput,
     cancel: &CancelToken,
-    graph_steer: bool,
 ) -> Result<provenant_fabric_runtime::inbox::InboxResult, provenant_fabric_runtime::inbox::InboxError>
 {
-    use provenant_fabric_runtime::inbox::InboxInput;
     let context = &factory.context;
-    if graph_steer
-        && !matches!(
-            input,
-            InboxInput::Steer {
-                operation_id: Some(_),
-                ..
-            }
-        )
-    {
-        return Err(provenant_fabric_runtime::inbox::InboxError::Invalid(
-            "peer operation",
-        ));
-    }
     provenant_fabric_runtime::inbox::execute(
         &context.roots.state,
         &context.identity,
@@ -579,13 +563,45 @@ fn peer_inbox_execute(
                 call.cancel,
             )
         },
+    )
+}
+
+/// Execute a control a peer sent for one of this host's graph attempts. Only a
+/// verified graph steer reaches here, so any other control is refused.
+fn peer_control_execute(
+    factory: &Factory,
+    home: &Path,
+    cwd: &Path,
+    input: provenant_fabric_runtime::control::ControlInput,
+    cancel: &CancelToken,
+) -> Result<
+    provenant_fabric_runtime::control::ControlResult,
+    provenant_fabric_runtime::control::ControlError,
+> {
+    use provenant_fabric_runtime::control::{ControlError, ControlInput};
+    let context = &factory.context;
+    if !matches!(
+        input,
+        ControlInput::Steer {
+            operation_id: Some(_),
+            ..
+        }
+    ) {
+        return Err(ControlError::Invalid("peer operation"));
+    }
+    provenant_fabric_runtime::control::execute(
+        &context.roots.state,
+        &context.identity,
+        &context.config,
+        context.in_lane,
+        &factory.clock,
+        input,
+        cancel,
         &|input, _| {
-            if graph_steer && !matches!(input, InboxInput::Steer { .. }) {
-                return Err(provenant_fabric_runtime::inbox::InboxError::Invalid(
-                    "control target",
-                ));
+            if !matches!(input, ControlInput::Steer { .. }) {
+                return Err(ControlError::Invalid("control target"));
             }
-            provenant_cli::inbox::resolve_control(
+            provenant_cli::steer::resolve_control(
                 &provenant_cli::run::Edge {
                     roots: &context.roots,
                     home,
@@ -596,6 +612,7 @@ fn peer_inbox_execute(
                 input,
             )
         },
+        None,
     )
 }
 
@@ -849,38 +866,10 @@ pub fn peer(
             }
             PeerAction::Inbox { input, .. } => {
                 use provenant_fabric_runtime::inbox::{InboxInput, InboxReply};
-                let graph_steer = matches!(
+                if matches!(
                     input,
-                    InboxInput::Steer {
-                        graph_context: Some(_),
-                        ..
-                    }
-                );
-                let validation = if graph_steer {
-                    validate_graph_steer(&peer_factory, &owner, &request, input, budget, &cancel)
-                        .err()
-                } else {
-                    None
-                };
-                if let Some(error) = validation {
-                    PeerResult::Inbox {
-                        data: InboxReply::Error {
-                            extra: Default::default(),
-                            code: error.static_code().into(),
-                            message: "graph steer owner could not verify the accepted live attempt"
-                                .into(),
-                        },
-                        extra: Default::default(),
-                    }
-                } else if !graph_steer
-                    && matches!(
-                        input,
-                        InboxInput::Close { .. }
-                            | InboxInput::Acknowledge { .. }
-                            | InboxInput::Steer { .. }
-                            | InboxInput::ChairMessage { .. }
-                    )
-                {
+                    InboxInput::Close { .. } | InboxInput::Acknowledge { .. }
+                ) {
                     PeerResult::Inbox {
                         data: InboxReply::Error {
                             extra: Default::default(),
@@ -900,14 +889,7 @@ pub fn peer(
                             "peer operation",
                         ))
                     } else {
-                        peer_inbox_execute(
-                            &peer_factory,
-                            &home,
-                            &cwd,
-                            input.clone(),
-                            &cancel,
-                            graph_steer,
-                        )
+                        peer_inbox_execute(&peer_factory, input.clone(), &cancel)
                     };
                     PeerResult::Inbox {
                         data: match result {
@@ -916,6 +898,69 @@ pub fn peer(
                                 result: Box::new(result),
                             },
                             Err(error) => InboxReply::Error {
+                                extra: Default::default(),
+                                code: error.code().into(),
+                                message: error.to_string(),
+                            },
+                        },
+                        extra: Default::default(),
+                    }
+                }
+            }
+            PeerAction::Control { input, .. } => {
+                use provenant_fabric_runtime::control::{ControlInput, ControlReply};
+                let graph_steer = matches!(
+                    input,
+                    ControlInput::Steer {
+                        graph_context: Some(_),
+                        ..
+                    }
+                );
+                let validation = if graph_steer {
+                    validate_graph_steer(&peer_factory, &owner, &request, input, budget, &cancel)
+                        .err()
+                } else {
+                    None
+                };
+                if let Some(error) = validation {
+                    PeerResult::Control {
+                        data: ControlReply::Error {
+                            extra: Default::default(),
+                            code: error.static_code().into(),
+                            message: "graph steer owner could not verify the accepted live attempt"
+                                .into(),
+                        },
+                        extra: Default::default(),
+                    }
+                } else if !graph_steer {
+                    // A peer delivers only a verified graph steer; every other
+                    // control runs on the host that owns its target.
+                    PeerResult::Control {
+                        data: ControlReply::Error {
+                            extra: Default::default(),
+                            code: "OWNER_LOCAL_ONLY".into(),
+                            message: format!(
+                                "control owner {}: run this operation on the owner host or from the owning chair session",
+                                context.identity.host
+                            ),
+                        },
+                        extra: Default::default(),
+                    }
+                } else {
+                    let result = if input.operation_id().is_none() {
+                        Err(provenant_fabric_runtime::control::ControlError::Invalid(
+                            "peer operation",
+                        ))
+                    } else {
+                        peer_control_execute(&peer_factory, &home, &cwd, input.clone(), &cancel)
+                    };
+                    PeerResult::Control {
+                        data: match result {
+                            Ok(result) => ControlReply::Ok {
+                                extra: Default::default(),
+                                result: Box::new(result),
+                            },
+                            Err(error) => ControlReply::Error {
                                 extra: Default::default(),
                                 code: error.code().into(),
                                 message: error.to_string(),
