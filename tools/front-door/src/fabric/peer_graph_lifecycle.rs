@@ -436,7 +436,7 @@ fn graph_cancel_persists_reason_and_skips_pending_node() -> Result<(), Box<dyn s
         return Ok(());
     }
     use provenant_fabric_runtime::graph::{
-        FileJournal, GraphCheckpoint, GraphDocument, GraphExecution, GraphJournal, NodeState,
+        FileJournal, GraphCheckpoint, GraphDocument, GraphExecution, NodeState,
     };
     let rig = crate::worktree_tests::support::TestRig::new()?;
     let roots = crate::roots::child(&rig.home, &rig.project, rig.state.clone())?;
