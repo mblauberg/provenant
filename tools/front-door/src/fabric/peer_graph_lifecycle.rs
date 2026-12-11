@@ -1,6 +1,5 @@
 #[allow(unused_imports)]
 use super::*;
-use provenant_fabric_runtime::graph::GraphJournal as _;
 
 #[test]
 fn graph_factory_reopens_the_retained_directory() -> Result<(), Box<dyn std::error::Error>> {
@@ -137,6 +136,7 @@ fn tick_reports_unreadable_once_until_bytes_change_and_advances_another_graph()
     let good = graph::FileJournal::read_checkpoint(&roots.state, project, "b-good")?
         .ok_or("missing good graph")?;
     assert_eq!(good.nodes[0].state, graph::NodeState::Succeeded);
+    assert!(!good.pending_steers.has_pending());
     // Spec: docs/specs/state.md#graph-checkpoints-cover-persisted-text
     // The same unreadable bytes are reported once; later ticks skip them quietly
     // and the other graph is still visited without error.
@@ -176,6 +176,7 @@ fn tick_reports_unreadable_once_until_bytes_change_and_advances_another_graph()
     let good = graph::FileJournal::read_checkpoint(&roots.state, project, "b-good")?
         .ok_or("missing good graph")?;
     assert_eq!(good.nodes[0].state, graph::NodeState::Succeeded);
+    assert!(!good.pending_steers.has_pending());
     Ok(())
 }
 

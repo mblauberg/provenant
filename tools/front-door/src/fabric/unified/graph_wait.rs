@@ -976,7 +976,8 @@ pub(in crate::fabric) fn wake_in_host(
                     };
                 }
             };
-            if checkpoint.nodes.iter().all(|node| node.state.settled())
+            if (checkpoint.nodes.iter().all(|node| node.state.settled())
+                && !checkpoint.pending_steers.has_pending())
                 || (checkpoint.pause_cause().is_some() && !checkpoint.cancelled)
             {
                 return WakeClaim::Idle;

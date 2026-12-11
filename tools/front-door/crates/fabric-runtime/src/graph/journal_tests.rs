@@ -3445,6 +3445,44 @@ fn v4_checkpoint_cut_over_retires_asks_and_inbox_receipts() {
             "answer_id":"hra-1"
         }}
     });
+    // Exercise the complete legacy shape as a raw transform. Some fields belong
+    // to different node kinds, so this synthetic combination is not a valid plan.
+    let transformed = migrate(4, CHECKPOINT_SCHEMA_VERSION, value.clone()).unwrap();
+    let node = &transformed["checkpoint"]["nodes"][0];
+    assert!(node["delivery_park"].get("request_id").is_none());
+    assert!(node["delivery_park"].get("operation_id").is_none());
+    assert!(
+        node["delivery_review_disposition"]
+            .get("request_id")
+            .is_none()
+    );
+    assert!(
+        node["delivery_review_disposition"]
+            .get("answer_id")
+            .is_none()
+    );
+    assert_eq!(
+        node["loop_cause"],
+        serde_json::json!({"kind":"loop_paused"})
+    );
+    assert_eq!(node["loop_pause_code"], "loop_paused");
+    assert_eq!(node["land"]["policy"], "chair");
+    assert!(node["land"]["authorised_by"].get("ask_id").is_none());
+    let intent =
+        &transformed["checkpoint"]["delivery_queue_controls"]["intents"]["queue-control-op"];
+    assert_eq!(intent["phase"], "pending");
+    assert!(intent.get("request_id").is_none());
+    assert!(intent.get("answer_id").is_none());
+
+    // Cut over a valid checkpoint with ask-owned fields and a stale deadline.
+    let mut value = serde_json::to_value(stored_fixture()).unwrap();
+    value["schema_version"] = 4.into();
+    value["checkpoint"]["asks"] = serde_json::json!([{"ask_id":"pause-1"}]);
+    value["checkpoint"]["ask_actor"] = "chair".into();
+    value["checkpoint"]["pause_asks"] = 1.into();
+    value["checkpoint"]["nodes"][0]["owner_notified"] = true.into();
+    value["checkpoint"]["wake_at"] =
+        serde_json::to_value(provenant_core::WallTime::from_micros(1).unwrap()).unwrap();
     value["digest"] = CanonicalV1::record_digest(
         "fabric-graph-checkpoint",
         2,
@@ -3466,32 +3504,102 @@ fn v4_checkpoint_cut_over_retires_asks_and_inbox_receipts() {
     for field in ["asks", "ask_actor", "pause_asks"] {
         assert!(checkpoint.get(field).is_none(), "{field} was not retired");
     }
-    let node = &checkpoint["nodes"][0];
-    assert!(node.get("owner_notified").is_none());
-    assert!(node["delivery_park"].get("request_id").is_none());
-    assert!(node["delivery_park"].get("operation_id").is_none());
-    assert_eq!(node["delivery_park"]["transition_id"], "park-1");
-    assert!(
-        node["delivery_review_disposition"]
-            .get("request_id")
-            .is_none()
-    );
-    assert!(
-        node["delivery_review_disposition"]
-            .get("answer_id")
-            .is_none()
-    );
-    assert_eq!(
-        node["loop_cause"],
-        serde_json::json!({"kind":"loop_paused"})
-    );
-    assert_eq!(node["loop_pause_code"], "loop_paused");
-    assert_eq!(node["land"]["policy"], "chair");
-    assert!(node["land"]["authorised_by"].get("ask_id").is_none());
-    let intent = &checkpoint["delivery_queue_controls"]["intents"]["queue-control-op"];
-    assert_eq!(intent["phase"], "pending");
-    assert!(intent.get("request_id").is_none());
-    assert!(intent.get("answer_id").is_none());
+    assert!(checkpoint["nodes"][0].get("owner_notified").is_none());
+    assert!(checkpoint["wake_at"].is_null());
+}
+
+/// Every older envelope is upgraded through the same runtime validation, for
+/// both stored fixtures and each park reason, without a stale ask deadline.
+#[test]
+fn older_checkpoint_fixtures_migrate_to_runtime_invariants() {
+    use provenant_records::graph::ParkReason;
+    let fixtures = [
+        serde_json::to_value(stored_fixture()).unwrap(),
+        serde_json::from_str(include_str!("../fixtures/graph-checkpoint.json")).unwrap(),
+    ];
+    let reasons = [
+        ParkReason::LoopExhausted,
+        ParkReason::LadderExhausted,
+        ParkReason::NoCommit,
+        ParkReason::UncommittedEdits,
+        ParkReason::CiUnavailable,
+        ParkReason::Conflict,
+        ParkReason::ReviewEvidence,
+        ParkReason::OperationError,
+    ];
+    for fixture in fixtures {
+        for version in 2..CHECKPOINT_SCHEMA_VERSION {
+            for reason in std::iter::once(None).chain(reasons.iter().copied().map(Some)) {
+                let mut value = fixture.clone();
+                value["schema_version"] = version.into();
+                value["checkpoint"]["asks"] = serde_json::json!([{"ask_id":"legacy"}]);
+                value["checkpoint"]["wake_at"] =
+                    serde_json::to_value(provenant_core::WallTime::from_micros(1).unwrap())
+                        .unwrap();
+                value["checkpoint"]["nodes"][0]["delivery_review_disposition"] = serde_json::json!({
+                    "operation_id":"op", "head":"a".repeat(40), "reason":"review",
+                    "request_id":"hrq-1", "answer_id":"hra-1"
+                });
+                if let Some(reason) = reason {
+                    value["execution"]["document"]["schema_version"] = 2.into();
+                    value["execution"]["document"]["queue"] =
+                        serde_json::to_value(QueueKnobs::default()).unwrap();
+                    let document: GraphDocument =
+                        serde_json::from_value(value["execution"]["document"].clone()).unwrap();
+                    value["checkpoint"]["plan_digest"] = fixture_plan_digest(&document).into();
+                    value["checkpoint"]["nodes"][0]["state"] = "running".into();
+                    value["checkpoint"]["nodes"][0]["attempts"] = serde_json::json!([]);
+                    value["checkpoint"]["nodes"][0]["delivery_park"] = serde_json::json!({
+                        "transition_id":"park", "attempt_ref":null, "reason":reason,
+                        "handoff":"inspect", "head":null, "evidence":[],
+                        "request_id":"hrq-1", "operation_id":"park"
+                    });
+                }
+                value["digest"] = CanonicalV1::record_digest(
+                    "fabric-graph-checkpoint",
+                    2,
+                    &(&value["checkpoint"], &value["execution"]),
+                )
+                .unwrap()
+                .to_string()
+                .into();
+                let bytes = CanonicalV1::bytes(&value).unwrap();
+                let migrated = journal::migrate_checkpoint_bytes(bytes.as_bytes())
+                    .unwrap_or_else(|error| panic!("version {version}, park {reason:?}: {error}"));
+                let stored = decode_checkpoint(&migrated, "g-test").unwrap();
+                let document = &stored.execution.document;
+                let limits = plans::generous();
+                let (base, _) = validate_replay_plan(document, &limits).unwrap();
+                let digest = plan_digest(&base).unwrap().to_string();
+                let expanded = plans::expand(
+                    document,
+                    &stored.checkpoint.extensions,
+                    &stored.checkpoint.expansions,
+                    &limits,
+                )
+                .unwrap();
+                let (plan, _) = validate_flat_plan(&expanded, &limits).unwrap();
+                validate_checkpoint::<Infallible, JournalError>(
+                    document,
+                    &stored.checkpoint,
+                    &plan,
+                    &digest,
+                )
+                .unwrap();
+                if let Some(reason) = reason {
+                    assert_eq!(
+                        stored.checkpoint.nodes[0].state,
+                        if reason == ParkReason::CiUnavailable {
+                            NodeState::Running
+                        } else {
+                            NodeState::Blocked
+                        }
+                    );
+                }
+                assert_eq!(stored.checkpoint.wake_at, None);
+            }
+        }
+    }
 }
 
 /// A sealed plan with a decide node cannot decode once the kind is retired, and

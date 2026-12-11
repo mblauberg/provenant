@@ -2,6 +2,8 @@ use super::*;
 
 mod migration;
 mod names;
+#[cfg(test)]
+pub(super) use migration::migrate_checkpoint_bytes;
 pub use migration::{migrate, migrate_store};
 mod guidance;
 pub use guidance::{

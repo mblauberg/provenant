@@ -1,12 +1,15 @@
 use super::super::{CanonicalV1, Directory, Limits, LockMode, PublishMode, prompt_store};
+use super::super::{
+    NodeState, plans, validate_checkpoint, validate_flat_plan, validate_replay_plan, wake,
+};
 use super::{
     CHECKPOINT_SCHEMA_VERSION, JournalError, MAX_CHECKPOINT_BYTES, MAX_CHECKPOINT_MEMBERS,
-    StoredCheckpoint, checkpoint_digest, checkpoint_file_name, decode_checkpoint_limited,
-    read_checkpoint_bytes,
+    StoredCheckpoint, checkpoint_digest, checkpoint_file_name, read_checkpoint_bytes,
 };
+use super::{plan_digest, replay_limits};
 use std::ffi::{OsStr, OsString};
 
-fn migrate_checkpoint_bytes(bytes: &[u8]) -> Result<Vec<u8>, JournalError> {
+pub(in crate::graph) fn migrate_checkpoint_bytes(bytes: &[u8]) -> Result<Vec<u8>, JournalError> {
     let value: serde_json::Value = provenant_records::decode(
         bytes,
         Limits {
@@ -58,28 +61,53 @@ fn migrate_checkpoint_bytes(bytes: &[u8]) -> Result<Vec<u8>, JournalError> {
     {
         return Err(JournalError::RetiredNodeKind);
     }
-    if version == Some(2) {
-        value = migrate_checkpoint_2_3(value)?;
-    }
-    for step in [3, 4] {
-        if value
-            .get("schema_version")
-            .and_then(serde_json::Value::as_u64)
-            == Some(step)
-        {
-            value = migrate(step, step + 1, value)?;
-        }
-    }
+    value = migrate(
+        version.ok_or(JournalError::BadEnvelope)?,
+        CHECKPOINT_SCHEMA_VERSION,
+        value,
+    )?;
     let mut stored: StoredCheckpoint =
         serde_json::from_value(value).map_err(|_| JournalError::BadEnvelope)?;
+    for node in &mut stored.checkpoint.nodes {
+        if node.state == NodeState::Running
+            && node.delivery_park.as_ref().is_some_and(|park| {
+                park.reason != provenant_records::graph::ParkReason::CiUnavailable
+            })
+        {
+            node.state = NodeState::Blocked;
+        }
+    }
+    wake::refresh_wake(&mut stored.checkpoint);
+    let limits = replay_limits();
+    let document = &stored.execution.document;
+    let (base, _) =
+        validate_replay_plan(document, &limits).map_err(|_| JournalError::InvalidTopology)?;
+    let digest = plan_digest(&base)?.to_string();
+    plans::validate_persisted_topology(
+        document,
+        &stored.checkpoint.extensions,
+        &stored.checkpoint.expansions,
+        &limits,
+    )
+    .map_err(|_| JournalError::InvalidTopology)?;
+    let expanded = plans::expand(
+        document,
+        &stored.checkpoint.extensions,
+        &stored.checkpoint.expansions,
+        &limits,
+    )
+    .map_err(|_| JournalError::InvalidTopology)?;
+    let (plan, _) =
+        validate_flat_plan(&expanded, &limits).map_err(|_| JournalError::InvalidTopology)?;
+    validate_checkpoint::<std::convert::Infallible, JournalError>(
+        document,
+        &stored.checkpoint,
+        &plan,
+        &digest,
+    )
+    .map_err(|_| JournalError::BadEnvelope)?;
     stored.digest = checkpoint_digest(&stored.checkpoint, &stored.execution)?.to_string();
-    let migrated = CanonicalV1::bytes(&stored)?.as_bytes().to_vec();
-    decode_checkpoint_limited(
-        &migrated,
-        &stored.checkpoint.graph_id,
-        migrated.len() as u64,
-    )?;
-    Ok(migrated)
+    Ok(CanonicalV1::bytes(&stored)?.as_bytes().to_vec())
 }
 
 fn migrate_checkpoint_2_3(mut value: serde_json::Value) -> Result<serde_json::Value, JournalError> {
@@ -163,19 +191,15 @@ pub fn migrate(
     if from > to {
         return Err(JournalError::BadEnvelope);
     }
-    // Apply one version at a time and re-encode between steps: a later step
-    // reads the shape the earlier one produced, as the store cut-over does.
+    // Keep intermediate records raw: older fields may not decode in current types.
     for step in from..to {
         match step {
+            2 => record = migrate_checkpoint_2_3(record)?,
             3 => migrate_3_4(&mut record)?,
             4 => migrate_4_5(&mut record)?,
             _ => return Err(JournalError::BadEnvelope),
         }
-        let mut stored: StoredCheckpoint =
-            serde_json::from_value(record).map_err(|_| JournalError::BadEnvelope)?;
-        stored.schema_version = step + 1;
-        stored.digest = checkpoint_digest(&stored.checkpoint, &stored.execution)?.to_string();
-        record = serde_json::to_value(stored).map_err(|_| JournalError::BadEnvelope)?;
+        record["schema_version"] = (step + 1).into();
     }
     Ok(record)
 }

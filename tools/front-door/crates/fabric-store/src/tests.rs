@@ -920,13 +920,18 @@ CREATE TABLE human_answer_outbox (
 fn a_store_at_nineteen_migrates_to_twenty_and_drops_the_human_inbox() {
     let f = Fixture::new();
     let store = f.open();
-    // State the migration must preserve, and the answer mail it must drop.
+    // All mail, including old answers and quoted markers, remains readable.
     store.send(&message(&f, 5), &f.request()).unwrap();
     let answer_mail = Message {
         body: r#"{"schema_version":1,"kind":"human_answer"}"#.into(),
         ..message(&f, 7)
     };
     store.send(&answer_mail, &f.request()).unwrap();
+    let quoted_mail = Message {
+        body: r#"Chair quoted "kind":"human_answer" in ordinary mail"#.into(),
+        ..message(&f, 8)
+    };
+    store.send(&quoted_mail, &f.request()).unwrap();
     let note = event(
         project(),
         None,
@@ -1003,10 +1008,27 @@ fn a_store_at_nineteen_migrates_to_twenty_and_drops_the_human_inbox() {
             )
             .unwrap();
     }
+    let snapshot = |db: &rusqlite::Connection, sql: &str| -> Vec<String> {
+        let mut statement = db.prepare(sql).unwrap();
+        statement
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    };
+    let queries = [
+        "SELECT project || ':' || id || ':' || hex(record) FROM messages ORDER BY project,id",
+        "SELECT project || ':' || seq || ':' || message || ':' || recipient FROM deliveries ORDER BY project,seq",
+        "SELECT seq || ':' || project || ':' || coalesce(dedup, '') || ':' || hex(record) FROM events ORDER BY seq",
+    ];
+    let before: Vec<_> = queries.iter().map(|sql| snapshot(&store.db, sql)).collect();
     store.db.execute_batch("PRAGMA user_version=19;").unwrap();
     drop(store);
 
     let store = f.open();
+    for (sql, expected) in queries.iter().zip(before) {
+        assert_eq!(snapshot(&store.db, sql), expected);
+    }
     assert_eq!(CURRENT_SCHEMA_VERSION, 20);
     assert_eq!(provenant_sqlite::stored_version(&store.db).unwrap(), 20);
     let count = |sql: &str| -> i64 { store.db.query_row(sql, [], |row| row.get(0)).unwrap() };
@@ -1014,9 +1036,9 @@ fn a_store_at_nineteen_migrates_to_twenty_and_drops_the_human_inbox() {
         count("SELECT count(*) FROM sqlite_schema WHERE name LIKE 'human%'"),
         0
     );
-    assert_eq!(count("SELECT count(*) FROM messages"), 1);
-    assert_eq!(count("SELECT count(*) FROM deliveries"), 2);
-    assert_eq!(count("SELECT count(*) FROM events"), 1);
+    assert_eq!(count("SELECT count(*) FROM messages"), 3);
+    assert_eq!(count("SELECT count(*) FROM deliveries"), 6);
+    assert_eq!(count("SELECT count(*) FROM events"), 4);
     assert_eq!(
         count("SELECT count(*) FROM coordination_operations"),
         1,
@@ -1030,8 +1052,10 @@ fn a_store_at_nineteen_migrates_to_twenty_and_drops_the_human_inbox() {
     let mail = store
         .read_mail(project(), actor(3), Some(0), 100, &f.request())
         .unwrap();
-    assert_eq!(mail.items.len(), 1);
-    assert_eq!(mail.items[0].message.id, MessageId::from_bytes([5; 16]));
+    assert_eq!(mail.items.len(), 3);
+    for expected in [&message(&f, 5), &answer_mail, &quoted_mail] {
+        assert!(mail.items.iter().any(|item| item.message == *expected));
+    }
 }
 
 #[test]
