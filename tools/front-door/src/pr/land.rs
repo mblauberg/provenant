@@ -1132,7 +1132,7 @@ pub(crate) fn graph_land(
         Some(provenant_fabric_runtime::graph::LandAuthority::Policy) => {
             provenant_records::landing::Authority::Policy
         }
-        Some(provenant_fabric_runtime::graph::LandAuthority::Chair { .. }) => {
+        Some(provenant_fabric_runtime::graph::LandAuthority::Chair) => {
             provenant_records::landing::Authority::Chair
         }
     };

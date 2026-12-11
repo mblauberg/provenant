@@ -58,12 +58,40 @@ fn tick_reports_unreadable_once_until_bytes_change_and_advances_another_graph()
     let cancel = CancelToken::new();
     let budget = WaitBudget::cli(clock.mono_now(), 10)?;
     let document: graph::GraphDocument = serde_json::from_value(serde_json::json!({
-        "schema_version":1, "graph_id":"b-good", "decision_session":"chair-session",
-        "nodes":[{"id":"choose", "kind":"decide", "access":"read_only", "decide":{"on_unanswered":"block_dependants",
-            "question":"Ship?", "options":[{"id":"ship","label":"Ship"},{"id":"hold","label":"Hold"}],
-            "default":"hold", "timeout_seconds":60
-        }}]
+        "schema_version":1, "graph_id":"b-good",
+        "nodes":[{"id":"choose","access":"read_only","prompt":"work",
+            "route":{"adapter":"fixture","model":"fixture/model"}}]
     }))?;
+    let plan_digest = graph::graph_plan_digest(&document)?.to_string();
+    let mut checkpoint: graph::GraphCheckpoint = serde_json::from_value(serde_json::json!({
+        "schema_version":2, "graph_id":"b-good", "plan_digest":plan_digest,
+        "nodes":[{"id":"choose","state":"succeeded","worktree":null,"attempts":[]}]
+    }))?;
+    // A queued steer keeps the graph pending without any live work.
+    let work_key = provenant_records::WorkKey::new(project, "b-good", "choose", 1)?;
+    let operation = provenant_core::OperationId::parse("seed-steer")?;
+    checkpoint
+        .pending_steers
+        .enqueue(
+            operation.to_string(),
+            graph::PendingGraphSteer {
+                operation_id: operation,
+                caller_operation_id: None,
+                work_key: work_key.clone(),
+                graph_context: provenant_fabric_runtime::control::GraphSteerContext {
+                    launch_actor: provenant_core::ActorId::from_bytes([2; 16]),
+                    launch_operation: provenant_core::OperationId::parse("seed-launch")?,
+                    origin_work_key: work_key,
+                },
+                requester_host: provenant_core::HostId::from_bytes([1; 16]),
+                requester_agent: "chair".into(),
+                requester_actor: provenant_core::ActorId::from_bytes([2; 16]),
+                text: "continue".into(),
+                now: false,
+                refusal: None,
+            },
+        )
+        .map_err(|_| "seed pending steer")?;
     let mut journal =
         graph::FileJournal::open(&roots.state, project, "b-good", budget, &cancel, &clock)?;
     journal.bind(graph::GraphExecution {
@@ -75,30 +103,7 @@ fn tick_reports_unreadable_once_until_bytes_change_and_advances_another_graph()
         directory: rig.project.clone(),
         document: document.clone(),
     })?;
-    let seed_at = provenant_core::WallTime::from_micros(now.as_micros() - 120_000_000)?;
-    let seed_clock =
-        provenant_core::TestClock::new(seed_at, provenant_core::MonoTime::from_micros(0));
-    let inbox = provenant_fabric_runtime::inbox::InboxService::open(
-        &roots.state,
-        &context.identity,
-        &seed_clock,
-        &cancel,
-    )?;
-    let mut seed = super::InboxSeedOwner::new(
-        context.identity.inbox.actor.to_string(),
-        seed_at,
-        &inbox,
-        &cancel,
-    );
-    let seeded = graph::advance_with_budget(
-        &document,
-        &mut seed,
-        &mut journal,
-        &Default::default(),
-        &Default::default(),
-    )?;
-    assert_eq!(seeded.checkpoint.nodes[0].state, graph::NodeState::Running);
-    assert!(seeded.checkpoint.wake_at.is_some_and(|wake| wake <= now));
+    journal.save(&checkpoint)?;
     drop(journal);
     let directory = roots
         .state
@@ -239,239 +244,6 @@ fn tick_dispatches_waiting_node_without_a_deadline() -> Result<(), Box<dyn std::
             .operation(&operation, &owner.call(&cancel))?
             .is_some()
     );
-    Ok(())
-}
-
-#[test]
-fn tick_dispatches_capacity_waiter_with_future_decision() -> Result<(), Box<dyn std::error::Error>>
-{
-    if host_test(
-        "fabric::peer_tests::peer_graph_lifecycle::tick_dispatches_capacity_waiter_with_future_decision",
-    )? {
-        return Ok(());
-    }
-    use provenant_fabric_runtime::graph;
-    let rig = crate::worktree_tests::support::TestRig::new()?;
-    let roots = crate::roots::child(&rig.home, &rig.project, rig.state.clone())?;
-    let context = Context::open(roots.clone(), &rig.home, &rig.project)?;
-    let project = context.identity.project;
-    let clock = SystemClock;
-    let cancel = CancelToken::new();
-    let budget = WaitBudget::cli(clock.mono_now(), 30)?;
-    let document: graph::GraphDocument = serde_json::from_value(serde_json::json!({
-        "schema_version":1,"graph_id":"waiter", "template_library":{},"decision_session":"chair-session","nodes":[
-        {"id":"choose","kind":"decide","access":"read_only","decide":{"on_unanswered":"block_dependants", "question":"Ship?",
-        "options":[{"id":"ship","label":"Ship"},{"id":"hold","label":"Hold"}],"default":"hold","timeout_seconds":3600}},
-        {"id":"one","prompt":"reply OK","access":"read_only","route":{"adapter":"fixture","model":"fixture/model"}}]
-    }))?;
-    let mut journal =
-        graph::FileJournal::open(&roots.state, project, "waiter", budget, &cancel, &clock)?;
-    journal.bind(graph::GraphExecution {
-        peer_origin_context: None,
-        peer_submission_digest: None,
-        requester_path: None,
-        extra: Default::default(),
-        bases: None,
-        directory: rig.project.clone(),
-        document: document.clone(),
-    })?;
-    let seeded = {
-        let inbox = provenant_fabric_runtime::inbox::InboxService::open(
-            &roots.state,
-            &context.identity,
-            &clock,
-            &cancel,
-        )?;
-        let mut seed = super::InboxSeedOwner::new(
-            context.identity.inbox.actor.to_string(),
-            clock.wall_now()?,
-            &inbox,
-            &cancel,
-        );
-        graph::advance_with_budget(
-            &document,
-            &mut seed,
-            &mut journal,
-            &Default::default(),
-            &Default::default(),
-        )?
-    };
-    assert!(seeded.checkpoint.wake_at.unwrap() > clock.wall_now()?);
-    let key = seeded.checkpoint.nodes[1].attempts[0].key.clone();
-    drop(journal);
-    let resolved = crate::roots::Resolved {
-        assets: rig.project.clone(),
-        home: rig.home.clone(),
-        project: rig.project.clone(),
-        roots: roots.clone(),
-        claude_config: None,
-        codex_home: None,
-    };
-    let tick = tick_graphs(&resolved, clock.wall_now()?, &FreeWorkers, provenant_core::Deadline::at(provenant_core::MonoTime::from_micros(u64::MAX)))?;
-    assert_eq!(tick.advanced, 1, "{:?}", tick.errors);
-    let factory = Factory {
-        context,
-        project_attribution: false,
-        clock: SystemClock,
-        backoff: ThreadPause,
-        executor: SystemExecutor::new(1)?,
-        home: rig.home.clone(),
-        cwd: rig.project.clone(),
-        assets: rig.project.clone(),
-        host_launch: None,
-        workers: &FreeWorkers,
-    };
-    let owner = BinaryRunOwner {
-        factory: &factory,
-        allow_remote: true,
-        actor: None,
-        chair: None,
-    };
-    let operation = graph_operation("graph-attempt-operation", &key)?;
-    assert!(
-        owner
-            .store(&cancel)?
-            .operation(&operation, &owner.call(&cancel))?
-            .is_some()
-    );
-    Ok(())
-}
-
-#[test]
-fn tick_warns_once_for_missing_worktree_and_advances_another_graph()
--> Result<(), Box<dyn std::error::Error>> {
-    if host_test(
-        "fabric::peer_tests::peer_graph_lifecycle::tick_warns_once_for_missing_worktree_and_advances_another_graph",
-    )? {
-        return Ok(());
-    }
-    use provenant_fabric_runtime::graph;
-    // File requests against a test clock so deadlines can be backdated without
-    // making the inbox consider the request expired when it is created.
-    let rig = crate::worktree_tests::support::TestRig::new().map_err(|e| format!("rig: {e}"))?;
-    let roots = crate::roots::child(&rig.home, &rig.project, rig.state.clone())
-        .map_err(|e| format!("roots: {e}"))?;
-    let context = Context::open(roots.clone(), &rig.home, &rig.project)
-        .map_err(|e| format!("context: {e}"))?;
-    let project = context.identity.project;
-    let actor = context.identity.inbox.actor.to_string();
-    let factory = Factory {
-        context,
-        project_attribution: false,
-        clock: SystemClock,
-        backoff: ThreadPause,
-        executor: SystemExecutor::new(1)?,
-        home: rig.home.clone(),
-        cwd: rig.project.clone(),
-        assets: rig.project.clone(),
-        host_launch: None,
-        workers: &FreeWorkers,
-    };
-    let clock = SystemClock;
-    let now = clock.wall_now()?;
-    let seed_at = provenant_core::WallTime::from_micros(now.as_micros() - 120_000_000)?;
-    let seed_clock =
-        provenant_core::TestClock::new(seed_at, provenant_core::MonoTime::from_micros(0));
-    let cancel = CancelToken::new();
-    let budget = WaitBudget::cli(clock.mono_now(), 10)?;
-    let inbox = provenant_fabric_runtime::inbox::InboxService::open(
-        &roots.state,
-        &factory.context.identity,
-        &seed_clock,
-        &cancel,
-    )?;
-    let mut seed = super::InboxSeedOwner::new(actor, seed_at, &inbox, &cancel);
-    for id in ["a-missing", "b-present"] {
-        seed.at = if id == "a-missing" { now } else { seed_at };
-        let document: graph::GraphDocument = serde_json::from_value(serde_json::json!({
-            "schema_version":1, "graph_id":id, "decision_session":"chair-session",
-            "nodes":[{"id":"choose", "kind":"decide", "access":"read_only", "decide":{"on_unanswered":"block_dependants",
-                "question":"Ship?", "options":[{"id":"ship","label":"Ship"},{"id":"hold","label":"Hold"}],
-                "default":"hold", "timeout_seconds":60
-            }}]
-        }))?;
-        let mut journal =
-            graph::FileJournal::open(&roots.state, project, id, budget, &cancel, &clock)?;
-        journal.bind(graph::GraphExecution {
-            peer_origin_context: None,
-            peer_submission_digest: None,
-            requester_path: None,
-            extra: Default::default(),
-            bases: None,
-            directory: if id == "a-missing" {
-                rig.root.join("removed-worktree")
-            } else {
-                rig.project.clone()
-            },
-            document: document.clone(),
-        })?;
-        let seeded = graph::advance_with_budget(
-            &document,
-            &mut seed,
-            &mut journal,
-            &Default::default(),
-            &Default::default(),
-        )
-        .map_err(|e| format!("seed: {e}"))?;
-        if id == "b-present" {
-            assert!(seeded.checkpoint.wake_at.is_some_and(|wake| wake <= now));
-        }
-    }
-    let resolved = crate::roots::Resolved {
-        assets: rig.project.clone(),
-        home: rig.home.clone(),
-        project: rig.project.clone(),
-        roots: roots.clone(),
-        claude_config: None,
-        codex_home: None,
-    };
-    let first = tick_graphs(&resolved, now, &FreeWorkers, provenant_core::Deadline::at(provenant_core::MonoTime::from_micros(u64::MAX)))?;
-    assert!(first.errors.is_empty(), "{:?}", first.errors);
-    assert_eq!(first.advanced, 1);
-    assert_eq!(first.warnings.len(), 1);
-    assert!(first.warnings[0].contains("a-missing"));
-    let second = tick_graphs(&resolved, clock.wall_now()?, &FreeWorkers, provenant_core::Deadline::at(provenant_core::MonoTime::from_micros(u64::MAX)))?;
-    assert!(second.errors.is_empty(), "{:?}", second.errors);
-    assert!(second.warnings.is_empty());
-    assert_eq!(
-        graph::FileJournal::collect_terminal(
-            &roots.state,
-            project,
-            i128::MAX,
-            &provenant_core::SweepControl {
-                cancel: cancel.clone(),
-                ..Default::default()
-            },
-            &clock,
-        )?
-        .removed,
-        1
-    );
-    assert!(graph::FileJournal::read_checkpoint(&roots.state, project, "a-missing")?.is_some());
-    factory.graph(
-        GraphInput::Cancel {
-            extra: Default::default(),
-            id: "a-missing".into(),
-            reason: None,
-        },
-        budget,
-        &cancel,
-    )?;
-    assert_eq!(
-        graph::FileJournal::collect_terminal(
-            &roots.state,
-            project,
-            i128::MAX,
-            &provenant_core::SweepControl {
-                cancel: cancel.clone(),
-                ..Default::default()
-            },
-            &clock,
-        )?
-        .removed,
-        1
-    );
-    assert!(graph::FileJournal::read_checkpoint(&roots.state, project, "a-missing")?.is_none());
     Ok(())
 }
 

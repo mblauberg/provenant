@@ -151,7 +151,6 @@ pub fn separate_document_fields(node: &mut Value) -> Result<(), String> {
             "delivery",
             "review_base",
             "context",
-            "decision_session",
             "review",
             "retry",
             "exclude",
@@ -924,7 +923,7 @@ pub struct Template {
     /// Outputs the leaf promises. `findings` makes the findings block required.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub outputs: Vec<OutputKind>,
-    /// Executor for a deterministic or planning leaf (`gate`, `decide`, `land`).
+    /// Executor for a deterministic or planning leaf (`gate`, `land`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<NodeKind>,
     /// Further compiled-node fields for a leaf, such as `condition` or `plan`.

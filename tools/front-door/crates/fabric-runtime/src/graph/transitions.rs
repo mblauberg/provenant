@@ -89,7 +89,7 @@ pub(super) fn continue_attempt(
     progress.state = NodeState::Running;
     progress.launch_retry = None;
     progress.advance_owner_code = None;
-    asks::refresh_wake(checkpoint);
+    wake::refresh_wake(checkpoint);
     update_usage_warnings(checkpoint);
     Ok(())
 }
@@ -369,7 +369,8 @@ pub(super) fn apply_attempt_observation(
                     outputs.repair_items = None;
                 }
                 if !plan.nodes.iter().any(|consumer| {
-                    consumer.repair_scope_gate && consumer.depends_on.contains(&node.id)
+                    matches!(consumer.condition, Some(GateCondition::RepairScope { .. }))
+                        && consumer.depends_on.contains(&node.id)
                 }) {
                     outputs.repair_design = None;
                 }
@@ -899,7 +900,7 @@ pub(super) fn apply_attempt_observation(
             }
         }
     };
-    asks::refresh_wake(checkpoint);
+    wake::refresh_wake(checkpoint);
     Ok(AppliedObservation {
         settled_result,
         retry_was_pending,
@@ -914,7 +915,6 @@ pub(super) fn initial_checkpoint(
     plan_digest: String,
     bases: Option<GraphBaseBinding>,
     instance_id: Option<String>,
-    ask_actor: Option<String>,
 ) -> GraphCheckpoint {
     GraphCheckpoint {
         bases,
@@ -927,10 +927,7 @@ pub(super) fn initial_checkpoint(
         expansions: Vec::new(),
         remaining: None,
         instance_id,
-        asks: Vec::new(),
-        ask_actor,
         wake_at: None,
-        pause_asks: 0,
         delivery_required: document.delivery == Some(provenant_records::run::DeliveryMode::Pr),
         delivered: false,
         pull_request: None,
@@ -984,7 +981,6 @@ pub(super) fn initial_checkpoint(
                 review_base: None,
                 review_base_pending: node.access == AccessMode::ReadOnly
                     && node.review_base.is_some(),
-                owner_notified: false,
                 children_cancelled: false,
                 detached_from_graph_cancel: false,
                 subtree_cancel: None,
@@ -1198,7 +1194,6 @@ pub(super) fn admit_attempt(
                     && node.ci.is_none()
                     && !relay::yields_slot(node)
                     && plan.nodes[*index].composite.is_none()
-                    && plan.nodes[*index].decide.is_none()
                     && plan.nodes[*index].land.is_none()
             })
             .count()
@@ -1632,7 +1627,7 @@ pub(super) fn record_observation(
         cost_error,
     } = record;
     if retry_was_pending {
-        asks::refresh_wake(checkpoint);
+        wake::refresh_wake(checkpoint);
     }
     if recorded_separation.as_ref().is_some_and(|record| {
         record.strength == FamilyStrength::Prefer
@@ -1932,7 +1927,6 @@ pub(super) enum NodeAction<'a> {
     Wait { changed: bool },
     Composite,
     Loop(&'a LoopSpec),
-    Decide(&'a DecideSpec),
     Land(&'a LandSpec),
     Hygiene,
     Publish,
@@ -1999,9 +1993,6 @@ pub(super) fn node_action<'a>(
     }
     if checkpoint.nodes[index].wait_reason.as_deref() == Some("after") {
         checkpoint.nodes[index].wait_reason = None;
-    }
-    if let Some(spec) = &node.decide {
-        return NodeAction::Decide(spec);
     }
     if let Some(spec) = &node.land {
         return NodeAction::Land(spec);

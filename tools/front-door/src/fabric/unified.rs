@@ -472,7 +472,6 @@ pub(crate) fn status_rows(run: &GraphRun, target: &GraphTarget) -> Vec<Value> {
             "result_path",
             "provider_error",
             "handoff",
-            "open_asks",
             "result_summary",
             "evidence_error",
             "review_verdict",
@@ -589,15 +588,6 @@ pub(crate) fn status_rows(run: &GraphRun, target: &GraphTarget) -> Vec<Value> {
                     .map(|outputs| &outputs.findings)
             );
             row["partial"] = row["review_partial"].clone();
-            row["open_asks"] = json!(
-                run.checkpoint
-                    .asks
-                    .iter()
-                    .filter(
-                        |ask| ask.node.is_none() || ask.node.as_deref() == row["node_id"].as_str()
-                    )
-                    .collect::<Vec<_>>()
-            );
         }
         row["outcome"] = if row["kind"] == "graph" {
             json!(run.outcome)
@@ -1755,6 +1745,8 @@ pub(crate) enum GraphCommand<'a> {
         queue_control: Option<provenant_cli::QueueControlAction>,
         queue_revision: Option<u64>,
         operation_id: Option<&'a provenant_core::OperationId>,
+        review_node: Option<&'a str>,
+        review_head: Option<provenant_core::GitOid>,
     },
 }
 
@@ -1994,7 +1986,17 @@ fn graph_command_read(
                 }
             }
         }
-        if brief_source.is_some() && matches!(&command, GraphCommand::Retry { .. }) {
+        let accept_control = matches!(
+            &command,
+            GraphCommand::Retry {
+                queue_control: Some(provenant_cli::QueueControlAction::Accept),
+                ..
+            }
+        );
+        if brief_source.is_some()
+            && !accept_control
+            && matches!(&command, GraphCommand::Retry { .. })
+        {
             let Some(factory) = &factory else {
                 return Err(std::io::Error::other("retry brief needs graph state").into());
             };
@@ -2023,18 +2025,28 @@ fn graph_command_read(
                 queue_revision,
                 operation_id,
                 ..
-            }
-            | GraphCommand::Retry {
+            } => queue_control
+                .as_ref()
+                .map(|action| (*action, *queue_revision, *operation_id, None, None)),
+            GraphCommand::Retry {
                 queue_control,
                 queue_revision,
                 operation_id,
+                review_node,
+                review_head,
                 ..
-            } => queue_control
-                .as_ref()
-                .map(|action| (*action, *queue_revision, *operation_id)),
+            } => queue_control.as_ref().map(|action| {
+                (
+                    *action,
+                    *queue_revision,
+                    *operation_id,
+                    *review_node,
+                    *review_head,
+                )
+            }),
             GraphCommand::Status => None,
         };
-        if let Some((action, revision, operation_id)) = queue_control {
+        if let Some((action, revision, operation_id, _, _)) = queue_control {
             if targets.len() != 1 || revision.is_none() || operation_id.is_none() {
                 return Err(std::io::Error::other(
                     "a queue control requires one target, --queue-revision and --operation-id",
@@ -2052,20 +2064,26 @@ fn graph_command_read(
                 ) | (
                     GraphCommand::Retry { .. },
                     provenant_cli::QueueControlAction::Fix
+                ) | (
+                    GraphCommand::Retry { .. },
+                    provenant_cli::QueueControlAction::Accept
                 )
             );
             if !action_matches {
                 return Err(std::io::Error::other(
-                    "stop accepts queue control drop; retry accepts retry or fix",
+                    "stop accepts queue control drop; retry accepts retry, fix or accept",
                 )
                 .into());
             }
-            if action == provenant_cli::QueueControlAction::Fix
-                && resolved_brief.as_deref().is_none_or(str::is_empty)
+            if matches!(
+                action,
+                provenant_cli::QueueControlAction::Fix | provenant_cli::QueueControlAction::Accept
+            ) && resolved_brief.as_deref().is_none_or(str::is_empty)
             {
-                return Err(
-                    std::io::Error::other("queue fix requires --brief or --brief-file").into(),
-                );
+                return Err(std::io::Error::other(
+                    "queue fix and accept require --brief or --brief-file",
+                )
+                .into());
             }
         }
         let selectors: Vec<(String, Option<&str>)> = if targets.is_empty() {
@@ -2100,7 +2118,8 @@ fn graph_command_read(
                     }
                 }
             }
-            if let Some((action, revision, operation_id)) = queue_control {
+            if let Some((action, revision, operation_id, review_node, review_head)) = queue_control
+            {
                 let action = match action {
                     provenant_cli::QueueControlAction::Accept => "accept",
                     provenant_cli::QueueControlAction::Fix => "fix",
@@ -2111,6 +2130,8 @@ fn graph_command_read(
                     "action": action,
                     "expected_revision": revision,
                     "operation_id": operation_id,
+                    "review_node": review_node,
+                    "review_head": review_head,
                 });
             }
             let Some(factory) = &factory else {
@@ -2915,7 +2936,6 @@ pub(crate) struct ListedGraph {
     pub changed_micros: Option<i64>,
     pub reason: Option<String>,
     pub digests: Vec<super::graph_status::NodeDigest>,
-    pub open_asks: Vec<Value>,
 }
 
 /// The rows a listing shows and how many settled rows it leaves out.
@@ -3083,7 +3103,6 @@ fn collect_graph_listing(
                             provenant_fabric_runtime::hosts::plain_text(&reason, 1024)
                         }),
                         digests: Vec::new(),
-                        open_asks: run.checkpoint.asks.iter().map(|ask| json!(ask)).collect(),
                         name,
                     });
                 }
@@ -3098,7 +3117,6 @@ fn collect_graph_listing(
                     state: "unreadable".into(),
                     settled: false,
                     digests: Vec::new(),
-                    open_asks: Vec::new(),
                     template: None,
                     nodes: 0,
                     created_micros: None,
@@ -3207,13 +3225,6 @@ pub(crate) fn graph_listing(
                         "  {count} {state} nodes not shown; --json lists every digest\n"
                     ));
                 }
-                for ask in &graph.open_asks {
-                    human.push_str(&format!(
-                        "  open_ask={} node={}\n",
-                        plain(&ask["ask_id"]),
-                        plain(&ask["node"])
-                    ));
-                }
                 if let Some(reason) = &graph.reason {
                     human.push_str(&format!(
                         "  {}\n",
@@ -3307,7 +3318,7 @@ pub(crate) fn graph_listing(
                         "name":graph.name,"state":graph.state,"template":graph.template,
                         "nodes":graph.nodes,"created_micros":graph.created_micros,
                         "changed_micros":graph.changed_micros,"reason":graph.reason,
-                        "digests":graph.digests,"open_asks":graph.open_asks,
+                        "digests":graph.digests,
                     })
                 })
                 .collect();
@@ -3373,7 +3384,7 @@ pub(crate) fn graph_listing_data(
                 "name":graph.name,"state":graph.state,"template":graph.template,
                 "nodes":graph.nodes,"created_micros":graph.created_micros,
                 "changed_micros":graph.changed_micros,"reason":graph.reason,
-                "digests":graph.digests,"open_asks":graph.open_asks,
+                "digests":graph.digests,
             })
         })
         .collect();

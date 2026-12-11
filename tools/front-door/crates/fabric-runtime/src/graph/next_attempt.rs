@@ -339,7 +339,7 @@ pub(crate) fn apply_launch_disposition(
                     .and_then(|duration| now.checked_add(duration).ok())
                     .map_or(deadline, |wake| wake.min(deadline)),
             );
-            asks::refresh_wake(checkpoint);
+            wake::refresh_wake(checkpoint);
             return Ok(());
         }
     }
@@ -402,7 +402,7 @@ pub(crate) fn apply_launch_disposition(
             retry
         });
     }
-    asks::refresh_wake(checkpoint);
+    wake::refresh_wake(checkpoint);
     Ok(())
 }
 
@@ -453,7 +453,7 @@ pub(crate) fn block_unobservable(
         retry.wake_at = None;
         progress.last_launch_retry = Some(retry);
     }
-    asks::refresh_wake(checkpoint);
+    wake::refresh_wake(checkpoint);
 }
 
 /// Apply a persisted disposition to a node whose launch errored while its

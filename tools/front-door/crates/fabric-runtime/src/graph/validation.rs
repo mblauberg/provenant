@@ -7,6 +7,7 @@ pub(super) fn nodes_have_v2(nodes: &[GraphNode]) -> bool {
             || node.delivery_adoption.is_some()
             || matches!(node.kind, Some(NodeKind::Hygiene | NodeKind::Publish))
             || matches!(node.condition, Some(GateCondition::Conflict { .. }))
+            || matches!(node.condition, Some(GateCondition::RepairScope { .. }))
             || node.loop_body.as_ref().is_some_and(|spec| {
                 spec.outcome_edge.is_some()
                     || !spec.previous_bindings.is_empty()
@@ -477,13 +478,6 @@ fn validate_flat_plan_inner(
     if !valid_identifier(&document.graph_id) {
         return Err(AdmissionError::Plan("graph id".into()));
     }
-    if document
-        .decision_session
-        .as_ref()
-        .is_some_and(|session| crate::inbox::session_id(session).is_err())
-    {
-        return Err(AdmissionError::Plan("invalid decision_session".into()));
-    }
     if document.nodes.is_empty() || document.nodes.len() > limits.nodes {
         return Err(AdmissionError::Plan("node count".into()));
     }
@@ -554,19 +548,6 @@ fn validate_flat_plan_inner(
         if is_loop != node.loop_body.is_some() {
             return Err(node_plan_error(node, "loop requires a body"));
         }
-        let is_decide = node.kind == Some(NodeKind::Decide);
-        if is_decide != node.decide.is_some() {
-            return Err(node_plan_error(
-                node,
-                "decide requires a question and options",
-            ));
-        }
-        asks::validate_decide(
-            &document.graph_id,
-            node,
-            document.decision_session.as_deref(),
-        )
-        .map_err(|reason| node_plan_error(node, reason))?;
         let is_land = node.kind == Some(NodeKind::Land);
         if is_land != node.land.is_some() {
             return Err(node_plan_error(
@@ -747,6 +728,12 @@ fn validate_flat_plan_inner(
             }
             Some(GateCondition::Budget { .. }) if !node.inputs.is_empty() => {
                 return Err(node_plan_error(node, "budget gate has no selected inputs"));
+            }
+            Some(GateCondition::RepairScope { .. }) if !node.inputs.is_empty() => {
+                return Err(node_plan_error(
+                    node,
+                    "repair-scope gate has no selected inputs",
+                ));
             }
             _ => {}
         }
@@ -1056,7 +1043,6 @@ fn validate_flat_plan_inner(
             delivery_review: node.delivery_review.clone(),
             effective_review_policy: node.effective_review_policy.clone(),
             delivery_adoption: node.delivery_adoption.clone(),
-            decide: node.decide.clone(),
             continues: node.continues.clone(),
             land: node.land.clone(),
             round: node.round.clone(),
@@ -1067,7 +1053,6 @@ fn validate_flat_plan_inner(
                     | NodeKind::Gate
                     | NodeKind::Loop
                     | NodeKind::Composite
-                    | NodeKind::Decide
                     | NodeKind::Land
                     | NodeKind::Hygiene
                     | NodeKind::Publish,
@@ -1096,7 +1081,6 @@ fn validate_flat_plan_inner(
             template: node.template.clone(),
             review_base: node.review_base.clone(),
             capability_sources: node.capability_sources.clone(),
-            repair_scope_gate: node.repair_scope_gate,
             detached: node.detached,
             provision_worktree: node.provision_worktree,
             review_behaviour: node.review_behaviour,
@@ -1240,7 +1224,6 @@ fn validate_flat_plan_inner(
             extra: document.extra.clone(),
             integration_branch: document.integration_branch.clone(),
             delivery: document.delivery.clone(),
-            decision_session: document.decision_session.clone(),
             queue: document.queue.clone(),
             schema_version: document.schema_version,
             graph_id: document.graph_id.clone(),

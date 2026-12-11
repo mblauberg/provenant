@@ -1559,10 +1559,7 @@ impl Factory {
                     usage_events_omitted: 0,
                     settlements: 0,
                     extensions: Vec::new(),
-                    asks: Vec::new(),
-                    ask_actor: None,
                     wake_at: None,
-                    pause_asks: 0,
                     limit_notes: Vec::new(),
                     schema_version: 2,
                     graph_id: id.to_owned(),
@@ -1630,20 +1627,6 @@ impl Factory {
                         {
                             first_error.get_or_insert(error);
                         }
-                    }
-                    if let Some(actor) = &checkpoint.ask_actor {
-                        for ask in &checkpoint.asks {
-                            let scope = provenant_fabric_runtime::graph::AskScope { actor, ask };
-                            if let Err(error) =
-                                graph_ask_with(self, cancel, actor, &ask.ask_id, |service| {
-                                    graph_ask_close(service, &scope, cancel)
-                                })
-                            {
-                                first_error.get_or_insert(error);
-                            }
-                        }
-                    } else if !checkpoint.asks.is_empty() {
-                        first_error.get_or_insert(FacadeError::StateCorrupt);
                     }
                     if let Some(error) = first_error {
                         return Err(Box::new(error));
@@ -2179,15 +2162,6 @@ impl Factory {
             .is_err()
             {
                 first_error.get_or_insert_with(|| FacadeError::io("settle cancelled graph nodes"));
-            }
-            if provenant_fabric_runtime::graph::close_resolved_asks(
-                &mut checkpoint,
-                &mut graph_owner,
-                &mut journal,
-            )
-            .is_err()
-            {
-                first_error.get_or_insert_with(|| FacadeError::io("close cancelled graph asks"));
             }
             if let Some(error) = first_error {
                 return Err(error);

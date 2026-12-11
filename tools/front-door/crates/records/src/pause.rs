@@ -19,8 +19,6 @@ pub enum PauseCause {
     InvalidPlanExpansion,
     /// A loop decision was refused.
     InvalidLoopDecision,
-    /// The loop's ask was closed without an answer.
-    LoopAskClosed,
     /// A loop paused at its declared check.
     LoopPaused,
     /// A structural graph limit was reached.

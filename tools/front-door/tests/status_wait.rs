@@ -39,7 +39,6 @@ fn assert_digest_fields(digest: &Value) {
         "provider_error",
         "line",
         "handoff_status",
-        "open_asks",
         "settled",
     ] {
         assert!(digest.get(field).is_some(), "missing {field}: {digest}");

@@ -303,6 +303,19 @@ pub(crate) fn validate_edit<T: DeserializeOwned + Serialize>(
 fn validate_entry(entry: &crate::DomainSection, table: &Table) -> Vec<SectionError> {
     if entry.name == "fabric"
         && table
+            .get("graph")
+            .and_then(Item::as_table_like)
+            .and_then(|graph| graph.get("land"))
+            .is_some_and(land_names_retired_ask)
+    {
+        return vec![SectionError {
+            detail: None,
+            field: "graph.land".into(),
+            code: "retired.land_ask",
+        }];
+    }
+    if entry.name == "fabric"
+        && table
             .get("limits")
             .and_then(Item::as_table_like)
             .is_some_and(|limits| limits.contains_key("bundle_bytes"))
@@ -338,6 +351,19 @@ fn validate_entry(entry: &crate::DomainSection, table: &Table) -> Vec<SectionErr
         }];
     }
     (entry.validate)(table)
+}
+
+/// A land policy value retired in favour of `chair`. The tier may sit at the
+/// host level or inside a project override, so the whole table is walked.
+fn land_names_retired_ask(item: &Item) -> bool {
+    let Some(table) = item.as_table_like() else {
+        return false;
+    };
+    table.iter().any(|(key, item)| {
+        matches!(key, "routine" | "substantial" | "crucial" | "terminal")
+            && item.as_str() == Some("ask")
+            || land_names_retired_ask(item)
+    })
 }
 
 fn merge_table(

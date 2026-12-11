@@ -657,7 +657,6 @@ fn outputs(
         compact_disposition_findings: None,
         full_disposition_findings: None,
         schema_version: 2,
-        decide_outcome: None,
         result: None,
         verdict: None,
         verdict_error: None,

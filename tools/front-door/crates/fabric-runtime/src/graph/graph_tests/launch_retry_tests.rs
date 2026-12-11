@@ -1063,7 +1063,7 @@ fn a_contention_deferred_launch_keeps_its_own_warnings() {
     let (plan, _) = validate_plan(&document).unwrap();
     let digest = plan_digest(&plan).unwrap().to_string();
     let mut checkpoint =
-        transitions::initial_checkpoint(&document, &plan, digest, None, None, None);
+        transitions::initial_checkpoint(&document, &plan, digest, None, None);
     transitions::record_provisioning(
         &plan.nodes[0],
         &mut checkpoint,

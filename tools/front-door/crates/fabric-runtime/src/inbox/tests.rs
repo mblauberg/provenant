@@ -1722,7 +1722,7 @@ fn queue_control_metadata_and_receipt_use_declared_inbox_fields() {
     assert_eq!(queue_control, Some(metadata));
     assert!(extra.is_empty());
 
-    let receipt_control = QueueControlReceipt {
+    let receipt_control = crate::graph::queue_control::QueueControlReceipt {
         action: crate::graph::queue_control::Action::Accept,
         operation_id: OperationId::parse("queue-control-op").unwrap(),
         graph_id: "g-queue".into(),
@@ -1731,8 +1731,6 @@ fn queue_control_metadata_and_receipt_use_declared_inbox_fields() {
         applied_revision: Some(5),
         state: crate::graph::queue_control::Phase::Applied,
         replayed: false,
-        request_id: Some(HumanRequestId::from_bytes([3; 16])),
-        answer_id: Some(HumanAnswerId::from_bytes([4; 16])),
     };
     let receipt = InboxReceipt {
         extra: Default::default(),

@@ -73,18 +73,14 @@ fn mixed() -> GraphDocument {
         "source":{"type":"node","node":"writer"}
     });
     serde_json::from_value(json!({
-        "schema_version":1, "graph_id":"envelope-mixed", "delivery":"pr", "integration_branch":"integration/envelope",
-        "decision_session":"chair", "nodes":[
+        "schema_version":1, "graph_id":"envelope-mixed", "delivery":"pr", "integration_branch":"integration/envelope", "nodes":[
             {"id":"plan", "kind":"task", "access":"read_only", "prompt":"Slice the work",
              "route":{"alias":"senior"}, "plan":{"kinds":["task"], "max_nodes":4}},
             {"id":"review", "access":"read_only", "prompt":"Review", "routes":routes(3)},
-            {"id":"choose", "kind":"decide", "access":"read_only", "depends_on":["review"],
-             "decide":{"on_unanswered":"block_dependants", "question":"Ship the reviewed change?", "default":"hold", "timeout_seconds":60,
-                "options":[{"id":"ship", "label":"Ship"}, {"id":"hold", "label":"Hold", "description":"Wait for more review"}]}},
             {"id":"ci", "kind":"gate", "access":"read_only", "depends_on":["review"],
              "condition":{"type":"ci", "target":"feature/example"}},
             {"id":"repair", "kind":"loop", "access":"read_only", "depends_on":["ci"],
-             "loop":{"max_rounds":3, "until":"accepted", "decision_session":"chair", "body":[
+             "loop":{"max_rounds":3, "until":"accepted", "body":[
                 {"id":"writer", "access":"worktree_write", "worktree":"/fixture/writer",
                  "prompt":"repair", "routes":routes(2)},
                 {"id":"council", "kind":"composite", "access":"read_only", "depends_on":["writer"],
@@ -181,100 +177,15 @@ fn filled_outputs(node: &PlannedNode) -> NodeOutputs {
     outputs
 }
 
-/// The link an ask leaves in the checkpoint, holding the longest deadline and
-/// request ID it can store.
-fn filled_ask(ask: AskRequest) -> AskLink {
-    AskLink {
-        extra: Default::default(),
-        ask_id: ask.ask_id,
-        kind: ask.kind,
-        node: ask.node,
-        rounds: ask.rounds,
-        session: ask.session,
-        wake_at: Some(envelope::latest()),
-        timeout: ask.timeout,
-        request: "f".repeat(asks::REQUEST_ID_BYTES),
-    }
-}
-
-/// Every link the plan can hold at once: each loop round, each decide node and
-/// the one open pause.
-fn filled_asks(plan: &PlannedGraph) -> Vec<AskLink> {
-    let mut asks = Vec::new();
-    for node in &plan.nodes {
-        if let Some(session) = node
-            .loop_body
-            .as_ref()
-            .and_then(|spec| spec.decision_session.as_deref())
-        {
-            let rounds = plan
-                .nodes
-                .iter()
-                .filter_map(|n| {
-                    n.round
-                        .as_ref()
-                        .filter(|r| r.loop_id == node.id)
-                        .map(|r| r.round)
-                })
-                .max()
-                .unwrap_or(0);
-            asks.extend((1..=rounds).map(|round| {
-                let mut ask = asks::loop_ask(&plan.graph_id, &node.id, usize::MAX - round, session);
-                ask.ask_id.push_str(&format!(".retry-{}", u64::MAX));
-                filled_ask(ask)
-            }));
-        }
-        if let Some(spec) = &node.land {
-            asks.push(filled_ask(land::land_ask(
-                &plan.graph_id,
-                node,
-                &filled_land(spec.tier),
-                land::session(spec, plan).unwrap(),
-                1,
-                u64::MAX,
-            )));
-        }
-        if let Some(spec) = &node.decide {
-            let session = asks::decide_session(spec, plan.decision_session.as_deref())
-                .unwrap_or(&plan.graph_id);
-            let mut ask = asks::decide_ask(
-                &plan.graph_id,
-                node,
-                spec,
-                session,
-                u64::MAX,
-                None,
-                asks::WORST_DECIDE_TIMEOUT,
-                Some(&worst(MAX_ADVANCE_NOTE_BYTES)),
-            );
-            // A node raised again after a retry carries the generation.
-            ask.ask_id.push_str(&format!(".retry-{}", u64::MAX));
-            asks.push(filled_ask(ask));
-        }
-    }
-    if let Some(session) = &plan.decision_session {
-        asks.push(filled_ask(asks::pause_ask(
-            &plan.graph_id,
-            u64::MAX,
-            session,
-            &worst(PAUSE_REASON_BYTES),
-            Some(&worst(MAX_ADVANCE_NOTE_BYTES)),
-        )));
-    }
-    asks
-}
-
 fn filled_land(tier: provenant_records::workflow::RiskTier) -> LandRecord {
     LandRecord {
         extra: Default::default(),
         tier,
-        policy: crate::config::LandPolicy::Ask,
+        policy: crate::config::LandPolicy::Chair,
         policy_source: provenant_records::Layer::Project,
         branch: worst(OUTPUT_FIELD_BYTES),
         head: worst(OUTPUT_FIELD_BYTES),
-        authorised_by: Some(LandAuthority::Chair {
-            ask_id: format!("{}.ask-{}", "l".repeat(64), u64::MAX),
-        }),
+        authorised_by: Some(LandAuthority::Chair),
         pull_request: Some(u64::MAX),
         note: Some(worst(MAX_ADVANCE_NOTE_BYTES)),
         wake_at: Some(envelope::latest()),
@@ -409,7 +320,6 @@ fn filled_checkpoint(document: &GraphDocument, plan: &PlannedGraph) -> GraphChec
                 yielded_slot: false,
                 stop_fence: false,
                 fallback_evidence_retry: None,
-                owner_notified: false,
                 retry: Some(RetryAllowance { retries: u8::MAX, origin: "shipped_default".into() }),
                 quota_redraw_spent: 0,
                 quota_redraw_archived: 0,
@@ -512,7 +422,6 @@ new_worktree_base: None,
                 launch_retry: None,
                 last_launch_retry: (!boundary
                     && node.composite.is_none()
-                    && node.decide.is_none()
                     && node.land.is_none())
                 .then(|| LaunchRetry {
                     extra: Default::default(),
@@ -608,10 +517,7 @@ host_refused_before_acceptance: false,
             continuations: usize::MAX,
         }),
         instance_id: Some("f".repeat(32)),
-        asks: filled_asks(plan),
-        ask_actor: Some(worst(HOST_ID_BYTES)),
         wake_at: Some(envelope::latest()),
-        pause_asks: u64::MAX,
         delivery_required: true,
         delivered: true,
         pull_request: Some(worst(OUTPUT_FIELD_BYTES)),
@@ -667,7 +573,7 @@ fn worst_case_checkpoint_fits_its_bound() {
 fn worst_case_land_checkpoint_fits_its_bound() {
     assert_fits(
         serde_json::from_value(json!({
-            "schema_version":1, "graph_id":"envelope-land", "decision_session":"chair", "nodes":[
+            "schema_version":1, "graph_id":"envelope-land", "nodes":[
                 {"id":"write", "access":"worktree_write", "worktree":"/fixture/writer", "delivery":"pr",
                  "prompt":"write", "routes":routes(2)},
                 {"id":"review", "access":"read_only", "prompt":"Review", "depends_on":["write"],
@@ -680,7 +586,7 @@ fn worst_case_land_checkpoint_fits_its_bound() {
                  "inputs":[{"node":"review","outputs":["verdict"]}],
                  "condition":{"type":"verdict","expected":"VERDICT: PASS","threshold":"all"}},
                 {"id":"land", "kind":"land", "access":"read_only", "depends_on":["accepted", "ci"],
-                 "land":{"node":"write", "tier":"crucial", "session":"chair"}}
+                 "land":{"node":"write", "tier":"crucial"}}
             ]
         }))
         .unwrap(),
@@ -710,11 +616,11 @@ fn envelope_reserves_every_configured_on_stop_default() {
 #[test]
 fn repair_growth_and_risk_metadata_fit_the_checkpoint_bound() {
     let document: GraphDocument = serde_json::from_value(json!({
-        "schema_version":1,"graph_id":"repair-envelope","decision_session":"chair","nodes":[
+        "schema_version":1,"graph_id":"repair-envelope","nodes":[
             {"id":"initial","access":"read_only","prompt":"review","route":{"alias":"senior"}},
             {"id":"repair","kind":"loop","access":"read_only","depends_on":["initial"],
                 "inputs":[{"node":"initial","outputs":["findings","verdict"]}],
-                "loop":{"review_repair":true,"max_rounds":3,"until":"accepted","decision_session":"chair","body":[
+                "loop":{"review_repair":true,"max_rounds":3,"until":"accepted","body":[
                     {"id":"fix","access":"worktree_write","worktree":"/fixture/writer","prompt":"repair","route":{"alias":"senior"}},
                     {"id":"check","access":"read_only","depends_on":["fix"],"source":{"type":"node","node":"fix"},"prompt":"review repair","route":{"alias":"senior"}},
                     {"id":"accepted","kind":"gate","access":"read_only","depends_on":["check"],"inputs":[{"node":"check","outputs":["verdict"]}],
@@ -757,13 +663,11 @@ fn assert_fits_with_repair_metadata(document: GraphDocument, tier: &str, grew: b
                 grew,
             });
         }
-        if planned.repair_scope_gate {
-            node.owner_notified = true;
-        }
         if let Some(outputs) = &mut node.outputs {
             outputs.risk_tier = serde_json::from_value(serde_json::Value::from(tier)).ok();
             if plan.nodes.iter().any(|consumer| {
-                consumer.repair_scope_gate && consumer.depends_on.contains(&planned.id)
+                matches!(consumer.condition, Some(GateCondition::RepairScope { .. }))
+                    && consumer.depends_on.contains(&planned.id)
             }) {
                 outputs.repair_design = Some(RepairDesign {
                     within_scope: false,
@@ -1251,11 +1155,16 @@ fn ci_failed_checks_and_findings_fit_the_configured_envelope() {
     for cap in [0, 150, 16384, 65536] {
         for count in [0, 1, 20, 100] {
             let mut document = mixed();
+            let ci_node = document
+                .nodes
+                .iter_mut()
+                .find(|node| node.id == "ci")
+                .unwrap();
             let Some(GateCondition::Ci {
                 failed_checks_max_bytes,
                 max_failed_checks,
                 ..
-            }) = &mut document.nodes[3].condition
+            }) = &mut ci_node.condition
             else {
                 unreachable!()
             };
@@ -1414,13 +1323,12 @@ fn routing_stratum_flows_from_graph_to_nodes() {
 }
 
 #[test]
-fn principal_scope_report_notification_and_assessment_fit_checkpoint_bound() {
+fn principal_scope_report_and_assessment_fit_checkpoint_bound() {
     let document: GraphDocument = serde_json::from_value(json!({
-        "schema_version":1,"graph_id":"principal-envelope","nodes":[
+        "schema_version":2,"graph_id":"principal-envelope","nodes":[
             {"id":"design","access":"read_only","prompt":"design","route":{"alias":"principal"}},
-            {"id":"scope","kind":"decide","access":"read_only","depends_on":["design"],
-             "repair_scope_gate":true,"decide":{"on_unanswered":"block_dependants", "question":"Approve changed scope?",
-             "options":[{"id":"approve","label":"Approve"},{"id":"hold","label":"Hold"}]}}
+            {"id":"scope","kind":"gate","access":"read_only","depends_on":["design"],
+             "condition":{"type":"repair_scope"}}
         ]
     })).unwrap();
     assert_fits_with_repair_metadata(document, "substantial", false);

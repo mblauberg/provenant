@@ -1087,7 +1087,8 @@ pub struct Resume {
     /// Raise a graph limit or budget (KEY=VALUE) on a graph target; may be repeated
     #[arg(long, value_name = "KEY=VALUE")]
     pub extend: Vec<String>,
-    /// Apply this existing retry operation as a revisioned delivery queue control
+    /// Apply this existing delivery queue control: retry or fix a node, or
+    /// accept a review head
     #[arg(long, value_enum, requires_all = ["queue_revision", "operation_id"])]
     pub queue_control: Option<QueueControlAction>,
     /// Current delivery queue graph revision
@@ -1096,6 +1097,12 @@ pub struct Resume {
     /// Stable ID for replaying this queue control
     #[arg(long, requires = "queue_control", value_parser = explicit_operation_id)]
     pub operation_id: Option<OperationId>,
+    /// Exact queue review node whose findings an accept control disposes
+    #[arg(long, requires = "queue_control")]
+    pub review_node: Option<String>,
+    /// Exact Git head recorded by that review
+    #[arg(long, requires = "queue_control")]
+    pub review_head: Option<GitOid>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]

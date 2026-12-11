@@ -15,7 +15,7 @@ use provenant_records::workflow::{ReviewVerdict, RiskTier};
 use std::collections::{BTreeMap, BTreeSet};
 
 mod execution;
-pub(super) use execution::{advance, land_ask, validate_progress};
+pub(super) use execution::{advance, validate_progress};
 
 /// Land the pull request delivered by `node`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -24,10 +24,6 @@ pub struct LandSpec {
     pub extra: provenant_records::ExtraFields,
     pub node: String,
     pub tier: RiskTier,
-    /// Inbox session for a tier whose policy asks; falls back to the graph's
-    /// `decision_session`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub session: Option<String>,
 }
 
 /// What authorised a land.
@@ -36,10 +32,10 @@ pub struct LandSpec {
 pub enum LandAuthority {
     /// The tier policy was `auto`.
     Policy,
-    /// The tier asked in `ask_id`, and the chair merged the pull request at the
-    /// pinned head with `provenant land`, which the node observed. An inbox
-    /// answer never authorises a land: lanes and peers can write answers.
-    Chair { ask_id: String },
+    /// The tier policy was `chair`: the chair merged the pull request at the
+    /// pinned head with `provenant land`, which the node observed. A graph
+    /// answer never authorises a land.
+    Chair,
 }
 
 /// A land node's pinned subject and decision, kept as the receipt.
@@ -77,8 +73,8 @@ pub struct LandRequest<'a> {
     /// The PR identity saved before an authorised merge is attempted.
     pub pull_request: Option<u64>,
     pub tier: RiskTier,
-    /// `None` while the tier asks: the host only observes whether the chair
-    /// merged the pull request at `head`, and never merges.
+    /// `None` while the tier policy is `chair`: the host only observes whether
+    /// the chair merged the pull request at `head`, and never merges.
     pub authority: Option<&'a LandAuthority>,
 }
 
@@ -96,7 +92,6 @@ pub enum LandObservation {
     Refused { reason: String },
 }
 
-pub(super) const HOLD: &str = "hold";
 pub(super) const LANDED: &str = "LANDED";
 const PUSH: DeliveryMode = DeliveryMode::Push;
 
@@ -133,15 +128,9 @@ pub(super) fn validate_node(node: &GraphNode) -> Result<(), &'static str> {
             || !node.inputs.is_empty()
             || node.on_fail.is_some()
             || node.continues.is_some()
-            || !valid_node_identifier(&spec.node)
-            || spec
-                .session
-                .as_ref()
-                .is_some_and(|session| crate::inbox::session_id(session).is_err()))
+            || !valid_node_identifier(&spec.node))
     {
-        return Err(
-            "land takes a writer node, a tier and an optional session, and no agent configuration",
-        );
+        return Err("land takes a writer node and a tier, and no agent configuration");
     }
     Ok(())
 }
@@ -1413,7 +1402,6 @@ fn reviewed_head(
     // decision or land output, such as CI's PASS, is never review evidence.
     if node.condition.is_some()
         || node.loop_body.is_some()
-        || node.decide.is_some()
         || node.land.is_some()
         || node.id == writer
         || node.continues.as_deref() == Some(writer)
@@ -1678,38 +1666,6 @@ pub(super) fn acceptance_error<R: AttemptOwner>(
         "node {land}: no passing verdict gate after {writer} reviewed the land head {head} ({evidence}); route the newest head through review before land"
     )))
 }
-
-pub(super) fn session<'a>(spec: &'a LandSpec, plan: &'a PlannedGraph) -> Option<&'a str> {
-    spec.session.as_deref().or(plan.decision_session.as_deref())
-}
-
-/// The ID of a land node's ask: the sequence number, which moves past a request
-/// a cancel closed, and the node's retry generation, which keeps a retried node
-/// from finding the request an earlier run left answered.
-pub(super) fn ask_id(node_id: &str, sequence: u64, generation: u64) -> String {
-    let base = format!("{node_id}.ask-{sequence}");
-    match generation {
-        0 => base,
-        generation => format!("{base}.retry-{generation}"),
-    }
-}
-
-/// The sequence and retry generation an ask ID names.
-pub(super) fn parse(ask_id: &str, node_id: &str) -> Option<(u64, u64)> {
-    let identity = ask_id.strip_prefix(node_id)?.strip_prefix(".ask-")?;
-    let (sequence, generation) = match identity.split_once(".retry-") {
-        Some((sequence, generation)) => {
-            (sequence, generation.parse::<u64>().ok().filter(|g| *g > 0)?)
-        }
-        None => (identity, 0),
-    };
-    let sequence = sequence.parse::<u64>().ok().filter(|s| *s > 0)?;
-    Some((sequence, generation))
-}
-
-/// The most closed requests one land node may leave behind before a new raise
-/// is refused.
-const MAX_LAND_SEQUENCE: u64 = 1_000;
 
 fn source_name(source: Layer) -> &'static str {
     source.as_str()

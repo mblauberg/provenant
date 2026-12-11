@@ -32,9 +32,8 @@ pub(super) fn settle_removed_worktree(
     let succeeded = checkpoint.outcome() == GraphOutcome::Succeeded;
     checkpoint.pause = None;
     checkpoint.wake_at = None;
-    // Open asks and queued steers can keep the pending marker alive after the
-    // work itself is done; neither can be answered without the worktree.
-    checkpoint.asks.clear();
+    // A queued steer can keep the pending marker alive after the work itself
+    // is done; it cannot be delivered without the worktree.
     checkpoint.pending_steers = Default::default();
     if succeeded {
         checkpoint.cancelled = false;

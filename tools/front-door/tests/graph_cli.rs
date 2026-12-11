@@ -1252,7 +1252,6 @@ fn every_bundled_template_is_listed_and_compiles_with_its_declared_parameters() 
                 .filter(|node| {
                     node.composite.is_some()
                         || node.condition.is_some()
-                        || node.decide.is_some()
                         || node.loop_body.is_some()
                         || node.land.is_some()
                         || matches!(
@@ -1261,7 +1260,6 @@ fn every_bundled_template_is_listed_and_compiles_with_its_declared_parameters() 
                                 NodeKind::Composite
                                     | NodeKind::Gate
                                     | NodeKind::Loop
-                                    | NodeKind::Decide
                                     | NodeKind::Land
                                     | NodeKind::Hygiene
                                     | NodeKind::Publish

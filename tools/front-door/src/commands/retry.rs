@@ -27,6 +27,8 @@ fn run(inv: &Call) -> Result<Outcome, CommandError> {
                 queue_control: cmd.queue_control,
                 queue_revision: cmd.queue_revision,
                 operation_id: cmd.operation_id.as_ref(),
+                review_node: cmd.review_node.as_deref(),
+                review_head: cmd.review_head,
             },
             globals,
             process.workers(),

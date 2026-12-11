@@ -1221,7 +1221,6 @@ fn planner_prompt_uses_wire_kinds_and_required_field_names() {
         NodeKind::Synthesise,
         NodeKind::Gate,
         NodeKind::Loop,
-        NodeKind::Decide,
         NodeKind::Land,
     ] {
         let wire = serde_json::to_value(kind).unwrap();
@@ -1583,15 +1582,12 @@ fn captured_fragment_text_does_not_become_a_pause_diagnostic() {
 }
 
 #[test]
-fn refused_pattern_instantiation_raises_a_pause_decision() {
-    let mut doc = pattern_planner(4);
-    doc.decision_session = Some("chair-session".into());
+fn refused_pattern_instantiation_pauses() {
+    let doc = pattern_planner(4);
     let instance = json!({"id":"impl", "pattern":"other"});
     let mut owner = fixture_owner(&[&pattern_result(instance)]);
     let run = advance(&doc, &mut owner, &mut MemoryJournal::default()).unwrap();
     assert_eq!(run.status, GraphStatus::Paused);
-    let ask = &run.checkpoint.asks[0];
-    assert_eq!((ask.ask_id.as_str(), ask.kind), ("pause-1", AskKind::Pause));
     assert_eq!(
         run.checkpoint.pause_cause(),
         Some(PauseCause::InvalidPlanExpansion)

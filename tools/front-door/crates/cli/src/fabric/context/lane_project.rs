@@ -4,8 +4,7 @@
 //! refused, and the lane sandbox does not grant the live source. Outside a
 //! lane, contexts keep discovering their project from the working directory.
 use super::{
-    Context, active_harness_client, decide_timeout_source, has_git_common_layout, private_dir,
-    prompt_limit_source,
+    Context, active_harness_client, has_git_common_layout, private_dir, prompt_limit_source,
 };
 use crate::fabric::EdgeError;
 use provenant_core::{
@@ -136,7 +135,6 @@ impl Context {
     ) -> Result<Self, EdgeError> {
         let resolved = crate::config_reads::read_for(&roots, "fabric context")?;
         let graph_prompt_limit_source = prompt_limit_source(&resolved.origins);
-        let graph_decide_timeout_source = decide_timeout_source(&resolved.origins);
         let local_observation = crate::wait::observation_settings(&resolved);
         let review_policy_base =
             super::review_policy(&resolved.domains.review, &resolved.knobs, &resolved.origins);
@@ -189,7 +187,6 @@ impl Context {
             port_table,
             project_root,
             graph_prompt_limit_source,
-            graph_decide_timeout_source,
             in_lane: true,
             executor: SystemExecutor::new(1)?,
             home: home.to_path_buf(),

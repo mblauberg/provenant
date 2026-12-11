@@ -114,14 +114,7 @@ struct FakeOwner {
     skill_requirements: Vec<bool>,
     deadlines: Vec<Option<u64>>,
     families: std::collections::BTreeMap<String, String>,
-    answers: std::collections::BTreeMap<String, AskReply>,
-    fail_node_ask_once: bool,
     now: Option<provenant_core::WallTime>,
-    asked: Vec<String>,
-    /// Every request filed, in order; a repeat files nothing.
-    filed: Vec<AskRequest>,
-    closed_asks: Vec<String>,
-    owner_notifications: Vec<String>,
     file_requests: Vec<Vec<InputRequest>>,
     file_caps: Vec<usize>,
     materialise: Option<fn(&[InputRequest]) -> MaterialisedInputs>,
@@ -137,18 +130,6 @@ struct FakeOwner {
     publication_receipts: VecDeque<DeliveryPublication>,
     publication_calls: usize,
     publication_requests: Vec<(String, String, String, Option<String>)>,
-    park_calls: Vec<String>,
-    park_receipt: Option<provenant_core::HumanRequestId>,
-}
-
-/// An inbox reply from `chair`, choosing `option` or sending `text`.
-fn reply(option: Option<&str>, text: Option<&str>) -> AskReply {
-    AskReply {
-        option: option.map(str::to_owned),
-        text: text.map(str::to_owned),
-        actor: "chair".into(),
-        at: None,
-    }
 }
 
 impl FakeOwner {
@@ -395,41 +376,6 @@ impl AttemptOwner for FakeOwner {
             .pop_front()
             .map(Some)
             .ok_or(NoObservation)
-    }
-    fn park_delivery(
-        &mut self,
-        request: DeliveryParkRequest<'_>,
-    ) -> Result<Option<provenant_core::HumanRequestId>, Self::Error> {
-        self.park_calls.push(request.operation_id.to_owned());
-        Ok(self.park_receipt)
-    }
-    fn file_ask(&mut self, filing: AskFiling<'_>) -> Result<AskFiled, Self::Error> {
-        let id = &filing.ask.ask_id;
-        let first = self.filed.iter().find(|ask| &ask.ask_id == id);
-        let deadline = first.map_or(filing.ask.wake_at, |ask| ask.wake_at);
-        if first.is_none() {
-            self.filed.push(filing.ask.clone());
-        }
-        Ok(AskFiled {
-            request: id.clone(),
-            deadline,
-            closed: self.closed_asks.contains(id),
-        })
-    }
-    fn node_ask(&mut self, scope: AskScope<'_>) -> Result<Option<AskReply>, Self::Error> {
-        self.asked.push(scope.ask.ask_id.clone());
-        if std::mem::take(&mut self.fail_node_ask_once) {
-            return Err(NoObservation);
-        }
-        Ok(self.answers.get(&scope.ask.ask_id).cloned())
-    }
-    fn notify_owner(&mut self, filing: AskFiling<'_>) -> Result<bool, Self::Error> {
-        self.owner_notifications.push(filing.ask.ask_id.clone());
-        Ok(true)
-    }
-    fn close_node_ask(&mut self, scope: AskScope<'_>) -> Result<(), Self::Error> {
-        self.closed_asks.push(scope.ask.ask_id.clone());
-        Ok(())
     }
     fn wall_now(&self) -> Option<provenant_core::WallTime> {
         self.now
@@ -755,7 +701,6 @@ fn graph(nodes: Vec<GraphNode>) -> GraphDocument {
         review_base: None,
         context: None,
         extra: Default::default(),
-        decision_session: None,
         integration_branch: None,
         delivery: None,
         limits: None,
@@ -1463,6 +1408,48 @@ fn retry_of(checkpoint: &GraphCheckpoint) -> &LaunchRetry {
         .launch_retry
         .as_ref()
         .expect("a pending launch retry")
+}
+
+#[test]
+fn handoff_missing_classification_does_not_release_a_dependant() {
+    let document: GraphDocument = serde_json::from_value(serde_json::json!({
+        "schema_version": 1,
+        "graph_id": "handoff-missing-dependant",
+        "nodes": [
+            {"id":"writer", "access":"read_only", "prompt":"review", "route":{"adapter":"fixture", "model":"fixture/model"}},
+            {"id":"release", "access":"read_only", "prompt":"release", "depends_on":["writer"], "route":{"adapter":"fixture", "model":"fixture/model"}}
+        ]
+    }))
+    .unwrap();
+    let mut owner = FakeOwner {
+        observations: [AttemptObservation::Terminal {
+            attempt_ref: Some("host/handoff-missing".into()),
+            outcome: GraphAttemptOutcome::ReviewRequired,
+            launched: true,
+            result: None,
+            result_warning: None,
+            result_path: None,
+            branch: None,
+            commit: None,
+            stop: Some(provenant_records::StopCause::HandoffMissing),
+            settlement_class: Some(provenant_records::run::SettlementClass::HandoffMissing),
+            cause: None,
+        }]
+        .into(),
+        ..Default::default()
+    };
+
+    let run = advance(&document, &mut owner, &mut MemoryJournal::default()).unwrap();
+    let state = |id: &str| {
+        run.checkpoint
+            .nodes
+            .iter()
+            .find(|node| node.id == id)
+            .unwrap()
+            .state
+    };
+    assert_eq!(state("writer"), NodeState::Failed);
+    assert_ne!(state("release"), NodeState::Succeeded);
 }
 
 // Every file in `graph_tests/` becomes a module; see build.rs.

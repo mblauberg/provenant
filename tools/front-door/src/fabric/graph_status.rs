@@ -30,7 +30,6 @@ pub(crate) struct NodeDigest {
     pub state: String,
     pub settled: bool,
     pub handoff_status: Option<String>,
-    pub open_asks: Vec<Value>,
     pub evidence_error: Option<String>,
     pub delivery_loop: Value,
     pub escalation: Value,
@@ -135,7 +134,7 @@ fn selected_attempt<'a>(node: &Value, rows: &'a [Value]) -> Option<&'a Value> {
 }
 
 /// Whether a lane row needs the chair: a failed, blocked or attention state, a
-/// non-success outcome, an open ask, or a queued note that never reached its lane.
+/// non-success outcome, or a queued note that never reached its lane.
 pub(crate) fn needs_attention(node: &Value, attempt: Option<&Value>) -> bool {
     let state = node["state"].as_str().unwrap_or("");
     if super::unified::StateRank::of(state).needs_attention() {
@@ -160,7 +159,7 @@ pub(crate) fn needs_attention(node: &Value, attempt: Option<&Value>) -> bool {
             return true;
         }
     }
-    node["open_asks"].as_array().is_some_and(|a| !a.is_empty())
+    false
 }
 
 /// Attach the typed not-continued warning to an attempt row whose queued
@@ -278,7 +277,6 @@ pub(crate) fn node_digests(rows: &[Value]) -> Vec<NodeDigest> {
             } else {
                 text(&attempt["handoff"]["Ok"]["status"], 64)
             };
-            let open_asks = node["open_asks"].as_array().cloned().unwrap_or_default();
             let evidence_error = text(&attempt["evidence_error"], 200);
             let delivery_loop = node["delivery_loop"].clone();
             let escalation = node["escalation"].clone();
@@ -417,16 +415,6 @@ pub(crate) fn node_digests(rows: &[Value]) -> Vec<NodeDigest> {
                     provenant_fabric_runtime::hosts::plain_text(&error.to_string(), 1024)
                 ));
             }
-            if !open_asks.is_empty() {
-                line.push_str(&format!(
-                    " open_asks={}",
-                    open_asks
-                        .iter()
-                        .filter_map(|ask| ask["ask_id"].as_str())
-                        .collect::<Vec<_>>()
-                        .join(",")
-                ));
-            }
             if let Some(error) = &provider_error {
                 line.push_str(&format!(" provider_error={error}"));
             }
@@ -461,7 +449,6 @@ pub(crate) fn node_digests(rows: &[Value]) -> Vec<NodeDigest> {
                 state,
                 settled,
                 handoff_status,
-                open_asks,
                 evidence_error,
                 delivery_loop,
                 escalation,

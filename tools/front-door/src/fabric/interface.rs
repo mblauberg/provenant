@@ -539,7 +539,6 @@ fn override_launch(
         node.kind,
         Some(
             provenant_fabric_runtime::graph::NodeKind::Gate
-                | provenant_fabric_runtime::graph::NodeKind::Decide
                 | provenant_fabric_runtime::graph::NodeKind::Land
                 | provenant_fabric_runtime::graph::NodeKind::Hygiene
                 | provenant_fabric_runtime::graph::NodeKind::Publish
@@ -1609,7 +1608,6 @@ impl Factory {
                 "delivery",
                 "review_policy",
                 "review_base",
-                "decision_session",
                 "retry",
                 "exclude",
                 "network",
@@ -2650,7 +2648,6 @@ impl Factory {
                 "delivery",
                 "review_base",
                 "context",
-                "decision_session",
                 "review",
                 "retry",
                 "exclude",
@@ -3276,7 +3273,6 @@ impl Factory {
             if !provenant_fabric_runtime::graph::when::holds(&node.when)
                 || node.composite.is_some()
                 || node.condition.is_some()
-                || node.decide.is_some()
                 || node.loop_body.is_some()
                 || node.land.is_some()
                 || matches!(
@@ -3285,7 +3281,6 @@ impl Factory {
                         NodeKind::Composite
                             | NodeKind::Gate
                             | NodeKind::Loop
-                            | NodeKind::Decide
                             | NodeKind::Land
                             | NodeKind::Hygiene
                             | NodeKind::Publish
@@ -3475,7 +3470,6 @@ impl Factory {
             if !provenant_fabric_runtime::graph::when::holds(&node.when)
                 || node.composite.is_some()
                 || node.condition.is_some()
-                || node.decide.is_some()
             {
                 continue;
             }
@@ -3984,13 +3978,8 @@ impl Factory {
                     ));
                 }
                 let payload = super::queue_controls::without_queue_control(input)?;
-                let operation_digest = super::queue_controls::control_digest(
-                    &metadata,
-                    &id,
-                    Some(&node),
-                    None,
-                    &payload,
-                )?;
+                let operation_digest =
+                    super::queue_controls::control_digest(&metadata, &id, Some(&node), &payload)?;
                 let (terminal, _) = super::queue_controls::reserve_retry_control(
                     checkpoint, document, &id, &node, &metadata, &payload,
                 )?;

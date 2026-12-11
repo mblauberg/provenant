@@ -182,7 +182,6 @@ fn attempt_resolved_route_fields_round_trip_and_reject_wrong_types() {
 fn graph_node_host_fields_round_trip_and_reject_malformed_values() {
     let removed = json!([{"consumer":"review","required_outputs":["findings"]}]);
     let fields = [
-        field("repair_scope_gate", json!(true), json!("true")),
         field("detached", json!(true), json!("true")),
         field("provision_worktree", json!(true), json!("true")),
         field("template", json!("review.tests"), json!(7)),
@@ -216,7 +215,6 @@ fn node_progress_host_fields_round_trip_and_reject_malformed_values() {
         "id":"producer", "state":"succeeded", "worktree":null, "attempts":[]
     });
     let fields = [
-        field("owner_notified", json!(true), json!("true")),
         field("retry", json!({"retries":2,"origin":"lane"}), json!(false)),
         field("quota_redraw_spent", json!(2), json!("two")),
         field("quota_redraw_archived", json!(3), json!("three")),

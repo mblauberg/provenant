@@ -1142,7 +1142,7 @@ fn manual_resume_publishes_marker_before_reopened_checkpoint() {
 }
 
 #[test]
-fn an_ask_link_publishes_marker_before_pending_checkpoint() {
+fn a_pending_graph_publishes_marker_before_pending_checkpoint() {
     use super::journal::{CRASH_POINT, CrashPoint};
     use std::panic::{AssertUnwindSafe, catch_unwind};
     let temp = crate::test_support::tempdir().unwrap();
@@ -1164,26 +1164,22 @@ fn an_ask_link_publishes_marker_before_pending_checkpoint() {
             .unwrap()
             .is_empty()
     );
-    // A link to an open request makes the graph pending, so the tick reads the
-    // inbox for its answer.
-    fixture.checkpoint.asks.push(
-        serde_json::from_value(serde_json::json!({
-            "ask_id":"open","kind":"pause","session":"chair","request":"hrq-open"
-        }))
-        .unwrap(),
-    );
+    // A node still in flight makes the graph pending.
+    fixture.checkpoint.nodes[0].state = NodeState::Running;
     CRASH_POINT.with(|point| point.set(Some(CrashPoint::PendingMarker)));
     assert!(catch_unwind(AssertUnwindSafe(|| journal.save(&fixture.checkpoint))).is_err());
     assert_eq!(
         FileJournal::pending_graph_ids(&root, project).unwrap(),
         ["g-test"]
     );
-    assert!(
+    // The marker was published, but the checkpoint it announces was not.
+    assert_eq!(
         FileJournal::read_checkpoint(&root, project, "g-test")
             .unwrap()
             .unwrap()
-            .asks
-            .is_empty()
+            .nodes[0]
+            .state,
+        NodeState::Succeeded
     );
     journal.save(&fixture.checkpoint).unwrap();
     assert_eq!(
@@ -1195,8 +1191,8 @@ fn an_ask_link_publishes_marker_before_pending_checkpoint() {
             .unwrap()
             .is_some()
     );
-    // Applying the answer drops the link, and the graph is no longer pending.
-    fixture.checkpoint.asks.clear();
+    // Settling the node retires the marker.
+    fixture.checkpoint.nodes[0].state = NodeState::Succeeded;
     journal.save(&fixture.checkpoint).unwrap();
     assert!(
         FileJournal::pending_graph_ids(&root, project)
@@ -1420,18 +1416,14 @@ fn checkpoint_collection_keeps_pending_graphs_and_reserves_collected_names() {
         collect_terminal(&root, project, i128::MAX, &cancel, &clock).unwrap(),
         0
     );
-    fixture.checkpoint.asks.push(
-        serde_json::from_value(serde_json::json!({
-            "ask_id":"open", "kind":"pause", "session":"chair", "request":"hrq-open"
-        }))
-        .unwrap(),
-    );
+    fixture.checkpoint.nodes[0].state = NodeState::Running;
     journal.save(&fixture.checkpoint).unwrap();
     drop(journal);
     assert_eq!(
         collect_terminal(&root, project, i128::MAX, &cancel, &clock).unwrap(),
         0
     );
+    fixture.checkpoint.nodes[0].state = NodeState::Succeeded;
     // Bind the delivery document to its own journal: a resumed journal keeps
     // the original execution rather than accepting a replacement document.
     let mut delivery = fixture.execution.clone();
@@ -1447,7 +1439,6 @@ fn checkpoint_collection_keeps_pending_graphs_and_reserves_collected_names() {
     delivery_checkpoint.bases = delivery.bases;
     delivery_checkpoint.delivery_required = true;
     delivery_checkpoint.graph_id = "g-delivery".into();
-    delivery_checkpoint.asks.clear();
     let mut journal =
         FileJournal::open(&root, project, "g-delivery", budget, &cancel, &clock).unwrap();
     journal.bind(delivery).unwrap();
@@ -1466,7 +1457,6 @@ fn checkpoint_collection_keeps_pending_graphs_and_reserves_collected_names() {
         collect_terminal(&root, project, i128::MAX, &cancel, &clock).unwrap(),
         1
     );
-    fixture.checkpoint.asks.clear();
     let mut journal = FileJournal::open(&root, project, "g-test", budget, &cancel, &clock).unwrap();
     journal.save(&fixture.checkpoint).unwrap();
     drop(journal);
@@ -3400,6 +3390,159 @@ fn v3_checkpoint_cut_over_types_warnings_and_renames_sealed_settings() {
         again.changed.is_empty() && again.unverified.is_empty(),
         "resumed pass is idempotent: {again:?}"
     );
+}
+
+/// Spec: docs/specs/agent-native.md#310-store-migrations
+#[test]
+fn v4_checkpoint_cut_over_retires_asks_and_inbox_receipts() {
+    let temp = crate::test_support::tempdir().unwrap();
+    std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let base = std::fs::canonicalize(temp.path()).unwrap();
+    let inputs = provenant_test_support::root_inputs(&base).unwrap();
+    let root = StateRoot::resolve(&inputs, &SystemPathResolver).unwrap();
+    let project = ProjectId::from_bytes([1; 16]);
+    let clock = SystemClock::new();
+    let cancel = CancelToken::new();
+    let budget = WaitBudget::cli(clock.mono_now(), 5).unwrap();
+    drop(FileJournal::open(&root, project, "g-test", budget, &cancel, &clock).unwrap());
+    let path = root
+        .as_path()
+        .join("fabric/graphs")
+        .join(project.to_string())
+        .join("graph-g-test.json");
+
+    let mut value = serde_json::to_value(stored_fixture()).unwrap();
+    value["schema_version"] = 4.into();
+    let checkpoint = &mut value["checkpoint"];
+    checkpoint["asks"] = serde_json::json!([{"ask_id":"pause-1","kind":"pause","session":"chair","request":"hrq-1"}]);
+    checkpoint["ask_actor"] = "chair".into();
+    checkpoint["pause_asks"] = 1.into();
+    checkpoint["nodes"][0]["owner_notified"] = true.into();
+    checkpoint["nodes"][0]["delivery_park"] = serde_json::json!({
+        "transition_id":"park-1", "operation_id":"park-1",
+        "attempt_ref":null, "reason":"operation_error", "handoff":"h",
+        "head":null, "evidence":[], "request_id":"hrq-1"
+    });
+    checkpoint["nodes"][0]["delivery_review_disposition"] = serde_json::json!({
+        "operation_id":"queue-control-op", "request_id":"hrq-1",
+        "answer_id":"hra-1", "head":"a".repeat(40), "reason":"why"
+    });
+    checkpoint["nodes"][0]["land"] = serde_json::json!({
+        "tier":"substantial", "policy":"ask", "policy_source":"default",
+        "branch":"work", "head":"a".repeat(40),
+        "authorised_by":{"type":"chair","ask_id":"land.ask-1"}
+    });
+    checkpoint["nodes"][0]["loop_cause"] = serde_json::json!({"kind":"loop_ask_closed"});
+    checkpoint["nodes"][0]["loop_pause_code"] = "loop_ask_closed".into();
+    checkpoint["delivery_queue_controls"] = serde_json::json!({
+        "intents": {"queue-control-op": {
+            "digest":"digest",
+            "metadata":{"action":"accept","expected_revision":0,"operation_id":"queue-control-op"},
+            "graph_id":"g-test",
+            "payload":{},
+            "phase":"answered",
+            "request_id":"hrq-1",
+            "answer_id":"hra-1"
+        }}
+    });
+    value["digest"] = CanonicalV1::record_digest(
+        "fabric-graph-checkpoint",
+        2,
+        &(&value["checkpoint"], &value["execution"]),
+    )
+    .unwrap()
+    .to_string()
+    .into();
+    let bytes = CanonicalV1::bytes(&value).unwrap().as_bytes().to_vec();
+    std::fs::write(&path, &bytes).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let migration = migrate_store(root.as_path()).unwrap();
+    assert_eq!(migration.changed.len(), 1, "{migration:?}");
+    assert!(migration.unverified.is_empty(), "{migration:?}");
+    let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(saved["schema_version"], CHECKPOINT_SCHEMA_VERSION);
+    let checkpoint = &saved["checkpoint"];
+    for field in ["asks", "ask_actor", "pause_asks"] {
+        assert!(checkpoint.get(field).is_none(), "{field} was not retired");
+    }
+    let node = &checkpoint["nodes"][0];
+    assert!(node.get("owner_notified").is_none());
+    assert!(node["delivery_park"].get("request_id").is_none());
+    assert!(node["delivery_park"].get("operation_id").is_none());
+    assert_eq!(node["delivery_park"]["transition_id"], "park-1");
+    assert!(
+        node["delivery_review_disposition"]
+            .get("request_id")
+            .is_none()
+    );
+    assert!(
+        node["delivery_review_disposition"]
+            .get("answer_id")
+            .is_none()
+    );
+    assert_eq!(
+        node["loop_cause"],
+        serde_json::json!({"kind":"loop_paused"})
+    );
+    assert_eq!(node["loop_pause_code"], "loop_paused");
+    assert_eq!(node["land"]["policy"], "chair");
+    assert!(node["land"]["authorised_by"].get("ask_id").is_none());
+    let intent = &checkpoint["delivery_queue_controls"]["intents"]["queue-control-op"];
+    assert_eq!(intent["phase"], "pending");
+    assert!(intent.get("request_id").is_none());
+    assert!(intent.get("answer_id").is_none());
+}
+
+/// A sealed plan with a decide node cannot decode once the kind is retired, and
+/// its digest binds the plan, so the cut-over keeps its bytes and names it.
+#[test]
+fn v4_checkpoint_with_a_decide_node_is_named_and_left_byte_identical() {
+    let temp = crate::test_support::tempdir().unwrap();
+    std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let base = std::fs::canonicalize(temp.path()).unwrap();
+    let inputs = provenant_test_support::root_inputs(&base).unwrap();
+    let root = StateRoot::resolve(&inputs, &SystemPathResolver).unwrap();
+    let project = ProjectId::from_bytes([1; 16]);
+    let clock = SystemClock::new();
+    let cancel = CancelToken::new();
+    let budget = WaitBudget::cli(clock.mono_now(), 5).unwrap();
+    drop(FileJournal::open(&root, project, "g-test", budget, &cancel, &clock).unwrap());
+    let path = root
+        .as_path()
+        .join("fabric/graphs")
+        .join(project.to_string())
+        .join("graph-g-test.json");
+
+    let mut value = serde_json::to_value(stored_fixture()).unwrap();
+    value["schema_version"] = 4.into();
+    value["execution"]["document"]["nodes"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({
+            "id":"choose", "kind":"decide", "access":"read_only",
+            "decide":{"on_unanswered":"block_dependants", "question":"Ship?",
+                "options":[{"id":"ship","label":"Ship"},{"id":"hold","label":"Hold"}]}
+        }));
+    value["digest"] = CanonicalV1::record_digest(
+        "fabric-graph-checkpoint",
+        2,
+        &(&value["checkpoint"], &value["execution"]),
+    )
+    .unwrap()
+    .to_string()
+    .into();
+    let bytes = CanonicalV1::bytes(&value).unwrap().as_bytes().to_vec();
+    std::fs::write(&path, &bytes).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let migration = migrate_store(root.as_path()).unwrap();
+    assert!(migration.changed.is_empty(), "{migration:?}");
+    assert_eq!(
+        migration.unverified,
+        vec![format!("{project}/graph-g-test.json")]
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
 }
 
 /// Records a 2.10 host wrote: an attempt refused with the retired

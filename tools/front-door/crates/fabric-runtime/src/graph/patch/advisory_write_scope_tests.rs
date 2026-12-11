@@ -39,7 +39,7 @@ fn overlapping_shared_worktree_scopes_are_admitted_and_warning_is_persisted() {
         .expect("initial graph digest")
         .to_string();
     let mut checkpoint =
-        super::super::transitions::initial_checkpoint(&document, &plan, digest, None, None, None);
+        super::super::transitions::initial_checkpoint(&document, &plan, digest, None, None);
     let library = TemplateLibrary::bundled();
     let resolvers = BTreeMap::new();
     let patch = Patch {
@@ -140,7 +140,7 @@ fn overlapping_static_submission_scopes_are_admitted_and_warning_is_durable() {
         .expect("static graph digest")
         .to_string();
     let mut checkpoint =
-        super::super::transitions::initial_checkpoint(&document, &plan, digest, None, None, None);
+        super::super::transitions::initial_checkpoint(&document, &plan, digest, None, None);
     let library = TemplateLibrary::bundled();
     let resolvers = BTreeMap::new();
     let submission = document

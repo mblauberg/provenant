@@ -662,7 +662,7 @@ pub(super) fn continue_adjudicator(
     reset.review_adjudication_receipts.push(receipt);
     prospective.nodes[progress_index] = reset;
     prospective.expansions.push(expansion.clone());
-    asks::refresh_wake(&mut prospective);
+    wake::refresh_wake(&mut prospective);
     let admitted = candidate::admit_candidate_with_review_policy(
         graph.document,
         Some(&prospective),
@@ -709,7 +709,7 @@ pub(super) fn continue_adjudicator(
     loops::reconcile(&mut prospective, &plan);
     composites::reconcile_checkpoint(&plan, &mut prospective);
     plans::remaining(&mut prospective, &preview, limits);
-    asks::refresh_wake(&mut prospective);
+    wake::refresh_wake(&mut prospective);
     *graph.checkpoint = prospective;
     Ok(Admitted {
         revision: next_revision,
@@ -853,8 +853,7 @@ pub fn admit_delivery_review_disposition(
     let reviewed_head = disposition.head.to_string();
     if !graph.checkpoint.nodes.iter().any(|progress| {
         progress.delivery_park.as_ref().is_some_and(|park| {
-            park.request_id == Some(disposition.request_id)
-                && park.reason == provenant_records::graph::ParkReason::LadderExhausted
+            park.reason == provenant_records::graph::ParkReason::LadderExhausted
                 && park.head.as_deref() == Some(reviewed_head.as_str())
                 && (progress.id == node_id || approval_gates.contains(progress.id.as_str()))
         })
@@ -1583,9 +1582,6 @@ fn retry_node_scope(
                 .iter()
                 .any(|id| extension.starts_with(&format!("loop.{id}.decision=")))
         });
-        candidate
-            .asks
-            .retain(|ask| ask.node.as_ref().is_none_or(|id| !reset_ids.contains(id)));
         loops::refresh_pause(&mut candidate);
     }
     let patch = Patch {
@@ -1619,7 +1615,7 @@ fn retry_node_scope(
     {
         record.restart = Some(restart);
     }
-    asks::refresh_wake(&mut candidate);
+    wake::refresh_wake(&mut candidate);
     *graph.checkpoint = candidate;
     Ok(admitted)
 }
@@ -1948,7 +1944,6 @@ pub fn compile_submission(
         limits: None,
         integration_branch: integration_branch.map(str::to_owned),
         delivery: None,
-        decision_session: None,
         schema_version: 1,
         graph_id: graph_id.to_owned(),
         nodes,
@@ -2557,7 +2552,7 @@ pub(super) fn prepare(
     let mut candidate = checkpoint.clone();
     candidate.expansions.push(expansion.clone());
     // Retry preparation may temporarily remove asks before it refreshes wake.
-    asks::refresh_wake(&mut candidate);
+    wake::refresh_wake(&mut candidate);
     let admitted = candidate::admit_candidate_with_review_policy(
         source,
         Some(&candidate),

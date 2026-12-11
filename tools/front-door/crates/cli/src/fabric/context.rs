@@ -50,7 +50,6 @@ pub struct Context {
     pub project_root: PathBuf,
     /// Origin captured with the effective graph configuration.
     pub graph_prompt_limit_source: provenant_records::Layer,
-    pub graph_decide_timeout_source: provenant_records::Layer,
     /// Captured once from the host-set lane environment, never from arguments.
     pub in_lane: bool,
     /// `domains.fabric.project_projection` with its resolved layer and origin.
@@ -513,16 +512,6 @@ pub fn checkout_branch(roots: &Roots, path: &Path) -> Result<Option<String>, Edg
         .map(str::to_owned))
 }
 
-fn decide_timeout_source(
-    origins: &std::collections::BTreeMap<String, provenant_config::Origin>,
-) -> provenant_records::Layer {
-    use provenant_records::Layer;
-    match origins.get("domains.fabric.graph.decide_timeout_seconds") {
-        Some(provenant_config::Origin::User { .. }) => Layer::Host,
-        Some(provenant_config::Origin::Compiled { .. }) | None => Layer::Default,
-    }
-}
-
 fn prompt_limit_source(
     origins: &std::collections::BTreeMap<String, provenant_config::Origin>,
 ) -> provenant_records::Layer {
@@ -585,7 +574,6 @@ impl Context {
         // Validate configuration before allocating identities or opening SQLite.
         let resolved = crate::config_reads::read_for(&roots, "fabric context")?;
         let graph_prompt_limit_source = prompt_limit_source(&resolved.origins);
-        let graph_decide_timeout_source = decide_timeout_source(&resolved.origins);
         let local_observation = crate::wait::observation_settings(&resolved);
         let review_policy_base =
             review_policy(&resolved.domains.review, &resolved.knobs, &resolved.origins);
@@ -658,7 +646,6 @@ impl Context {
             port_table,
             project_root,
             graph_prompt_limit_source,
-            graph_decide_timeout_source,
             in_lane: false,
             executor,
             home: home.to_path_buf(),
@@ -672,7 +659,6 @@ impl Context {
         }
         let resolved = crate::config_reads::read_for(&roots, "fabric context")?;
         let graph_prompt_limit_source = prompt_limit_source(&resolved.origins);
-        let graph_decide_timeout_source = decide_timeout_source(&resolved.origins);
         let local_observation = crate::wait::observation_settings(&resolved);
         let review_policy_base =
             review_policy(&resolved.domains.review, &resolved.knobs, &resolved.origins);
@@ -738,7 +724,6 @@ impl Context {
             port_table,
             project_root,
             graph_prompt_limit_source,
-            graph_decide_timeout_source,
             in_lane: in_lane(),
             executor,
             home: home.to_path_buf(),
@@ -750,7 +735,6 @@ impl Context {
     pub fn open_inspection(roots: Roots, home: &Path, cwd: &Path) -> Result<Self, EdgeError> {
         let resolved = crate::config_reads::read_for(&roots, "fabric context")?;
         let graph_prompt_limit_source = prompt_limit_source(&resolved.origins);
-        let graph_decide_timeout_source = decide_timeout_source(&resolved.origins);
         let local_observation = crate::wait::observation_settings(&resolved);
         let review_policy_base =
             review_policy(&resolved.domains.review, &resolved.knobs, &resolved.origins);
@@ -861,7 +845,6 @@ impl Context {
             port_table,
             project_root,
             graph_prompt_limit_source,
-            graph_decide_timeout_source,
             in_lane: in_lane(),
             executor,
             home: home.to_path_buf(),
@@ -897,7 +880,6 @@ impl Context {
         )?;
         let resolved = crate::config_reads::read_for(&roots, "fabric context")?;
         let graph_prompt_limit_source = prompt_limit_source(&resolved.origins);
-        let graph_decide_timeout_source = decide_timeout_source(&resolved.origins);
         let local_observation = crate::wait::observation_settings(&resolved);
         let review_policy = project_review_policy(
             review_policy(&resolved.domains.review, &resolved.knobs, &resolved.origins),
@@ -932,7 +914,6 @@ impl Context {
             port_table,
             project_root,
             graph_prompt_limit_source,
-            graph_decide_timeout_source,
             in_lane: in_lane(),
             executor,
             home: home.to_path_buf(),

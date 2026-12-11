@@ -20,8 +20,8 @@ fn delivery_operation(
     ))
 }
 
-/// Persist the parking identity before opening the inbox, then replay the same
-/// immutable operation until a receipt is recorded.
+/// Persist the parking identity and mark the node blocked. The transition id is
+/// the idempotency key: a replay of the same delivery transition is a no-op.
 #[allow(
     clippy::too_many_arguments,
     reason = "parking records the complete delivery transition"
@@ -35,7 +35,7 @@ pub(super) fn park_delivery_transition<R: AttemptOwner, J: GraphJournal>(
     handoff: &str,
     head: Option<&str>,
     evidence: &[String],
-    owner: &mut R,
+    _owner: &mut R,
     journal: &mut J,
     checkpoint: &mut GraphCheckpoint,
 ) -> Result<(), GraphError<R::Error, J::Error>> {
@@ -70,9 +70,8 @@ pub(super) fn park_delivery_transition<R: AttemptOwner, J: GraphJournal>(
         "handoff": stored_handoff,
         "evidence": bounded_evidence,
     });
-    let operation_id =
+    let transition_id =
         delivery_operation("delivery-park", "park", &identity).map_err(GraphError::Canonical)?;
-    let transition_id = operation_id.clone();
 
     if let Some(existing) = checkpoint.nodes[node_index].delivery_park.as_ref() {
         if existing.transition_id != transition_id {
@@ -81,63 +80,26 @@ pub(super) fn park_delivery_transition<R: AttemptOwner, J: GraphJournal>(
                 invariant: "one graph node cannot replace a persisted delivery park transition",
             });
         }
-        if existing.request_id.is_some() {
-            if checkpoint.nodes[node_index].state != NodeState::Blocked {
-                checkpoint.nodes[node_index].state = NodeState::Blocked;
-                asks::refresh_wake(checkpoint);
-                journal.save(checkpoint).map_err(GraphError::Journal)?;
-            }
-            return Ok(());
+        if checkpoint.nodes[node_index].state != NodeState::Blocked {
+            checkpoint.nodes[node_index].state = NodeState::Blocked;
+            wake::refresh_wake(checkpoint);
+            journal.save(checkpoint).map_err(GraphError::Journal)?;
         }
-    } else {
-        checkpoint.nodes[node_index].delivery_park = Some(DeliveryParkProgress {
-            transition_id: transition_id.clone(),
-            operation_id: operation_id.clone(),
-            item: item.map(str::to_owned),
-            attempt_key: attempt_key.cloned(),
-            attempt_ref: attempt_ref.map(str::to_owned),
-            reason,
-            handoff: stored_handoff.clone(),
-            head: head.map(str::to_owned),
-            evidence: bounded_evidence.clone(),
-            request_id: None,
-        });
-        checkpoint.nodes[node_index].state = NodeState::Running;
-        asks::refresh_wake(checkpoint);
-        journal.save(checkpoint).map_err(GraphError::Journal)?;
+        return Ok(());
     }
-
-    let request_id = owner
-        .park_delivery(DeliveryParkRequest {
-            transition_id: &transition_id,
-            operation_id: &operation_id,
-            graph_id: &document.graph_id,
-            item,
-            node_id: &node_id,
-            attempt_key,
-            attempt_ref,
-            repository: None,
-            session: document.decision_session.as_deref(),
-            reason,
-            handoff: &stored_handoff,
-            head,
-            evidence: &bounded_evidence,
-        })
-        .map_err(GraphError::Run)?;
-    if let Some(request_id) = request_id {
-        let park = checkpoint.nodes[node_index]
-            .delivery_park
-            .as_mut()
-            .ok_or_else(|| GraphError::BadCheckpoint {
-                node: node_id.clone(),
-                invariant: "delivery park intent must remain persisted until receipt",
-            })?;
-        park.request_id = Some(request_id);
-        checkpoint.nodes[node_index].state = NodeState::Blocked;
-        asks::refresh_wake(checkpoint);
-        journal.save(checkpoint).map_err(GraphError::Journal)?;
-    }
-    Ok(())
+    checkpoint.nodes[node_index].delivery_park = Some(DeliveryParkProgress {
+        transition_id,
+        item: item.map(str::to_owned),
+        attempt_key: attempt_key.cloned(),
+        attempt_ref: attempt_ref.map(str::to_owned),
+        reason,
+        handoff: stored_handoff,
+        head: head.map(str::to_owned),
+        evidence: bounded_evidence,
+    });
+    checkpoint.nodes[node_index].state = NodeState::Blocked;
+    wake::refresh_wake(checkpoint);
+    journal.save(checkpoint).map_err(GraphError::Journal)
 }
 
 pub(super) fn advance_hygiene<R: AttemptOwner, J: GraphJournal>(
@@ -919,7 +881,7 @@ pub(super) fn advance_publish<R: AttemptOwner, J: GraphJournal>(
                     invariant: "publication intent must remain persisted during CI admission",
                 })?
                 .ci_admission_wait = wait.clone();
-            asks::refresh_wake(checkpoint);
+            wake::refresh_wake(checkpoint);
             journal.save(checkpoint).map_err(GraphError::Journal)?;
         }
         let mut wait = wait.ok_or_else(|| GraphError::BadCheckpoint {
@@ -937,7 +899,7 @@ pub(super) fn advance_publish<R: AttemptOwner, J: GraphJournal>(
                     invariant: "publication intent must remain persisted during CI admission",
                 })?
                 .ci_admission_wait = Some(wait.clone());
-            asks::refresh_wake(checkpoint);
+            wake::refresh_wake(checkpoint);
             journal.save(checkpoint).map_err(GraphError::Journal)?;
         }
         let Some(now) = delivery_ci_wait_ready(&wait, wall_now) else {
@@ -966,7 +928,7 @@ pub(super) fn advance_publish<R: AttemptOwner, J: GraphJournal>(
                         invariant: "publication intent must remain persisted during CI admission",
                     })?
                     .ci_admission = Some(admission);
-                asks::refresh_wake(checkpoint);
+                wake::refresh_wake(checkpoint);
                 journal.save(checkpoint).map_err(GraphError::Journal)?;
             }
             None => {
@@ -981,7 +943,7 @@ pub(super) fn advance_publish<R: AttemptOwner, J: GraphJournal>(
                         invariant: "publication intent must remain persisted during CI admission",
                     })?
                     .ci_admission_wait = Some(wait);
-                asks::refresh_wake(checkpoint);
+                wake::refresh_wake(checkpoint);
                 journal.save(checkpoint).map_err(GraphError::Journal)?;
                 return Ok(());
             }
@@ -1277,7 +1239,7 @@ fn advance_adopted_publish<R: AttemptOwner, J: GraphJournal>(
             )?);
             adoption.ci_admission_wait = wait.clone();
             checkpoint.nodes[node_index].set_delivery_adoption(&adoption);
-            asks::refresh_wake(checkpoint);
+            wake::refresh_wake(checkpoint);
             journal.save(checkpoint).map_err(GraphError::Journal)?;
         }
         let mut wait = wait.ok_or_else(|| GraphError::BadCheckpoint {
@@ -1289,7 +1251,7 @@ fn advance_adopted_publish<R: AttemptOwner, J: GraphJournal>(
             wait = start_delivery_ci_wait::<R, J>(document, &node.id, wall_now)?;
             adoption.ci_admission_wait = Some(wait.clone());
             checkpoint.nodes[node_index].set_delivery_adoption(&adoption);
-            asks::refresh_wake(checkpoint);
+            wake::refresh_wake(checkpoint);
             journal.save(checkpoint).map_err(GraphError::Journal)?;
         }
         adoption.ci_admission_wait = Some(wait.clone());
@@ -1315,7 +1277,7 @@ fn advance_adopted_publish<R: AttemptOwner, J: GraphJournal>(
             }
             adoption.ci_admission_wait = Some(wait);
             checkpoint.nodes[node_index].set_delivery_adoption(&adoption);
-            asks::refresh_wake(checkpoint);
+            wake::refresh_wake(checkpoint);
             journal.save(checkpoint).map_err(GraphError::Journal)?;
             return Ok(());
         };

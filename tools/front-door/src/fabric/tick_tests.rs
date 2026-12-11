@@ -4,10 +4,10 @@ use super::*;
 use provenant_fabric_runtime::graph;
 
 #[test]
-fn tick_advances_expired_asks_and_cancelled_graphs_and_skips_future_and_busy_graphs()
+fn tick_advances_due_and_cancelled_graphs_and_skips_future_and_busy_graphs()
 -> Result<(), Box<dyn std::error::Error>> {
     if host_test(
-        "fabric::peer_tests::tick_tests::tick_advances_expired_asks_and_cancelled_graphs_and_skips_future_and_busy_graphs",
+        "fabric::peer_tests::tick_tests::tick_advances_due_and_cancelled_graphs_and_skips_future_and_busy_graphs",
     )? {
         return Ok(());
     }
@@ -18,29 +18,22 @@ fn tick_advances_expired_asks_and_cancelled_graphs_and_skips_future_and_busy_gra
     let project = context.identity.project;
     let clock = SystemClock;
     let now = clock.wall_now()?;
-    let actor = context.identity.inbox.actor.to_string();
-    let seed_at = provenant_core::WallTime::from_micros(now.as_micros() - 120_000_000)?;
-    let seed_clock = provenant_core::TestClock::new(
-        seed_at,
-        provenant_core::MonoTime::from_micros(0),
-    );
     let cancel = CancelToken::new();
     let budget = WaitBudget::cli(clock.mono_now(), 10)?;
-    let inbox = provenant_fabric_runtime::inbox::InboxService::open(
-        &roots.state,
-        &context.identity,
-        &seed_clock,
-        &cancel,
-    )?;
-    let mut seed = super::InboxSeedOwner::new(actor, seed_at, &inbox, &cancel);
-    // IDs sort the busy graph before the due graph, exercising failure isolation.
+    let future = now
+        .checked_add(provenant_core::DurationMicros::from_seconds(3600))
+        .ok_or("future wake")?;
     for id in ["a-busy", "b-due", "c-future", "d-cancelled"] {
         let document: graph::GraphDocument = serde_json::from_value(serde_json::json!({
-            "schema_version":1, "graph_id":id, "decision_session":"chair-session",
-            "nodes":[{"id":"choose", "kind":"decide", "access":"read_only", "decide":{"on_unanswered":"block_dependants",
-                "question":"Ship?", "options":[{"id":"ship","label":"Ship"},{"id":"hold","label":"Hold"}],
-                "default":"hold", "timeout_seconds":60
-            }}]
+            "schema_version":1, "graph_id":id,
+            "nodes":[{"id":"choose","kind":"gate","access":"read_only",
+                "condition":{"type":"budget"}}]
+        }))?;
+        let plan_digest = graph::graph_plan_digest(&document)?.to_string();
+        let mut checkpoint: graph::GraphCheckpoint = serde_json::from_value(serde_json::json!({
+            "schema_version":2, "graph_id":id, "plan_digest":plan_digest,
+            "wake_at": (id == "c-future").then_some(future),
+            "nodes":[{"id":"choose","state":"pending","worktree":null,"attempts":[]}]
         }))?;
         let mut journal =
             graph::FileJournal::open(&roots.state, project, id, budget, &cancel, &clock)?;
@@ -53,25 +46,10 @@ fn tick_advances_expired_asks_and_cancelled_graphs_and_skips_future_and_busy_gra
             directory: rig.project.clone(),
             document: document.clone(),
         })?;
-        seed.at = if id == "c-future" { now } else { seed_at };
-        let mut run = graph::advance_with_budget(
-            &document,
-            &mut seed,
-            &mut journal,
-            &Default::default(),
-            &Default::default(),
-        )?;
-        if id == "b-due" {
-            assert!(run.checkpoint.wake_at.is_some_and(|wake| wake <= now));
-        }
-        if id == "c-future" {
-            assert!(run.checkpoint.wake_at.is_some_and(|wake| wake > now));
-        }
-        assert_eq!(run.checkpoint.nodes[0].state, graph::NodeState::Running);
         if id == "d-cancelled" {
-            run.checkpoint.cancelled = true;
-            journal.save(&run.checkpoint)?;
+            checkpoint.cancelled = true;
         }
+        journal.save(&checkpoint)?;
     }
     let busy = graph::FileJournal::open(&roots.state, project, "a-busy", budget, &cancel, &clock)?;
     let resolved = crate::roots::Resolved {
@@ -88,14 +66,12 @@ fn tick_advances_expired_asks_and_cancelled_graphs_and_skips_future_and_busy_gra
     let due = graph::FileJournal::read_checkpoint(&roots.state, project, "b-due")?
         .ok_or("missing due graph")?;
     assert_eq!(due.nodes[0].state, graph::NodeState::Succeeded);
-    // The deadline took the default; the checkpoint keeps the verdict, not the link.
-    assert!(due.asks.is_empty());
     assert_eq!(
         due.nodes[0]
             .outputs
             .as_ref()
             .and_then(|outputs| outputs.verdict.as_deref()),
-        Some("hold")
+        Some("PASS")
     );
     assert!(due.wake_at.is_none());
     let cancelled = graph::FileJournal::read_checkpoint(&roots.state, project, "d-cancelled")?
@@ -108,7 +84,7 @@ fn tick_advances_expired_asks_and_cancelled_graphs_and_skips_future_and_busy_gra
     for id in ["a-busy", "c-future"] {
         let checkpoint = graph::FileJournal::read_checkpoint(&roots.state, project, id)?
             .ok_or("missing graph")?;
-        assert_eq!(checkpoint.nodes[0].state, graph::NodeState::Running);
+        assert_eq!(checkpoint.nodes[0].state, graph::NodeState::Pending);
     }
     // Restart picks up a previously busy journal once its existing owner exits.
     drop(busy);
@@ -121,8 +97,8 @@ fn tick_advances_expired_asks_and_cancelled_graphs_and_skips_future_and_busy_gra
     Ok(())
 }
 
-/// Seed a graph whose nodes have settled but which still carries an open ask,
-/// so tick discovers it with a missing worktree.
+/// Seed a graph whose nodes have settled but which still carries a queued
+/// steer, so tick discovers it with a missing worktree.
 fn seed_settled_missing_graph(
     roots: &provenant_core::Roots,
     project: provenant_core::ProjectId,
@@ -133,17 +109,40 @@ fn seed_settled_missing_graph(
     use provenant_fabric_runtime::graph::{self, GraphJournal, NodeState};
 
     let document: graph::GraphDocument = serde_json::from_value(serde_json::json!({
-        "schema_version":1, "graph_id":id, "decision_session":"chair-session",
-        "nodes":[{"id":"choose","kind":"decide","access":"read_only","decide":{"on_unanswered":"block_dependants",
-            "question":"Ship?", "options":[{"id":"ship","label":"Ship"},{"id":"hold","label":"Hold"}],
-            "default":"hold", "timeout_seconds":60}}]
+        "schema_version":1, "graph_id":id,
+        "nodes":[{"id":"choose","access":"read_only","prompt":"work",
+            "route":{"adapter":"fixture","model":"fixture/model"}}]
     }))?;
     let plan_digest = graph::graph_plan_digest(&document)?.to_string();
-    let checkpoint: graph::GraphCheckpoint = serde_json::from_value(serde_json::json!({
+    let mut checkpoint: graph::GraphCheckpoint = serde_json::from_value(serde_json::json!({
         "schema_version":2, "graph_id":id, "plan_digest":plan_digest,
-        "asks":[{"ask_id":"ask","kind":"decide","node":"choose","session":"chair","request":"hrq-ask"}],
         "nodes":[{"id":"choose","state":node_state,"worktree":null,"attempts":[]}]
     }))?;
+    // A queued steer keeps the graph pending without any live work.
+    let work_key = provenant_records::WorkKey::new(project, id, "choose", 1)?;
+    let operation = provenant_core::OperationId::parse("seed-steer")?;
+    checkpoint
+        .pending_steers
+        .enqueue(
+            operation.to_string(),
+            graph::PendingGraphSteer {
+                operation_id: operation,
+                caller_operation_id: None,
+                work_key: work_key.clone(),
+                graph_context: provenant_fabric_runtime::control::GraphSteerContext {
+                    launch_actor: provenant_core::ActorId::from_bytes([2; 16]),
+                    launch_operation: provenant_core::OperationId::parse("seed-launch")?,
+                    origin_work_key: work_key,
+                },
+                requester_host: provenant_core::HostId::from_bytes([1; 16]),
+                requester_agent: "chair".into(),
+                requester_actor: provenant_core::ActorId::from_bytes([2; 16]),
+                text: "continue".into(),
+                now: false,
+                refusal: None,
+            },
+        )
+        .map_err(|_| "seed pending steer")?;
     let clock = SystemClock;
     let cancel = CancelToken::new();
     let mut journal = graph::FileJournal::open(
@@ -206,7 +205,6 @@ fn tick_auto_settles_finished_graphs_with_removed_worktrees()
     let ok = graph::FileJournal::read_checkpoint(&roots.state, project, "settled-ok")?
         .ok_or("settled graph")?;
     assert!(!ok.cancelled);
-    assert!(ok.asks.is_empty());
     let ok_run = graph_snapshot(ok);
     assert_eq!(ok_run.status, graph::GraphStatus::Complete);
     assert_eq!(ok_run.outcome, Some(graph::GraphOutcome::Succeeded));
@@ -218,7 +216,6 @@ fn tick_auto_settles_finished_graphs_with_removed_worktrees()
         bad.cancel_reason.as_deref(),
         Some("worktree removed after settlement")
     );
-    assert!(bad.asks.is_empty());
     let bad_run = graph_snapshot(bad);
     assert_eq!(bad_run.status, graph::GraphStatus::Cancelled);
     assert_eq!(bad_run.outcome, None);
@@ -287,7 +284,7 @@ fn live_custody_lease_blocks_auto_settlement()
     );
     let checkpoint = graph::FileJournal::read_checkpoint(&roots.state, project, id)?
         .ok_or("held graph")?;
-    assert!(!checkpoint.asks.is_empty());
+    assert!(checkpoint.pending_steers.has_pending());
     assert!(!checkpoint.cancelled);
     Ok(())
 }

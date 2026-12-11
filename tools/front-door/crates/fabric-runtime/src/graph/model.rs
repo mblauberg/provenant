@@ -384,9 +384,6 @@ pub struct GraphDocument {
     /// A graph may open one PR after all its nodes succeed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivery: Option<provenant_records::run::DeliveryMode>,
-    /// Inbox session for pause asks and decide nodes without their own.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub decision_session: Option<String>,
     pub schema_version: u64,
     pub graph_id: String,
     pub nodes: Vec<GraphNode>,
@@ -1046,8 +1043,6 @@ pub struct GraphNode {
     pub acceptance_checks: Vec<String>,
     #[serde(default, rename = "loop", skip_serializing_if = "Option::is_none")]
     pub loop_body: Option<LoopSpec>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub decide: Option<DecideSpec>,
     /// Continue this upstream writer's delivery branch in its worktree. The
     /// host fast-forward pushes the node's commits to that branch only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1092,9 +1087,6 @@ pub struct GraphNode {
     /// Allow dependants to proceed after this node fails or is blocked.
     #[serde(default, skip_serializing_if = "is_false")]
     pub advisory: bool,
-    /// This decide node is the host-owned repair-scope approval barrier.
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub repair_scope_gate: bool,
     /// An explicitly detached child may outlive parent cancellation.
     #[serde(default, skip_serializing_if = "is_false")]
     pub detached: bool,
@@ -1206,7 +1198,6 @@ impl GraphNode {
                 Some(GateCondition::Verdict { expected, .. }) => expected.len(),
                 _ => 0,
             })
-            .saturating_add(self.decide.as_ref().map_or(0, |spec| spec.question.len()))
     }
 }
 
@@ -1523,7 +1514,6 @@ pub enum NodeKind {
     Adjudicate,
     Gate,
     Loop,
-    Decide,
     Land,
     Hygiene,
     Publish,
@@ -1578,6 +1568,13 @@ pub enum GateCondition {
         #[serde(flatten)]
         extra: provenant_records::ExtraFields,
         target: CiTarget,
+    },
+    /// Host-evaluated repair scope: passes only when the design node's parsed
+    /// repair design stays within scope and opens no one-way door. A failure
+    /// settles the node blocked with an owner decision.
+    RepairScope {
+        #[serde(flatten)]
+        extra: provenant_records::ExtraFields,
     },
 }
 
@@ -1851,8 +1848,6 @@ pub struct NodeOutputs {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handoff: Option<provenant_records::handoff::Handoff>,
     pub schema_version: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub decide_outcome: Option<DecideOutcome>,
     pub result: Option<ResultOutput>,
     pub verdict: Option<String>,
     pub findings: Vec<Finding>,
@@ -1911,27 +1906,6 @@ pub struct NodeOutputs {
     /// when no handoff was declared or it lists no items.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remaining: Option<Vec<String>>,
-}
-
-/// Durable result of a decide request. `Unanswered` structurally carries no option.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum DecideOutcome {
-    Answered { option: String, actor: String },
-    AnsweredByDefault { option: String },
-    AnsweredByPolicy { option: String, rule: String },
-    Unanswered,
-}
-
-impl DecideOutcome {
-    pub fn option(&self) -> Option<&str> {
-        match self {
-            Self::Answered { option, .. }
-            | Self::AnsweredByDefault { option }
-            | Self::AnsweredByPolicy { option, .. } => Some(option),
-            Self::Unanswered => None,
-        }
-    }
 }
 
 /// A durable hygiene intent and its bounded result for one graph node.
@@ -2043,11 +2017,10 @@ impl DeliveryCiAdmission {
     }
 }
 
-/// A durable park intent, completed when the inbox returns its request ID.
+/// A durable park intent, complete once it is saved.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeliveryParkProgress {
     pub transition_id: String,
-    pub operation_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub item: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2057,7 +2030,6 @@ pub struct DeliveryParkProgress {
     pub handoff: String,
     pub head: Option<String>,
     pub evidence: Vec<String>,
-    pub request_id: Option<provenant_core::HumanRequestId>,
 }
 
 /// Typed review evidence retained when a read-only review lane settles.
@@ -2205,8 +2177,6 @@ impl ReviewRetryState {
 #[serde(deny_unknown_fields)]
 pub struct DeliveryReviewDisposition {
     pub operation_id: provenant_core::OperationId,
-    pub request_id: provenant_core::HumanRequestId,
-    pub answer_id: provenant_core::HumanAnswerId,
     pub head: provenant_core::GitOid,
     pub reason: String,
 }
@@ -2311,19 +2281,9 @@ pub struct GraphCheckpoint {
     pub settlements: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extensions: Vec<String>,
-    /// Links to the inbox requests raised by loops, decide nodes, lands and
-    /// pauses, by ask ID. The inbox holds the question and the answer.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub asks: Vec<AskLink>,
-    /// Actor every ask is raised under, recorded before the first ask.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ask_actor: Option<String>,
-    /// Earliest ask, running gate, launch retry or custody re-observation wake.
+    /// Earliest running gate, launch retry or custody re-observation wake.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wake_at: Option<provenant_core::WallTime>,
-    /// Pause asks raised so far, which numbers the next one.
-    #[serde(default, skip_serializing_if = "is_zero_u64")]
-    pub pause_asks: u64,
     /// Warnings about ignored document limit overrides.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub limit_notes: Vec<String>,
@@ -2385,7 +2345,6 @@ impl std::fmt::Display for PlanFailureFact {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum NodeDecisionCause {
     LoopPaused,
-    LoopAskClosed,
     InvalidLoopDecision,
     PlanExpansionPaused {
         active: bool,
@@ -2404,7 +2363,6 @@ impl NodeDecisionCause {
     pub(super) fn from_pause(cause: PauseCause) -> Option<Self> {
         match cause {
             PauseCause::LoopPaused => Some(Self::LoopPaused),
-            PauseCause::LoopAskClosed => Some(Self::LoopAskClosed),
             PauseCause::InvalidLoopDecision => Some(Self::InvalidLoopDecision),
             _ => None,
         }
@@ -2473,9 +2431,6 @@ pub struct NodeProgress {
     pub settled_dependency_snapshots: std::collections::BTreeMap<String, NodeProgress>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub new_worktree_base: Option<String>,
-    /// The host has notified the owner about the repair-scope decision.
-    #[serde(default, skip_serializing_if = "not_delivered")]
-    pub owner_notified: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry: Option<RetryAllowance>,
     #[serde(default, skip_serializing_if = "is_zero_u64")]

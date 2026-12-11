@@ -8,8 +8,7 @@ pub(in crate::graph) fn validate_progress(
     positions: &BTreeMap<String, usize>,
     queue: bool,
 ) -> Result<(), ()> {
-    if checkpoint.ask_actor.is_none()
-        || !progress.attempts.is_empty()
+    if !progress.attempts.is_empty()
         || progress.gate.is_some() && !repair::is_repair(node)
         || progress.advance_note.is_some()
     {
@@ -20,17 +19,6 @@ pub(in crate::graph) fn validate_progress(
         .iter()
         .filter(|n| n.round.as_ref().is_some_and(|r| r.loop_id == node.id))
         .collect();
-    let max_round = body
-        .iter()
-        .filter_map(|n| n.round.as_ref().map(|r| r.round))
-        .max()
-        .unwrap_or(0);
-    if checkpoint.asks.iter().any(|ask| {
-        ask.node.as_deref() == Some(node.id.as_str())
-            && ask.rounds.is_none_or(|rounds| rounds > max_round)
-    }) {
-        return Err(());
-    }
 
     let clean = repair::clean_start(node, plan, checkpoint, positions);
     let escalated = repair::escalation(node, plan, checkpoint, positions);
@@ -50,23 +38,17 @@ pub(in crate::graph) fn validate_progress(
         let expected = repair::terminal_outputs(node, checkpoint, positions, plan, passed);
         progress.outputs == Some(expected)
     };
-    let park_pending = queue
-        && progress.delivery_park.as_ref().is_some_and(|park| {
-            park.reason == provenant_records::graph::ParkReason::LoopExhausted
-                && park.request_id.is_none()
-        });
-    let park_received = queue
-        && progress.delivery_park.as_ref().is_some_and(|park| {
-            park.reason == provenant_records::graph::ParkReason::LoopExhausted
-                && park.request_id.is_some()
-        });
+    let parked = queue
+        && progress
+            .delivery_park
+            .as_ref()
+            .is_some_and(|park| park.reason == provenant_records::graph::ParkReason::LoopExhausted);
     let park_valid = match progress.delivery_park.as_ref() {
         None => true,
         Some(park) => {
             queue
                 && park.reason == provenant_records::graph::ParkReason::LoopExhausted
-                && (park.request_id.is_none() && progress.state == NodeState::Running
-                    || park.request_id.is_some() && progress.state == NodeState::Blocked)
+                && progress.state == NodeState::Blocked
         }
     };
     let valid = match progress.state {
@@ -82,7 +64,7 @@ pub(in crate::graph) fn validate_progress(
                 && matches_output(false)
         }
         NodeState::Pending => progress.outputs.is_none(),
-        NodeState::Blocked if park_received => matches_output(false),
+        NodeState::Blocked if parked => matches_output(false),
         NodeState::Blocked | NodeState::Skipped => {
             progress.outputs.is_none()
                 && node.depends_on.iter().any(|parent| {
@@ -92,7 +74,7 @@ pub(in crate::graph) fn validate_progress(
                     )
                 })
         }
-        NodeState::Running => park_pending && settled && matches_output(false),
+        NodeState::Running => progress.delivery_park.is_none() && settled && matches_output(false),
     };
     let valid = valid
         && park_valid
@@ -331,127 +313,10 @@ pub(in crate::graph) fn settle<R: AttemptOwner, J: GraphJournal>(
             ));
         }
         refresh_pause(checkpoint);
-        let Some(session) = &spec.decision_session else {
-            journal.save(checkpoint).map_err(GraphError::Journal)?;
-            return Ok(None);
-        };
-        let ask_id = format!(
-            "{}.rounds-{rounds}{}",
-            node.id,
-            asks::retry_suffix(&checkpoint.nodes[index])
-        );
-        let paused = format!(
-            "loop {} exhausted after {rounds} rounds; stop, extend or accept as is",
-            node.id
-        );
-        if asks::withdrawn(checkpoint, &node.id) {
-            return ask_closed(index, &node.id, rounds, checkpoint, journal);
-        }
-        let position = match checkpoint.asks.iter().position(|ask| ask.ask_id == ask_id) {
-            Some(position) => position,
-            None => {
-                let mut request = asks::loop_ask(&checkpoint.graph_id, &node.id, rounds, session);
-                request.ask_id = ask_id.clone();
-                match asks::file(checkpoint, owner, journal, &request) {
-                    Ok((_, true)) => {
-                        // The request was closed with no answer. Another
-                        // decision comes through graph resume.
-                        return ask_closed(index, &node.id, rounds, checkpoint, journal);
-                    }
-                    Ok((link, false)) => {
-                        checkpoint.asks.push(link);
-                        checkpoint.asks.len() - 1
-                    }
-                    Err(GraphError::Run(error)) => {
-                        pause_invalid_decision(
-                            checkpoint,
-                            &node.id,
-                            &format!("inbox unavailable: {error}"),
-                            journal,
-                        )?;
-                        return Ok(None);
-                    }
-                    Err(error) => return Err(error),
-                }
-            }
-        };
         journal.save(checkpoint).map_err(GraphError::Journal)?;
-        match asks::poll(checkpoint, position, owner) {
-            Ok(reply) => {
-                checkpoint.nodes[index].loop_pause_code = Some("loop_paused".into());
-                checkpoint.nodes[index].loop_cause = Some(NodeDecisionCause::LoopPaused);
-                checkpoint.nodes[index].loop_pause = Some(paused);
-                refresh_pause(checkpoint);
-                let Some(reply) = reply else {
-                    journal.save(checkpoint).map_err(GraphError::Journal)?;
-                    return Ok(None);
-                };
-                // The inbox keeps the answer, so a crash replays this read.
-                let answer = asks::answered(reply);
-                return apply(&node.id, rounds, &answer, checkpoint, journal);
-            }
-            Err(error) => {
-                pause_invalid_decision(
-                    checkpoint,
-                    &node.id,
-                    &format!("inbox unavailable: {error}"),
-                    journal,
-                )?;
-                return Ok(None);
-            }
-        }
+        return Ok(None);
     }
     Ok(None)
-}
-
-/// The ask for an exhausted loop was closed without an answer.
-fn ask_closed<R: Error + 'static, J: GraphJournal>(
-    index: usize,
-    node: &str,
-    rounds: usize,
-    checkpoint: &mut GraphCheckpoint,
-    journal: &mut J,
-) -> Result<Option<String>, GraphError<R, J::Error>> {
-    if checkpoint.nodes[index].loop_cause != Some(NodeDecisionCause::LoopAskClosed) {
-        checkpoint.nodes[index].loop_pause_code = Some("loop_ask_closed".into());
-        checkpoint.nodes[index].loop_cause = Some(NodeDecisionCause::LoopAskClosed);
-        checkpoint.nodes[index].loop_pause = Some(format!(
-            "loop {node} exhausted after {rounds} rounds; ask closed; use graph resume --extend loop.{node}.rounds=N or --extend loop.{node}.decision=stop|accept"
-        ));
-        refresh_pause(checkpoint);
-        journal.save(checkpoint).map_err(GraphError::Journal)?;
-    }
-    Ok(None)
-}
-
-/// Turn a recorded loop answer into its extension, or pause on a bad one.
-fn apply<R: Error + 'static, J: GraphJournal>(
-    node: &str,
-    rounds: usize,
-    answer: &asks::Answer,
-    checkpoint: &mut GraphCheckpoint,
-    journal: &mut J,
-) -> Result<Option<String>, GraphError<R, J::Error>> {
-    let extension = match &answer.rejected {
-        Some(reason) => Err(reason.clone()),
-        None => LoopDecision::parse(answer.option.as_deref(), answer.text.as_deref())
-            .map_err(|error| error.to_string())
-            .and_then(|decision| match decision {
-                LoopDecision::Stop => Ok(format!("loop.{node}.decision=stop")),
-                LoopDecision::Accept => Ok(format!("loop.{node}.decision=accept")),
-                LoopDecision::Extend { rounds: extra } => rounds
-                    .checked_add(extra)
-                    .map(|total| format!("loop.{node}.rounds={total}"))
-                    .ok_or_else(|| "loop extension cannot overflow".to_owned()),
-            }),
-    };
-    match extension {
-        Ok(extension) => Ok(Some(extension)),
-        Err(reason) => {
-            pause_invalid_decision(checkpoint, node, &reason, journal)?;
-            Ok(None)
-        }
-    }
 }
 
 /// A rejected immutable answer remains inspectable; explicit resume can resolve it.
@@ -549,13 +414,12 @@ pub(in crate::graph) fn refresh_pause(checkpoint: &mut GraphCheckpoint) {
         .iter()
         .filter_map(|n| n.loop_pause.as_deref())
         .collect();
-    if checkpoint.pause.is_none() || asks::loop_pause(checkpoint) {
+    if checkpoint.pause.is_none() || loop_pause(checkpoint) {
         let cause = checkpoint
             .nodes
             .iter()
             .filter_map(|node| node.loop_cause.as_ref())
             .find_map(|cause| match cause {
-                NodeDecisionCause::LoopAskClosed => Some(PauseCause::LoopAskClosed),
                 NodeDecisionCause::InvalidLoopDecision => Some(PauseCause::InvalidLoopDecision),
                 NodeDecisionCause::LoopPaused
                 | NodeDecisionCause::PlanExpansionPaused { .. }
@@ -569,4 +433,11 @@ pub(in crate::graph) fn refresh_pause(checkpoint: &mut GraphCheckpoint) {
             checkpoint.set_pause(cause, &reason);
         }
     }
+}
+
+fn loop_pause(checkpoint: &GraphCheckpoint) -> bool {
+    checkpoint
+        .pause_cause()
+        .and_then(NodeDecisionCause::from_pause)
+        .is_some()
 }

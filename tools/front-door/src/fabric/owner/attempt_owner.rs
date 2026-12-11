@@ -409,15 +409,6 @@ impl provenant_fabric_runtime::graph::AttemptOwner for BoundGraphOwner<'_> {
         ))
     }
 
-    fn decide_timeout(
-        &self,
-    ) -> Result<provenant_fabric_runtime::graph::DecideTimeout, Self::Error> {
-        Ok(provenant_fabric_runtime::graph::DecideTimeout {
-            seconds: self.factory.context.config.graph.decide_timeout_seconds,
-            source: self.factory.context.graph_decide_timeout_source,
-        })
-    }
-
     fn admission_timeout_seconds(&self) -> Option<u64> {
         if let Some(budget) = self.writer_launch_budget {
             return Some(
@@ -1230,90 +1221,6 @@ impl provenant_fabric_runtime::graph::AttemptOwner for BoundGraphOwner<'_> {
         )
         .map_err(|error| FacadeError::io(format!("release delivery CI lease: {error}")))
     }
-    fn park_delivery(
-        &mut self,
-        request: provenant_fabric_runtime::graph::DeliveryParkRequest<'_>,
-    ) -> Result<Option<provenant_core::HumanRequestId>, Self::Error> {
-        use provenant_fabric_runtime::inbox::{InboxResult, delivery_park};
-        use provenant_records::inbox::RequestWork;
-
-        let attempt_id = request
-            .attempt_ref
-            .map(|reference| {
-                reference
-                    .split_once('/')
-                    .ok_or(FacadeError::StateCorrupt)?
-                    .1
-                    .parse::<provenant_core::AttemptId>()
-                    .map_err(|_| FacadeError::StateCorrupt)
-            })
-            .transpose()?;
-        let repository = if let Some(repository) = request.repository {
-            PathBuf::from(repository)
-        } else {
-            provenant_os::git::repository_path(
-                &self.factory.context.project_root,
-                provenant_os::git::RepositoryPath::CommonDir,
-            )
-            .map_err(|_| FacadeError::io("locate delivery park repository"))?
-        };
-        let repository = provenant_records::AbsolutePath::new(&repository)
-            .map_err(|_| FacadeError::StateCorrupt)?;
-        let session = request
-            .session
-            .map(str::to_owned)
-            .or_else(|| {
-                provenant_workflow::session::chair_session_for(
-                    &self.factory.context.roots.state,
-                    self.factory.context.identity.project,
-                    self.factory.context.identity.inbox.actor,
-                )
-                .map(|session| session.as_str().to_owned())
-            })
-            .ok_or(FacadeError::StateCorrupt)?;
-        let work = RequestWork {
-            extra: Default::default(),
-            graph: request.graph_id.to_owned(),
-            node: Some(request.node_id.to_owned()),
-            attempt_id,
-            repository: Some(repository),
-            head: request
-                .head
-                .map(str::parse::<provenant_core::GitOid>)
-                .transpose()
-                .map_err(|_| FacadeError::StateCorrupt)?,
-        };
-        let input = delivery_park(
-            session,
-            request
-                .operation_id
-                .parse()
-                .map_err(|_| FacadeError::StateCorrupt)?,
-            work,
-            request.item,
-            request.attempt_key,
-            request.reason,
-            request.handoff,
-            request.evidence,
-        )
-        .map_err(|error| graph_ask_refused(request.transition_id, &error))?;
-        let cancel = self.cancel;
-        graph_ask_with(
-            self.factory,
-            cancel,
-            &self.actor(),
-            request.transition_id,
-            |service| {
-                let InboxResult::Saved { receipt } = service
-                    .execute(input, cancel)
-                    .map_err(|error| graph_ask_refused(request.transition_id, &error))?
-                else {
-                    return Err(FacadeError::StateCorrupt);
-                };
-                Ok(Some(receipt.request_id))
-            },
-        )
-    }
     fn validate_expansion(
         &mut self,
         document: &provenant_fabric_runtime::graph::GraphDocument,
@@ -1340,65 +1247,6 @@ impl provenant_fabric_runtime::graph::AttemptOwner for BoundGraphOwner<'_> {
             }
         }
         Ok(())
-    }
-    fn file_ask(
-        &mut self,
-        filing: provenant_fabric_runtime::graph::AskFiling<'_>,
-    ) -> Result<provenant_fabric_runtime::graph::AskFiled, Self::Error> {
-        let cancel = self.cancel;
-        graph_ask_with(
-            self.factory,
-            cancel,
-            filing.actor,
-            &filing.ask.ask_id,
-            |service| graph_ask_file(service, &filing, cancel),
-        )
-    }
-    fn node_ask(
-        &mut self,
-        scope: provenant_fabric_runtime::graph::AskScope<'_>,
-    ) -> Result<Option<provenant_fabric_runtime::graph::AskReply>, Self::Error> {
-        let cancel = self.cancel;
-        graph_ask_with(
-            self.factory,
-            cancel,
-            scope.actor,
-            &scope.ask.ask_id,
-            |service| graph_ask_poll(service, &scope, cancel),
-        )
-    }
-    fn notify_owner(
-        &mut self,
-        filing: provenant_fabric_runtime::graph::AskFiling<'_>,
-    ) -> Result<bool, Self::Error> {
-        use provenant_fabric_runtime::inbox::InboxResult;
-        let cancel = self.cancel;
-        let input = graph_notification_input(&filing)?;
-        graph_ask_with(
-            self.factory,
-            cancel,
-            filing.actor,
-            &filing.ask.ask_id,
-            |service| {
-                let result = service
-                    .execute(input, cancel)
-                    .map_err(|error| graph_ask_refused(&filing.ask.ask_id, &error))?;
-                Ok(matches!(result, InboxResult::Saved { .. }))
-            },
-        )
-    }
-    fn close_node_ask(
-        &mut self,
-        scope: provenant_fabric_runtime::graph::AskScope<'_>,
-    ) -> Result<(), Self::Error> {
-        let cancel = self.cancel;
-        graph_ask_with(
-            self.factory,
-            cancel,
-            scope.actor,
-            &scope.ask.ask_id,
-            |service| graph_ask_close(service, &scope, cancel),
-        )
     }
     fn wall_now(&self) -> Option<provenant_core::WallTime> {
         self.factory.clock.wall_now().ok()

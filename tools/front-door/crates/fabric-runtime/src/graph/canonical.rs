@@ -143,9 +143,8 @@ mod tests {
         let digest = super::super::journal::plan_digest(&plan)
             .expect("plan digest")
             .to_string();
-        let mut checkpoint = super::super::transitions::initial_checkpoint(
-            &document, &plan, digest, None, None, None,
-        );
+        let mut checkpoint =
+            super::super::transitions::initial_checkpoint(&document, &plan, digest, None, None);
         let library = super::super::template::TemplateLibrary::bundled();
         let resolvers = std::collections::BTreeMap::new();
         let patch = super::super::patch::Patch {

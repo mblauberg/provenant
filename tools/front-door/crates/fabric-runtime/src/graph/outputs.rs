@@ -371,7 +371,6 @@ pub(super) fn make_outputs_with_upstream(
         publication: None,
         handoff: report_handoff,
         schema_version: 2,
-        decide_outcome: None,
         result,
         verdict: verdict.map(|value| bounded(&value, OUTPUT_FIELD_BYTES)),
         findings,

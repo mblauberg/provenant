@@ -563,13 +563,7 @@ fn graph_setting_origins_distinguish_domain_default_from_explicit_same_value()
     let default =
         provenant_config::load_with_domains::<&[u8], _>(&roots, None, &crate::domains::SECTIONS)?;
     assert_eq!(super::prompt_limit_source(&default.origins), Layer::Default);
-    assert_eq!(
-        super::decide_timeout_source(&default.origins),
-        Layer::Default
-    );
     let configured = b"schema_version = 1
-[domains.fabric.graph]
-decide_timeout_seconds = 300
 [domains.fabric.graph.limits]
 node_prompt_bytes = 262144
 ";
@@ -583,7 +577,6 @@ node_prompt_bytes = 262144
         default.domains.fabric.graph.limits.node_prompt_bytes
     );
     assert_eq!(super::prompt_limit_source(&resolved.origins), Layer::Host);
-    assert_eq!(super::decide_timeout_source(&resolved.origins), Layer::Host);
     Ok(())
 }
 #[test]

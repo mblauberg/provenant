@@ -839,7 +839,7 @@ fn subtree_stop_clears_a_launch_retry_wake_when_no_process_was_accepted() {
         false,
     )
     .unwrap();
-    asks::refresh_wake(&mut checkpoint);
+    wake::refresh_wake(&mut checkpoint);
     assert!(checkpoint.wake_at.is_some());
     let effect =
         cancel_node_subtree(&document, &mut checkpoint, "work", Some("chair stop")).unwrap();
@@ -2864,8 +2864,6 @@ fn retry_of_launch_blocked_writer_starts_a_new_attempt_in_the_same_worktree() {
 fn expansion_review_disposition_uses_declared_wire_fields() {
     let disposition = DeliveryReviewDisposition {
         operation_id: provenant_core::OperationId::parse("review-disposition-op").unwrap(),
-        request_id: provenant_core::HumanRequestId::from_bytes([5; 16]),
-        answer_id: provenant_core::HumanAnswerId::from_bytes([6; 16]),
         head: "0123456789abcdef0123456789abcdef01234567".parse().unwrap(),
         reason: "reviewed exact head".into(),
     };

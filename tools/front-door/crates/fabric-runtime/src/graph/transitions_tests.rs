@@ -19,7 +19,7 @@ fn fixture() -> (
         })).unwrap();
     let limits = crate::config::GraphLimits::default();
     let (plan, positions) = validate_flat_plan(&document, &limits).unwrap();
-    let checkpoint = initial_checkpoint(&document, &plan, "digest".into(), None, None, None);
+    let checkpoint = initial_checkpoint(&document, &plan, "digest".into(), None, None);
     (plan, positions, checkpoint, limits)
 }
 
@@ -47,7 +47,7 @@ fn delivery_loop_fixture() -> (
     let limits = crate::config::GraphLimits::default();
     let expanded = loops::expand(&document, &[], &limits).unwrap();
     let (plan, positions) = validate_flat_plan(&expanded, &limits).unwrap();
-    let checkpoint = initial_checkpoint(&expanded, &plan, "digest".into(), None, None, None);
+    let checkpoint = initial_checkpoint(&expanded, &plan, "digest".into(), None, None);
     (plan, positions, checkpoint, limits)
 }
 
@@ -362,7 +362,7 @@ fn shared_worktree_writer_is_admitted_while_sibling_runs() {
         ..Default::default()
     };
     let (plan, positions) = validate_flat_plan(&document, &limits).unwrap();
-    let mut checkpoint = initial_checkpoint(&document, &plan, "digest".into(), None, None, None);
+    let mut checkpoint = initial_checkpoint(&document, &plan, "digest".into(), None, None);
     let budget = crate::config::GraphBudget::default();
     let policy = provenant_records::policy::Policy::default();
 
@@ -506,7 +506,7 @@ fn review_settlement_records_subject_head_separately_from_base() {
     .unwrap();
     let limits = crate::config::GraphLimits::default();
     let (plan, positions) = validate_flat_plan(&document, &limits).unwrap();
-    let mut checkpoint = initial_checkpoint(&document, &plan, "digest".into(), None, None, None);
+    let mut checkpoint = initial_checkpoint(&document, &plan, "digest".into(), None, None);
     let key = start(&plan, &positions, &mut checkpoint, &limits);
 
     let mut capture = crate::result_capture::ResultCapture::new(None);
@@ -626,8 +626,7 @@ fn writer_stop_code_follows_the_projected_outcome() {
             Some("waiting on owner"),
         ),
     ] {
-        let mut checkpoint =
-            initial_checkpoint(&document, &plan, "digest".into(), None, None, None);
+        let mut checkpoint = initial_checkpoint(&document, &plan, "digest".into(), None, None);
         let _ = start(&plan, &positions, &mut checkpoint, &limits);
         checkpoint.nodes[0].source_commit = Some(base.into());
         let result = handoff.map(|handoff| {
@@ -729,8 +728,7 @@ fn inline_implement_pushed_head_and_done_handoff_unblock_dependants() {
         (Some(provenant_records::run::SettlementClass::Failed), false),
         (None, false),
     ] {
-        let mut checkpoint =
-            initial_checkpoint(&document, &plan, "digest".into(), None, None, None);
+        let mut checkpoint = initial_checkpoint(&document, &plan, "digest".into(), None, None);
         let _ = start(&plan, &positions, &mut checkpoint, &limits);
         checkpoint.nodes[0].source_commit = Some(base.into());
         apply_attempt_observation(
@@ -944,7 +942,7 @@ fn sealed_cause_lands_on_the_attempt_and_the_code_comes_from_the_outcome() {
     .unwrap();
     let limits = crate::config::GraphLimits::default();
     let (plan, positions) = validate_flat_plan(&document, &limits).unwrap();
-    let mut checkpoint = initial_checkpoint(&document, &plan, "digest".into(), None, None, None);
+    let mut checkpoint = initial_checkpoint(&document, &plan, "digest".into(), None, None);
     start(&plan, &positions, &mut checkpoint, &limits);
     apply_attempt_observation(
         &plan,

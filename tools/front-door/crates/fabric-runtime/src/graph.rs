@@ -18,8 +18,8 @@ use std::ffi::{OsStr, OsString};
 use std::io::Read;
 use thiserror::Error;
 
-mod asks;
 mod ci;
+mod wake;
 pub use ci::{CiFailedCheck, CiTarget, ConflictEvidence, ConflictObservation, ConflictState};
 mod budget;
 mod candidate;
@@ -99,8 +99,6 @@ pub use validation::minimum_schema_version;
 pub use when::WhenTerm;
 #[cfg(test)]
 mod admission_tests;
-#[cfg(test)]
-mod ask_link_tests;
 #[cfg(test)]
 mod cutover_followup_invariants;
 #[cfg(test)]
@@ -232,13 +230,9 @@ mod file_tests;
 #[cfg(test)]
 #[path = "graph/graph_tests.rs"]
 mod tests;
-pub use asks::{
-    AskFiled, AskFiling, AskKind, AskLink, AskOption, AskReply, AskRequest, AskScope, DecideSpec,
-    DecideTimeout, UnansweredDisposition, close_resolved_asks, loop_ask,
-};
 pub use composites::CompositeSpec;
 pub use land::{LandAuthority, LandObservation, LandRecord, LandRequest, LandSpec};
-pub use loops::{InvalidLoopDecision, LoopDecision, LoopRound, LoopSpec};
+pub use loops::{LoopRound, LoopSpec};
 pub use patch::{
     Admitted, LiveGraph, Patch, PatchContext, PatchError, PatchRecord, TemplateUse, admit_patch,
 };
@@ -468,26 +462,6 @@ pub struct PublicationRequest<'a> {
     pub handoff: Option<&'a str>,
 }
 
-/// Persisted input to one parking transition. The host files an inbox request
-/// with `operation_id`, whose immutable payload includes every field here.
-pub struct DeliveryParkRequest<'a> {
-    pub transition_id: &'a str,
-    pub operation_id: &'a str,
-    pub graph_id: &'a str,
-    /// The queue lane supplies a sealed tracker item when it exists. Until
-    /// then the inbox request identifies the graph separately.
-    pub item: Option<&'a str>,
-    pub node_id: &'a str,
-    pub attempt_key: Option<&'a AttemptKey>,
-    pub attempt_ref: Option<&'a str>,
-    pub repository: Option<&'a str>,
-    pub session: Option<&'a str>,
-    pub reason: provenant_records::graph::ParkReason,
-    pub handoff: &'a str,
-    pub head: Option<&'a str>,
-    pub evidence: &'a [String],
-}
-
 /// Parameters for one nonblocking delivery CI admission attempt.
 pub struct DeliveryCiRequest<'a> {
     pub graph_id: &'a str,
@@ -606,14 +580,6 @@ pub trait AttemptOwner {
     /// Maximum time to admit a launch, measured from its first submission.
     fn admission_timeout_seconds(&self) -> Option<u64> {
         None
-    }
-
-    /// Effective configurable decide timeout, including where its value came from.
-    fn decide_timeout(&self) -> Result<DecideTimeout, Self::Error> {
-        Ok(DecideTimeout {
-            seconds: crate::config::DEFAULT_DECIDE_TIMEOUT_SECONDS,
-            source: Layer::Default,
-        })
     }
 
     /// Re-read host-owned proof of a pre-custody preparation refusal and
@@ -784,44 +750,8 @@ pub trait AttemptOwner {
         Ok(())
     }
 
-    /// File one durable inbox request for a delivery transition. `None` means
-    /// no receipt was established; the persisted intent remains pending and is
-    /// replayed under the same operation identity.
-    fn park_delivery(
-        &mut self,
-        _request: DeliveryParkRequest<'_>,
-    ) -> Result<Option<provenant_core::HumanRequestId>, Self::Error> {
-        Ok(None)
-    }
-
-    /// File the ask as an open inbox request, idempotently by the graph
-    /// instance and ask ID: a repeat returns the request it filed first, with
-    /// the deadline that request carries. A host without an inbox names the ask
-    /// itself and never has an answer.
-    fn file_ask(&mut self, filing: AskFiling<'_>) -> Result<AskFiled, Self::Error> {
-        Ok(AskFiled {
-            request: filing.ask.ask_id.clone(),
-            deadline: filing.ask.wake_at,
-            closed: false,
-        })
-    }
-    /// Read the answer to a filed ask, once there is one. A host without an
-    /// inbox never answers.
-    fn node_ask(&mut self, _scope: AskScope<'_>) -> Result<Option<AskReply>, Self::Error> {
-        Ok(None)
-    }
-    /// Send a durable non-blocking owner notification, idempotent by ask ID.
-    /// False means the host has no notification transport yet.
-    fn notify_owner(&mut self, _filing: AskFiling<'_>) -> Result<bool, Self::Error> {
-        Ok(false)
-    }
-    /// Withdraw an unanswered ask's inbox request. Closing never creates one,
-    /// and an answered request stays answered.
-    fn close_node_ask(&mut self, _scope: AskScope<'_>) -> Result<(), Self::Error> {
-        Ok(())
-    }
-    /// Wall clock for ask deadlines. Without one, a decide node with a timeout
-    /// refuses to ask, and a stored deadline does not fire.
+    /// Wall clock for stored deadlines. Without one, a stored deadline does
+    /// not fire.
     fn wall_now(&self) -> Option<provenant_core::WallTime> {
         None
     }
@@ -1155,8 +1085,6 @@ struct PlannedGraph {
     #[serde(skip_serializing_if = "Option::is_none")]
     delivery: Option<provenant_records::run::DeliveryMode>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    decision_session: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     queue: Option<QueueKnobs>,
     schema_version: u64,
     graph_id: String,
@@ -1227,8 +1155,6 @@ struct PlannedNode {
     #[serde(skip_serializing_if = "Option::is_none")]
     delivery_adoption: Option<DeliveryAdoptionIntent>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    decide: Option<DecideSpec>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     continues: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     land: Option<LandSpec>,
@@ -1275,8 +1201,6 @@ struct PlannedNode {
     review_base: Option<String>,
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     capability_sources: provenant_records::run::CapabilitySources,
-    #[serde(skip_serializing_if = "model::is_false")]
-    repair_scope_gate: bool,
     #[serde(skip_serializing_if = "model::is_false")]
     detached: bool,
     #[serde(skip_serializing_if = "model::is_false")]
@@ -1548,11 +1472,11 @@ pub fn resume_admitted<R: AttemptOwner, J: GraphJournal>(
 /// Revert cancellation-only state changes without altering attempt records.
 fn restore_cancelled_nodes(checkpoint: &mut GraphCheckpoint) -> Result<(), (String, &'static str)> {
     let saved_wake = checkpoint.wake_at;
-    asks::refresh_wake(checkpoint);
+    wake::refresh_wake(checkpoint);
     if checkpoint.wake_at != saved_wake {
         return Err((
             String::new(),
-            "graph wake time disagrees with its pending asks",
+            "graph wake time disagrees with its recorded deadlines",
         ));
     }
     for node in &mut checkpoint.nodes {
@@ -1584,7 +1508,7 @@ fn restore_cancelled_nodes(checkpoint: &mut GraphCheckpoint) -> Result<(), (Stri
             }
         }
     }
-    asks::refresh_wake(checkpoint);
+    wake::refresh_wake(checkpoint);
     Ok(())
 }
 
@@ -1680,7 +1604,7 @@ pub fn cancel_node_subtree(
             reason.unwrap_or("stop requested")
         ));
     }
-    asks::refresh_wake(checkpoint);
+    wake::refresh_wake(checkpoint);
     Ok(effect)
 }
 
@@ -1698,7 +1622,7 @@ pub fn settle_stopped_subtrees<R: AttemptOwner, J: GraphJournal>(
         journal,
         &mut Default::default(),
     )?;
-    close_resolved_asks(checkpoint, owner, journal)
+    Ok(())
 }
 
 /// Mark nodes that have no live attempts, as part of the durable cancellation fence.
@@ -1722,7 +1646,7 @@ pub fn mark_cancelled_nodes_without_live_attempts(checkpoint: &mut GraphCheckpoi
         }
     }
     if changed {
-        asks::refresh_wake(checkpoint);
+        wake::refresh_wake(checkpoint);
     }
     changed
 }
@@ -1739,7 +1663,6 @@ pub fn settle_cancelled_nodes<R: AttemptOwner, J: GraphJournal>(
     if mark_cancelled_nodes_without_live_attempts(checkpoint) {
         journal.save(checkpoint).map_err(GraphError::Journal)?;
     }
-    close_resolved_asks(checkpoint, owner, journal)?;
     let mut first_error = None;
     for index in 0..checkpoint.nodes.len() {
         let node = &checkpoint.nodes[index];
@@ -1772,7 +1695,7 @@ pub fn settle_cancelled_nodes<R: AttemptOwner, J: GraphJournal>(
             node.cancelled_from = Some(node.state);
             node.state = NodeState::Skipped;
             node.skip_reason = Some("graph cancelled".into());
-            asks::refresh_wake(checkpoint);
+            wake::refresh_wake(checkpoint);
             journal.save(checkpoint).map_err(GraphError::Journal)?;
         }
     }
@@ -3401,7 +3324,7 @@ fn advance_inner<R: AttemptOwner, J: GraphJournal>(
                     node.skip_reason = None;
                 }
             }
-            asks::refresh_wake(&mut validation);
+            wake::refresh_wake(&mut validation);
             validate_checkpoint(document, &validation, &plan, &plan_digest)?;
             checkpoint
         }
@@ -3415,25 +3338,13 @@ fn advance_inner<R: AttemptOwner, J: GraphJournal>(
             {
                 return Err(GraphError::Invalid(reason));
             }
-            let asks = may_ask(&plan);
             let (review, integration) = owner.bound_graph_bases();
             let bases = GraphBaseBinding::new(review, integration);
-            let instance_id = if asks {
-                Some(provenant_core::hex(
-                    &provenant_os::fs::entropy_128().map_err(GraphError::Instance)?,
-                ))
-            } else {
-                None
-            };
-            let ask_actor = asks.then(|| owner.actor());
-            let mut checkpoint = transitions::initial_checkpoint(
-                document,
-                &plan,
-                plan_digest,
-                bases,
-                instance_id,
-                ask_actor,
-            );
+            let instance_id = Some(provenant_core::hex(
+                &provenant_os::fs::entropy_128().map_err(GraphError::Instance)?,
+            ));
+            let mut checkpoint =
+                transitions::initial_checkpoint(document, &plan, plan_digest, bases, instance_id);
             checkpoint.on_stop_defaults = on_stop_defaults;
             checkpoint.review_policy = Some(review_policy);
             if let Some(submission) = document.submission_patch.as_ref() {
@@ -3599,10 +3510,6 @@ fn advance_inner<R: AttemptOwner, J: GraphJournal>(
         journal.save(&checkpoint).map_err(GraphError::Journal)?;
     }
 
-    if may_ask(&plan) && (checkpoint.instance_id.is_none() || checkpoint.ask_actor.is_none()) {
-        asks::identity::<R, J::Error>(&mut checkpoint, owner)?;
-        journal.save(&checkpoint).map_err(GraphError::Journal)?;
-    }
     let effective_budget = admitted.effective_budget;
     if transitions::refresh_limit_notes(&mut checkpoint, document) {
         journal.save(&checkpoint).map_err(GraphError::Journal)?;
@@ -3617,9 +3524,6 @@ fn advance_inner<R: AttemptOwner, J: GraphJournal>(
             .map_err(|(node, invariant)| GraphError::BadCheckpoint { node, invariant })?;
         // Keep the cancellation fence and its displayed states durable until
         // every extension is accepted. Reopen in the same save as those states.
-        if checkpoint.cancelled {
-            close_resolved_asks(&mut checkpoint, owner, journal)?;
-        }
         if journal
             .apply_cancellation(document, &mut checkpoint)
             .map_err(GraphError::Journal)?
@@ -3694,15 +3598,6 @@ fn advance_inner<R: AttemptOwner, J: GraphJournal>(
     }
 }
 
-/// Whether this plan can raise an inbox ask, which needs a durable identity.
-fn may_ask(plan: &PlannedGraph) -> bool {
-    plan.decision_session.is_some()
-        || plan
-            .nodes
-            .iter()
-            .any(|n| n.loop_body.is_some() || n.decide.is_some() || n.land.is_some())
-}
-
 impl PlannedNode {
     /// Whether this recovery node is skipped when `gate` failed with no
     /// findings: its own setting, else whether it takes the gate's findings.
@@ -3736,7 +3631,6 @@ fn gate_outputs(passed: bool) -> NodeOutputs {
         publication: None,
         handoff: None,
         schema_version: 2,
-        decide_outcome: None,
         result: None,
         verdict: Some(if passed { "PASS" } else { "FAIL" }.to_owned()),
         findings: Vec::new(),
@@ -4065,6 +3959,9 @@ fn gate_failure(
         }
         GateCondition::Ci { .. } | GateCondition::Conflict { .. } => {
             unreachable!("CI and conflict gates are observed by the host")
+        }
+        GateCondition::RepairScope { .. } => {
+            unreachable!("repair-scope gates are settled by the host before this check")
         }
         GateCondition::Budget { .. } => {
             // An explicit check must fail closed even if admission only warns.

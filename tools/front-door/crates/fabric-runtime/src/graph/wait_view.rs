@@ -41,18 +41,12 @@ pub fn graph_waits(checkpoint: &GraphCheckpoint) -> Vec<GraphNodeWait> {
             let quota = node.state == NodeState::Failed
                 && attempt.and_then(|attempt| attempt.outcome)
                     == Some(GraphAttemptOutcome::UsageLimited);
-            let approval = checkpoint
-                .asks
-                .iter()
-                .find(|ask| ask.node.as_deref() == Some(node.id.as_str()));
             let retry = node
                 .launch_retry
                 .as_ref()
                 .filter(|retry| retry.failures > 0)
                 .or(node.last_launch_retry.as_ref());
-            let (wait, wake) = if let Some(ask) = approval {
-                ("approval", ask.wake_at)
-            } else if let Some(retry) = node
+            let (wait, wake) = if let Some(retry) = node
                 .launch_retry
                 .as_ref()
                 .filter(|retry| retry.failures > 0 && retry.wake_at.is_some())
@@ -213,9 +207,7 @@ mod tests {
     fn wait_view_uses_only_recorded_facts_without_changing_checkpoint() {
         let checkpoint: GraphCheckpoint = serde_json::from_value(json!({
             "schema_version":1,"graph_id":"g","plan_digest":"digest",
-            "asks":[{"ask_id":"ask","kind":"decide","node":"approval","session":"chair","request":"hrq-ask"}],
             "nodes":[
-                {"id":"approval","state":"running","worktree":null,"attempts":[]},
                 {"id":"ci","state":"running","worktree":null,"attempts":[],"ci":{"state":"pending","summary":"waiting"}},
                 {"id":"land","state":"running","worktree":null,"attempts":[],"land":{"tier":"routine","policy":"auto","policy_source":"default","branch":"work","head":"abc"}},
                 {"id":"retry","state":"running","worktree":null,"launch_retry":{"policy":{"limit":3,"limit_source":"host","first_seconds":5,"max_seconds":60},"failures":2,"wake_at":"2026-01-01T00:00:00.000000Z"},"attempts":[{"launched":false,"key":{"graph_id":"g","node_id":"retry","route_index":0, "attempt": 1},"route":{"alias":"senior"},"state":"starting","attempt_ref":"host/attempt","outcome":null,"launch_actor":"actor"}]},
@@ -242,7 +234,6 @@ mod tests {
             by_id("blocked").cause.as_deref(),
             Some("launch_retry_exhausted")
         );
-        assert_eq!(by_id("approval").wait, "approval");
         assert_eq!(by_id("ci").wait, "ci");
         assert_eq!(by_id("land").wait, "land");
         assert_eq!(by_id("retry").wait, "launch_retry");
@@ -257,8 +248,6 @@ mod tests {
         assert_eq!(by_id("quota").cause.as_deref(), Some("usage_limited"));
         assert_eq!(by_id("quota").disposition, "terminal");
         assert_eq!(by_id("quota").wake_at, "none");
-        assert_eq!(by_id("approval").next, "unavailable");
-        assert_eq!(by_id("approval").wake_at, "unavailable");
         let run = GraphRun {
             status: GraphStatus::Pending,
             outcome: None,
