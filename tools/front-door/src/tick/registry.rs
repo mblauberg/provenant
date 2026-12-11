@@ -275,7 +275,7 @@ pub(super) fn run_tasks<V: TickTask + 'static>(
     tasks: Vec<V>,
     concurrency: usize,
     leases: &TaskLeases,
-    clock: &impl Clock,
+    clock: &(impl Clock + Clone + Send + 'static),
     wall: WallTime,
     holder: &str,
 ) -> Result<Vec<TaskOutcome>, String> {
@@ -330,13 +330,14 @@ pub(super) fn run_tasks<V: TickTask + 'static>(
                                 // A task may read and advance graphs, so its worker takes
                                 // the shared graph stack, not the default thread stack.
                                 let slot_active = Arc::clone(&worker_active);
+                                // The worker may outlive this call (an overrunning task), so it
+                                // owns a clone of the clock instead of borrowing it.
+                                let worker_clock = clock.clone();
                                 let spawned = std::thread::Builder::new()
                                     .stack_size(provenant_fabric_runtime::graph::GRAPH_STACK_BYTES)
                                     .spawn(move || {
                                         let _guard = guard;
-                                        // The worker may outlive this call (an overrunning task), so it
-                                        // measures its own elapsed time rather than borrowing the clock.
-                                        let started = std::time::Instant::now();
+                                        let started = worker_clock.mono_now();
                                         let cpu_started =
                                             provenant_os::sys::resources::thread_cpu_micros();
                                         let result =
@@ -344,10 +345,10 @@ pub(super) fn run_tasks<V: TickTask + 'static>(
                                                 || task.run(TaskContext { wall, deadline }),
                                             ));
                                         let cost = Cost {
-                                            wall_micros: u64::try_from(
-                                                started.elapsed().as_micros(),
-                                            )
-                                            .unwrap_or(u64::MAX),
+                                            wall_micros: worker_clock
+                                                .mono_now()
+                                                .as_micros()
+                                                .saturating_sub(started.as_micros()),
                                             cpu_micros:
                                                 provenant_os::sys::resources::thread_cpu_micros()
                                                     .saturating_sub(cpu_started),
@@ -660,13 +661,19 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let leases = TaskLeases::new(temp.path().to_owned());
         let clock = provenant_os::clock::SystemClock;
+        let worker_clock = clock.clone();
         let task = TaskDef::new(
             "graphs",
             true,
             DurationMicros::from_seconds(5).unwrap(),
-            |_| {
-                let deadline = std::time::Instant::now() + Duration::from_millis(10);
-                while std::time::Instant::now() < deadline {
+            move |_| {
+                let started = worker_clock.mono_now();
+                while worker_clock
+                    .mono_now()
+                    .as_micros()
+                    .saturating_sub(started.as_micros())
+                    < 10_000
+                {
                     std::hint::spin_loop();
                 }
                 TaskResult::sample(crate::tick::test_wall())

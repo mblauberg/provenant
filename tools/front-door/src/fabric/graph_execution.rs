@@ -1098,7 +1098,7 @@ pub(super) fn graph_wake_due(
 /// The wait a visit that found the graph not due earns: until its next timer,
 /// while the cursor still caps it at one subject rest. A cancelled graph with
 /// nothing left to settle waits for its record to change.
-fn not_due_visit(
+pub(super) fn not_due_visit(
     checkpoint: &provenant_fabric_runtime::graph::GraphCheckpoint,
     now: provenant_core::WallTime,
 ) -> crate::tick::Visit {
@@ -2526,34 +2526,6 @@ mod tests {
             .is_none()
         );
         assert!(directory.join("graph-g.unreadable").is_file());
-    }
-
-    #[test]
-    fn a_not_due_graph_waits_for_its_wake_at() {
-        use provenant_core::{DurationMicros, WallTime};
-        let now = WallTime::from_micros(1_000_000).unwrap();
-        let wake_at = now
-            .checked_add(DurationMicros::from_seconds(60).unwrap())
-            .unwrap();
-        let mut checkpoint: provenant_fabric_runtime::graph::GraphCheckpoint =
-            serde_json::from_value(serde_json::json!({
-                "schema_version": 1,
-                "graph_id": "not-due",
-                "plan_digest": "digest",
-                "nodes": [],
-            }))
-            .unwrap();
-        assert_eq!(not_due_visit(&checkpoint, now), crate::tick::Visit::Nothing);
-        checkpoint.wake_at = Some(wake_at);
-        assert_eq!(
-            not_due_visit(&checkpoint, now),
-            crate::tick::Visit::StuckUntil(wake_at)
-        );
-        checkpoint.wake_at = Some(now);
-        assert_eq!(not_due_visit(&checkpoint, now), crate::tick::Visit::Nothing);
-        checkpoint.cancelled = true;
-        checkpoint.wake_at = Some(wake_at);
-        assert_eq!(not_due_visit(&checkpoint, now), crate::tick::Visit::Stuck);
     }
 
     #[derive(Default)]

@@ -760,7 +760,7 @@ impl SettlementCursor {
     /// since moved back is retried at once rather than waited out.
     fn full_pass_due(&self, now: WallTime, interval: DurationMicros) -> bool {
         self.last_full_pass.is_none_or(|last| {
-            last >= now
+            last > now
                 || last
                     .checked_add(interval)
                     .ok()
