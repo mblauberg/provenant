@@ -216,6 +216,11 @@ impl Cursor {
     ) {
         let (rest, retry) = match (visit, overran) {
             (Visit::Advanced, overran) => (None, overran),
+            (Visit::StuckUntil(until), true) => {
+                // An overrun still never rests past the subject's next timer.
+                let cap = rest_until(now, REST_SECONDS);
+                (Some(cap.map_or(until, |cap| until.min(cap))), false)
+            }
             (_, true) => (rest_until(now, REST_SECONDS), false),
             (Visit::Busy, false) => (None, true),
             (Visit::Nothing, false) => (None, false),
@@ -638,6 +643,15 @@ mod tests {
         assert!(!cursor.is_resting("k", after(60), "s"));
         let mut cursor = Cursor::default();
         cursor.finish("k", now, "s".into(), Visit::StuckUntil(after(600)), false);
+        assert!(cursor.is_resting("k", after(REST_SECONDS - 1), "s"));
+        assert!(!cursor.is_resting("k", after(REST_SECONDS), "s"));
+        // Overrunning the subject budget never rests past the deadline either.
+        let mut cursor = Cursor::default();
+        cursor.finish("k", now, "s".into(), Visit::StuckUntil(after(60)), true);
+        assert!(cursor.is_resting("k", after(59), "s"));
+        assert!(!cursor.is_resting("k", after(60), "s"));
+        let mut cursor = Cursor::default();
+        cursor.finish("k", now, "s".into(), Visit::StuckUntil(after(600)), true);
         assert!(cursor.is_resting("k", after(REST_SECONDS - 1), "s"));
         assert!(!cursor.is_resting("k", after(REST_SECONDS), "s"));
     }

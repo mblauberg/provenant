@@ -791,7 +791,24 @@ fn reap_projects(
     let directory =
         provenant_config::private_directory(&resolved.roots.state.as_path().join("tick"), true)
             .map_err(|error| error.to_string())?;
-    let mut cursor = read_settlement_cursor(&directory)?;
+    let mut cursor = match read_settlement_cursor(&directory) {
+        Ok(cursor) => cursor,
+        Err(error) => {
+            // A corrupt cursor must not disable the orphan safety net: run the
+            // full pass and let a complete, error-free pass rewrite it.
+            provenant_records::warning::warn(
+                provenant_records::warning::Warning::new(
+                    provenant_records::warning::SETTLEMENT_CURSOR_UNREADABLE,
+                    format!("settlement cursor unreadable, running the full pass: {error}"),
+                    provenant_records::warning::detected_source(
+                        provenant_records::warning::SETTLEMENT_CURSOR_UNREADABLE,
+                    ),
+                )
+                .once_per_change(),
+            );
+            SettlementCursor::default()
+        }
+    };
     let full_pass = cursor.full_pass_due(now, backstop);
     let cancel = provenant_core::CancelToken::new();
     let call = provenant_run::Request {
@@ -1245,6 +1262,71 @@ mod tests {
             )
             .unwrap(),
             "queued"
+        );
+    }
+
+    // Spec: docs/specs/supervisor.md#tick-driven-settlement
+    #[test]
+    fn a_corrupt_settlement_cursor_forces_a_full_pass_and_is_rewritten() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let home = root.join("home");
+        let project = root.join("project");
+        let state = root.join("state");
+        for path in [&home, &project, &state] {
+            std::fs::create_dir(path).unwrap();
+        }
+        provenant_os::fixture::private_state_dir(&state).unwrap();
+        let mut inputs = provenant_core::RootInputs::new(home.clone(), project.clone());
+        inputs.state_dir = Some(state.clone());
+        let roots = inputs
+            .resolve(&provenant_os::fs::SystemPathResolver)
+            .unwrap();
+        provenant_os::fixture::run_git(&project, &["init", "-q"]).unwrap();
+        provenant_os::fixture::run_git(&project, &["commit", "--allow-empty", "-qm", "base"])
+            .unwrap();
+        provenant_config::bind_project(
+            &roots,
+            provenant_config::ProjectLocation::new(project.join(".git")).unwrap(),
+        )
+        .unwrap();
+        std::fs::remove_dir_all(&project).unwrap();
+        let directory = provenant_config::private_directory(&state.join("tick"), true).unwrap();
+        directory
+            .atomic_write(
+                "settlement-backstop.json".as_ref(),
+                "tick-cursor",
+                b"not json",
+                PublishMode::Replace,
+            )
+            .unwrap();
+        let resolved = crate::roots::Resolved {
+            assets: root.join("assets"),
+            home,
+            project,
+            roots,
+            claude_config: None,
+            codex_home: None,
+        };
+        let (result, warnings) = provenant_records::warning::capture(|| {
+            reap_projects(
+                &resolved,
+                Deadline::at(MonoTime::from_micros(u64::MAX)),
+                DurationMicros::from_seconds(900).unwrap(),
+            )
+        });
+        assert_eq!(result.unwrap(), "queued");
+        assert!(
+            warnings.iter().any(|warning| warning.code.as_ref()
+                == provenant_records::warning::SETTLEMENT_CURSOR_UNREADABLE.0),
+            "the unreadable cursor is reported: {warnings:?}"
+        );
+        assert!(
+            read_settlement_cursor(&directory)
+                .unwrap()
+                .last_full_pass
+                .is_some(),
+            "a complete error-free pass rewrites the cursor"
         );
     }
 

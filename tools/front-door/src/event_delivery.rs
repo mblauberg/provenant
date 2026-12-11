@@ -310,7 +310,9 @@ impl PollProgress {
 
 /// Whether any forge poll is due: the repository feed or one subscription.
 /// Progress is saved before every poll, so a future `next_micros` means the
-/// poller already ran and has nothing to do until then.
+/// poller already ran and has nothing to do until then. A registered
+/// subscription with no progress file yet reads as due, exactly as the poll
+/// loop's `read` default does.
 fn forge_due(directory: &Directory, now: i64) -> Result<bool> {
     let feed: PollProgress = read(directory, "feed-progress.json")?;
     if now >= feed.next_micros {
@@ -320,16 +322,43 @@ fn forge_due(directory: &Directory, now: i64) -> Result<bool> {
         let name = name?;
         let Some(name) = name
             .to_str()
-            .filter(|name| name.starts_with("progress-") && name.ends_with(".json"))
+            .filter(|name| name.starts_with("pr-") && name.ends_with(".json"))
         else {
             continue;
         };
-        let progress: PollProgress = read(directory, name)?;
+        let progress: PollProgress = read(directory, &format!("progress-{name}"))?;
         if !progress.closed && now >= progress.next_micros {
             return Ok(true);
         }
     }
     Ok(false)
+}
+
+/// One project's forge preflight. An unreadable delivery directory is reported
+/// for that project and the tick moves on; an unreadable progress record is
+/// reported and treated as due, so the poll branch reports it too. Either way
+/// one project's damage never abandons the others.
+fn forge_preflight(
+    roots: &Roots,
+    project: ProjectId,
+    now: i64,
+    errors: &mut Vec<String>,
+) -> Option<Directory> {
+    let directory = match directory(roots, project) {
+        Ok(directory) => directory,
+        Err(error) => {
+            errors.push(format!("{project}: {error}"));
+            return None;
+        }
+    };
+    match forge_due(&directory, now) {
+        Ok(true) => Some(directory),
+        Ok(false) => None,
+        Err(error) => {
+            errors.push(format!("{project}: forge preflight: {error}"));
+            Some(directory)
+        }
+    }
 }
 
 /// One invocation belongs to the existing host tick. A project lock shares all
@@ -353,18 +382,24 @@ pub(crate) fn tick(
             continue;
         }
         let project = binding.project_id();
-        let dir = directory(&resolved.roots, project)?;
-        if !forge_due(&dir, SystemClock.wall_now()?.as_micros())? {
-            // No network poll is due, but local indexing is independent of it
-            // and stays on its own cadence.
-            fetch_then_index(
+        let Some(dir) = forge_preflight(
+            &resolved.roots,
+            project,
+            SystemClock.wall_now()?.as_micros(),
+            &mut errors,
+        ) else {
+            // No network poll is due (or its directory is unreadable), but
+            // local indexing is independent of it and stays on its own cadence.
+            if let Err(error) = fetch_then_index(
                 project,
                 || Ok(()),
                 || index_graphs(&resolved.roots, project),
                 || index_notes(&resolved.roots, project),
-            )?;
+            ) {
+                errors.push(format!("{project}: {error}"));
+            }
             continue;
-        }
+        };
         let result = (|| -> Result<()> {
             let context = provenant_cli::fabric::Context::open_for_project(
                 resolved.roots.clone(),
