@@ -1406,7 +1406,6 @@ fn is_reader_action(action: &PeerAction) -> bool {
         | PeerAction::ConsoleBoard { .. }
         | PeerAction::ConsoleTree { .. }
         | PeerAction::ConsoleDetail { .. }
-        | PeerAction::ConsoleInbox { .. }
         | PeerAction::RunStatuses { .. }
         | PeerAction::Output { .. }
         | PeerAction::RunEvents { .. }

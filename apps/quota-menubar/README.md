@@ -67,9 +67,7 @@ swift build
 .build/debug/quota-menubar --render Fixtures/current.json current.png
 ```
 
-The menu render approximates native menu chrome. The observation benchmark and
-its usage are in `Fixtures/bench/hook.py`; use disposable state when running
-it.
+The menu render approximates native menu chrome.
 
 ## Start at login
 

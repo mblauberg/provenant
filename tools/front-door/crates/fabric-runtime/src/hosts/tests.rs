@@ -1413,11 +1413,12 @@ fn console_peer_invalid_frames_fail_and_unreachable() {
     }
 }
 #[test]
-fn console_inbox_invalid_frame_fails_closed() {
-    let action = PeerAction::ConsoleInbox {
+fn console_action_invalid_frame_fails_closed() {
+    let action = PeerAction::ConsoleBoard {
         extra: Default::default(),
-        state: crate::inbox::InboxFilter::Open,
+        all: false,
         limit: 50,
+        selected: false,
     };
     let old = Canned(Mutex::new(Some(Ok(outcome(
         3,

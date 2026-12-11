@@ -38,7 +38,6 @@ mod grammar;
 mod help_constraints;
 mod wait_args;
 use help_constraints::{WAIT_JSON_CONTRACT, constraints};
-pub mod inbox;
 pub mod install;
 pub mod limits;
 mod metadata;

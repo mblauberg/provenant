@@ -1126,7 +1126,7 @@ fn settlement_and_tick_read_only_owned_or_pending_graphs() -> Result<(), Box<dyn
             "worktree":fixture.worktree,"route":{"adapter":"fixture","model":"fixture/model"}}])
         } else {
             // A read-only task whose launch stays pending keeps the graph
-            // pending without an inbox request.
+            // pending.
             serde_json::json!([{"id":"one","prompt":"reply OK","access":"read_only",
             "route":{"adapter":"fixture","model":"fixture/model"}}])
         };
