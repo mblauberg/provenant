@@ -44,7 +44,7 @@ fn sqlite_diagnostic_reports_code_without_private_details() {
 struct Resolver;
 
 #[test]
-fn fabric_commits_signal_inbox_and_board() {
+fn fabric_commits_signal_board() {
     let fixture = Fixture::new();
     let store = fixture.open();
     let before = provenant_os::changes::read(fixture.root.as_path()).unwrap();
@@ -52,7 +52,7 @@ fn fabric_commits_signal_inbox_and_board() {
         .send(&message(&fixture, 5), &fixture.request())
         .unwrap();
     let after = provenant_os::changes::read(fixture.root.as_path()).unwrap();
-    assert!(after.inbox > before.inbox);
+    assert!(after.board > before.board);
     let note = event(
         project(),
         Some(actor(3)),
@@ -67,9 +67,9 @@ fn fabric_commits_signal_inbox_and_board() {
 }
 
 // An observation is machine traffic: it wakes the observation followers and never
-// the inbox or board, which a person watches.
+// the board, which a person watches.
 #[test]
-fn an_observation_wakes_its_followers_and_not_the_inbox_or_board() {
+fn an_observation_wakes_its_followers_and_not_the_board() {
     use provenant_records::lane_contract::{
         Coverage, ObservationCursor, ObservationEvent, ObservationKind, ObservationLineage,
     };
@@ -106,7 +106,7 @@ fn an_observation_wakes_its_followers_and_not_the_inbox_or_board() {
         .append_observation(&observation, fixture.now(), &fixture.request())
         .unwrap();
     let after = provenant_os::changes::read(fixture.root.as_path()).unwrap();
-    assert_eq!((before.inbox, before.board), (after.inbox, after.board));
+    assert_eq!(before.board, after.board);
     assert_eq!(
         watcher.wait(std::time::Duration::from_secs(2)).unwrap(),
         provenant_os::changes::watch::WaitOutcome::Changed
@@ -118,8 +118,8 @@ fn signal_failure_reports_a_committed_fabric_write() {
     let fixture = Fixture::new();
     let store = fixture.open();
     // Opening writes no commit, so no signal exists yet: create one with a bump.
-    let inbox = provenant_os::changes::Scope::Inbox;
-    provenant_os::changes::bump(fixture.root.as_path(), inbox).unwrap();
+    provenant_os::changes::bump(fixture.root.as_path(), provenant_os::changes::Scope::Board)
+        .unwrap();
     let signal = fixture
         .root
         .as_path()
@@ -889,6 +889,175 @@ fn nonempty_unversioned_database_is_refused_before_mutation() {
     );
 }
 
+/// The human-inbox tables and indexes of the v19 base, recreated on a current
+/// store so the 19-to-20 migration runs against rows it must drop.
+const HUMAN_INBOX_V19: &str = "
+CREATE TABLE human_requests (
+ project TEXT NOT NULL, id TEXT NOT NULL, revision INTEGER NOT NULL CHECK(revision > 0),
+ session TEXT NOT NULL, state TEXT NOT NULL, record BLOB NOT NULL,
+ PRIMARY KEY(project,id)
+) STRICT;
+CREATE INDEX human_inbox ON human_requests(project,state,id);
+CREATE INDEX human_session_inbox ON human_requests(project,session,state,id);
+CREATE TABLE human_request_history (
+ project TEXT NOT NULL, request TEXT NOT NULL, revision INTEGER NOT NULL, record BLOB NOT NULL,
+ PRIMARY KEY(project,request,revision),
+ FOREIGN KEY(project,request) REFERENCES human_requests(project,id)
+) STRICT;
+CREATE TABLE human_answers (
+ project TEXT NOT NULL, id TEXT NOT NULL, request TEXT NOT NULL, record BLOB NOT NULL,
+ PRIMARY KEY(project,id), UNIQUE(project,request),
+ FOREIGN KEY(project,request) REFERENCES human_requests(project,id)
+) STRICT;
+CREATE TABLE human_answer_outbox (
+ project TEXT NOT NULL, answer TEXT NOT NULL, record BLOB NOT NULL,
+ PRIMARY KEY(project,answer),
+ FOREIGN KEY(project,answer) REFERENCES human_answers(project,id)
+) STRICT;
+";
+
+#[test]
+fn a_store_at_nineteen_migrates_to_twenty_and_drops_the_human_inbox() {
+    let f = Fixture::new();
+    let store = f.open();
+    // All mail, including old answers and quoted markers, remains readable.
+    store.send(&message(&f, 5), &f.request()).unwrap();
+    let answer_mail = Message {
+        body: r#"{"schema_version":1,"kind":"human_answer"}"#.into(),
+        ..message(&f, 7)
+    };
+    store.send(&answer_mail, &f.request()).unwrap();
+    let quoted_mail = Message {
+        body: r#"Chair quoted "kind":"human_answer" in ordinary mail"#.into(),
+        ..message(&f, 8)
+    };
+    store.send(&quoted_mail, &f.request()).unwrap();
+    let note = event(
+        project(),
+        None,
+        EventKind::Note,
+        None,
+        "board".into(),
+        f.now(),
+    );
+    store.note(&note, None, &f.request()).unwrap();
+    // A v19 human inbox with rows in every table.
+    store.db.execute_batch(HUMAN_INBOX_V19).unwrap();
+    store
+        .db
+        .execute(
+            "INSERT INTO human_requests VALUES(?1,'hrq-1',1,'session','open',X'7b7d')",
+            [project().to_string()],
+        )
+        .unwrap();
+    store
+        .db
+        .execute(
+            "INSERT INTO human_request_history VALUES(?1,'hrq-1',1,X'7b7d')",
+            [project().to_string()],
+        )
+        .unwrap();
+    store
+        .db
+        .execute(
+            "INSERT INTO human_answers VALUES(?1,'hra-1','hrq-1',X'7b7d')",
+            [project().to_string()],
+        )
+        .unwrap();
+    store
+        .db
+        .execute(
+            "INSERT INTO human_answer_outbox VALUES(?1,'hra-1',X'7b7d')",
+            [project().to_string()],
+        )
+        .unwrap();
+    // Replay rows of both operation tags, and peer sends of the retired frames.
+    for (id, request) in [
+        (
+            "human-op",
+            br#"["human_inbox_v1",{"op":"list"}]"#.as_slice(),
+        ),
+        ("control-op", br#"["control_v1",{"op":"steer"}]"#.as_slice()),
+    ] {
+        store
+            .db
+            .execute(
+                "INSERT INTO coordination_operations (project,id,actor,request,result) VALUES(?1,?2,'actor',?3,X'6e756c6c')",
+                params![project().to_string(), id, request],
+            )
+            .unwrap();
+    }
+    for (id, phase, action) in [
+        ("peer-inbox", "prepared", "inbox"),
+        ("peer-console", "prepared", "console_inbox"),
+        ("peer-control", "prepared", "control"),
+        ("peer-committed", "committed", "inbox"),
+    ] {
+        let request = format!(r#"{{"action":{{"action":"{action}"}}}}"#);
+        store
+            .db
+            .execute(
+                "INSERT INTO peer_operations (project,id,actor,digest,phase,request,response) VALUES(?1,?2,'actor','sha256:aa',?3,?4,?5)",
+                params![
+                    project().to_string(),
+                    id,
+                    phase,
+                    request.as_bytes(),
+                    (phase == "committed").then_some(b"response".as_slice())
+                ],
+            )
+            .unwrap();
+    }
+    let snapshot = |db: &rusqlite::Connection, sql: &str| -> Vec<String> {
+        let mut statement = db.prepare(sql).unwrap();
+        statement
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    };
+    let queries = [
+        "SELECT project || ':' || id || ':' || hex(record) FROM messages ORDER BY project,id",
+        "SELECT project || ':' || seq || ':' || message || ':' || recipient FROM deliveries ORDER BY project,seq",
+        "SELECT seq || ':' || project || ':' || coalesce(dedup, '') || ':' || hex(record) FROM events ORDER BY seq",
+    ];
+    let before: Vec<_> = queries.iter().map(|sql| snapshot(&store.db, sql)).collect();
+    store.db.execute_batch("PRAGMA user_version=19;").unwrap();
+    drop(store);
+
+    let store = f.open();
+    for (sql, expected) in queries.iter().zip(before) {
+        assert_eq!(snapshot(&store.db, sql), expected);
+    }
+    assert_eq!(CURRENT_SCHEMA_VERSION, 20);
+    assert_eq!(provenant_sqlite::stored_version(&store.db).unwrap(), 20);
+    let count = |sql: &str| -> i64 { store.db.query_row(sql, [], |row| row.get(0)).unwrap() };
+    assert_eq!(
+        count("SELECT count(*) FROM sqlite_schema WHERE name LIKE 'human%'"),
+        0
+    );
+    assert_eq!(count("SELECT count(*) FROM messages"), 3);
+    assert_eq!(count("SELECT count(*) FROM deliveries"), 6);
+    assert_eq!(count("SELECT count(*) FROM events"), 4);
+    assert_eq!(
+        count("SELECT count(*) FROM coordination_operations"),
+        1,
+        "only the control replay row remains"
+    );
+    assert_eq!(
+        count("SELECT count(*) FROM peer_operations WHERE id LIKE 'peer-%'"),
+        2,
+        "the committed receipt and the prepared control remain"
+    );
+    let mail = store
+        .read_mail(project(), actor(3), Some(0), 100, &f.request())
+        .unwrap();
+    assert_eq!(mail.items.len(), 3);
+    for expected in [&message(&f, 5), &answer_mail, &quoted_mail] {
+        assert!(mail.items.iter().any(|item| item.message == *expected));
+    }
+}
+
 #[test]
 fn mail_refuses_a_record_with_another_message_id() {
     let f = Fixture::new();
@@ -970,7 +1139,6 @@ fn store_clock_controls_mutation_times_and_acknowledgements() {
 
 mod f2;
 
-mod human_inbox;
 mod operations;
 
 #[test]
@@ -1020,52 +1188,4 @@ fn custody_is_host_owned_and_does_not_read_lane_writable_rows() {
             .unwrap(),
         Some(record)
     );
-}
-
-// A mark lost to a crash or power cut leaves the settled record agreeing with the
-// pending token for good. The record's age, not a later mark, must end it.
-#[test]
-fn a_settled_answer_hint_expires_and_a_damaged_one_never_reads_clear() {
-    use crate::answer_hint::{CLEAR_MICROS, Hint, mark, read_at, settle, token};
-    let fixture = Fixture::new();
-    let root = &fixture.root;
-    let settled = root.as_path().join("hooks/answers/settled/chair");
-    mark(root, "chair");
-    settle(root, "chair", &token(root, "chair"));
-    let at: i64 = std::fs::read_to_string(&settled)
-        .unwrap()
-        .rsplit_once('\n')
-        .unwrap()
-        .1
-        .parse()
-        .unwrap();
-    assert_eq!(read_at(root, "chair", Some(at)), Hint::Clear);
-    assert_eq!(
-        read_at(root, "chair", Some(at + CLEAR_MICROS - 1)),
-        Hint::Clear
-    );
-    assert_eq!(
-        read_at(root, "chair", Some(at + CLEAR_MICROS)),
-        Hint::Unknown,
-        "expired"
-    );
-    assert_eq!(
-        read_at(root, "chair", Some(at - 1)),
-        Hint::Unknown,
-        "clock set back"
-    );
-    assert_eq!(read_at(root, "chair", None), Hint::Unknown, "no clock");
-    // Empty, torn, undated and misdated records are never trusted.
-    for damaged in [
-        "",
-        "
-",
-        &token(root, "chair"),
-        "1-2-3
-soon",
-        "1-2",
-    ] {
-        std::fs::write(&settled, damaged).unwrap();
-        assert_ne!(read_at(root, "chair", Some(at)), Hint::Clear, "{damaged:?}");
-    }
 }

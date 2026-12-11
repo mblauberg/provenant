@@ -77,11 +77,9 @@ impl Context {
     fn child(self, key: &str) -> Self {
         use Context::*;
         match (self, key) {
-            (
-                Document,
-                "graph_id" | "review_base" | "integration_branch" | "replay_digest"
-                | "decision_session",
-            ) => Identity,
+            (Document, "graph_id" | "review_base" | "integration_branch" | "replay_digest") => {
+                Identity
+            }
             (Document, "nodes")
             | (Patch, "nodes" | "replace")
             | (Template, "node" | "nodes")
@@ -110,7 +108,7 @@ impl Context {
             (Node, "land") => Land,
             (Node, "condition") => Condition,
             (Plan, "patterns") => Template,
-            (Plan, "fallback_depends_on") | (Loop, "until" | "decision_session") => Identity,
+            (Plan, "fallback_depends_on") | (Loop, "until") => Identity,
             (
                 Route,
                 "adapter" | "name" | "model" | "alias" | "effort" | "account" | "tier"
@@ -123,7 +121,7 @@ impl Context {
                 | "excluded_families" | "preferred_families",
             ) => Identity,
             (Source, "type" | "commit" | "node") => Identity,
-            (Input, "node") | (Land, "node" | "session") | (CiTarget, "node") => Identity,
+            (Input, "node") | (Land, "node") | (CiTarget, "node") => Identity,
             (Condition, "target") => CiTarget,
             (Outputs, "findings") => Findings,
             (Findings, _) => Finding,

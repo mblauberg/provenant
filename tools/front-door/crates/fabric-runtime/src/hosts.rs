@@ -431,10 +431,12 @@ pub enum PeerAction {
         #[serde(flatten)]
         extra: provenant_records::ExtraFields,
     },
-    Inbox {
+    /// One lane control (a steer or a chair message). Every control rides this
+    /// frame; a new control is a new `ControlInput` variant, not a new frame.
+    Control {
         #[serde(flatten)]
         extra: provenant_records::ExtraFields,
-        input: crate::inbox::InboxInput,
+        input: crate::control::ControlInput,
     },
     ConsoleBoard {
         #[serde(flatten)]
@@ -459,14 +461,6 @@ pub enum PeerAction {
         #[serde(flatten)]
         extra: provenant_records::ExtraFields,
         id: String,
-    },
-    /// The first page of this host's requests across all its projects,
-    /// read-only. `state` is `open` or `all`; `limit` is at most `page_rows`.
-    ConsoleInbox {
-        #[serde(flatten)]
-        extra: provenant_records::ExtraFields,
-        state: crate::inbox::InboxFilter,
-        limit: u64,
     },
     RunStatuses {
         #[serde(flatten)]
@@ -618,12 +612,12 @@ peer_feature_protocols! {
             subtree: None,
         }),
     ],
-    INBOX_PROTOCOL = 14 => [
-        (Inbox, "inbox", PeerAction::Inbox {
+    CONTROL_PROTOCOL = 21 => [
+        (Control, "control", PeerAction::Control {
             extra: Default::default(),
-            input: crate::inbox::InboxInput::List {
-                extra: Default::default(), id: None, session: None,
-                state: Default::default(), limit: 50, cursor: None,
+            input: crate::control::ControlInput::ChairMessage {
+                extra: Default::default(), session: "session".into(), text: "text".into(),
+                channel: provenant_records::control::InteractionChannel::Cli, operation_id: None,
             },
         }),
     ],
@@ -633,11 +627,6 @@ peer_feature_protocols! {
     CONSOLE_DETAIL_PROTOCOL = 10 => [
         (ConsoleDetail, "console_detail", PeerAction::ConsoleDetail {
             extra: Default::default(), id: "attempt".into(),
-        }),
-    ],
-    CONSOLE_INBOX_PROTOCOL = 11 => [
-        (ConsoleInbox, "console_inbox", PeerAction::ConsoleInbox {
-            extra: Default::default(), state: crate::inbox::InboxFilter::Open, limit: 50,
         }),
     ],
     GC_PROTOCOL = 20 => [
@@ -709,7 +698,7 @@ impl PeerRequest {
     }
     pub fn operation(&self) -> Option<OperationId> {
         match &self.action {
-            PeerAction::Inbox { input, .. } => input.operation_id().cloned(),
+            PeerAction::Control { input, .. } => input.operation_id().cloned(),
             PeerAction::Coordination { operation_id, .. } => operation_id.clone(),
             PeerAction::CancelSubmission { operation_id, .. } => Some(operation_id.clone()),
             PeerAction::SessionHandoff { input, .. } => Some(input.operation_id.clone()),
@@ -881,8 +870,8 @@ pub enum PeerResult {
         #[serde(flatten)]
         extra: provenant_records::ExtraFields,
     },
-    Inbox {
-        data: crate::inbox::InboxReply,
+    Control {
+        data: crate::control::ControlReply,
         #[serde(flatten)]
         extra: provenant_records::ExtraFields,
     },
@@ -1154,27 +1143,6 @@ impl PeerProbeMemo {
         }
     }
 }
-fn request_draft_texts<'a>(
-    request: &'a mut provenant_records::inbox::RequestDraft,
-    texts: &mut Vec<&'a mut String>,
-) {
-    texts.push(&mut request.title);
-    texts.push(&mut request.body);
-    texts.extend(request.proceeding_with.iter_mut());
-    for option in &mut request.options {
-        texts.push(&mut option.label);
-        texts.push(&mut option.description);
-    }
-}
-
-fn human_request_texts<'a>(
-    request: &'a mut provenant_records::inbox::HumanRequest,
-    texts: &mut Vec<&'a mut String>,
-) {
-    request_draft_texts(&mut request.request, texts);
-    texts.extend(request.closure_reason.iter_mut());
-}
-
 type StopViews<'a> = Vec<(
     &'a mut provenant_records::Stop,
     provenant_records::handoff::HandoffResult,
@@ -1425,37 +1393,15 @@ pub fn encode_peer_response(
     mut response: PeerResponse,
     projector: &provenant_confinement::publication::Projector,
 ) -> Result<Vec<u8>, PeerError> {
-    use crate::inbox::{InboxReply, InboxResult};
+    use crate::control::{ControlReply, ControlResult};
     use crate::runs::RunResult;
     let mut texts = Vec::new();
     let mut stops = Vec::new();
     match &mut response.result {
-        PeerResult::Inbox { data, .. } => match data {
-            InboxReply::Error { message, .. } => texts.push(message),
-            InboxReply::Ok { result, .. } => match result.as_mut() {
-                InboxResult::Item { item, .. } => {
-                    human_request_texts(&mut item.request, &mut texts);
-                    for request in &mut item.history {
-                        human_request_texts(request, &mut texts);
-                    }
-                    if let Some(answer) = &mut item.answer {
-                        texts.extend(answer.text.iter_mut());
-                    }
-                    if let Some(delivery) = &mut item.delivery {
-                        texts.extend(delivery.error.iter_mut());
-                    }
-                }
-                InboxResult::Listed { items, .. } => {
-                    for request in items {
-                        human_request_texts(request, &mut texts);
-                    }
-                }
-                InboxResult::Saved { receipt } => {
-                    if let Some(delivery) = &mut receipt.delivery {
-                        texts.extend(delivery.error.iter_mut());
-                    }
-                }
-                InboxResult::Control { receipt } => texts.push(&mut receipt.reason),
+        PeerResult::Control { data, .. } => match data {
+            ControlReply::Error { message, .. } => texts.push(message),
+            ControlReply::Ok { result, .. } => match result.as_mut() {
+                ControlResult::Control { receipt } => texts.push(&mut receipt.reason),
             },
         },
         PeerResult::Run { data, .. } => match data.as_mut() {
@@ -1600,13 +1546,6 @@ pub fn encode_peer_response(
                 "nodes/*/metadata/operation/refusal/next",
                 "unfetched_children/*/detail",
                 "delivery/state/reason",
-                "linked_inbox_requests/*/title",
-                "items/*/request/title",
-                "items/*/request/body",
-                "items/*/request/proceeding_with",
-                "items/*/request/options/*/label",
-                "items/*/request/options/*/description",
-                "items/*/closure_reason",
             ]
             .into_iter()
             .map(String::from)
@@ -1690,15 +1629,9 @@ pub fn encode_peer_request(request: &PeerRequest) -> Result<Vec<u8>, PeerError> 
             input: facade::RunInput::Resume { prompt, .. },
             ..
         } => texts.push(prompt),
-        PeerAction::Inbox { input, .. } => match input {
-            crate::inbox::InboxInput::Ask { request, .. } => {
-                request_draft_texts(request, &mut texts);
-            }
-            crate::inbox::InboxInput::Answer { text, .. } => texts.extend(text.iter_mut()),
-            crate::inbox::InboxInput::Close { reason, .. } => texts.push(reason),
-            crate::inbox::InboxInput::Steer { text, .. }
-            | crate::inbox::InboxInput::ChairMessage { text, .. } => texts.push(text),
-            _ => {}
+        PeerAction::Control { input, .. } => match input {
+            crate::control::ControlInput::Steer { text, .. }
+            | crate::control::ControlInput::ChairMessage { text, .. } => texts.push(text),
         },
         PeerAction::Coordination { input, .. } => match input {
             CoordinationInput::Mail {

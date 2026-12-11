@@ -1414,7 +1414,6 @@ fn repair_writer_prompt_uses_full_chain_ledger_and_stages_overflow() {
         "repair-ledger-prompt".into(),
         None,
         None,
-        None,
     );
     checkpoint.review_policy = Some(ReviewPolicy::default());
     let mut large = finding();
@@ -1540,7 +1539,7 @@ fn unaccepted_replayed_repair_attempt_refuses_a_capped_ledger_artifact() {
     let (plan, positions) = validate_flat_plan(&expanded, &limits).unwrap();
     let digest = plan_digest(&plan).unwrap().to_string();
     let mut checkpoint =
-        transitions::initial_checkpoint(&document, &plan, digest, None, None, None);
+        transitions::initial_checkpoint(&document, &plan, digest, None, None);
     checkpoint.review_policy = Some(ReviewPolicy::default());
     let source_key = AttemptKey {
         extra: Default::default(),
@@ -1838,7 +1837,6 @@ fn malformed_composite_delivery_review_parks_failed_and_partial_members_on_repla
             "composite-review-park-replay".into(),
             None,
             None,
-            None,
         );
         let boundary = positions["panel"];
         let members = plan.nodes[boundary].composite_members.clone();
@@ -1919,7 +1917,6 @@ fn malformed_composite_delivery_review_parks_failed_and_partial_members_on_repla
         &expanded,
         &plan,
         "composite-review-valid-fail".into(),
-        None,
         None,
         None,
     );

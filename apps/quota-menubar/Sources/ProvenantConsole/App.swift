@@ -71,7 +71,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             guard let route = ConsoleDeepLink.parse(url) else { continue }
             showWindow()
             switch route {
-            case .request(let id): Task { await console.openRequest(id) }
             case .attempt(let id): Task { await console.openAttempt(id) }
             }
         }
@@ -83,14 +82,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         if window?.isVisible == true { Task { await console.refresh() } }
     }
 
-    /// Closing the window does not quit: the Dock icon and "Open Console" in the menu bar reopen it, and an answer
-    /// still in flight finishes.
+    /// Closing the window does not quit: the Dock icon and "Open Console" in the menu bar reopen it.
     func applicationShouldTerminateAfterLastWindowClosed(_: NSApplication) -> Bool { false }
 
     func applicationSupportsSecureRestorableState(_: NSApplication) -> Bool { true }
-
-    /// Gives answers still in flight a second to return, then removes their reply files. Nothing waits longer.
-    func applicationWillTerminate(_: Notification) { ReplyFiles.shared.finish(within: .seconds(1)) }
 
     func windowWillClose(_: Notification) {
         watcher?.stop()
@@ -222,7 +217,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             item("Select All", #selector(NSText.selectAll(_:)), "a"),
         ])
 
-        // ⌘1 to ⌘5 go to the sections; ⌘R is here only, not also on a toolbar button.
+        // ⌘1 onward go to the numbered sections, in `Destination.numbered` order; ⌘R is here only, not also on a toolbar button.
         let destinations = Destination.numbered.enumerated().map { index, destination in
             item(destination.title, #selector(showDestination(_:)), String(index + 1), target: self, tag: index)
         }
@@ -253,7 +248,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 }
 
 enum ConsoleDeepLink: Equatable {
-    case request(String)
     case attempt(String)
 
     static func parse(_ url: URL) -> ConsoleDeepLink? {
@@ -271,7 +265,6 @@ enum ConsoleDeepLink: Equatable {
               !id.isEmpty,
               !id.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else { return nil }
         switch host {
-        case "request": return .request(id)
         case "attempt": return .attempt(id)
         default: return nil
         }

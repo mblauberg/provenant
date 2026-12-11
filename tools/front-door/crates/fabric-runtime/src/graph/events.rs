@@ -397,9 +397,6 @@ pub(super) fn append_changes(
         }
         events.push(observation);
     }
-    if previous.is_none_or(|old| old.asks != current.asks) && !current.asks.is_empty() {
-        events.push(event(GraphEventKind::Wait, id, "ask", &current.asks)?);
-    }
     if previous.is_none_or(|old| old.pull_request != current.pull_request)
         && current.pull_request.is_some()
     {

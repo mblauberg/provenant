@@ -112,10 +112,6 @@ pub const PROVIDER_STALLED: WarningCode = WarningCode("PROVIDER_STALLED");
 /// `lanes.done_exit_grace_seconds`, so the host stopped it and settled the
 /// attempt from its declaration.
 pub const LANE_EXIT_AFTER_DONE_FORCED: WarningCode = WarningCode("LANE_EXIT_AFTER_DONE_FORCED");
-/// An invalid stored answer was skipped during local delivery.
-pub const ANSWER_DELIVERY_SKIPPED: WarningCode = WarningCode("ANSWER_DELIVERY_SKIPPED");
-/// An oversized stored answer was retained for Fabric mail during local delivery.
-pub const ANSWER_DELIVERY_RETAINED: WarningCode = WarningCode("ANSWER_DELIVERY_RETAINED");
 /// An older graph record stored this warning as free-form text.
 pub const LEGACY_WARNING: WarningCode = WarningCode("LEGACY_WARNING");
 /// A holder's terminal failure could not be retained in the settlement journal.

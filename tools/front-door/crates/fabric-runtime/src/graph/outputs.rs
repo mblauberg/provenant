@@ -371,7 +371,6 @@ pub(super) fn make_outputs_with_upstream(
         publication: None,
         handoff: report_handoff,
         schema_version: 2,
-        decide_outcome: None,
         result,
         verdict: verdict.map(|value| bounded(&value, OUTPUT_FIELD_BYTES)),
         findings,
@@ -1798,11 +1797,7 @@ fn verdict_available(node: &PlannedNode, progress: &NodeProgress, outputs: &Node
     if outputs.verdict_error.is_some() {
         return false;
     }
-    if progress.gate.is_some()
-        || node.decide.is_some()
-        || node.land.is_some()
-        || node.composite.is_some()
-    {
+    if progress.gate.is_some() || node.land.is_some() || node.composite.is_some() {
         return true;
     }
     let mut capture = crate::result_capture::ResultCapture::new(None);

@@ -2,6 +2,8 @@ use super::*;
 
 mod migration;
 mod names;
+#[cfg(test)]
+pub(super) use migration::migrate_checkpoint_bytes;
 pub use migration::{migrate, migrate_store};
 mod guidance;
 pub use guidance::{
@@ -11,7 +13,7 @@ pub use guidance::{
 /// Stored execution/checkpoint contract; older duplicate-pin records are rejected.
 /// Version 4 typed progress warnings and renamed sealed settings; the pure
 /// transform lives in [`migrate`] and runs once under the store's lock.
-pub(super) const CHECKPOINT_SCHEMA_VERSION: u64 = 4;
+pub(super) const CHECKPOINT_SCHEMA_VERSION: u64 = 5;
 
 /// Digest of a validated plan. Writers and readers share the domain and version.
 pub(super) fn plan_digest(plan: &PlannedGraph) -> Result<provenant_core::Digest, CanonicalError> {
@@ -106,6 +108,8 @@ pub enum JournalError {
     BadDigest,
     #[error("graph checkpoint topology is incomplete or invalid")]
     InvalidTopology,
+    #[error("graph checkpoint holds a node kind this release retired")]
+    RetiredNodeKind,
 }
 
 impl JournalError {
@@ -121,6 +125,7 @@ impl JournalError {
                 | Self::BadDigest
                 | Self::Canonical(_)
                 | Self::InvalidTopology
+                | Self::RetiredNodeKind
         )
     }
 
@@ -166,6 +171,7 @@ impl JournalError {
             Self::BadEnvelope => "bad_envelope",
             Self::BadDigest => "bad_digest",
             Self::InvalidTopology => "invalid_topology",
+            Self::RetiredNodeKind => "retired_node_kind",
         }
     }
 }
@@ -1038,7 +1044,6 @@ impl FileJournal {
             };
             let checkpoint = &stored.checkpoint;
             if stored_pending(&stored)
-                || !checkpoint.asks.is_empty()
                 || checkpoint.wake_at.is_some()
                 || checkpoint.nodes.iter().any(|node| {
                     node.land
@@ -2182,7 +2187,6 @@ fn stored_pending(stored: &StoredCheckpoint) -> bool {
             && !checkpoint.delivered
             && stored.execution.document.delivery == Some(provenant_records::run::DeliveryMode::Pr)
             && checkpoint.successful()
-        || !checkpoint.asks.is_empty()
 }
 
 /// Remove scratch documents equal to this graph's retained document. The
@@ -2631,8 +2635,11 @@ fn decode_verified_checkpoint(
     }
 
     let mut stored = stored;
-    stored.checkpoint.bases = stored.execution.bases;
-    stored.checkpoint.subject = stored.execution.document.subject.clone();
+    hydrate_checkpoint(
+        &mut stored.checkpoint,
+        &stored.execution.document,
+        stored.execution.bases,
+    );
     Ok(stored)
 }
 

@@ -1,21 +1,17 @@
 //! Revisioned compositions for controls on durable delivery queue items.
-use super::{BoundFacade, FacadeError, Factory};
+use super::{FacadeError, Factory};
 use crate::fabric::owner::graph_journal_error;
-use provenant_core::{CancelToken, Clock, HumanAnswerId, HumanRequestId, OperationId, WaitBudget};
+use provenant_core::{CancelToken, Clock, OperationId, WaitBudget};
 pub(super) use provenant_fabric_runtime::graph::queue_control::{Action, Metadata};
 use provenant_fabric_runtime::graph::queue_control::{Intent, Phase, QueueControlLedger as Ledger};
 use provenant_fabric_runtime::{
+    control::GraphSteerContext,
     graph::{
         AttemptState, DeliveryReviewDisposition, FileJournal, GraphJournal, LiveGraph, NodeState,
-        PendingGraphSteer, patch,
+        PendingGraphSteer, QueueControlReceipt, patch,
     },
-    inbox::{GraphSteerContext, InboxFilter, InboxInput, InboxResult, QueueControlReceipt},
 };
-use provenant_records::{
-    CanonicalV1,
-    graph::ParkReason,
-    inbox::{AnswerAction, InboxItem, RequestState},
-};
+use provenant_records::{CanonicalV1, graph::ParkReason};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -72,13 +68,12 @@ pub(super) fn control_digest(
     metadata: &Metadata,
     graph_id: &str,
     target_node: Option<&str>,
-    request_id: Option<HumanRequestId>,
     payload: &Value,
 ) -> Result<String, FacadeError> {
     CanonicalV1::record_digest(
         "delivery-queue-control",
         1,
-        &(metadata, graph_id, target_node, request_id, payload),
+        &(metadata, graph_id, target_node, payload),
     )
     .map(|digest| digest.to_string())
     .map_err(|_| FacadeError::StateCorrupt)
@@ -95,7 +90,6 @@ fn reserve_checkpoint(
     document: &provenant_fabric_runtime::graph::GraphDocument,
     graph_id: &str,
     target_node: Option<&str>,
-    request_id: Option<HumanRequestId>,
     metadata: &Metadata,
     payload: &Value,
 ) -> Result<(Intent, bool), FacadeError> {
@@ -115,7 +109,7 @@ fn reserve_checkpoint(
     }
     let mut ledger = ledger(checkpoint);
     let key = metadata.operation_id.to_string();
-    let digest = control_digest(metadata, graph_id, target_node, request_id, payload)?;
+    let digest = control_digest(metadata, graph_id, target_node, payload)?;
     if let Some(saved) = ledger.intents.get(&key) {
         if saved.digest != digest {
             return Err(FacadeError::OperationConflict);
@@ -170,10 +164,8 @@ fn reserve_checkpoint(
         target_node: target_node.map(str::to_owned),
         retry_generations,
         gate_generations: BTreeMap::new(),
-        request_id,
         payload: payload.clone(),
         phase: Phase::Pending,
-        answer_id: None,
         applied_revision: None,
     };
     ledger.intents.insert(key, intent.clone());
@@ -199,7 +191,6 @@ pub(super) fn reserve_retry_control(
         document,
         graph_id,
         Some(node_id),
-        None,
         metadata,
         payload,
     )?;
@@ -274,7 +265,6 @@ fn reserve_drop_control(
         &execution.document,
         graph_id,
         target_node,
-        None,
         metadata,
         payload,
     )?;
@@ -368,33 +358,17 @@ fn find_intent(
     let Some(intent) = saved_ledger.intents.remove(&key) else {
         return Ok(None);
     };
-    let digest = control_digest(metadata, graph_id, target_node, None, payload)?;
+    let digest = control_digest(metadata, graph_id, target_node, payload)?;
     if intent.digest != digest {
         return Err(FacadeError::OperationConflict);
     }
     Ok(Some(intent))
 }
 
-fn request_id_for_drop(
-    checkpoint: &provenant_fabric_runtime::graph::GraphCheckpoint,
-    target_node: Option<&str>,
-) -> Result<Option<HumanRequestId>, FacadeError> {
-    let mut requests = checkpoint
-        .nodes
-        .iter()
-        .filter(|progress| target_node.is_none_or(|node| progress.id == node))
-        .filter_map(|progress| progress.delivery_park.as_ref()?.request_id);
-    let request_id = requests.next();
-    if requests.next().is_some() {
-        return Err(refusal("drop requires one unambiguous owned park request"));
-    }
-    Ok(request_id)
-}
-
 fn begin(
     factory: &Factory,
     graph_id: &str,
-    (target_node, request_id): (Option<&str>, Option<HumanRequestId>),
+    target_node: Option<&str>,
     metadata: &Metadata,
     payload: &Value,
     budget: WaitBudget,
@@ -436,7 +410,7 @@ fn begin(
         .ok_or(FacadeError::NotFound)?;
     let mut ledger = ledger(&checkpoint);
     let key = metadata.operation_id.to_string();
-    let digest = control_digest(metadata, graph_id, target_node, request_id, payload)?;
+    let digest = control_digest(metadata, graph_id, target_node, payload)?;
     if let Some(saved) = ledger.intents.get(&key) {
         if saved.digest != digest {
             return Err(FacadeError::OperationConflict);
@@ -471,7 +445,6 @@ fn begin(
         ));
     }
     if metadata.action == Action::Accept {
-        let request_id = request_id.ok_or_else(|| refusal("accept requires a park request ID"))?;
         let node_id = metadata
             .review_node
             .as_deref()
@@ -479,32 +452,31 @@ fn begin(
         let head = metadata
             .review_head
             .ok_or_else(|| refusal("accept requires an exact reviewed head"))?;
-        let Some(park) = checkpoint.nodes.iter().find_map(|progress| {
-            progress
-                .delivery_park
-                .as_ref()
-                .filter(|park| park.request_id == Some(request_id))
-        }) else {
-            return Err(refusal("accept request is not owned by this graph"));
-        };
         let expected_head = head.to_string();
-        if park.reason != ParkReason::LadderExhausted
-            || park.head.as_deref() != Some(expected_head.as_str())
-        {
+        let mut parks = checkpoint.nodes.iter().filter_map(|progress| {
+            progress.delivery_park.as_ref().filter(|park| {
+                park.reason == ParkReason::LadderExhausted
+                    && park.head.as_deref() == Some(expected_head.as_str())
+            })
+        });
+        if parks.next().is_none() {
             return Err(refusal(
-                "accept request does not match the current exhausted review head",
+                "accept has no exhausted delivery park at the reviewed head",
             ));
         }
-        // Validate the disposition before answering the inbox request. The
-        // placeholder answer ID is never saved; it proves only the exact-head,
-        // findings and gate predicates under the same journal lock.
+        if parks.next().is_some() {
+            return Err(refusal(
+                "accept has more than one delivery park at the reviewed head",
+            ));
+        }
+        // Validate the disposition before the ledger admits the control: the
+        // exact-head, findings and gate predicates are checked under this
+        // journal lock, and a refused probe saves nothing.
         let probe_disposition = DeliveryReviewDisposition {
             operation_id: metadata.operation_id.clone(),
-            request_id,
-            answer_id: HumanAnswerId::from_bytes([0; 16]),
             head,
             reason: payload
-                .get("text")
+                .get("brief")
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_owned(),
@@ -538,11 +510,6 @@ fn begin(
                 .map(|generation| (progress.id.clone(), generation))
         })
         .collect();
-    let request_id = if metadata.action == Action::Drop {
-        request_id.or(request_id_for_drop(&checkpoint, target_node)?)
-    } else {
-        request_id
-    };
     let intent = Intent {
         digest,
         metadata: metadata.clone(),
@@ -550,10 +517,8 @@ fn begin(
         target_node: target_node.map(str::to_owned),
         retry_generations,
         gate_generations: BTreeMap::new(),
-        request_id,
         payload: payload.clone(),
         phase: Phase::Pending,
-        answer_id: None,
         applied_revision: None,
     };
     ledger.intents.insert(key, intent.clone());
@@ -602,7 +567,6 @@ pub(super) fn queue_live_fix(
         &execution.document,
         graph_id,
         Some(node_id),
-        None,
         metadata,
         &payload,
     )?;
@@ -904,8 +868,6 @@ fn typed_control_receipt(intent: &Intent, replayed: bool) -> QueueControlReceipt
         applied_revision: intent.applied_revision,
         state: intent.phase,
         replayed,
-        request_id: intent.request_id,
-        answer_id: intent.answer_id,
     }
 }
 
@@ -965,8 +927,6 @@ pub(super) fn authorise_accept_gate_retry(
         || intent.graph_id != graph_id
         || intent.metadata.graph_id.as_deref() != Some(graph_id)
         || intent.target_node.as_deref() != intent.metadata.review_node.as_deref()
-        || intent.request_id.is_none()
-        || intent.answer_id.is_none()
         || intent.metadata.review_head.is_none()
         || intent.applied_revision.is_none()
         || intent.gate_generations.get(node_id).copied() != Some(marker.baseline_generation)
@@ -979,8 +939,6 @@ pub(super) fn authorise_accept_gate_retry(
             "accept gate retry does not match its saved operation",
         ));
     }
-    let request_id = intent.request_id.ok_or(FacadeError::StateCorrupt)?;
-    let answer_id = intent.answer_id.ok_or(FacadeError::StateCorrupt)?;
     let head = intent
         .metadata
         .review_head
@@ -990,22 +948,11 @@ pub(super) fn authorise_accept_gate_retry(
         .review_node
         .as_deref()
         .ok_or(FacadeError::StateCorrupt)?;
-    let answer: InboxInput =
-        serde_json::from_value(intent.payload.clone()).map_err(|_| FacadeError::StateCorrupt)?;
-    let InboxInput::Answer {
-        id,
-        action: AnswerAction::Reply,
-        option_id: None,
-        text: Some(reason),
-        operation_id: Some(answer_operation),
-        ..
-    } = answer
-    else {
-        return Err(FacadeError::StateCorrupt);
-    };
-    if id != request_id || answer_operation != marker.operation_id {
-        return Err(FacadeError::StateCorrupt);
-    }
+    let reason = intent
+        .payload
+        .get("brief")
+        .and_then(Value::as_str)
+        .ok_or(FacadeError::StateCorrupt)?;
     let disposition = checkpoint
         .nodes
         .iter()
@@ -1013,13 +960,11 @@ pub(super) fn authorise_accept_gate_retry(
         .and_then(|progress| progress.delivery_review_disposition())
         .ok_or_else(|| refusal("accept gate retry has no saved review disposition"))?;
     if disposition.operation_id != marker.operation_id
-        || disposition.request_id != request_id
-        || disposition.answer_id != answer_id
         || disposition.head != head
         || disposition.reason != reason
     {
         return Err(refusal(
-            "accept gate retry disposition does not match its answer",
+            "accept gate retry disposition does not match its control",
         ));
     }
     let digest = CanonicalV1::record_digest(
@@ -1149,7 +1094,10 @@ pub(super) fn handle_graph_operation(
         .ok_or_else(|| refusal("graph operation is required"))?;
     let valid = matches!(
         (metadata.action, operation),
-        (Action::Drop, "stop") | (Action::Retry, "retry") | (Action::Fix, "retry")
+        (Action::Drop, "stop")
+            | (Action::Retry, "retry")
+            | (Action::Fix, "retry")
+            | (Action::Accept, "retry")
     );
     if !valid {
         return Err(refusal(
@@ -1170,6 +1118,11 @@ pub(super) fn handle_graph_operation(
     }
     if metadata.action == Action::Drop && target.node.is_some() {
         return Err(refusal("dropping a queue item requires its graph target"));
+    }
+    if metadata.action == Action::Accept && target.node.is_some() {
+        return Err(refusal(
+            "accept names its review node with --review-node, not a target",
+        ));
     }
     if metadata
         .graph_id
@@ -1197,11 +1150,28 @@ pub(super) fn handle_graph_operation(
         return Err(refusal(
             "retry does not accept replacement text; use the fix control",
         ));
+    } else if metadata.action == Action::Accept {
+        let raw = payload
+            .get("brief")
+            .and_then(Value::as_str)
+            .filter(|brief| !brief.is_empty())
+            .ok_or_else(|| refusal("accept requires a reason in --brief"))?;
+        let brief = provenant_fabric_runtime::graph::normalise_prompt_text(raw).map_err(refusal)?;
+        patch::scan_for_secrets(&brief).map_err(refusal)?;
+        payload["brief"] = Value::String(brief);
+        if metadata.review_node.is_none() || metadata.review_head.is_none() {
+            return Err(refusal("accept requires --review-node and --review-head"));
+        }
     }
+    let control_node = if metadata.action == Action::Accept {
+        metadata.review_node.as_deref()
+    } else {
+        target.node.as_deref()
+    };
     if let Some(intent) = find_intent(
         factory,
         &target.graph,
-        target.node.as_deref(),
+        control_node,
         &metadata,
         &payload,
         budget,
@@ -1233,7 +1203,6 @@ pub(super) fn handle_graph_operation(
                 return Ok(attach_receipt(status, &intent, replayed));
             }
             let operation_result = factory.graph_document(payload, budget, cancel)?;
-            close_owned_park(factory, &intent, budget, cancel)?;
             let intent = complete_drop(
                 factory,
                 &target.graph,
@@ -1250,7 +1219,7 @@ pub(super) fn handle_graph_operation(
             let (intent, _) = begin(
                 factory,
                 &target.graph,
-                (target.node.as_deref(), None),
+                target.node.as_deref(),
                 &metadata,
                 &payload,
                 budget,
@@ -1290,9 +1259,13 @@ pub(super) fn handle_graph_operation(
             )?;
             Ok(attach_receipt(operation_result, &intent, false))
         }
-        Action::Accept => Err(refusal(
-            "accept must use the existing inbox answer operation",
-        )),
+        Action::Accept => {
+            let (intent, replayed) =
+                accept_control(factory, &target.graph, &metadata, &payload, budget, cancel)?;
+            let status =
+                factory.graph_document(json!({"op":"status", "id":selector}), budget, cancel)?;
+            Ok(attach_receipt(status, &intent, replayed))
+        }
     }
 }
 
@@ -1305,138 +1278,48 @@ pub(super) fn without_queue_control(input: &Value) -> Result<Value, FacadeError>
     Ok(payload)
 }
 
-fn inbox_item(
+/// Apply an accept control carried on `retry`: admit the exact-head review
+/// disposition, then retry the gates it left failed. The ledger intent makes
+/// the whole composition replay-safe.
+fn accept_control(
     factory: &Factory,
-    id: HumanRequestId,
-    host: Option<String>,
+    graph_id: &str,
+    metadata: &Metadata,
+    input: &Value,
     budget: WaitBudget,
     cancel: &CancelToken,
-) -> Result<InboxItem, FacadeError> {
-    let result = BoundFacade { factory }
-        .inbox_owner(
-            InboxInput::List {
-                extra: Default::default(),
-                id: Some(id),
-                session: None,
-                state: InboxFilter::All,
-                limit: 1,
-                cursor: None,
-            },
-            host,
-            budget,
-            cancel,
-        )
-        .map_err(|_| FacadeError::OwnerUnavailable)?;
-    match result {
-        InboxResult::Item { item, .. } => Ok(*item),
-        _ => Err(FacadeError::StateCorrupt),
-    }
-}
-
-fn accept_request(
-    factory: &Factory,
-    input: InboxInput,
-    host: Option<String>,
-    budget: WaitBudget,
-    cancel: &CancelToken,
-) -> Result<InboxResult, FacadeError> {
-    let InboxInput::Answer {
-        extra,
-        queue_control,
-        id,
-        action,
-        option_id,
-        mut text,
-        expect_revision,
-        channel,
-        operation_id,
-    } = input
-    else {
-        return Err(refusal("queue accept requires an inbox answer"));
-    };
-    let mut metadata =
-        queue_control.ok_or_else(|| refusal("queue control metadata is required"))?;
-    if metadata.action != Action::Accept
-        || operation_id.as_ref() != Some(&metadata.operation_id)
-        || action != AnswerAction::Reply
-        || option_id.is_some()
-    {
-        return Err(refusal(
-            "accept requires a reply answer using the control operation ID",
-        ));
-    }
-    let Some(raw_reason) = text.take() else {
-        return Err(refusal("accept requires a reason in the answer text"));
-    };
-    let reason =
-        provenant_fabric_runtime::graph::normalise_prompt_text(&raw_reason).map_err(refusal)?;
+) -> Result<(Intent, bool), FacadeError> {
+    let reason = input
+        .get("brief")
+        .and_then(Value::as_str)
+        .filter(|brief| !brief.is_empty())
+        .ok_or_else(|| refusal("accept requires a reason in --brief"))?;
+    let reason = provenant_fabric_runtime::graph::normalise_prompt_text(reason).map_err(refusal)?;
     patch::scan_for_secrets(&reason).map_err(refusal)?;
-    let answer = InboxInput::Answer {
-        extra,
-        queue_control: None,
-        id,
-        action,
-        option_id,
-        text: Some(reason.clone()),
-        expect_revision,
-        channel,
-        operation_id: operation_id.clone(),
-    };
-    answer
-        .validate()
-        .map_err(|error| refusal(error.to_string()))?;
-    let item = inbox_item(factory, id, host.clone(), budget, cancel)?;
-    if item.request.owner_host != factory.context.identity.host {
-        return Err(refusal(
-            "queue accept must run on the host that owns the graph",
-        ));
-    }
-    let request_graph = item
-        .request
-        .request
-        .work
-        .as_ref()
-        .map(|work| work.graph.as_str());
-    let answer_replay = item.answer.as_ref().is_some_and(|saved| {
-        saved.operation_id == metadata.operation_id
-            && saved.request_revision == expect_revision
-            && item.request.answer_id == Some(saved.id)
-    });
-    if (!answer_replay
-        && (item.request.revision != expect_revision || item.request.state != RequestState::Open))
-        || metadata
-            .graph_id
-            .as_deref()
-            .is_some_and(|expected| request_graph != Some(expected))
-    {
-        return Err(refusal(
-            "accept request is stale or belongs to another control",
-        ));
-    }
-    let graph_id = item
-        .request
-        .request
-        .work
-        .as_ref()
-        .map(|work| work.graph.clone())
-        .ok_or_else(|| refusal("accept inbox request has no graph identity"))?;
-    metadata.graph_id = Some(graph_id.clone());
+    let review_node = metadata
+        .review_node
+        .as_deref()
+        .ok_or_else(|| refusal("accept requires an exact review node"))?;
+    let mut payload = input.clone();
+    payload["brief"] = Value::String(reason.clone());
     let project = factory.context.identity.project;
-    let execution = FileJournal::execution(&factory.context.roots.state, project, &graph_id)
+    let execution = FileJournal::execution(&factory.context.roots.state, project, graph_id)
         .map_err(graph_journal_error)?
         .ok_or(FacadeError::NotFound)?;
-    let payload = serde_json::to_value(&answer).map_err(|_| FacadeError::StateCorrupt)?;
     let (mut intent, replayed) = begin(
         factory,
-        &graph_id,
-        (metadata.review_node.as_deref(), Some(id)),
-        &metadata,
+        graph_id,
+        Some(review_node),
+        metadata,
         &payload,
         budget,
         cancel,
     )?;
+    if intent.phase == Phase::Refused {
+        return Err(refusal("this queue accept operation was already refused"));
+    }
     if intent_requires_parallel_slot(&intent)
-        && !reserve_control_capacity(factory, &graph_id, budget, cancel)?
+        && !reserve_control_capacity(factory, graph_id, budget, cancel)?
     {
         return Err(refusal(
             "parked queue item is waiting for max_parallel capacity",
@@ -1445,14 +1328,14 @@ fn accept_request(
     let mut journal = FileJournal::open(
         &factory.context.roots.state,
         project,
-        &graph_id,
+        graph_id,
         budget,
         cancel,
         &factory.clock,
     )
     .map_err(graph_journal_error)?;
     let mut checkpoint = journal
-        .load(&graph_id)
+        .load(graph_id)
         .map_err(graph_journal_error)?
         .ok_or(FacadeError::NotFound)?;
     let saved = ledger(&checkpoint)
@@ -1468,72 +1351,45 @@ fn accept_request(
     {
         refuse_intent_locked(&mut journal, &mut checkpoint, &metadata.operation_id)?;
         return Err(refusal(
-            "queue accept graph revision changed before its answer was admitted",
+            "queue accept graph revision changed before its disposition was admitted",
         ));
     }
     if !matches!(saved.phase, Phase::DispositionAdmitted | Phase::Applied) {
         let probe = DeliveryReviewDisposition {
             operation_id: metadata.operation_id.clone(),
-            request_id: id,
-            answer_id: HumanAnswerId::from_bytes([0; 16]),
             head: metadata.review_head.ok_or(FacadeError::StateCorrupt)?,
             reason: reason.clone(),
         };
         let mut probe_checkpoint = checkpoint.clone();
-        let probe_result = patch::admit_delivery_review_disposition(
+        if let Err(error) = patch::admit_delivery_review_disposition(
             &mut LiveGraph {
                 document: &execution.document,
                 checkpoint: &mut probe_checkpoint,
             },
             metadata.expected_revision,
-            metadata
-                .review_node
-                .as_deref()
-                .ok_or(FacadeError::StateCorrupt)?,
+            review_node,
             &probe,
             &factory.context.config.graph.limits,
             &factory.context.config.graph.budget,
             execution.requester_path.as_deref(),
-        );
-        if let Err(error) = probe_result {
+        ) {
             refuse_intent_locked(&mut journal, &mut checkpoint, &metadata.operation_id)?;
             return Err(refusal(error.to_string()));
         }
     }
-    // A prior Inbox write with this same operation ID is replayed by the inbox
-    // store, closing the crash window between the answer receipt and graph edit.
-    let local_host = factory.context.identity.host.to_string();
-    let result = BoundFacade { factory }
-        .inbox_owner(answer, Some(local_host), budget, cancel)
-        .map_err(|_| FacadeError::OwnerUnavailable)?;
-    let InboxResult::Saved { mut receipt } = result else {
-        return Err(FacadeError::StateCorrupt);
-    };
-    let answer_id = receipt.answer_id.ok_or(FacadeError::StateCorrupt)?;
-    if !matches!(intent.phase, Phase::DispositionAdmitted | Phase::Applied) {
-        let mut control_ledger = ledger(&checkpoint);
-        let saved = control_ledger
-            .intents
-            .get_mut(&metadata.operation_id.to_string())
-            .ok_or(FacadeError::StateCorrupt)?;
-        saved.phase = Phase::Answered;
-        saved.answer_id = Some(answer_id);
-        save_ledger(&mut checkpoint, &control_ledger);
-        journal.save(&checkpoint).map_err(graph_journal_error)?;
-    }
-    let (admitted_intent, gates) = apply_accept_disposition_locked(
+    let (admitted, gates) = apply_accept_disposition_locked(
         factory,
         &execution.document,
         execution.requester_path.as_deref(),
         &mut journal,
         &mut checkpoint,
-        &intent,
-        (answer_id, &reason),
+        &saved,
+        &reason,
     )?;
     drop(journal);
     retry_failed_gates(
         factory,
-        &graph_id,
+        graph_id,
         &metadata.operation_id.to_string(),
         &gates,
         budget,
@@ -1541,17 +1397,16 @@ fn accept_request(
     )?;
     intent = update_intent(
         factory,
-        &graph_id,
+        graph_id,
         &metadata.operation_id,
         budget,
         cancel,
         |saved| {
             saved.phase = Phase::Applied;
-            saved.applied_revision = admitted_intent.applied_revision;
+            saved.applied_revision = admitted.applied_revision;
         },
     )?;
-    receipt.queue_control = Some(typed_control_receipt(&intent, replayed));
-    Ok(InboxResult::Saved { receipt })
+    Ok((intent, replayed))
 }
 
 fn apply_accept_disposition_locked(
@@ -1561,12 +1416,10 @@ fn apply_accept_disposition_locked(
     journal: &mut FileJournal,
     checkpoint: &mut provenant_fabric_runtime::graph::GraphCheckpoint,
     intent: &Intent,
-    (answer_id, reason): (HumanAnswerId, &str),
+    reason: &str,
 ) -> Result<(Intent, Vec<String>), FacadeError> {
     let disposition = DeliveryReviewDisposition {
         operation_id: intent.metadata.operation_id.clone(),
-        request_id: intent.request_id.ok_or(FacadeError::StateCorrupt)?,
-        answer_id,
         head: intent
             .metadata
             .review_head
@@ -1608,7 +1461,6 @@ fn apply_accept_disposition_locked(
         .get_mut(&key)
         .ok_or(FacadeError::StateCorrupt)?;
     saved.phase = Phase::DispositionAdmitted;
-    saved.answer_id = Some(answer_id);
     saved.applied_revision = Some(admitted.revision);
     if !disposition_was_admitted {
         saved.gate_generations = gates
@@ -1687,26 +1539,6 @@ fn retry_failed_gates(
     Ok(())
 }
 
-pub(super) fn handle_inbox_control(
-    factory: &Factory,
-    input: InboxInput,
-    host: Option<String>,
-    budget: WaitBudget,
-    cancel: &CancelToken,
-) -> Result<Option<InboxResult>, FacadeError> {
-    let marked_answer = matches!(
-        &input,
-        InboxInput::Answer {
-            queue_control: Some(_),
-            ..
-        }
-    );
-    if !marked_answer {
-        return Ok(None);
-    }
-    accept_request(factory, input, host, budget, cancel).map(Some)
-}
-
 pub(super) fn reconcile_pending(
     factory: &Factory,
     graph_id: &str,
@@ -1752,12 +1584,14 @@ pub(super) fn reconcile_pending(
     for intent in intents {
         match intent.metadata.action {
             Action::Accept => {
-                let mut payload = intent.payload.clone();
-                payload["queue_control"] = serde_json::to_value(&intent.metadata)
-                    .map_err(|_| FacadeError::StateCorrupt)?;
-                let input: InboxInput =
-                    serde_json::from_value(payload).map_err(|_| FacadeError::StateCorrupt)?;
-                accept_request(factory, input, None, budget, cancel)?;
+                accept_control(
+                    factory,
+                    graph_id,
+                    &intent.metadata,
+                    &intent.payload,
+                    budget,
+                    cancel,
+                )?;
             }
             Action::Fix if intent.payload.get("kind").and_then(Value::as_str) == Some("steer") => {
                 let work_key: provenant_records::WorkKey = serde_json::from_value(
@@ -1796,41 +1630,6 @@ pub(super) fn reconcile_pending(
         }
     }
     Ok(())
-}
-
-fn close_owned_park(
-    factory: &Factory,
-    intent: &Intent,
-    budget: WaitBudget,
-    cancel: &CancelToken,
-) -> Result<(), FacadeError> {
-    let Some(request_id) = intent.request_id else {
-        return Ok(());
-    };
-    let item = inbox_item(factory, request_id, None, budget, cancel)?;
-    if item.request.state != RequestState::Open {
-        return Ok(());
-    }
-    let result = BoundFacade { factory }
-        .inbox_owner(
-            InboxInput::Close {
-                extra: Default::default(),
-                id: request_id,
-                state: RequestState::Withdrawn,
-                reason: "delivery queue item dropped".into(),
-                expect_revision: item.request.revision,
-                operation_id: Some(intent.metadata.operation_id.clone()),
-            },
-            Some(item.request.owner_host.to_string()),
-            budget,
-            cancel,
-        )
-        .map_err(super::interface::relay_error)?;
-    if matches!(result, InboxResult::Saved { .. }) {
-        Ok(())
-    } else {
-        Err(FacadeError::StateCorrupt)
-    }
 }
 
 #[cfg(test)]

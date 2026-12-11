@@ -22,7 +22,7 @@ pub const MAX_PENDING_GRAPH_STEER_ENCODED_BYTES: usize = MAX_PENDING_GRAPH_STEER
     + MAX_PENDING_GRAPH_STEERS * MAX_PENDING_GRAPH_STEER_METADATA_BYTES;
 
 /// One authorised graph steer waiting for its exact accepted run owner to appear.
-/// The stored requester address preserves inbox replay scope; dispatch still
+/// The stored requester address preserves control replay scope; dispatch still
 /// revalidates the launch actor, operation, WorkKey and live attempt.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingGraphSteer {
@@ -30,7 +30,7 @@ pub struct PendingGraphSteer {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub caller_operation_id: Option<provenant_core::OperationId>,
     pub work_key: provenant_records::WorkKey,
-    pub graph_context: crate::inbox::GraphSteerContext,
+    pub graph_context: crate::control::GraphSteerContext,
     pub requester_host: provenant_core::HostId,
     pub requester_agent: String,
     pub requester_actor: provenant_core::ActorId,
@@ -52,7 +52,7 @@ pub enum PendingSteerRefusal {
     Unsupported,
 }
 
-/// Durable, bounded graph-scoped inbox actions. A transparent wrapper keeps the
+/// Durable, bounded graph-scoped control actions. A transparent wrapper keeps the
 /// checkpoint wire shape as an operation-keyed map and omits it when empty.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]

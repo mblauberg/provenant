@@ -83,7 +83,6 @@ pub use usage_identity::{
 };
 pub use warning::{Dedup, Sink, SinkGuard, Warning, WarningCode, capture, install, warn};
 
-pub mod inbox;
 pub mod landing;
 pub mod workflow;
 

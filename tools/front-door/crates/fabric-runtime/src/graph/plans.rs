@@ -300,7 +300,7 @@ pub fn prompt(node: &GraphNode) -> String {
     }
     if let Some(spec) = &node.plan {
         let planner_limit = spec.model_max_nodes.unwrap_or(spec.max_nodes);
-        prompt.push_str(&format!("\n\nReturn one final fenced `fragment` JSON block, at most 12288 bytes, holding a patch: {{\"schema_version\":1,\"nodes\":[...],\"templates\":{{...}}}}. Emit 1..{planner_limit} nodes. A node is either `use` of a template with `with` parameters and overrides (`prompt`, `tier`, `after`, `inputs`, `over`, `min_ok`, `repeat`), or compiled-node fields with a `kind` of task, composite, loop, gate, decide, synthesise or land (use `plan` for a planning brief); composites, loops and further plan nodes are allowed. `over` copies a node once per named item with `${{item}}`; `repeat = {{\"until\":\"gate\",\"max_rounds\":N}}` loops a composite until its gate passes. Bundled templates: task, plan, explore, research, design, implement, implement.fix, review, review.security, verify, synthesise, repair; `templates` may define more inline. Each agent node requires id, a `prompt`, `acceptance_checks` and local `after` or depends_on. `access` defaults to read_only; writers set worktree_write and may include optional write_scope metadata, which the WRITE_SCOPE policy checks when the writer settles; omit `worktree` for a host-provisioned checkout or name an existing registered worktree. The tier defaults to senior. Synthesise nodes require `inputs` selecting dependency outputs, either as `{{\"node\":\"id\",\"outputs\":[\"result\"]}}` or the shorthand `\"id\"` (which selects `result`). Gate nodes use the graph gate condition schema; decide nodes use the graph decide schema. Dependencies and inputs name fragment-local IDs. Keep each namespaced ID (this node's ID + -- + child ID) within 200 bytes."));
+        prompt.push_str(&format!("\n\nReturn one final fenced `fragment` JSON block, at most 12288 bytes, holding a patch: {{\"schema_version\":1,\"nodes\":[...],\"templates\":{{...}}}}. Emit 1..{planner_limit} nodes. A node is either `use` of a template with `with` parameters and overrides (`prompt`, `tier`, `after`, `inputs`, `over`, `min_ok`, `repeat`), or compiled-node fields with a `kind` of task, composite, loop, gate, synthesise or land (use `plan` for a planning brief); composites, loops and further plan nodes are allowed. `over` copies a node once per named item with `${{item}}`; `repeat = {{\"until\":\"gate\",\"max_rounds\":N}}` loops a composite until its gate passes. Bundled templates: task, plan, explore, research, design, implement, implement.fix, review, review.security, verify, synthesise, repair; `templates` may define more inline. Each agent node requires id, a `prompt`, `acceptance_checks` and local `after` or depends_on. `access` defaults to read_only; writers set worktree_write and may include optional write_scope metadata, which the WRITE_SCOPE policy checks when the writer settles; omit `worktree` for a host-provisioned checkout or name an existing registered worktree. The tier defaults to senior. Synthesise nodes require `inputs` selecting dependency outputs, either as `{{\"node\":\"id\",\"outputs\":[\"result\"]}}` or the shorthand `\"id\"` (which selects `result`). Gate nodes use the graph gate condition schema. Dependencies and inputs name fragment-local IDs. Keep each namespaced ID (this node's ID + -- + child ID) within 200 bytes."));
         if !spec.templates.is_empty() {
             prompt.push_str(&format!(
                 " Host templates with their declared authority: {}.",
@@ -1064,7 +1064,7 @@ fn prepare_nested(
         && child.access == AccessMode::ReadOnly
         && child.acceptance_checks.is_empty()
         && child.composite.is_none()
-        && !matches!(child.kind, Some(NodeKind::Gate | NodeKind::Decide))
+        && !matches!(child.kind, Some(NodeKind::Gate))
     {
         if child.prompt.trim().is_empty() {
             return Err("fragment agent requires a prompt".into());
@@ -1099,7 +1099,6 @@ fn prepare_nested(
         child.kind,
         Some(
             NodeKind::Gate
-                | NodeKind::Decide
                 | NodeKind::Composite
                 | NodeKind::Loop
                 | NodeKind::Hygiene
@@ -1494,7 +1493,6 @@ pub(super) fn flatten_fragment(
         nodes: local_nodes,
         limits: None,
         delivery: None,
-        decision_session: document.decision_session.clone(),
         integration_branch: document.integration_branch.clone(),
     };
     local.schema_version = local
@@ -2218,11 +2216,7 @@ pub(super) fn fallback_expansion(
                     && !matches!(
                         child.kind,
                         Some(
-                            NodeKind::Gate
-                                | NodeKind::Decide
-                                | NodeKind::Land
-                                | NodeKind::Hygiene
-                                | NodeKind::Publish
+                            NodeKind::Gate | NodeKind::Land | NodeKind::Hygiene | NodeKind::Publish
                         )
                     )
                 {

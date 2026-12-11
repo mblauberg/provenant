@@ -11,8 +11,8 @@ not specs, and record the call.
 
 ## Digest
 
-Post a one-screen digest with `provenant ask` as recorded assumptions, then
-proceed:
+Give the owner a one-screen digest in chat and record it in the session summary
+and the tracker issue as assumptions, then proceed:
 
 - outcome, and the number of criteria
 - risk tier and authority (paths, effects, expiry)
@@ -21,8 +21,8 @@ proceed:
 - the structural option beside the small one, and a recommendation
 
 Block only on what the always-loaded rules reserve for the owner: a one-way
-door, new authority, or acceptance you cannot infer. Park that branch and carry
-on with the rest.
+door, new authority, or acceptance you cannot infer. Park that branch, list the
+call in the session summary `needs_you` and carry on with the rest.
 
 A spec is the best current statement of the outcome and can be wrong. An
 implementer may not silently weaken it; it raises a flaw with evidence in the

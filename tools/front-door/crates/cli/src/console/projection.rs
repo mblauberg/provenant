@@ -38,18 +38,6 @@ pub fn overview_lane(
     })
 }
 
-/// One joined needs-you request after the inbox and project owners resolved it.
-pub fn overview_needs_you(
-    id: &Value,
-    title: &str,
-    chair_session_id: &Value,
-    project_id: &Value,
-    project_label: &Value,
-) -> Value {
-    json!({"id":id,"title":title,"chair_session_id":chair_session_id,
-        "project_id":project_id,"project_label":project_label})
-}
-
 /// Whether a projected overview lane counts as running or needs attention.
 /// Presence is authoritative when observed; durable state is the fallback
 /// only when no presence observation exists.
@@ -985,27 +973,18 @@ pub fn projects<T: serde::Serialize>(registered: &[T]) -> Value {
 /// `console overview`. `running` and `attention` are the counts the owner
 /// derived while projecting lanes; the counts are hidden when the owner could
 /// not read the corresponding store, so callers pass the coverage strings too.
-pub fn overview(
-    needs_you: &[Value],
-    lanes: &[Value],
-    running: usize,
-    attention: usize,
-    inbox: &str,
-    runs: &str,
-) -> Value {
+pub fn overview(lanes: &[Value], running: usize, attention: usize, runs: &str) -> Value {
     let known = |coverage: &str| coverage != "unavailable" && coverage != "incompatible";
     json!({
         "schema_version": 2,
-        "needs_you": needs_you,
         "lanes": lanes,
         "counts": {
-            "needs_you": known(inbox).then_some(needs_you.len()),
             "running": known(runs).then_some(running),
             "attention": known(runs).then_some(attention),
         },
         // Overview reads only this host's stores; it never traverses nested runs.
         "coverage": {
-            "scope": "local", "inbox": inbox, "runs": runs, "nested_runs": "unavailable"
+            "scope": "local", "runs": runs, "nested_runs": "unavailable"
         },
     })
 }
@@ -1082,7 +1061,7 @@ pub fn session_snapshot<T: Serialize>(
 /// baseline. The caller parses and validates `--since`; this only compares.
 pub fn changes(current: &Value, previous: Option<&Value>) -> Value {
     let mut changed = serde_json::Map::new();
-    for name in ["inbox", "board", "runs", "chair", "quota", "configuration"] {
+    for name in ["board", "runs", "chair", "quota", "configuration"] {
         let now = current[name].as_u64();
         let before = previous.and_then(|value| value[name].as_u64());
         let same_epoch = current["epoch"].as_u64().is_some()
@@ -1195,9 +1174,7 @@ pub fn detail(
     timings: &Value,
     artifacts: &[Value],
     delivery: &Value,
-    linked_inbox_requests: &[Value],
     nested: &str,
-    inbox: &str,
 ) -> Value {
     json!({
         "schema_version": 1,
@@ -1213,10 +1190,7 @@ pub fn detail(
         "timings": timings,
         "artifacts": artifacts,
         "delivery": delivery,
-        "linked_inbox_requests": linked_inbox_requests,
-        "coverage": {
-            "nested": nested, "peer": "not_searched", "linked_inbox_requests": inbox
-        },
+        "coverage": {"nested": nested, "peer": "not_searched"},
     })
 }
 

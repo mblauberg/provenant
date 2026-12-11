@@ -5,13 +5,10 @@ use relay::{
 use serde_json::{Value, json};
 
 fn live(limits: Option<Value>) -> (GraphDocument, GraphCheckpoint) {
-    live_with_session(limits, None)
+    live_with_session(limits)
 }
 
-fn live_with_session(
-    limits: Option<Value>,
-    session: Option<&str>,
-) -> (GraphDocument, GraphCheckpoint) {
+fn live_with_session(limits: Option<Value>) -> (GraphDocument, GraphCheckpoint) {
     let mut document: GraphDocument = serde_json::from_value(json!({
         "schema_version":1, "graph_id":"live", "nodes":[
             {"id":"a", "access":"read_only", "prompt":"Start", "route":{"alias":"senior"}},
@@ -20,7 +17,6 @@ fn live_with_session(
     }))
     .unwrap();
     document.limits = limits;
-    document.decision_session = session.map(str::to_owned);
     let mut owner = FakeOwner::default();
     owner.observations.push_back(AttemptObservation::Pending {
         attempt_ref: Some("attempt-a".into()),
@@ -401,54 +397,6 @@ fn writer_children_get_their_own_worktree_and_depth_is_bounded() {
 
 /// Small: admitting a child preserves the graph's decision owner; a child
 /// without an explicit inbox must ask the same chair as its parent graph.
-#[test]
-fn child_decision_inherits_the_graph_chair_session() {
-    let (document, mut checkpoint) = live_with_session(None, Some("parent-chair"));
-    let mut request = child("choose", "child-decision");
-    request.launch = Some(relay::ChildLaunch {
-        templates: Default::default(),
-        node: json!({
-            "id":"choose", "kind":"decide", "access":"read_only",
-            "decide":{"on_unanswered":"block_dependants", "question":"Continue the child?", "options":[
-                {"id":"continue", "label":"Continue"},
-                {"id":"hold", "label":"Hold"}
-            ]}
-        }),
-    });
-    let receipt = add(&document, &mut checkpoint, "a", &request).unwrap();
-    let mut owner = FakeOwner {
-        now: Some(provenant_core::WallTime::from_micros(0).unwrap()),
-        observations: [AttemptObservation::Pending {
-            attempt_ref: Some("attempt-a".into()),
-        }]
-        .into(),
-        ..Default::default()
-    };
-    let mut journal = MemoryJournal(Some(checkpoint));
-    let waiting = advance(&document, &mut owner, &mut journal).unwrap();
-    assert_eq!(waiting.checkpoint.graph_id, receipt.graph_id);
-    assert_eq!(
-        progress(&waiting.checkpoint, &receipt.node).state,
-        NodeState::Running
-    );
-    let ask = waiting
-        .checkpoint
-        .asks
-        .iter()
-        .find(|ask| ask.node.as_deref() == Some(receipt.node.as_str()))
-        .unwrap();
-    assert_eq!(ask.kind, AskKind::Decide);
-    assert_eq!(ask.session, "parent-chair");
-    assert_eq!(
-        owner.calls.len(),
-        1,
-        "only the existing parent runs an agent"
-    );
-    assert_eq!(owner.calls[0].0.node_id, "a");
-}
-
-/// Small: a refused child cannot consume a revision or leave a partial node or
-/// receipt that would turn a corrected relay request into an idempotency clash.
 #[test]
 fn child_admission_refusals_are_atomic_and_shape_only_ids_are_allowed() {
     let library = template::TemplateLibrary::bundled();
@@ -1527,34 +1475,6 @@ fn stopping_selected_child_preserves_parent_and_sibling() {
     assert_eq!(stopped.skipped, ["a--one--deep", "a--one"]);
     assert_eq!(progress(&checkpoint, "a").state, NodeState::Running);
     assert_eq!(progress(&checkpoint, "a--two").state, NodeState::Pending);
-}
-
-#[test]
-fn detached_node_asks_survive_whole_graph_cancellation() {
-    let (document, mut checkpoint) = live(None);
-    let mut keep = child("keep", "ask-keep");
-    keep.detached = true;
-    add(&document, &mut checkpoint, "a", &keep).unwrap();
-    checkpoint.cancelled = true;
-    relay::fence_detached_cancellation(&document, &mut checkpoint).unwrap();
-    for (id, node) in [("attached-ask", "a"), ("detached-ask", "a--keep")] {
-        checkpoint.asks.push(
-            serde_json::from_value(json!({
-                "ask_id":id, "kind":"decide", "node":node, "session":"chair", "request":id
-            }))
-            .unwrap(),
-        );
-    }
-    checkpoint.ask_actor = Some("chair".into());
-    let mut owner = FakeOwner::default();
-    close_resolved_asks(&mut checkpoint, &mut owner, &mut MemoryJournal::default()).unwrap();
-    assert_eq!(owner.closed_asks, ["attached-ask"]);
-    let kept: Vec<_> = checkpoint
-        .asks
-        .iter()
-        .map(|ask| ask.ask_id.as_str())
-        .collect();
-    assert_eq!(kept, ["detached-ask"]);
 }
 
 #[test]

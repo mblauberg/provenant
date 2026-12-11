@@ -3,8 +3,7 @@
 The optional macOS menu agent displays account quota and opens Provenant
 Console. It reads through the CLI and does not read credentials or open the
 provider stores. A failed refresh retains the last good content and reports
-its age or error. The [human inbox runbook](../../docs/runbooks/human-inbox.md)
-explains the request and answer workflow.
+its age or error.
 
 ## Packages
 
@@ -40,7 +39,7 @@ paths, fixed timestamps) and passes it to the same pure projection functions
 in `provenant_cli::console::projection` that the owner commands call. This
 includes row, node, edge, artifact, timing, filter, snapshot and result-evidence
 projection, including sealed Git diagnostics on full results; sessions and projects use their real wire types. The envelope is
-the real `CommandResult` wire type. Quota, inbox and answer fixtures re-serialise
+the real `CommandResult` wire type. Quota fixtures re-serialise
 their real wire types directly. No console projection row is hand-written in
 the generator, and no live CLI capture belongs in the checkout. Regenerate
 after any wire or projection change from the repository
@@ -68,9 +67,7 @@ swift build
 .build/debug/quota-menubar --render Fixtures/current.json current.png
 ```
 
-The menu render approximates native menu chrome. The observation benchmark and
-its usage are in `Fixtures/bench/hook.py`; use disposable state when measuring
-answer delivery.
+The menu render approximates native menu chrome.
 
 ## Start at login
 

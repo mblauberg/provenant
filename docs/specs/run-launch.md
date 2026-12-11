@@ -378,52 +378,49 @@ footnote with its reason and source.
 <!-- adapter-capabilities:begin -->
 Declared adapter capabilities. A `no` value carries a footnote with its reason and source.
 
-| Adapter | Model | Effort | Image input | Resume | Write | Network | Default network | Lane | Chair | Terminal event | Answering model | Usage attribution | Live input | Session reference | Hooks | Answer delivery | Precompact context | Instructions |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| claude | yes | yes | yes | yes | yes | provider, local, open | open | continuation_only | mail_only | weak | stream | attempt | no[^1] | reported | yes | yes | yes | yes |
-| codex | yes | yes | yes | yes | yes | provider, local, open | open | continuation_only | mail_only | weak | rollout | session | no[^3] | reported | yes | yes | no[^2] | yes |
-| cursor | yes | yes | no[^7] | yes | yes | provider, local, open | open | continuation_only | mail_only | weak | stream | attempt | no[^8] | reported | yes | no[^4] | no[^5] | no[^6] |
-| agy | yes | yes | no[^11] | yes | yes | provider, local, open | open | continuation_only | mail_only | weak | stream | attempt | no[^12] | reported | yes | no[^9] | no[^10] | yes |
-| opencode | yes | yes | no[^14] | yes | yes | provider, local, open | open | continuation_only | mail_only | weak | session_database | attempt | no[^15] | reported | yes | no[^13] | yes | yes |
-| command | no[^18] | no[^19] | no[^20] | no[^21] | no[^22] | provider, local, open | open | unsupported | unsupported | no[^16] | unreported | attempt | no[^23] | no[^17] | - | - | - | - |
-| host-native | no[^25] | no[^26] | no[^27] | no[^28] | yes | provider, local, open | open | unsupported | unsupported | weak | stream | attempt | no[^29] | no[^24] | - | - | - | - |
-| fixture-provider | yes | no[^31] | no[^32] | no[^33] | no[^34] | provider, local, open | open | unsupported | unsupported | weak | stream | attempt | no[^35] | no[^30] | - | - | - | - |
+| Adapter | Model | Effort | Image input | Resume | Write | Network | Default network | Lane | Chair | Terminal event | Answering model | Usage attribution | Live input | Session reference | Hooks | Precompact context | Instructions |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| claude | yes | yes | yes | yes | yes | provider, local, open | open | continuation_only | mail_only | weak | stream | attempt | no[^1] | reported | yes | yes | yes |
+| codex | yes | yes | yes | yes | yes | provider, local, open | open | continuation_only | mail_only | weak | rollout | session | no[^3] | reported | yes | no[^2] | yes |
+| cursor | yes | yes | no[^6] | yes | yes | provider, local, open | open | continuation_only | mail_only | weak | stream | attempt | no[^7] | reported | yes | no[^4] | no[^5] |
+| agy | yes | yes | no[^9] | yes | yes | provider, local, open | open | continuation_only | mail_only | weak | stream | attempt | no[^10] | reported | yes | no[^8] | yes |
+| opencode | yes | yes | no[^11] | yes | yes | provider, local, open | open | continuation_only | mail_only | weak | session_database | attempt | no[^12] | reported | yes | yes | yes |
+| command | no[^15] | no[^16] | no[^17] | no[^18] | no[^19] | provider, local, open | open | unsupported | unsupported | no[^13] | unreported | attempt | no[^20] | no[^14] | - | - | - |
+| host-native | no[^22] | no[^23] | no[^24] | no[^25] | yes | provider, local, open | open | unsupported | unsupported | weak | stream | attempt | no[^26] | no[^21] | - | - | - |
+| fixture-provider | yes | no[^28] | no[^29] | no[^30] | no[^31] | provider, local, open | open | unsupported | unsupported | weak | stream | attempt | no[^32] | no[^27] | - | - | - |
 
 [^1]: live input: no live mid-run input is implemented for this adapter; source=crates/records/src/adapters.rs
 [^2]: precompact context: Codex PreCompact accepts only a systemMessage UI notice, not model context; source=https://developers.openai.com/codex/hooks
 [^3]: live input: no live mid-run input is implemented for this adapter; source=crates/records/src/adapters.rs
-[^4]: answer delivery: Cursor preToolUse does not accept the additionalContext response used by Provenant answer delivery; source=https://cursor.com/docs/hooks#pretooluse
-[^5]: precompact context: Cursor preCompact accepts only user_message output shown to the user, not model context; source=https://cursor.com/docs/hooks#precompact
-[^6]: instructions: Cursor global instructions are settings-managed; AGENTS.md is project-root scoped; source=https://docs.cursor.com/context/rules-for-ai
-[^7]: image input: cursor does not provide image input control; source=crates/records/src/adapters.rs
-[^8]: live input: no live mid-run input is implemented for this adapter; source=crates/records/src/adapters.rs
-[^9]: answer delivery: Antigravity PreToolUse returns a tool decision and argument overwrite, not injected context; source=https://antigravity.google/docs/hooks#input-and-output-contract
-[^10]: precompact context: Antigravity exposes no PreCompact event; source=https://antigravity.google/docs/hooks#supported-events
-[^11]: image input: agy does not provide image input control; source=crates/records/src/adapters.rs
+[^4]: precompact context: Cursor preCompact accepts only user_message output shown to the user, not model context; source=https://cursor.com/docs/hooks#precompact
+[^5]: instructions: Cursor global instructions are settings-managed; AGENTS.md is project-root scoped; source=https://docs.cursor.com/context/rules-for-ai
+[^6]: image input: cursor does not provide image input control; source=crates/records/src/adapters.rs
+[^7]: live input: no live mid-run input is implemented for this adapter; source=crates/records/src/adapters.rs
+[^8]: precompact context: Antigravity exposes no PreCompact event; source=https://antigravity.google/docs/hooks#supported-events
+[^9]: image input: agy does not provide image input control; source=crates/records/src/adapters.rs
+[^10]: live input: no live mid-run input is implemented for this adapter; source=crates/records/src/adapters.rs
+[^11]: image input: opencode does not provide image input control; source=crates/records/src/adapters.rs
 [^12]: live input: no live mid-run input is implemented for this adapter; source=crates/records/src/adapters.rs
-[^13]: answer delivery: OpenCode tool.execute.before hooks cannot inject additional context into the active session; source=https://opencode.ai/docs/build/plugins/server#tool-execution
-[^14]: image input: opencode does not provide image input control; source=crates/records/src/adapters.rs
-[^15]: live input: no live mid-run input is implemented for this adapter; source=crates/records/src/adapters.rs
-[^16]: absent: process exit is the contract for raw output; source=crates/records/src/adapters.rs
-[^17]: absent: raw output carries no session id; source=crates/records/src/adapters.rs
-[^18]: model: command does not provide model control; source=crates/records/src/adapters.rs
-[^19]: effort: command does not provide effort control; source=crates/records/src/adapters.rs
-[^20]: image input: command does not provide image input control; source=crates/records/src/adapters.rs
-[^21]: resume: command does not provide resume control; source=crates/records/src/adapters.rs
-[^22]: write: command does not provide write control; source=crates/records/src/adapters.rs
-[^23]: live input: no live mid-run input is implemented for this adapter; source=crates/records/src/adapters.rs
-[^24]: absent: the delegated adapter reports no provider session id; source=crates/records/src/adapters.rs
-[^25]: model: host-native does not provide model control; source=crates/records/src/adapters.rs
-[^26]: effort: host-native does not provide effort control; source=crates/records/src/adapters.rs
-[^27]: image input: host-native does not provide image input control; source=crates/records/src/adapters.rs
-[^28]: resume: host-native does not provide resume control; source=crates/records/src/adapters.rs
-[^29]: live input: no live mid-run input is implemented for this adapter; source=crates/records/src/adapters.rs
-[^30]: absent: the delegated adapter reports no provider session id; source=crates/records/src/adapters.rs
-[^31]: effort: fixture-provider does not provide effort control; source=crates/records/src/adapters.rs
-[^32]: image input: fixture-provider does not provide image input control; source=crates/records/src/adapters.rs
-[^33]: resume: fixture-provider does not provide resume control; source=crates/records/src/adapters.rs
-[^34]: write: fixture-provider does not provide write control; source=crates/records/src/adapters.rs
-[^35]: live input: no live mid-run input is implemented for this adapter; source=crates/records/src/adapters.rs
+[^13]: absent: process exit is the contract for raw output; source=crates/records/src/adapters.rs
+[^14]: absent: raw output carries no session id; source=crates/records/src/adapters.rs
+[^15]: model: command does not provide model control; source=crates/records/src/adapters.rs
+[^16]: effort: command does not provide effort control; source=crates/records/src/adapters.rs
+[^17]: image input: command does not provide image input control; source=crates/records/src/adapters.rs
+[^18]: resume: command does not provide resume control; source=crates/records/src/adapters.rs
+[^19]: write: command does not provide write control; source=crates/records/src/adapters.rs
+[^20]: live input: no live mid-run input is implemented for this adapter; source=crates/records/src/adapters.rs
+[^21]: absent: the delegated adapter reports no provider session id; source=crates/records/src/adapters.rs
+[^22]: model: host-native does not provide model control; source=crates/records/src/adapters.rs
+[^23]: effort: host-native does not provide effort control; source=crates/records/src/adapters.rs
+[^24]: image input: host-native does not provide image input control; source=crates/records/src/adapters.rs
+[^25]: resume: host-native does not provide resume control; source=crates/records/src/adapters.rs
+[^26]: live input: no live mid-run input is implemented for this adapter; source=crates/records/src/adapters.rs
+[^27]: absent: the delegated adapter reports no provider session id; source=crates/records/src/adapters.rs
+[^28]: effort: fixture-provider does not provide effort control; source=crates/records/src/adapters.rs
+[^29]: image input: fixture-provider does not provide image input control; source=crates/records/src/adapters.rs
+[^30]: resume: fixture-provider does not provide resume control; source=crates/records/src/adapters.rs
+[^31]: write: fixture-provider does not provide write control; source=crates/records/src/adapters.rs
+[^32]: live input: no live mid-run input is implemented for this adapter; source=crates/records/src/adapters.rs
 <!-- adapter-capabilities:end -->
 
 ### Harness version compatibility

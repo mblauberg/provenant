@@ -40,7 +40,6 @@ struct Owner {
     integration_base: Option<provenant_core::GitOid>,
     prompts: Vec<String>,
     source_commits: Vec<Option<String>>,
-    park_operations: Vec<String>,
 }
 impl CiStatus for Owner {
     fn host_stamp(&self) -> Option<CiHostStamp> {
@@ -181,13 +180,6 @@ impl AttemptOwner for Owner {
             stop: None,
             cause: None,
         })
-    }
-    fn park_delivery(
-        &mut self,
-        request: DeliveryParkRequest<'_>,
-    ) -> Result<Option<provenant_core::HumanRequestId>, Self::Error> {
-        self.park_operations.push(request.operation_id.to_owned());
-        Ok(None)
     }
 }
 
@@ -564,19 +556,8 @@ fn ci_tick_observes_only_each_due_gate() {
 }
 
 #[test]
-fn ci_and_ask_deadlines_share_the_earliest_wake() {
-    let mut doc = document();
-    doc.decision_session = Some("chair-session".into());
-    doc.nodes.push(
-        serde_json::from_value(serde_json::json!({
-            "id": "choose", "kind": "decide", "access": "read_only",
-            "decide": {"on_unanswered":"block_dependants",
-                "question": "Continue?", "default": "yes", "timeout_seconds": 30,
-                "options": [{"id": "yes", "label": "Continue"}, {"id": "no", "label": "Stop"}]
-            }
-        }))
-        .unwrap(),
-    );
+fn ci_deadline_is_the_graph_wake() {
+    let doc = document();
     let mut owner = Owner {
         tick: true,
         backoff: CiPollBackoff {
@@ -591,12 +572,8 @@ fn ci_and_ask_deadlines_share_the_earliest_wake() {
     };
     let mut journal = Journal::default();
     let first = advance(&doc, &mut owner, &mut journal).unwrap();
-    assert_eq!(first.checkpoint.wake_at.unwrap().as_micros(), 30_000_000);
-    owner.wall_seconds = 30;
-    let decision = advance(&doc, &mut owner, &mut journal).unwrap();
-    assert_eq!(decision.checkpoint.wake_at.unwrap().as_micros(), 60_000_000);
+    assert_eq!(first.checkpoint.wake_at.unwrap().as_micros(), 60_000_000);
     assert_eq!(owner.targets.len(), 1);
-    assert!(decision.checkpoint.asks.is_empty());
     owner.wall_seconds = 60;
     let done = advance(&doc, &mut owner, &mut journal).unwrap();
     assert_eq!(done.status, GraphStatus::Complete);
@@ -851,13 +828,6 @@ fn queue_ci_timeout_parks_pending_checks_without_red_or_green_and_replays() {
             .unwrap()
             .transition_id,
         transition_id
-    );
-    assert!(owner.park_operations.len() >= 2);
-    assert!(
-        owner
-            .park_operations
-            .iter()
-            .all(|operation| operation == &owner.park_operations[0])
     );
     assert_eq!(
         owner.attempts, 1,
@@ -1278,7 +1248,6 @@ fn queue_conflict_recheck_matches_a_bounded_round_and_reactivates_composite_reba
         "queue-loop-conflict-recheck".into(),
         None,
         None,
-        None,
     );
     let head = "a".repeat(40);
     let publication = &mut checkpoint.nodes[positions["publish"]];
@@ -1421,7 +1390,6 @@ fn queue_conflict_recheck_replays_into_a_later_recovery_round() {
         &expanded,
         &plan,
         "queue-conflict-recovery-round-replay".into(),
-        None,
         None,
         None,
     );
@@ -1678,7 +1646,6 @@ fn queue_ci_missing_published_head_ignores_green_and_red_reports() {
             &document,
             &plan,
             "queue-ci-missing-head".into(),
-            None,
             None,
             None,
         );
@@ -1980,7 +1947,6 @@ fn only_complete_delivery_review_failures_advance_the_ladder() {
         "review-escalation-digest".into(),
         None,
         None,
-        None,
     );
     checkpoint.nodes[0].state = NodeState::Succeeded;
     checkpoint.nodes[0].outputs = Some(NodeOutputs {
@@ -2012,7 +1978,7 @@ fn only_complete_delivery_review_failures_advance_the_ladder() {
 }
 
 #[test]
-fn ladder_exhaustion_park_replay_reuses_one_operation_identity() {
+fn ladder_exhaustion_park_replay_reuses_one_transition_identity() {
     let document: GraphDocument = serde_json::from_value(serde_json::json!({
         "schema_version": 2,
         "graph_id": "park-replay",
@@ -2021,14 +1987,8 @@ fn ladder_exhaustion_park_replay_reuses_one_operation_identity() {
     }))
     .unwrap();
     let (plan, _) = validate_plan(&document).unwrap();
-    let mut checkpoint = transitions::initial_checkpoint(
-        &document,
-        &plan,
-        "park-replay-digest".into(),
-        None,
-        None,
-        None,
-    );
+    let mut checkpoint =
+        transitions::initial_checkpoint(&document, &plan, "park-replay-digest".into(), None, None);
     let attempt_key = AttemptKey {
         extra: Default::default(),
         retry_generation: None,
@@ -2059,14 +2019,13 @@ fn ladder_exhaustion_park_replay_reuses_one_operation_identity() {
         .unwrap();
     }
 
-    assert_eq!(owner.park_operations.len(), 2);
-    assert_eq!(owner.park_operations[0], owner.park_operations[1]);
     let saved = checkpoint.nodes[0].delivery_park.as_ref().unwrap();
     assert_eq!(
         saved.reason,
         provenant_records::graph::ParkReason::LadderExhausted
     );
-    assert_eq!(saved.operation_id, owner.park_operations[0]);
+    assert!(!saved.transition_id.is_empty());
+    assert_eq!(checkpoint.nodes[0].state, NodeState::Blocked);
 }
 
 // Spec: docs/specs/fabric.md#checkpoint-envelope

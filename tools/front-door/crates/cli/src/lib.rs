@@ -38,7 +38,6 @@ mod grammar;
 mod help_constraints;
 mod wait_args;
 use help_constraints::{WAIT_JSON_CONTRACT, constraints};
-pub mod inbox;
 pub mod install;
 pub mod limits;
 mod metadata;
@@ -47,6 +46,7 @@ pub mod notes;
 pub mod pr_body;
 pub mod provider_updates;
 mod render;
+pub mod steer;
 pub mod telemetry_args;
 pub mod telemetry_value;
 use clap::builder::ArgExt;
@@ -3618,7 +3618,7 @@ mod tests {
                 ..
             }
         ));
-        invalid(&["hook", "claude", "post-tool-use", "--json"]);
+        invalid(&["hook", "claude", "session-start", "--json"]);
         invalid(&["internal", "supervise", "--json"]);
         invalid(&["-h"]);
         invalid(&["status", "--lim", "1"]);

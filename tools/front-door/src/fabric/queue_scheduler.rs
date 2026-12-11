@@ -531,23 +531,12 @@ pub(super) fn observe_item(
 }
 
 fn queue_paused_wake_due(
-    factory: &Factory,
+    _factory: &Factory,
     checkpoint: &provenant_fabric_runtime::graph::GraphCheckpoint,
     now: WallTime,
-    cancel: &CancelToken,
+    _cancel: &CancelToken,
 ) -> Result<bool, String> {
-    if queue_paused_scheduled_wake_due(checkpoint, now) {
-        return Ok(true);
-    }
-    if checkpoint.asks.is_empty() {
-        return Ok(false);
-    }
-    let actor = checkpoint
-        .ask_actor
-        .as_deref()
-        .ok_or_else(|| "graph has asks but no saved ask identity".to_owned())?;
-    super::owner::graph_asks_have_answer(factory, actor, &checkpoint.asks, cancel)
-        .map_err(|error| error.to_string())
+    Ok(queue_paused_scheduled_wake_due(checkpoint, now))
 }
 
 fn queue_paused_scheduled_wake_due(
@@ -564,10 +553,6 @@ fn queue_paused_scheduled_wake_due(
                 )
             }))
         || checkpoint.wake_at.is_some_and(|deadline| now >= deadline)
-        || checkpoint
-            .asks
-            .iter()
-            .any(|ask| ask.wake_at.is_some_and(|deadline| now >= deadline))
         || checkpoint.nodes.iter().any(|node| {
             node.state == provenant_fabric_runtime::graph::NodeState::Running
                 && !node.attempts.is_empty()

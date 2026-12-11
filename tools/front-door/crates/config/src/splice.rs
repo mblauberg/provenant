@@ -1162,7 +1162,7 @@ mod tests {
         assert!(matches!(
             set(
                 b"{}",
-                &["hooks", "PostToolUse", "0", "hooks", "1"],
+                &["hooks", "SessionStart", "0", "hooks", "1"],
                 Some(&json!({"type": "command"}))
             ),
             Err(InstallError::InvalidConfig(_))

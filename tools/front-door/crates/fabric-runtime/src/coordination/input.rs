@@ -163,7 +163,7 @@ fn field(path: &str) -> InputError {
 
 fn mail_session(session: Option<&str>) -> Result<(), InputError> {
     match session {
-        Some(session) => crate::inbox::session_id(session).map_err(|_| field("session")),
+        Some(session) => crate::control::session_id(session).map_err(|_| field("session")),
         None => Ok(()),
     }
 }

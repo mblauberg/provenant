@@ -41,20 +41,28 @@ struct LaunchBinding<'a> {
     host: provenant_core::HostId,
 }
 
+/// A graph whose every node has settled accepts no steer, whatever its
+/// attempts' state: a Blocked node may still retain a non-terminal attempt.
+/// Queued dispatch, direct steering and the tick claim share this rule.
+pub(super) fn graph_settled(checkpoint: &GraphCheckpoint) -> bool {
+    !checkpoint.nodes.is_empty() && checkpoint.nodes.iter().all(|node| node.state.settled())
+}
+
 pub(super) fn selected_is_settled(
     resolved: &provenant_cli::target::Resolved,
     checkpoint: &GraphCheckpoint,
 ) -> bool {
-    checkpoint
-        .nodes
-        .iter()
-        .find(|node| resolved.node.as_deref() == Some(node.id.as_str()))
-        .and_then(|node| {
-            node.recorded_attempts().find(|attempt| {
-                resolved.number.map(|number| number.get()) == Some(attempt.key.attempt)
+    graph_settled(checkpoint)
+        || checkpoint
+            .nodes
+            .iter()
+            .find(|node| resolved.node.as_deref() == Some(node.id.as_str()))
+            .and_then(|node| {
+                node.recorded_attempts().find(|attempt| {
+                    resolved.number.map(|number| number.get()) == Some(attempt.key.attempt)
+                })
             })
-        })
-        .is_some_and(|attempt| attempt.state == GraphAttemptState::Terminal)
+            .is_some_and(|attempt| attempt.state == GraphAttemptState::Terminal)
 }
 
 /// Resolve only the selected graph/node/attempt. Temporary owner/placement
@@ -85,7 +93,7 @@ pub(super) fn verified_target(
     else {
         return TargetProof::Conflict;
     };
-    if graph_attempt.state == GraphAttemptState::Terminal {
+    if graph_settled(checkpoint) || graph_attempt.state == GraphAttemptState::Terminal {
         return TargetProof::Settled;
     }
     if index + 1 != attempts.len()
@@ -181,7 +189,7 @@ pub(super) fn verified_target(
 }
 
 /// Retry graph-scoped steers while the graph journal lock is held. A receipt
-/// commits the inbox operation before its queue entry is removed, so a crash in
+/// commits the control operation before its queue entry is removed, so a crash in
 /// between replays the same operation under the same requester actor.
 pub(super) fn dispatch_pending_steers(
     factory: &mut Factory,
@@ -190,9 +198,9 @@ pub(super) fn dispatch_pending_steers(
     budget: WaitBudget,
     cancel: &CancelToken,
 ) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    use provenant_fabric_runtime::control::{ControlInput, ControlResult};
     use provenant_fabric_runtime::graph::PendingSteerRefusal;
     use provenant_fabric_runtime::identity::Address;
-    use provenant_fabric_runtime::inbox::{InboxInput, InboxResult};
     use provenant_records::control::ControlState;
     use std::num::NonZeroU32;
 
@@ -200,6 +208,12 @@ pub(super) fn dispatch_pending_steers(
         .pending_steers
         .validate()
         .map_err(|_| FacadeError::StateCorrupt)?;
+    if refuse_pending_steers_for_settled_graph(checkpoint) {
+        journal.save(checkpoint)?;
+        return Ok(vec![
+            "a queued steer was refused because its graph has settled".into(),
+        ]);
+    }
     let pending: Vec<_> = checkpoint
         .pending_steers
         .iter()
@@ -255,7 +269,7 @@ pub(super) fn dispatch_pending_steers(
             .split_once('/')
             .ok_or(FacadeError::StateCorrupt)?;
         let remote = target.target.host != Some(factory.context.identity.host);
-        let input = InboxInput::Steer {
+        let input = ControlInput::Steer {
             extra: Default::default(),
             graph_context: remote.then(|| queued.graph_context.clone()),
             attempt: attempt.parse().map_err(|_| FacadeError::StateCorrupt)?,
@@ -277,22 +291,21 @@ pub(super) fn dispatch_pending_steers(
             );
             continue;
         }
-        let original_inbox = std::mem::replace(&mut factory.context.identity.inbox, address);
+        let original_address = std::mem::replace(&mut factory.context.identity.inbox, address);
         let delivered = {
             let mut facade = BoundFacade { factory };
-            facade.inbox_owner(input, Some(host.to_owned()), budget, cancel)
+            facade.control_owner(input, Some(host.to_owned()), budget, cancel)
         };
-        factory.context.identity.inbox = original_inbox;
+        factory.context.identity.inbox = original_address;
         let receipt = match delivered {
-            Ok(InboxResult::Control { receipt }) => receipt,
-            Ok(_) => return Err(FacadeError::StateCorrupt.into()),
+            Ok(ControlResult::Control { receipt }) => receipt,
             Err(error) if steer_delivery_unavailable(&error) => continue,
             Err(_) => {
                 checkpoint
                     .pending_steers
                     .refuse(&key, PendingSteerRefusal::OwnerRefused);
                 journal.save(checkpoint)?;
-                warnings.push("a queued steer was refused by its verified inbox owner".into());
+                warnings.push("a queued steer was refused by its verified control owner".into());
                 continue;
             }
         };
@@ -312,23 +325,47 @@ pub(super) fn dispatch_pending_steers(
     Ok(warnings)
 }
 
+/// Refuse graph-scoped steers once every node has settled. Attempt liveness is
+/// deliberately irrelevant here: a settled node cannot receive another steer.
+pub(super) fn refuse_pending_steers_for_settled_graph(checkpoint: &mut GraphCheckpoint) -> bool {
+    if !graph_settled(checkpoint) {
+        return false;
+    }
+    let pending: Vec<_> = checkpoint
+        .pending_steers
+        .iter()
+        .filter(|(_, steer)| steer.refusal.is_none())
+        .map(|(key, _)| key.clone())
+        .collect();
+    if pending.is_empty() {
+        return false;
+    }
+    for key in pending {
+        checkpoint.pending_steers.refuse(
+            &key,
+            provenant_fabric_runtime::graph::PendingSteerRefusal::TargetChanged,
+        );
+    }
+    true
+}
+
 /// A `--now` steer for a running attempt with no retained session is a terminal
 /// refusal, not temporary custody contention: retrying would queue an intent
 /// nothing can resume. The owner leaves the attempt running.
 pub(super) fn steer_session_unavailable(
     error: &provenant_fabric_runtime::relay::ServiceError,
 ) -> bool {
-    use provenant_fabric_runtime::{inbox::InboxError, relay::ServiceError};
-    fn from_inbox(error: &InboxError) -> bool {
+    use provenant_fabric_runtime::{control::ControlError, relay::ServiceError};
+    fn from_control(error: &ControlError) -> bool {
         match error {
-            InboxError::Mutation { source, .. } => from_inbox(source),
-            InboxError::SteerSessionUnavailable => true,
+            ControlError::Mutation { source, .. } => from_control(source),
+            ControlError::SteerSessionUnavailable => true,
             _ => false,
         }
     }
     match error {
         ServiceError::Mutation { source, .. } => steer_session_unavailable(source),
-        ServiceError::Inbox(error) => from_inbox(error),
+        ServiceError::Control(error) => from_control(error),
         _ => false,
     }
 }
@@ -340,23 +377,23 @@ pub(super) fn steer_delivery_unavailable(
     // remote owner replies, so temporary custody contention stays queued.
     if matches!(
         error.code(),
-        "owner_unavailable" | "inbox_unavailable" | "ambiguous_outcome" | "busy" | "timeout"
+        "owner_unavailable" | "control_unavailable" | "ambiguous_outcome" | "busy" | "timeout"
     ) {
         return true;
     }
 
-    use provenant_fabric_runtime::{inbox::InboxError, relay::ServiceError};
+    use provenant_fabric_runtime::{control::ControlError, relay::ServiceError};
     match error {
         ServiceError::Mutation { source, .. } => steer_delivery_unavailable(source),
-        ServiceError::Inbox(InboxError::Mutation { source, .. }) => {
-            matches!(source.as_ref(), InboxError::OwnerUnavailable)
+        ServiceError::Control(ControlError::Mutation { source, .. }) => {
+            matches!(source.as_ref(), ControlError::OwnerUnavailable)
         }
-        ServiceError::InboxOwner { code, .. } => matches!(
+        ServiceError::ControlOwner { code, .. } => matches!(
             code.as_str(),
-            "owner_unavailable" | "inbox_unavailable" | "ambiguous_outcome"
+            "owner_unavailable" | "control_unavailable" | "ambiguous_outcome"
         ),
         ServiceError::FabricOwnerUnavailable => true,
-        ServiceError::Inbox(InboxError::OwnerUnavailable) => true,
+        ServiceError::Control(ControlError::OwnerUnavailable) => true,
         ServiceError::Facade(error) => matches!(
             error,
             FacadeError::OwnerUnavailable
@@ -759,6 +796,7 @@ pub(super) fn context_attempt_matches(
 )]
 mod tests {
     use super::*;
+    use provenant_fabric_runtime::graph::{PendingGraphSteer, PendingSteerRefusal};
 
     #[test]
     fn run_continuations_preserve_identity_and_advance_one_ordinal() {
@@ -786,6 +824,92 @@ mod tests {
         assert!(context_attempt_matches(None, 3, true));
         assert!(!context_attempt_matches(Some(2), 3, true));
     }
+
+    #[test]
+    fn settled_blocked_node_refuses_all_steers_without_using_its_live_attempt() {
+        let project = provenant_core::ProjectId::from_bytes([3; 16]);
+        let operation = provenant_core::OperationId::parse("blocked-settled-steer").unwrap();
+        let second_operation =
+            provenant_core::OperationId::parse("blocked-settled-steer-second").unwrap();
+        let work_key = WorkKey::new(project, "settled-graph", "blocked", 1).unwrap();
+        let mut checkpoint: GraphCheckpoint = serde_json::from_value(serde_json::json!({
+            "schema_version":2,
+            "graph_id":"settled-graph",
+            "plan_digest":"fixture",
+            "nodes":[{
+                "id":"blocked",
+                "state":"blocked",
+                "worktree":null,
+                "advance_code":"observation_refused",
+                "advance_note":"observation stopped",
+                "attempts":[{
+                    "key":{"graph_id":"settled-graph","node_id":"blocked","route_index":0,"attempt":1},
+                    "launched":true,
+                    "route":{"alias":"senior"},
+                    "state":"running",
+                    "attempt_ref":"local/17",
+                    "outcome":null,
+                    "launch_actor":"fixture-actor"
+                }]
+            }]
+        }))
+        .unwrap();
+        let pending = PendingGraphSteer {
+            operation_id: operation.clone(),
+            caller_operation_id: None,
+            work_key: work_key.clone(),
+            graph_context: provenant_fabric_runtime::control::GraphSteerContext {
+                launch_actor: provenant_core::ActorId::from_bytes([4; 16]),
+                launch_operation: provenant_core::OperationId::parse("blocked-launch").unwrap(),
+                origin_work_key: work_key,
+            },
+            requester_host: provenant_core::HostId::from_bytes([5; 16]),
+            requester_agent: "chair".into(),
+            requester_actor: provenant_core::ActorId::from_bytes([4; 16]),
+            text: "continue".into(),
+            now: false,
+            refusal: None,
+        };
+        checkpoint
+            .pending_steers
+            .enqueue(operation.to_string(), pending.clone())
+            .unwrap();
+        let mut second = pending;
+        second.operation_id = second_operation.clone();
+        checkpoint
+            .pending_steers
+            .enqueue(second_operation.to_string(), second)
+            .unwrap();
+
+        // Direct steering shares the graph-level rule: the live attempt on the
+        // Blocked node is never selectable once the graph has settled.
+        let resolved = provenant_cli::target::Resolved {
+            graph: "settled-graph".into(),
+            node: Some("blocked".into()),
+            number: std::num::NonZeroU32::new(1),
+            attempt_ref: Some("local/17".into()),
+        };
+        assert!(graph_settled(&checkpoint));
+        assert!(selected_is_settled(&resolved, &checkpoint));
+        assert!(refuse_pending_steers_for_settled_graph(&mut checkpoint));
+        assert!(!checkpoint.pending_steers.has_pending());
+        for operation in [operation, second_operation] {
+            let queued = checkpoint.pending_steers.get(operation.as_str()).unwrap();
+            assert_eq!(queued.refusal, Some(PendingSteerRefusal::TargetChanged));
+        }
+        assert_eq!(
+            checkpoint.nodes[0].state,
+            provenant_fabric_runtime::graph::NodeState::Blocked
+        );
+        assert_eq!(
+            checkpoint.nodes[0].attempts[0].state,
+            GraphAttemptState::Running
+        );
+        assert_eq!(
+            checkpoint.nodes[0].attempts[0].attempt_ref.as_deref(),
+            Some("local/17")
+        );
+    }
 }
 
 #[cfg(test)]
@@ -802,7 +926,7 @@ mod retry_classification_tests {
         ] {
             let error = ServiceError::Mutation {
                 operation_id: provenant_core::OperationId::parse("queued-steer")?,
-                source: Box::new(ServiceError::InboxOwner {
+                source: Box::new(ServiceError::ControlOwner {
                     code: code.into(),
                     message: "fixture".into(),
                 }),

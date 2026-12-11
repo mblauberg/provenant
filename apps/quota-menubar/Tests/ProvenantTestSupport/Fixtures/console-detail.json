@@ -13,7 +13,6 @@
       }
     ],
     "coverage": {
-      "linked_inbox_requests": "complete",
       "nested": "not_searched",
       "peer": "not_searched"
     },
@@ -29,7 +28,6 @@
       },
       "project_id": "01010101010101010101010101010101"
     },
-    "linked_inbox_requests": [],
     "observed_route": null,
     "requested_route": {
       "effort": "high",

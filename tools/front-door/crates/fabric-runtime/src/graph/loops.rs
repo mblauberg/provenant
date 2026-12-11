@@ -26,8 +26,6 @@ pub struct LoopSpec {
         skip_serializing_if = "is_default_extension_rounds"
     )]
     pub max_extension_rounds: usize,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub decision_session: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub review_repair: bool,
     /// Typed gates and hygiene outcomes whose failure admits the next bounded
@@ -192,50 +190,6 @@ pub struct LoopRound {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub retry_on: bool,
     pub previous_gate: Option<String>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum LoopDecision {
-    Stop,
-    Extend { rounds: usize },
-    Accept,
-}
-
-#[derive(Deserialize)]
-#[serde(tag = "decision", rename_all = "snake_case", deny_unknown_fields)]
-enum LoopReply {
-    Stop {},
-    Extend { rounds: usize },
-    Accept {},
-}
-
-/// An answer that cannot select a loop decision.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
-#[error("{}", asks::LOOP_ANSWER_HELP)]
-pub struct InvalidLoopDecision;
-
-impl InvalidLoopDecision {
-    pub fn code(&self) -> &'static str {
-        "invalid_loop_decision"
-    }
-}
-
-impl LoopDecision {
-    /// Read a loop ask's answer: an option, or a JSON reply to extend by K rounds.
-    pub fn parse(option: Option<&str>, text: Option<&str>) -> Result<Self, InvalidLoopDecision> {
-        match (option, text) {
-            (Some("stop"), None) => Ok(Self::Stop),
-            (Some("extend"), None) => Ok(Self::Extend { rounds: 1 }),
-            (Some("accept"), None) => Ok(Self::Accept),
-            (None, Some(text)) => match serde_json::from_str(text) {
-                Ok(LoopReply::Stop {}) => Ok(Self::Stop),
-                Ok(LoopReply::Extend { rounds }) if rounds > 0 => Ok(Self::Extend { rounds }),
-                Ok(LoopReply::Accept {}) => Ok(Self::Accept),
-                _ => Err(InvalidLoopDecision),
-            },
-            _ => Err(InvalidLoopDecision),
-        }
-    }
 }
 
 fn id(owner: &str, round: usize, node: &str) -> String {
@@ -643,10 +597,6 @@ fn expand_loops(document: &GraphDocument, extensions: &[String]) -> Result<Graph
             || !node.prompt.is_empty()
             || node.required_verdict.is_some()
             || spec.body.is_empty()
-            || spec
-                .decision_session
-                .as_ref()
-                .is_some_and(|s| crate::inbox::session_id(s).is_err())
         {
             return Err("invalid loop configuration".into());
         }
@@ -1634,7 +1584,6 @@ pub(super) fn reconcile(checkpoint: &mut GraphCheckpoint, plan: &PlannedGraph) {
                     ),
                 review_base: None,
                 review_base_pending: n.access == AccessMode::ReadOnly && n.review_base.is_some(),
-                owner_notified: false,
                 children_cancelled: false,
                 detached_from_graph_cancel: false,
                 subtree_cancel: None,

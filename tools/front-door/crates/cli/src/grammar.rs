@@ -205,17 +205,11 @@ pub enum Command {
         #[arg(long, catalog_u32_range = 1..=i32::MAX as i64)]
         root: Option<u32>,
     },
-    /// Post a human decision, assumption or question
-    Ask(crate::inbox::Ask),
-    /// List, inspect, close and acknowledge human requests
-    Inbox(Box<crate::inbox::Inbox>),
     /// Share append-only observations with project lanes
     #[command(subcommand)]
     Notes(crate::notes::Notes),
     /// Declare this lane's result to the host-bound journal
     Declare(crate::declaration::DeclareArgs),
-    /// Answer a request using the revision you saw
-    Answer(Box<crate::inbox::Answer>),
     /// Register and list provider accounts
     #[command(subcommand)]
     Accounts(crate::accounts::Accounts),
@@ -333,7 +327,7 @@ pub enum Command {
         long_about = "Queue a steering note for the next turn without interrupting the running attempt. Settlement resumes the retained session or applies the configured fallback. A lane that has finished its task or been stopped does not read the note: it resolves as not continued, which status and wait report; start a new run with the note. The default fresh_with_handoff starts fresh with the accepted brief, prior handoff and queued steering text; refuse rejects unsupported routes up front and leaves unavailable sessions without a successor. Pass --now to interrupt through custody once the session identity is durable and resume that same session with the text; it refuses a running attempt with no retained session. Delivery defaults to queued from domains.fabric.steer.delivery (queued|now), and --now overrides it for one call. Use --explain to show the effective delivery mode and its source without steering.",
         add = crate::metadata::CoreCommand(3, "provenant steer fix-login/implement --brief-file - < message.md")
     )]
-    Steer(crate::inbox::Steer),
+    Steer(crate::steer::Steer),
     /// Apply a patch to unstarted graph nodes
     #[command(add = crate::metadata::CoreCommand(6, "provenant edit fix-login --file patch.json"))]
     Edit(Edit),
@@ -617,7 +611,7 @@ pub enum Chair {
     #[command(subcommand)]
     Log(ChairLog),
     /// Queue a message for an exact registered chair session.
-    Message(crate::inbox::ChairMessage),
+    Message(crate::steer::ChairMessage),
     /// Checkpoint and continue under an allowed registered Claude account.
     Switch {
         /// Registered Claude account to switch to
@@ -1087,7 +1081,8 @@ pub struct Resume {
     /// Raise a graph limit or budget (KEY=VALUE) on a graph target; may be repeated
     #[arg(long, value_name = "KEY=VALUE")]
     pub extend: Vec<String>,
-    /// Apply this existing retry operation as a revisioned delivery queue control
+    /// Apply this existing delivery queue control: retry or fix a node, or
+    /// accept a review head
     #[arg(long, value_enum, requires_all = ["queue_revision", "operation_id"])]
     pub queue_control: Option<QueueControlAction>,
     /// Current delivery queue graph revision
@@ -1096,6 +1091,12 @@ pub struct Resume {
     /// Stable ID for replaying this queue control
     #[arg(long, requires = "queue_control", value_parser = explicit_operation_id)]
     pub operation_id: Option<OperationId>,
+    /// Exact queue review node whose findings an accept control disposes
+    #[arg(long, requires = "queue_control")]
+    pub review_node: Option<String>,
+    /// Exact Git head recorded by that review
+    #[arg(long, requires = "queue_control")]
+    pub review_head: Option<GitOid>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]

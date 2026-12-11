@@ -144,11 +144,6 @@ fn config_warning(path: &Path, finding: &Finding) -> provenant_records::Warning 
 }
 
 pub(crate) fn warn_config(path: &Path, finding: &Finding) {
-    // The command edge reads settings for usage attribution before dispatching
-    // the hook; those advisories are not the operator's to act on.
-    if is_answer_delivery_hook(std::env::args_os().skip(1)) {
-        return;
-    }
     provenant_records::warning::warn(config_warning(path, finding));
 }
 
@@ -157,9 +152,6 @@ pub(crate) fn warn_unknown_input_once(
     _bytes: &[u8],
     warning: &InputWarning,
 ) -> bool {
-    if is_answer_delivery_hook(std::env::args_os().skip(1)) {
-        return false;
-    }
     use provenant_records::warning::{CONFIG_KEY_IGNORED, Warning};
     provenant_records::warning::warn(
         Warning::new(
@@ -175,16 +167,6 @@ pub(crate) fn warn_unknown_input_once(
         .once_per_change(),
     );
     true
-}
-
-fn is_answer_delivery_hook(args: impl IntoIterator<Item = std::ffi::OsString>) -> bool {
-    let mut words = args.into_iter();
-    words.any(|word| word == "hook")
-        && words.any(|word| {
-            provenant_records::HookAction::ALL.iter().any(|action| {
-                action.is_answer_delivery() && word.to_str() == Some(action.command())
-            })
-        })
 }
 
 /// Validate changed domain sections strictly through their owning validators.
@@ -303,6 +285,19 @@ pub(crate) fn validate_edit<T: DeserializeOwned + Serialize>(
 fn validate_entry(entry: &crate::DomainSection, table: &Table) -> Vec<SectionError> {
     if entry.name == "fabric"
         && table
+            .get("graph")
+            .and_then(Item::as_table_like)
+            .and_then(|graph| graph.get("land"))
+            .is_some_and(land_names_retired_ask)
+    {
+        return vec![SectionError {
+            detail: None,
+            field: "graph.land".into(),
+            code: "retired.land_ask",
+        }];
+    }
+    if entry.name == "fabric"
+        && table
             .get("limits")
             .and_then(Item::as_table_like)
             .is_some_and(|limits| limits.contains_key("bundle_bytes"))
@@ -338,6 +333,28 @@ fn validate_entry(entry: &crate::DomainSection, table: &Table) -> Vec<SectionErr
         }];
     }
     (entry.validate)(table)
+}
+
+/// A land policy value retired in favour of `chair`. The tier may sit at the
+/// host level or inside a project override, so the whole table is walked.
+fn land_names_retired_ask(item: &Item) -> bool {
+    let Some(table) = item.as_table_like() else {
+        return false;
+    };
+    table.iter().any(|(key, item)| {
+        matches!(key, "routine" | "substantial" | "crucial" | "terminal")
+            && item.as_str() == Some("ask")
+            || land_names_retired_ask(item)
+    })
+}
+
+/// Whether `path` names the fabric land policy table.
+fn is_land_table(path: &[String]) -> bool {
+    path.len() == 4
+        && path[0] == "domains"
+        && path[1] == "fabric"
+        && path[2] == "graph"
+        && path[3] == "land"
 }
 
 fn merge_table(
@@ -2022,6 +2039,14 @@ impl Overrides<'_> {
     ) {
         for (key, value) in user.iter() {
             path.push(key.into());
+            // The land policy's compiled default map is empty, so the typed
+            // projection cannot name a retired value inside it. Classify the
+            // raw table first; the whole table falls back to its defaults.
+            if is_land_table(path) && land_names_retired_ask(value) {
+                self.issue(path, "retired.land_ask");
+                path.pop();
+                continue;
+            }
             if self.replace_tables.contains(&path.join(".")) && table(value).is_some() {
                 let prefix = format!("{}.", path.join("."));
                 self.origins.retain(|name, _| !name.starts_with(&prefix));
@@ -2796,20 +2821,6 @@ mod warning_tests {
         assert_eq!(warnings[0].code.as_ref(), CONFIG_KEY_IGNORED.0);
         assert_eq!(warnings[0].dedup, Dedup::PerChange);
         Ok(())
-    }
-
-    #[test]
-    fn answer_delivery_hook_arguments_are_identified() {
-        let claude = provenant_records::Harness::Claude.spec().identity.name;
-        for command in [
-            provenant_records::HookAction::PreToolUse.command(),
-            provenant_records::HookAction::PostToolUse.command(),
-        ] {
-            assert!(is_answer_delivery_hook(
-                ["--json", "hook", claude, command].map(Into::into)
-            ));
-        }
-        assert!(!is_answer_delivery_hook(["config", "show"].map(Into::into)));
     }
 
     #[derive(Clone, Debug, Default, Serialize, Deserialize)]

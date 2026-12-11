@@ -51,7 +51,7 @@ pub enum StopCause {
     EmptyResult,
     /// A writer left edits it did not commit.
     Uncommitted,
-    /// The lane asked for input; the ask is an open inbox request.
+    /// The lane asked for input; the question waits in the lane handoff.
     InputRequired,
 
     // The host stopped a running writer.

@@ -859,17 +859,12 @@ pub(crate) fn capability_findings(
             continue;
         };
         let path = target.hook_file.as_deref().unwrap_or(&target.config_file);
-        for (name, support) in [
-            ("instructions", install.native.instructions),
-            ("answer delivery", install.native.answer_delivery),
-        ] {
-            if let Some((reason, source)) = unsupported(support) {
-                findings.push(managed::InstallFinding {
-                    rule: crate::NATIVE_CAPABILITY_UNAVAILABLE.into(),
-                    path: AbsolutePath::new(path)?,
-                    detail: Some(format!("{name}: {reason} (source: {source})")),
-                });
-            }
+        if let Some((reason, source)) = unsupported(install.native.instructions) {
+            findings.push(managed::InstallFinding {
+                rule: crate::NATIVE_CAPABILITY_UNAVAILABLE.into(),
+                path: AbsolutePath::new(path)?,
+                detail: Some(format!("instructions: {reason} (source: {source})")),
+            });
         }
         let has_precompact_event = install.hook_events.iter().any(|event| {
             matches!(
@@ -913,7 +908,7 @@ pub(crate) fn capability_findings(
                         provenant_records::HookAction::ChairPrompt
                             | provenant_records::HookAction::ChairStart
                             | provenant_records::HookAction::ChairStop
-                    ) && !action.is_answer_delivery() =>
+                    ) =>
                     {
                         Some(format!(
                             "{}: {} (source: {})",

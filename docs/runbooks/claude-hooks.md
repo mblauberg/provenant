@@ -16,7 +16,6 @@ checks can refuse with exit 2. Stdout holds only the native protocol response.
 
 | Event | Handler | What it does |
 |---|---|---|
-| `PostToolUse` | `hook claude post-tool-use` | After the tool has run, optionally offers human answers through `additionalContext` |
 | `SessionStart` (`startup`, `resume`, `clear`) | `hook claude session-start` | Reports checkpoint status, then the state digest |
 | `SessionStart` (`compact`) | `hook claude compact` | The same report after compaction |
 | `PreCompact` | `hook claude pre-compact` | Writes derived state to `autosave.md` and prints the summary instruction below |
@@ -25,22 +24,15 @@ checks can refuse with exit 2. Stdout holds only the native protocol response.
 | `WorktreeRemove` | `hook claude worktree-remove` | Runs `provenant worktree remove <name>` |
 | chair prompt, start, stop | `hook claude chair-prompt`, `chair-start`, `chair-stop` | Account switching; see [configuration](configuration.md#chair-account-switching) |
 
-Unavailable hook state is a diagnostic and never denies the tool. Answer
-delivery deliberately runs on `PostToolUse`: Claude Code treats a failed
-`PreToolUse` hook as a refusal of the tool, while a `PostToolUse` failure cannot
-undo a call that already ran. `UserPromptSubmit` would block the prompt for the
-same reason. Install rewrites the hooks it manages, so an upgrade removes the
-old `PreToolUse` entry and registers the `PostToolUse` replacement under the
-ownership the receipt already records, with or without `--hooks on`; foreign
-hooks on either event are left alone. Hook events
-and per-harness decisions live in [`AdapterSpec`](../../tools/front-door/crates/records/src/adapters.rs):
-Claude uses `PostToolUse`, Codex keeps its declared `PreToolUse` mapping because
-no non-blocking alternative is verified for it, and Cursor, Antigravity and
-OpenCode declare their pre-tool answer response unsupported. A hook that fails
-inside Provenant still exits 0, but records the cause and elapsed duration under
-`<state>/hooks/diagnostics/failures.jsonl`.
-
-The [human inbox](human-inbox.md#delivery-service) owns how the hook offers answers.
+Unavailable hook state is a diagnostic and never denies the tool. No harness
+registers a `PreToolUse` or `PostToolUse` hook: Provenant has no use for one,
+and Claude Code treats a failed `PreToolUse` hook as a refusal of the tool.
+Install rewrites the hooks it manages, so an upgrade removes a tool-event entry
+an earlier release registered, with or without `--hooks on`; foreign hooks on
+either event are left alone. Hook events and per-harness decisions live in
+[`AdapterSpec`](../../tools/front-door/crates/records/src/adapters.rs). A hook that
+fails inside Provenant still exits 0, but records the cause and elapsed duration
+under `<state>/hooks/diagnostics/failures.jsonl`.
 
 ## SessionStart output
 
@@ -85,7 +77,7 @@ checkpoint alone.
   summary as newer where they disagree, to list waits in flight with their
   handles and what each blocks, to cite rulings saved in the checkpoint as 'see
   checkpoint Intent' rather than replaying them, to drop items untouched for
-  24 h unless they are owner asks and move them to the tracker, and to keep the
+  24 h unless they are open owner questions and move them to the tracker, and to keep the
   summary under 12k characters. The hook only asks; without a compliant summary,
   intent survives only if the chair saved it (see the
   [session skill](../../skills/session/SKILL.md)).

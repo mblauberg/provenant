@@ -71,9 +71,9 @@ fn status_projects_recorded_delivery_progress_into_the_digest()
     let key = json!({"graph_id":"g","node_id":"parent","attempt":1,"route_index":0});
     node["delivery_loop"] = json!({"name":"repair","round":2,"last_attempt":key});
     node["escalation"] = json!({"rung":1,"cause":"ci_red","transition_attempt":key});
-    node["delivery_park"] = json!({"transition_id":"p1","operation_id":"p1",
+    node["delivery_park"] = json!({"transition_id":"p1",
         "item":"issue-42","attempt_key":key,"attempt_ref":null,"reason":"ci_unavailable",
-        "handoff":"inspect checks","head":"abc123","evidence":[],"request_id":null});
+        "handoff":"inspect checks","head":"abc123","evidence":[]});
     let checkpoint: GraphCheckpoint = serde_json::from_value(value)?;
     let target = GraphTarget {
         graph: "g".into(),
@@ -742,7 +742,6 @@ fn listed(name: &str, settled: bool, changed_micros: i64) -> ListedGraph {
         changed_micros: Some(changed_micros),
         reason: None,
         digests: Vec::new(),
-        open_asks: Vec::new(),
     }
 }
 
@@ -2581,7 +2580,7 @@ fn a_numbered_target_reaches_its_recorded_attempt_through_the_journal()
     let checkpoint =
         FileJournal::read_status_checkpoint(&roots.state, project, "g")?.ok_or("checkpoint")?;
     assert_eq!(
-        provenant_cli::inbox::live_steer_reference(&checkpoint, &attempt),
+        provenant_cli::steer::live_steer_reference(&checkpoint, &attempt),
         Ok(format!("{g}/{a}").as_str())
     );
     // A node with no recorded attempt has no `#1`, and an unknown graph
@@ -2765,7 +2764,6 @@ fn compact_output_never_dumps_raw_json_braces_and_status_retains_failed_rows()
                 changed_micros: None,
                 reason: Some("worker timed out".to_string()),
                 digests: vec![],
-                open_asks: vec![],
             },
             ListedGraph {
                 name: "g-run".to_string(),
@@ -2777,7 +2775,6 @@ fn compact_output_never_dumps_raw_json_braces_and_status_retains_failed_rows()
                 changed_micros: None,
                 reason: None,
                 digests: vec![],
-                open_asks: vec![],
             },
         ],
         next: None,

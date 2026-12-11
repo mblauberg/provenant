@@ -27,7 +27,6 @@ fn document(nodes: Vec<GraphNode>) -> GraphDocument {
         limits: None,
         integration_branch: Some("batch/fixture".into()),
         delivery: None,
-        decision_session: None,
         submission_patch: None,
         template_library: Default::default(),
         template_layers: Default::default(),
@@ -935,13 +934,6 @@ fn seal_settings_includes_every_shipped_default() {
 #[test]
 fn graph_setting_sources_use_the_provenance_layer() {
     use provenant_records::Layer;
-    let timeout: DecideTimeout =
-        serde_json::from_value(json!({"seconds": 30, "source": "host"})).unwrap();
-    assert_eq!(timeout.source, Layer::Host);
-    assert_eq!(
-        serde_json::to_value(timeout).unwrap(),
-        json!({"seconds": 30, "source": "host"})
-    );
     let policy: CiFailedChecksPolicy = serde_json::from_value(json!({
         "max_bytes": 150, "max_bytes_source": "template",
         "max_checks": 2, "max_checks_source": "default"

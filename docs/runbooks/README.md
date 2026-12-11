@@ -15,8 +15,8 @@ Procedures the tool cannot make obvious. Command syntax is `provenant help --all
 **Do the work**
 
 - [GitHub workflow](github-workflow.md): issues, branches, pull requests, landing
-- [Lane lifecycle](lane-lifecycle.md): launch, delivery, recovery
-- [Human inbox](human-inbox.md), [session checkpoints](session-checkpoints.md), [Claude hooks](claude-hooks.md)
+- [Lane lifecycle](lane-lifecycle.md): launch, delivery, recovery, steering
+- [Session checkpoints](session-checkpoints.md), [Claude hooks](claude-hooks.md)
 
 **Keep it healthy**
 

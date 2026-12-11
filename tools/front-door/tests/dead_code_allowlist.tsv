@@ -30,9 +30,6 @@ src/fabric/unified.rs	#[allow( dead_code, unused_imports, reason = "the custom w
 src/fabric.rs	#[allow( dead_code, reason = "the custom worktree driver omits libtest functions" )]	the custom worktree driver omits libtest functions
 src/gc_sweep.rs	#[allow(dead_code)]	The worktree driver includes the library without a test harness.
 src/gc_sweep.rs	#[allow(unused_imports, dead_code)]	The worktree driver includes the library without a test harness.
-src/hooks.rs	#[allow(dead_code)]	Unused when the worktree driver drops the #[test] items.
-src/hooks.rs	#[allow(dead_code)]	The worktree driver strips the #[test] items.
-src/hooks.rs	#[allow(dead_code)]	Also built by the worktree driver without unit tests.
 src/install.rs	#[allow(dead_code, unused_imports)]	test module included by custom worktree driver
 src/lane_cleanup.rs	#[allow(dead_code)]	Also compiled by the harness=false worktree driver.
 src/lane_cleanup.rs	#[allow(dead_code, clippy::too_many_arguments)]	Also compiled by the harness=false worktree driver.

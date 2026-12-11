@@ -9,16 +9,12 @@ use std::os::unix::ffi::OsStrExt;
 
 mod board;
 mod detail;
-mod detail_inbox;
 mod overview;
 pub mod peer;
-pub mod peer_inbox;
 pub mod projection;
 mod search;
 mod tree;
 pub mod tree_peer;
-
-pub use overview::summary_comparison;
 
 #[derive(Clone, Debug, Subcommand)]
 pub enum Console {
@@ -251,7 +247,7 @@ fn read_with_budget(
                 let value: Value =
                     serde_json::from_str(text).map_err(|_| Error::InvalidGenerations)?;
                 let object = value.as_object().ok_or(Error::InvalidGenerations)?;
-                let names = ["epoch", "inbox", "board", "chair", "quota", "configuration"];
+                let names = ["epoch", "board", "chair", "quota", "configuration"];
                 // Accept a v1 baseline too: its absent runs value means reload.
                 if !(object.len() == names.len()
                     || object.len() == names.len() + 1 && object.contains_key("runs"))
@@ -468,8 +464,8 @@ mod tests {
             .resolve(&provenant_os::fs::SystemPathResolver)
             .unwrap();
         let first = read(&roots, None, &Console::Changes { since: None }).unwrap();
-        assert!(first["generations"]["inbox"].is_null());
-        provenant_os::changes::bump(&state, provenant_core::changes::Scope::Inbox).unwrap();
+        assert!(first["generations"]["board"].is_null());
+        provenant_os::changes::bump(&state, provenant_core::changes::Scope::Board).unwrap();
         let baseline = read(&roots, None, &Console::Changes { since: None }).unwrap();
         let since = baseline["generations"].to_string();
         let unchanged = read(
@@ -480,8 +476,8 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(unchanged["changed"]["inbox"], false);
-        provenant_os::changes::bump(&state, provenant_core::changes::Scope::Inbox).unwrap();
+        assert_eq!(unchanged["changed"]["board"], false);
+        provenant_os::changes::bump(&state, provenant_core::changes::Scope::Board).unwrap();
         let changed = read(
             &roots,
             None,
@@ -490,8 +486,8 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(changed["changed"]["inbox"], true);
-        assert!(changed["changed"]["board"].is_null());
+        assert_eq!(changed["changed"]["board"], true);
+        assert!(changed["changed"]["chair"].is_null());
         fs::remove_file(state.join(provenant_core::changes::FILE_NAME)).unwrap();
         let missing = read(
             &roots,
@@ -501,11 +497,11 @@ mod tests {
             },
         )
         .unwrap();
-        assert!(missing["generations"]["inbox"].is_null());
-        assert!(missing["changed"]["inbox"].is_null());
-        provenant_os::changes::bump(&state, provenant_core::changes::Scope::Inbox).unwrap();
+        assert!(missing["generations"]["board"].is_null());
+        assert!(missing["changed"]["board"].is_null());
+        provenant_os::changes::bump(&state, provenant_core::changes::Scope::Board).unwrap();
         let reset = read(&roots, None, &Console::Changes { since: Some(since) }).unwrap();
-        assert!(reset["changed"]["inbox"].is_null());
+        assert!(reset["changed"]["board"].is_null());
         assert!(matches!(
             read(
                 &roots,

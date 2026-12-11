@@ -303,7 +303,6 @@ fn unaccepted_replayed_adjudicator_refuses_capped_panel_artifacts() {
         digest,
         None,
         None,
-        None,
     );
     checkpoint.review_policy = Some(ReviewPolicy::default());
     for (index, (id, verdict)) in [

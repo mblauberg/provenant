@@ -9,32 +9,6 @@ fn recording(name: &str) -> Result<Vec<u8>> {
             .join(name),
     )?)
 }
-#[test]
-fn config_advisories_are_silent_in_answer_delivery_hooks() -> Result {
-    let rig = TestRig::new()?;
-    fs::create_dir_all(&rig.state)?;
-    fs::write(
-        rig.state.join("config.toml"),
-        "schema_version=1\n[domains.routing]\npacing_overrides=[{provider='codex',policy='pace',expires_unix_seconds=9}]\n[domains.routing.model_policy.defaults.result]\nfallback='codex/not-catalogued'\n",
-    )?;
-    let mut input: serde_json::Value = serde_json::from_slice(&recording("post-tool-use.json")?)?;
-    input["cwd"] = rig.project.to_str().ok_or("project path")?.into();
-    let state = rig.state.to_str().ok_or("state path")?;
-    for _ in 0..2 {
-        let output = rig.execute(
-            Path::new(env!("CARGO_BIN_EXE_provenant")),
-            &["--state-dir", state, "hook", "claude", "post-tool-use"],
-            Some(&serde_json::to_vec(&input)?),
-        )?;
-        assert_eq!(code(&output), 0);
-        assert!(
-            output.stderr.bytes.is_empty(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr.bytes)
-        );
-    }
-    Ok(())
-}
 
 #[test]
 fn recorded_claude_lane_events_use_native_protocol_and_stay_quiet() -> Result {
@@ -46,10 +20,6 @@ fn recorded_claude_lane_events_use_native_protocol_and_stay_quiet() -> Result {
         .push((provenant_core::consumer_env::LANE_DEPTH.into(), "1".into()));
     publish_checkpoint(&rig)?;
     let fixtures = [
-        (
-            provenant_records::HookAction::PostToolUse,
-            "post-tool-use.json",
-        ),
         (
             provenant_records::HookAction::PreCompact,
             "pre-compact.json",
@@ -82,7 +52,6 @@ fn recorded_claude_lane_events_use_native_protocol_and_stay_quiet() -> Result {
         )?;
         assert_eq!(code(&output), 0, "{command}: {:?}", output.stderr.bytes);
         match action {
-            provenant_records::HookAction::PostToolUse => assert!(output.stdout.bytes.is_empty()),
             provenant_records::HookAction::PreCompact | provenant_records::HookAction::Compact => {
                 assert!(
                     output.stdout.bytes.is_empty(),
@@ -196,118 +165,6 @@ fn session_start_reports_linked_worktree_in_native_context() -> Result {
         .as_str()
         .ok_or("context")?;
     assert!(context.contains("hook-lane"), "{context}");
-    Ok(())
-}
-/// Answer delivery carries no tool policy, so neither a command nor input it
-/// cannot use (another harness's event shape, malformed or oversized bodies) abstains.
-#[test]
-fn answer_delivery_abstains_on_unusable_input_and_leaves_policy_to_confinement() -> Result {
-    let rig = TestRig::new()?;
-    let mut input: serde_json::Value = serde_json::from_slice(&recording("post-tool-use.json")?)?;
-    input["tool_input"]["command"] = "pkill -f claude; sleep 30; $CMD".into();
-    let output = rig.execute(
-        Path::new(env!("CARGO_BIN_EXE_provenant")),
-        &["hook", "claude", "post-tool-use"],
-        Some(&serde_json::to_vec(&input)?),
-    )?;
-    assert_eq!(code(&output), 0);
-    assert!(output.stdout.bytes.is_empty());
-    let foreign = serde_json::json!({
-        "hook_event_name": "beforeShellExecution", "command": "ls", "cwd": rig.project,
-    });
-    for bytes in [
-        b"{".to_vec(),
-        vec![b' '; 1024 * 1024 + 1],
-        serde_json::to_vec(&foreign)?,
-    ] {
-        let output = rig.execute(
-            Path::new(env!("CARGO_BIN_EXE_provenant")),
-            &["hook", "claude", "post-tool-use"],
-            Some(&bytes),
-        )?;
-        assert_eq!(code(&output), 0);
-        assert!(output.stdout.bytes.is_empty(), "{output:?}");
-    }
-    Ok(())
-}
-
-#[test]
-fn shell_commands_are_left_to_confinement_even_with_unreadable_config() -> Result {
-    let rig = TestRig::new()?;
-    let mut input: serde_json::Value = serde_json::from_slice(&recording("post-tool-use.json")?)?;
-    input["cwd"] = rig.project.to_str().ok_or("project path")?.into();
-    fs::create_dir_all(&rig.state)?;
-    // No shell rule policy is loaded, including when host config cannot be read.
-    fs::remove_file(rig.state.join("config.toml"))?;
-    fs::create_dir(rig.state.join("config.toml"))?;
-    for command in [
-        "git push --force-with-lease origin topic",
-        "git push --force origin main",
-        "git reset --hard; git clean -fd",
-        "sleep 30; pkill -f cargo",
-        "rm -rf build",
-        "rm -rf ../state",
-        "bash -c 'git push -f origin main'",
-        "git push -f origin main $(",
-    ] {
-        input["tool_input"]["command"] = command.into();
-        let output = rig.execute(
-            Path::new(env!("CARGO_BIN_EXE_provenant")),
-            &["hook", "claude", "post-tool-use"],
-            Some(&serde_json::to_vec(&input)?),
-        )?;
-        assert_eq!(code(&output), 0, "{command}");
-        assert!(output.stdout.bytes.is_empty(), "{command}");
-    }
-    Ok(())
-}
-/// Medium: the production PostToolUse protocol permits the exact command that
-/// a real shell then executes. Each disposable root has the same role in the
-/// hook's context as in the shell; no host HOME, state or checkout is touched.
-#[test]
-fn removed_shell_rules_allow_real_commands_on_disposable_roots() -> Result {
-    for root in ["home", "state", "project"] {
-        let rig = TestRig::new()?;
-        let target = match root {
-            "home" => &rig.home,
-            "state" => &rig.state,
-            _ => &rig.project,
-        };
-        let sentinel = target.join("disposable-sentinel");
-        fs::write(&sentinel, "must be removed by the shell")?;
-        let retained = rig.root.join("retained-sentinel");
-        fs::write(&retained, "outside the selected root")?;
-        // Literal operands also exercise the former table's path resolution.
-        // Quote fixture paths as shell words, including any apostrophe.
-        let command = format!(
-            "rm -rf '{}'",
-            target.to_str().ok_or("target")?.replace('\'', "'\\''")
-        );
-        let event = serde_json::json!({
-            "hook_event_name":"PostToolUse", "tool_name":"Bash",
-            "tool_input":{"command":command}, "session_id":"shell-evidence",
-            "cwd":rig.project,
-        });
-        let allowed = rig.execute(
-            Path::new(env!("CARGO_BIN_EXE_provenant")),
-            &["hook", "claude", "post-tool-use"],
-            Some(&serde_json::to_vec(&event)?),
-        )?;
-        assert_eq!(code(&allowed), 0, "{root}: {allowed:?}");
-        if !allowed.stdout.bytes.is_empty() {
-            let response: serde_json::Value = serde_json::from_slice(&allowed.stdout.bytes)?;
-            assert_ne!(
-                response["hookSpecificOutput"]["permissionDecision"], "deny",
-                "{root}: {response}"
-            );
-        }
-        // Hook approval alone is insufficient: execute its exact command.
-        assert!(sentinel.is_file());
-        let output = rig.execute(Path::new("/bin/sh"), &["-c", &command], None)?;
-        assert_eq!(code(&output), 0, "{root}: {output:?}");
-        assert!(!target.exists(), "shell did not remove fixture {root}");
-        assert_eq!(fs::read_to_string(retained)?, "outside the selected root");
-    }
     Ok(())
 }
 
@@ -678,8 +535,8 @@ fn unreadable_and_stalled_input_records_a_failure_without_a_decision() -> Result
     )?;
     assert_eq!(code(&made), 0);
     for script in [
-        "exec \"$1\" hook claude post-tool-use <&-",
-        "exec 3<>\"$2\"; exec \"$1\" hook claude post-tool-use <\"$2\"",
+        "exec \"$1\" hook claude pre-compact <&-",
+        "exec 3<>\"$2\"; exec \"$1\" hook claude pre-compact <\"$2\"",
     ] {
         let output = rig.execute(
             Path::new("/bin/sh"),
@@ -692,8 +549,8 @@ fn unreadable_and_stalled_input_records_a_failure_without_a_decision() -> Result
             ],
             None,
         )?;
-        // Answer delivery only offers answers: input it cannot use records a
-        // failure and must never grant a permission decision.
+        // A hook that cannot read its input records a failure and abstains:
+        // it must never emit a provider response for input it did not read.
         assert_eq!(code(&output), 0);
         assert!(output.stdout.bytes.is_empty(), "{output:?}");
         assert!(!output.stderr.bytes.is_empty(), "{output:?}");
@@ -709,26 +566,25 @@ fn internal_hook_failure_leaves_a_record_and_a_normal_hook_does_not() -> Result 
     let state = rig.state.to_str().ok_or("state path")?;
     let output = rig.execute(
         Path::new(env!("CARGO_BIN_EXE_provenant")),
-        &["--state-dir", state, "hook", "claude", "post-tool-use"],
+        &["--state-dir", state, "hook", "claude", "pre-compact"],
         Some(b"{"),
     )?;
     assert_eq!(code(&output), 0);
     let bytes = fs::read(rig.state.join("hooks/diagnostics/failures.jsonl"))?;
     let record: serde_json::Value = serde_json::from_slice(&bytes)?;
-    assert_eq!(record["action"], "post-tool-use");
-    assert_eq!(record["event"], "PostToolUse");
+    assert_eq!(record["action"], "pre-compact");
+    assert_eq!(record["event"], "PreCompact");
     assert_eq!(
         record["cause"],
-        "answer delivery skipped: hook event not recognised"
+        "checkpoint unavailable: invalid hook input"
     );
     assert!(record["duration_ms"].is_u64());
     assert!(record["at"].is_string());
 
-    let clean = TestRig::new()?;
-    let event = serde_json::json!({
-        "hook_event_name":"PostToolUse", "tool_name":"Bash",
-        "tool_input":{"command":"git status"}, "session_id":"chair", "cwd":clean.project,
-    });
+    let mut clean = TestRig::new()?;
+    clean
+        .env
+        .push((provenant_core::consumer_env::LANE_DEPTH.into(), "1".into()));
     let output = clean.execute(
         Path::new(env!("CARGO_BIN_EXE_provenant")),
         &[
@@ -736,14 +592,14 @@ fn internal_hook_failure_leaves_a_record_and_a_normal_hook_does_not() -> Result 
             clean.state.to_str().ok_or("state path")?,
             "hook",
             "claude",
-            "post-tool-use",
+            "pre-compact",
         ],
-        Some(&serde_json::to_vec(&event)?),
+        Some(&recording("pre-compact.json")?),
     )?;
     assert_eq!(code(&output), 0, "{output:?}");
     assert!(
         fs::metadata(clean.state.join("hooks/diagnostics/failures.jsonl")).is_err(),
-        "a hook with no answers is not a failure"
+        "a skipped hook is not a failure"
     );
     Ok(())
 }
@@ -774,276 +630,5 @@ fn publish_checkpoint(rig: &TestRig) -> Result {
         &CancelToken::new(),
         &clock,
     )?;
-    Ok(())
-}
-
-fn json_command(rig: &TestRig, args: &[&str]) -> Result<serde_json::Value> {
-    let mut args = args.to_vec();
-    args.push("--json");
-    let output = rig.command(&args)?;
-    assert_eq!(code(&output), 0, "{:?}", output.stderr.bytes);
-    Ok(serde_json::from_slice(&output.stdout.bytes)?)
-}
-
-#[test]
-fn hook_recovers_committed_offers_and_advances_past_an_oversized_head_page() -> Result {
-    use serde_json::json;
-    let mut rig = TestRig::new()?;
-    // This test asserts what a delivery contains, not how fast it is. Its
-    // final hook scans sixteen oversized rows and marks them in one cold
-    // pass; the hook returns empty stdout when that outruns its deadline,
-    // which a loaded debug runner can do within the fixture default.
-    for (key, value) in &mut rig.env {
-        if key == "PROVENANT_TEST_ANSWER_BUDGET_MS" {
-            *value = "20000".into();
-        }
-    }
-    let checkpoint = rig.root.join("checkpoint.md");
-    fs::write(&checkpoint, "chair checkpoint")?;
-    json_command(
-        &rig,
-        &[
-            "workflow",
-            "session",
-            "save",
-            "chair",
-            "--file",
-            checkpoint.to_str().ok_or("path")?,
-            "--client",
-            "claude",
-        ],
-    )?;
-    json_command(&rig, &["inbox", "--state", "all"])?;
-    let hook = |command: &str| -> Result<provenant_os::exec::ExecOutcome> {
-        rig.execute(
-            Path::new(env!("CARGO_BIN_EXE_provenant")),
-            &[
-                "--state-dir",
-                rig.state.to_str().ok_or("state")?,
-                "hook",
-                "claude",
-                "post-tool-use",
-            ],
-            Some(&serde_json::to_vec(
-                &json!({"hook_event_name":"PostToolUse", "tool_name":"Bash",
-                "tool_input":{"command":command}, "session_id":"chair", "cwd":rig.project}),
-            )?),
-        )
-    };
-    hook("git status")?; // Warm identity/discovery before testing delivery.
-    let draft = rig.root.join("question.json");
-    fs::write(
-        &draft,
-        serde_json::to_vec(&json!({"kind":"question","title":"Next?","body":"Choose"}))?,
-    )?;
-    let created = json_command(
-        &rig,
-        &[
-            "ask",
-            "--file",
-            draft.to_str().ok_or("path")?,
-            "--session",
-            "chair",
-        ],
-    )?;
-    let id = created["data"]["request_id"].as_str().ok_or("request")?;
-    let reply = rig.root.join("reply.txt");
-    fs::write(&reply, "Proceed carefully")?;
-    json_command(
-        &rig,
-        &[
-            "answer",
-            id,
-            "--action",
-            "reply",
-            "--text-file",
-            reply.to_str().ok_or("path")?,
-            "--expect-revision",
-            "1",
-            "--channel",
-            "console",
-        ],
-    )?;
-    // A malformed event must not consume queued answers, and abstains rather
-    // than denying: shell command policy is owned by confinement.
-    let denied = rig.execute(
-        Path::new(env!("CARGO_BIN_EXE_provenant")),
-        &["hook", "claude", "post-tool-use"],
-        Some(&serde_json::to_vec(&json!({
-            "hook_event_name":"PostToolUse", "tool_name":"Bash",
-            "tool_input":{"command":null}, "session_id":"chair", "cwd":rig.project,
-        }))?),
-    )?;
-    assert_eq!(code(&denied), 0);
-    assert!(denied.stdout.bytes.is_empty(), "{denied:?}");
-    let db = rusqlite::Connection::open(rig.state.join("fabric/fabric.sqlite3"))?;
-    // Warm a durable write, including BEGIN IMMEDIATE and fsync, without
-    // changing the queued state. The empty lookup above only warms reads.
-    db.execute_batch("BEGIN IMMEDIATE; UPDATE human_answer_outbox SET record=record; COMMIT;")?;
-    db.execute_batch("CREATE TRIGGER reject_hook_offer BEFORE UPDATE ON human_answer_outbox BEGIN SELECT RAISE(ABORT,'offer refused'); END;")?;
-    let failed = hook("git status")?;
-    assert_eq!(code(&failed), 0);
-    assert!(
-        failed.stdout.bytes.is_empty(),
-        "record failure injected context"
-    );
-    assert!(
-        String::from_utf8_lossy(&failed.stderr.bytes).contains("SQLite operation failed"),
-        "{}",
-        String::from_utf8_lossy(&failed.stderr.bytes)
-    );
-    let queued = json_command(&rig, &["inbox", id])?;
-    assert_eq!(queued["data"]["item"]["delivery"]["state"], "queued");
-    db.execute_batch("DROP TRIGGER reject_hook_offer;")?;
-
-    // An unwritable stdout fails after recording. The exact session must
-    // recover this committed offer on its next hook invocation.
-    rig.with_process_spawn_lock(|| {
-        use std::{
-            io::Write,
-            process::{Command, Stdio},
-        };
-        #[allow(clippy::disallowed_methods)] // Exercise a real unwritable hook stdout fd.
-        let mut child = Command::new(env!("CARGO_BIN_EXE_provenant"))
-            .args(["hook", "claude", "post-tool-use"])
-            .current_dir(&rig.project)
-            .env_clear()
-            .envs(rig.env.iter().cloned())
-            .stdin(Stdio::piped())
-            .stdout(fs::File::open(&reply)?)
-            .stderr(Stdio::piped())
-            .spawn()?;
-        child
-            .stdin
-            .take()
-            .ok_or("stdin")?
-            .write_all(&serde_json::to_vec(
-                &json!({"hook_event_name":"PostToolUse", "tool_name":"Bash",
-            "tool_input":{"command":"git status"}, "session_id":"chair", "cwd":rig.project}),
-            )?)?;
-        let output = child.wait_with_output()?;
-        assert!(output.status.success());
-        assert!(
-            String::from_utf8_lossy(&output.stderr).contains("response write failed"),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        Ok(())
-    })?;
-    let committed = json_command(&rig, &["inbox", id])?;
-    assert_eq!(committed["data"]["item"]["delivery"]["state"], "offered");
-    // The entire first page is individually too large for the hook envelope.
-    // A seventeenth queued answer must still be delivered before offered retries.
-    let project = committed["data"]["item"]["request"]["project_id"]
-        .as_str()
-        .ok_or("project")?;
-    db.execute_batch("BEGIN IMMEDIATE")?;
-    let mut tail_request = String::new();
-    let mut tail_answer = String::new();
-    for n in 1..=17 {
-        let request_id = provenant_core::HumanRequestId::from_bytes([n; 16]).to_string();
-        let answer_id = provenant_core::HumanAnswerId::from_bytes([n; 16]).to_string();
-        let mut request = committed["data"]["item"]["request"].clone();
-        request["id"] = request_id.clone().into();
-        request["answer_id"] = answer_id.clone().into();
-        let mut answer = committed["data"]["item"]["answer"].clone();
-        answer["id"] = answer_id.clone().into();
-        answer["request_id"] = request_id.clone().into();
-        answer["text"] = if n == 17 {
-            "Deliver the queued tail".into()
-        } else {
-            "\"".repeat(3500).into()
-        };
-        let mut delivery = committed["data"]["item"]["delivery"].clone();
-        delivery["answer_id"] = answer_id.clone().into();
-        delivery["state"] = "queued".into();
-        delivery["attempts"] = 0.into();
-        delivery["last_attempt_at"] = serde_json::Value::Null;
-        db.execute(
-            "INSERT INTO human_requests VALUES(?1,?2,2,'chair','answered',?3)",
-            rusqlite::params![project, request_id, serde_json::to_vec(&request)?],
-        )?;
-        db.execute(
-            "INSERT INTO human_answers VALUES(?1,?2,?3,?4)",
-            rusqlite::params![project, answer_id, request_id, serde_json::to_vec(&answer)?],
-        )?;
-        db.execute(
-            "INSERT INTO human_answer_outbox VALUES(?1,?2,?3)",
-            rusqlite::params![project, answer_id, serde_json::to_vec(&delivery)?],
-        )?;
-        tail_request = request_id;
-        tail_answer = answer_id;
-    }
-    db.execute_batch("COMMIT")?;
-    let allowed = hook("git status")?;
-    assert_eq!(code(&allowed), 0, "{:?}", allowed.stderr.bytes);
-    assert!(allowed.stdout.bytes.len() <= provenant_records::inbox::MAX_OFFER_BYTES);
-    assert!(
-        !allowed.stdout.bytes.is_empty(),
-        "hook delivered nothing: {}",
-        String::from_utf8_lossy(&allowed.stderr.bytes)
-    );
-    let wire: serde_json::Value = serde_json::from_slice(&allowed.stdout.bytes)?;
-    assert!(
-        wire["hookSpecificOutput"]["additionalContext"]
-            .as_str()
-            .ok_or("context")?
-            .contains("Deliver the queued tail")
-    );
-    assert!(
-        wire["hookSpecificOutput"]
-            .get("permissionDecision")
-            .is_none()
-    );
-    let context = wire["hookSpecificOutput"]["additionalContext"]
-        .as_str()
-        .ok_or("context")?;
-    // The one command formatter drops --state-dir when it equals what this
-    // hook's environment already resolves, so the acknowledgement stays
-    // runnable without a redundant flag. Spec: docs/specs/cli.md#one-bounded-envelope-clipped-with-a-warning
-    assert!(
-        context.contains(
-            "provenant inbox acknowledge REQUEST_ID --answer ANSWER_ID --session TARGET_SESSION --operation-id UNIQUE_ACK_ID"
-        ),
-        "{context}"
-    );
-    assert!(!context.contains("--state-dir '"), "{context}");
-    json_command(
-        &rig,
-        &[
-            "inbox",
-            "acknowledge",
-            &tail_request,
-            "--answer",
-            &tail_answer,
-            "--session",
-            "chair",
-            "--operation-id",
-            "ack-tail-test",
-        ],
-    )?;
-    assert!(!hook("git status")?.stdout.bytes.is_empty());
-    let item = json_command(&rig, &["inbox", id])?;
-    assert_eq!(item["data"]["item"]["delivery"]["state"], "offered");
-    assert_eq!(item["data"]["item"]["delivery"]["attempts"], 1);
-    assert!(item["data"]["item"]["delivery"]["last_attempt_at"].is_string());
-    let answer = item["data"]["item"]["answer"]["id"]
-        .as_str()
-        .ok_or("answer ID")?;
-    json_command(
-        &rig,
-        &[
-            "inbox",
-            "acknowledge",
-            id,
-            "--answer",
-            answer,
-            "--session",
-            "chair",
-            "--operation-id",
-            "ack-hook-test",
-        ],
-    )?;
-    assert!(hook("git status")?.stdout.bytes.is_empty());
     Ok(())
 }

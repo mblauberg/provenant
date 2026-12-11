@@ -815,6 +815,22 @@ pub(super) fn queue_conflict_recheck(
     Ok((conflict_index, rebase))
 }
 
+/// A host-evaluated repair-scope gate passes only when the principal's parsed
+/// design stays within approved scope and opens no one-way door.
+fn repair_scope_approved(
+    node: &PlannedNode,
+    checkpoint: &GraphCheckpoint,
+    positions: &std::collections::BTreeMap<String, usize>,
+) -> bool {
+    node.depends_on
+        .iter()
+        .filter_map(|id| positions.get(id))
+        .filter_map(|index| checkpoint.nodes.get(*index))
+        .filter_map(|progress| progress.outputs.as_ref())
+        .filter_map(|outputs| outputs.repair_design.as_ref())
+        .any(|design| design.within_scope && !design.one_way_door)
+}
+
 #[allow(
     clippy::too_many_arguments,
     reason = "gate advancement coordinates graph state and journal"
@@ -836,6 +852,49 @@ fn advance_gate<R: AttemptOwner, J: GraphJournal>(
 ) -> Result<GateStep, GraphError<R::Error, J::Error>> {
     let node = &plan.nodes[node_index];
     let mut replan_error = None;
+    if matches!(condition, GateCondition::RepairScope { .. }) {
+        let report = node
+            .depends_on
+            .iter()
+            .filter_map(|id| positions.get(id))
+            .filter_map(|index| checkpoint.nodes.get(*index))
+            .filter_map(|progress| progress.outputs.as_ref())
+            .filter_map(|outputs| outputs.result.as_ref())
+            .map(|result| result.excerpt.as_str())
+            .next()
+            .unwrap_or("Principal report unavailable");
+        if repair_scope_approved(node, checkpoint, positions) {
+            apply_gate_result(
+                &mut checkpoint.nodes[node_index],
+                None,
+                node.on_fail.clone(),
+                false,
+                false,
+                plan.queue.is_some(),
+            );
+            wake::refresh_wake(&mut *checkpoint);
+            journal.save(&*checkpoint).map_err(GraphError::Journal)?;
+        } else {
+            let design = node
+                .depends_on
+                .first()
+                .map_or(node.id.as_str(), String::as_str);
+            let reason = bounded(
+                &format!(
+                    "owner decision: the principal's repair design changed scope or opened a one-way door; read `provenant result {}/{design}` and start the follow-up explicitly or stop the graph. {report}",
+                    plan.graph_id
+                ),
+                MAX_ADVANCE_NOTE_BYTES,
+            );
+            let progress = &mut checkpoint.nodes[node_index];
+            progress.state = NodeState::Blocked;
+            progress.advance_code = Some("owner_decision".into());
+            progress.advance_note = Some(reason.clone());
+            plans::set_expansion_pause(&mut *checkpoint, node_index, reason, false, None, None);
+            journal.save(&*checkpoint).map_err(GraphError::Journal)?;
+        }
+        return Ok(GateStep::Next);
+    }
     // A split verdict on one head goes to one adjudication node. The patch adds
     // no round, so the gate waits for the adjudicator instead of failing into a
     // fresh repair cycle. Only a gate downstream of the split panel admits it.
@@ -1205,7 +1264,7 @@ fn advance_gate<R: AttemptOwner, J: GraphJournal>(
         }
         match evaluation {
             ci::Evaluation::Pending => {
-                asks::refresh_wake(&mut *checkpoint);
+                wake::refresh_wake(&mut *checkpoint);
                 journal.save(&*checkpoint).map_err(GraphError::Journal)?;
                 return Ok(GateStep::Next);
             }
@@ -1267,7 +1326,7 @@ fn advance_gate<R: AttemptOwner, J: GraphJournal>(
                     journal,
                     checkpoint,
                 )?;
-                asks::refresh_wake(&mut *checkpoint);
+                wake::refresh_wake(&mut *checkpoint);
                 return Ok(GateStep::Next);
             }
             ci::Evaluation::Settled(reason) => reason,
@@ -1301,7 +1360,7 @@ fn advance_gate<R: AttemptOwner, J: GraphJournal>(
             node: node.id.clone(),
             invariant: "queue CI conflict must re-enter its exact published conflict gate",
         })?;
-        asks::refresh_wake(checkpoint);
+        wake::refresh_wake(checkpoint);
         journal.save(&*checkpoint).map_err(GraphError::Journal)?;
         return Ok(GateStep::Reschedule);
     }
@@ -1364,7 +1423,7 @@ fn advance_gate<R: AttemptOwner, J: GraphJournal>(
                 invariant: "queue conflict recovery must record its exact superseded head",
             })?;
     }
-    asks::refresh_wake(&mut *checkpoint);
+    wake::refresh_wake(&mut *checkpoint);
     let conclusive_gate_lease = if gate_was_evaluated && plan.queue.is_some() {
         match condition {
             GateCondition::Ci {
@@ -1722,7 +1781,6 @@ pub(super) fn advance_schedule<R: AttemptOwner, J: GraphJournal>(
             journal.save(&checkpoint).map_err(GraphError::Journal)?;
         }
 
-        close_resolved_asks(&mut checkpoint, owner, journal)?;
         if checkpoint.cancelled {
             if !resume {
                 settle_cancelled_nodes(&mut checkpoint, owner, journal)?;
@@ -1874,18 +1932,6 @@ pub(super) fn advance_schedule<R: AttemptOwner, J: GraphJournal>(
                     }
                     continue;
                 }
-                transitions::NodeAction::Decide(spec) => {
-                    asks::decide(
-                        node_index,
-                        &node,
-                        spec,
-                        &plan,
-                        &mut checkpoint,
-                        owner,
-                        journal,
-                    )?;
-                    continue;
-                }
                 transitions::NodeAction::Land(spec) => {
                     let wall_now = owner.wall_now();
                     let waiting = owner.respect_ci_wake()
@@ -2028,13 +2074,13 @@ pub(super) fn advance_schedule<R: AttemptOwner, J: GraphJournal>(
                     NextAttempt::WaitRetryWake => break,
                     NextAttempt::WaitFallbackEvidence(retry) => {
                         checkpoint.nodes[node_index].fallback_evidence_retry = Some(retry);
-                        asks::refresh_wake(&mut checkpoint);
+                        wake::refresh_wake(&mut checkpoint);
                         journal.save(&checkpoint).map_err(GraphError::Journal)?;
                         break;
                     }
                     NextAttempt::LaunchRetryExhausted { reason } => {
                         transitions::retry_exhausted(&mut checkpoint.nodes[node_index], &reason);
-                        asks::refresh_wake(&mut checkpoint);
+                        wake::refresh_wake(&mut checkpoint);
                         journal.save(&checkpoint).map_err(GraphError::Journal)?;
                         break;
                     }
@@ -2089,7 +2135,7 @@ pub(super) fn advance_schedule<R: AttemptOwner, J: GraphJournal>(
                             journal.save(&checkpoint).map_err(GraphError::Journal)?;
                         }
                         checkpoint.nodes[node_index].fallback_evidence_retry = None;
-                        asks::refresh_wake(&mut checkpoint);
+                        wake::refresh_wake(&mut checkpoint);
                         break;
                     }
                     NextAttempt::None => break,
@@ -2487,22 +2533,6 @@ pub(super) fn advance_schedule<R: AttemptOwner, J: GraphJournal>(
         loops::refresh_pause(&mut checkpoint);
         if transitions::clear_settled_pause(&mut checkpoint) {
             journal.save(&checkpoint).map_err(GraphError::Journal)?;
-        }
-        // Close asks only after an obsolete pause is cleared, so its ask closes too.
-        close_resolved_asks(&mut checkpoint, owner, journal)?;
-        if asks::pause(
-            document,
-            &plan,
-            &mut checkpoint,
-            owner,
-            journal,
-            &effective_budget,
-        )? {
-            return Ok(ScheduleExit::Recurse {
-                resume: false,
-                extensions: Vec::new(),
-                observed_ci,
-            });
         }
         if document.delivery == Some(provenant_records::run::DeliveryMode::Pr)
             && !checkpoint.delivered

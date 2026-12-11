@@ -40,7 +40,6 @@ mod hooks;
 mod hosts;
 mod install;
 mod lane_cleanup;
-pub mod local_answers;
 mod overflow;
 mod port_receipt_retention;
 mod pr;
@@ -104,13 +103,13 @@ fn identity() -> Result<VersionInfo, Box<dyn std::error::Error>> {
         config_schema_version: provenant_config::CONFIG_SCHEMA_VERSION,
     })
 }
-fn human_inbox(
-    command: provenant_cli::inbox::HumanCommand,
+fn control(
+    command: provenant_cli::steer::ControlCommand,
     path: &str,
     globals: &provenant_cli::Globals,
 ) -> u8 {
     match roots::resolve(globals, Workspace::Project, Product::Required) {
-        Ok(resolved) => provenant_cli::inbox::run(
+        Ok(resolved) => provenant_cli::steer::run(
             command,
             path,
             globals,

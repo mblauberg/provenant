@@ -1,5 +1,5 @@
 //! Durable queue-control intent records.
-use provenant_core::{GitOid, HumanAnswerId, HumanRequestId, OperationId};
+use provenant_core::{GitOid, OperationId};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -47,12 +47,8 @@ pub struct Intent {
     pub retry_generations: BTreeMap<String, u64>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub gate_generations: BTreeMap<String, u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub request_id: Option<HumanRequestId>,
     pub payload: Value,
     pub phase: Phase,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub answer_id: Option<HumanAnswerId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub applied_revision: Option<u64>,
 }
@@ -61,7 +57,6 @@ pub struct Intent {
 #[serde(rename_all = "snake_case")]
 pub enum Phase {
     Pending,
-    Answered,
     DispositionAdmitted,
     DropAdmitted,
     Applied,
@@ -72,4 +67,17 @@ impl Phase {
     pub fn terminal(self) -> bool {
         matches!(self, Self::Applied | Self::Refused)
     }
+}
+
+/// Receipt for one applied delivery queue control.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueueControlReceipt {
+    pub action: Action,
+    pub operation_id: OperationId,
+    pub graph_id: String,
+    pub target_node: Option<String>,
+    pub expected_revision: u64,
+    pub applied_revision: Option<u64>,
+    pub state: Phase,
+    pub replayed: bool,
 }

@@ -1642,7 +1642,6 @@ mod tests {
             "delta-lens-source".into(),
             None,
             None,
-            None,
         );
         checkpoint.nodes[positions["fix"]].state = NodeState::Succeeded;
         checkpoint.nodes[positions["fix"]].outputs = Some(NodeOutputs {
@@ -1782,7 +1781,6 @@ mod tests {
             CanonicalV1::file_digest(b"split").to_string(),
             None,
             None,
-            None,
         );
         assert!(
             split_adjudication(&plan.nodes[1], &plan, &checkpoint)
@@ -1885,7 +1883,6 @@ mod tests {
             &document,
             &plan,
             CanonicalV1::file_digest(b"panel-output").to_string(),
-            None,
             None,
             None,
         );

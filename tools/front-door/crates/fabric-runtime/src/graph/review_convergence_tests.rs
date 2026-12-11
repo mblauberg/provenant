@@ -80,7 +80,6 @@ fn initial_synthesis_binding_resolves_panel_owner_and_shared_seed_stays_unassign
         "synthesis-panel-owner".into(),
         None,
         None,
-        None,
     );
     let mut seed = FindingLedger::default();
     record_head(

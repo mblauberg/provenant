@@ -99,7 +99,6 @@ mod tests {
             for support in [
                 install.native.hooks,
                 install.native.instructions,
-                install.native.answer_delivery,
                 install.native.precompact_context,
             ] {
                 if !support.value {
@@ -877,7 +876,6 @@ mod batch_invariant_tests {
             if let Some(install) = spec.install {
                 for (fact, label) in [
                     (install.native.hooks, "hooks"),
-                    (install.native.answer_delivery, "answer delivery"),
                     (install.native.precompact_context, "precompact context"),
                     (install.native.instructions, "instructions"),
                 ] {

@@ -472,7 +472,6 @@ pub(crate) fn status_rows(run: &GraphRun, target: &GraphTarget) -> Vec<Value> {
             "result_path",
             "provider_error",
             "handoff",
-            "open_asks",
             "result_summary",
             "evidence_error",
             "review_verdict",
@@ -589,15 +588,6 @@ pub(crate) fn status_rows(run: &GraphRun, target: &GraphTarget) -> Vec<Value> {
                     .map(|outputs| &outputs.findings)
             );
             row["partial"] = row["review_partial"].clone();
-            row["open_asks"] = json!(
-                run.checkpoint
-                    .asks
-                    .iter()
-                    .filter(
-                        |ask| ask.node.is_none() || ask.node.as_deref() == row["node_id"].as_str()
-                    )
-                    .collect::<Vec<_>>()
-            );
         }
         row["outcome"] = if row["kind"] == "graph" {
             json!(run.outcome)
@@ -1755,6 +1745,8 @@ pub(crate) enum GraphCommand<'a> {
         queue_control: Option<provenant_cli::QueueControlAction>,
         queue_revision: Option<u64>,
         operation_id: Option<&'a provenant_core::OperationId>,
+        review_node: Option<&'a str>,
+        review_head: Option<provenant_core::GitOid>,
     },
 }
 
@@ -1994,7 +1986,17 @@ fn graph_command_read(
                 }
             }
         }
-        if brief_source.is_some() && matches!(&command, GraphCommand::Retry { .. }) {
+        let accept_control = matches!(
+            &command,
+            GraphCommand::Retry {
+                queue_control: Some(provenant_cli::QueueControlAction::Accept),
+                ..
+            }
+        );
+        if brief_source.is_some()
+            && !accept_control
+            && matches!(&command, GraphCommand::Retry { .. })
+        {
             let Some(factory) = &factory else {
                 return Err(std::io::Error::other("retry brief needs graph state").into());
             };
@@ -2023,18 +2025,28 @@ fn graph_command_read(
                 queue_revision,
                 operation_id,
                 ..
-            }
-            | GraphCommand::Retry {
+            } => queue_control
+                .as_ref()
+                .map(|action| (*action, *queue_revision, *operation_id, None, None)),
+            GraphCommand::Retry {
                 queue_control,
                 queue_revision,
                 operation_id,
+                review_node,
+                review_head,
                 ..
-            } => queue_control
-                .as_ref()
-                .map(|action| (*action, *queue_revision, *operation_id)),
+            } => queue_control.as_ref().map(|action| {
+                (
+                    *action,
+                    *queue_revision,
+                    *operation_id,
+                    *review_node,
+                    *review_head,
+                )
+            }),
             GraphCommand::Status => None,
         };
-        if let Some((action, revision, operation_id)) = queue_control {
+        if let Some((action, revision, operation_id, _, _)) = queue_control {
             if targets.len() != 1 || revision.is_none() || operation_id.is_none() {
                 return Err(std::io::Error::other(
                     "a queue control requires one target, --queue-revision and --operation-id",
@@ -2052,20 +2064,26 @@ fn graph_command_read(
                 ) | (
                     GraphCommand::Retry { .. },
                     provenant_cli::QueueControlAction::Fix
+                ) | (
+                    GraphCommand::Retry { .. },
+                    provenant_cli::QueueControlAction::Accept
                 )
             );
             if !action_matches {
                 return Err(std::io::Error::other(
-                    "stop accepts queue control drop; retry accepts retry or fix",
+                    "stop accepts queue control drop; retry accepts retry, fix or accept",
                 )
                 .into());
             }
-            if action == provenant_cli::QueueControlAction::Fix
-                && resolved_brief.as_deref().is_none_or(str::is_empty)
+            if matches!(
+                action,
+                provenant_cli::QueueControlAction::Fix | provenant_cli::QueueControlAction::Accept
+            ) && resolved_brief.as_deref().is_none_or(str::is_empty)
             {
-                return Err(
-                    std::io::Error::other("queue fix requires --brief or --brief-file").into(),
-                );
+                return Err(std::io::Error::other(
+                    "queue fix and accept require --brief or --brief-file",
+                )
+                .into());
             }
         }
         let selectors: Vec<(String, Option<&str>)> = if targets.is_empty() {
@@ -2100,7 +2118,8 @@ fn graph_command_read(
                     }
                 }
             }
-            if let Some((action, revision, operation_id)) = queue_control {
+            if let Some((action, revision, operation_id, review_node, review_head)) = queue_control
+            {
                 let action = match action {
                     provenant_cli::QueueControlAction::Accept => "accept",
                     provenant_cli::QueueControlAction::Fix => "fix",
@@ -2111,6 +2130,8 @@ fn graph_command_read(
                     "action": action,
                     "expected_revision": revision,
                     "operation_id": operation_id,
+                    "review_node": review_node,
+                    "review_head": review_head,
                 });
             }
             let Some(factory) = &factory else {
@@ -2332,7 +2353,7 @@ fn steer_settled_setting(
 /// so the process sink sees the warning before `emit` collects it.
 fn settled_steer_result(
     factory: &super::Factory,
-    args: &provenant_cli::inbox::Steer,
+    args: &provenant_cli::steer::Steer,
     resolved: &Resolved,
     checkpoint: &provenant_fabric_runtime::graph::GraphCheckpoint,
     already_normalised: Option<String>,
@@ -2491,7 +2512,7 @@ fn steer_delivery_setting(factory: &super::Factory) -> (SteerMode, String) {
 /// Queue steering for one attempt. Steering a settled lane is handled by
 /// `settled_steer_result`; steering text is bounded at 4 KiB.
 pub(crate) fn unified_graph_steer(
-    args: &provenant_cli::inbox::Steer,
+    args: &provenant_cli::steer::Steer,
     globals: &provenant_cli::Globals,
     workers: &'static dyn WorkerObserver,
 ) -> u8 {
@@ -2676,7 +2697,7 @@ pub(crate) fn unified_graph_steer(
             |factory: &Factory,
              target: &super::steer::VerifiedTarget|
              -> Result<
-                provenant_fabric_runtime::inbox::InboxResult,
+                provenant_fabric_runtime::control::ControlResult,
                 provenant_fabric_runtime::relay::ServiceError,
             > {
                 let (host, id) = target
@@ -2684,12 +2705,12 @@ pub(crate) fn unified_graph_steer(
                     .split_once('/')
                     .ok_or(FacadeError::StateCorrupt)?;
                 let graph_context = (target.target.host != Some(factory.context.identity.host))
-                    .then(|| provenant_fabric_runtime::inbox::GraphSteerContext {
+                    .then(|| provenant_fabric_runtime::control::GraphSteerContext {
                         launch_actor: target.launch_actor,
                         launch_operation: target.launch_operation.clone(),
                         origin_work_key: target.work_key.clone(),
                     });
-                let input = provenant_fabric_runtime::inbox::InboxInput::Steer {
+                let input = provenant_fabric_runtime::control::ControlInput::Steer {
                     extra: Default::default(),
                     graph_context,
                     attempt: id.parse().map_err(|_| FacadeError::StateCorrupt)?,
@@ -2697,7 +2718,7 @@ pub(crate) fn unified_graph_steer(
                     operation_id: Some(operation_id.clone()),
                     now,
                 };
-                BoundFacade { factory }.inbox_owner(input, Some(host.into()), budget, &cancel)
+                BoundFacade { factory }.control_owner(input, Some(host.into()), budget, &cancel)
             };
         match super::steer::verified_target(&factory, &resolved, &current, budget, &cancel) {
             super::steer::TargetProof::Settled => {
@@ -2715,30 +2736,29 @@ pub(crate) fn unified_graph_steer(
                 ));
             }
             super::steer::TargetProof::Verified(target) => match send(&factory, &target) {
-                Ok(provenant_fabric_runtime::inbox::InboxResult::Control { receipt })
+                Ok(provenant_fabric_runtime::control::ControlResult::Control { receipt })
                     if receipt.state == provenant_records::control::ControlState::Unsupported =>
                 {
                     return Ok(SteerResult::Unsupported(receipt));
                 }
-                Ok(provenant_fabric_runtime::inbox::InboxResult::Control { receipt }) => {
+                Ok(provenant_fabric_runtime::control::ControlResult::Control { receipt }) => {
                     return Ok(SteerResult::Queued(json!({"receipts":[receipt]})));
                 }
-                Ok(_) => return Err(FacadeError::StateCorrupt.into()),
                 Err(error) if super::steer::steer_delivery_unavailable(&error) => {}
                 Err(error) if super::steer::steer_session_unavailable(&error) => {
                     return Ok(SteerResult::SessionUnavailable(error.to_string()));
                 }
                 Err(error) if error.code() == "steer_no_turn" => return Ok(SteerResult::NoTurn),
-                Err(provenant_fabric_runtime::relay::ServiceError::InboxOwner { .. }) => {
+                Err(provenant_fabric_runtime::relay::ServiceError::ControlOwner { .. }) => {
                     return Ok(SteerResult::Refused(
-                        "the verified inbox owner refused steering",
+                        "the verified control owner refused steering",
                     ));
                 }
                 Err(error) => return Err(Box::new(error)),
             },
             super::steer::TargetProof::Unavailable => {}
         }
-        let context = provenant_fabric_runtime::inbox::GraphSteerContext {
+        let context = provenant_fabric_runtime::control::GraphSteerContext {
             launch_actor: current
                 .nodes
                 .iter()
@@ -2869,7 +2889,7 @@ pub(crate) fn unified_graph_steer(
             globals,
         ),
         Ok(SteerResult::Unsupported(receipt)) => {
-            let error = provenant_cli::inbox::unsupported_control_error(&receipt);
+            let error = provenant_cli::steer::unsupported_control_error(&receipt);
             let human = error.message.clone();
             let mut result = provenant_records::CommandResult::new(
                 "steer",
@@ -2916,7 +2936,6 @@ pub(crate) struct ListedGraph {
     pub changed_micros: Option<i64>,
     pub reason: Option<String>,
     pub digests: Vec<super::graph_status::NodeDigest>,
-    pub open_asks: Vec<Value>,
 }
 
 /// The rows a listing shows and how many settled rows it leaves out.
@@ -3084,7 +3103,6 @@ fn collect_graph_listing(
                             provenant_fabric_runtime::hosts::plain_text(&reason, 1024)
                         }),
                         digests: Vec::new(),
-                        open_asks: run.checkpoint.asks.iter().map(|ask| json!(ask)).collect(),
                         name,
                     });
                 }
@@ -3099,7 +3117,6 @@ fn collect_graph_listing(
                     state: "unreadable".into(),
                     settled: false,
                     digests: Vec::new(),
-                    open_asks: Vec::new(),
                     template: None,
                     nodes: 0,
                     created_micros: None,
@@ -3208,13 +3225,6 @@ pub(crate) fn graph_listing(
                         "  {count} {state} nodes not shown; --json lists every digest\n"
                     ));
                 }
-                for ask in &graph.open_asks {
-                    human.push_str(&format!(
-                        "  open_ask={} node={}\n",
-                        plain(&ask["ask_id"]),
-                        plain(&ask["node"])
-                    ));
-                }
                 if let Some(reason) = &graph.reason {
                     human.push_str(&format!(
                         "  {}\n",
@@ -3308,7 +3318,7 @@ pub(crate) fn graph_listing(
                         "name":graph.name,"state":graph.state,"template":graph.template,
                         "nodes":graph.nodes,"created_micros":graph.created_micros,
                         "changed_micros":graph.changed_micros,"reason":graph.reason,
-                        "digests":graph.digests,"open_asks":graph.open_asks,
+                        "digests":graph.digests,
                     })
                 })
                 .collect();
@@ -3374,7 +3384,7 @@ pub(crate) fn graph_listing_data(
                 "name":graph.name,"state":graph.state,"template":graph.template,
                 "nodes":graph.nodes,"created_micros":graph.created_micros,
                 "changed_micros":graph.changed_micros,"reason":graph.reason,
-                "digests":graph.digests,"open_asks":graph.open_asks,
+                "digests":graph.digests,
             })
         })
         .collect();

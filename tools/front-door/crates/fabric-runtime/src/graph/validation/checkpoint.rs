@@ -1,5 +1,45 @@
 use super::*;
 
+/// Restore only the validation view: persisted cancellation fences retain their
+/// stored shape and attempt custody. Execution owns the transient projections.
+pub(in crate::graph) fn validated_checkpoint_view<R: Error + 'static, J: Error + 'static>(
+    document: &GraphDocument,
+    checkpoint: &GraphCheckpoint,
+    bases: Option<GraphBaseBinding>,
+    plan: &PlannedGraph,
+    digest: &str,
+) -> Result<GraphCheckpoint, GraphError<R, J>> {
+    let mut view = checkpoint.clone();
+    hydrate_checkpoint(&mut view, document, bases);
+    restore_cancelled_nodes(&mut view)
+        .map_err(|(node, invariant)| GraphError::BadCheckpoint { node, invariant })?;
+    // Parent cancellation keeps the admission fence in storage, while validation
+    // checks the original progress and retained attempt evidence.
+    for node in &mut view.nodes {
+        if node
+            .skip_reason
+            .as_deref()
+            .is_some_and(|reason| reason.starts_with("parent "))
+            && let Some(state) = node.cancelled_from.take()
+        {
+            node.state = state;
+            node.skip_reason = None;
+        }
+    }
+    wake::refresh_wake(&mut view);
+    validate_checkpoint(document, &view, plan, digest)?;
+    Ok(view)
+}
+
+pub(in crate::graph) fn hydrate_checkpoint(
+    checkpoint: &mut GraphCheckpoint,
+    document: &GraphDocument,
+    bases: Option<GraphBaseBinding>,
+) {
+    checkpoint.bases = bases;
+    checkpoint.subject = document.subject.clone();
+}
+
 pub(in crate::graph) fn validate_checkpoint<R: Error + 'static, J: Error + 'static>(
     document: &GraphDocument,
     checkpoint: &GraphCheckpoint,
@@ -19,20 +59,15 @@ pub(in crate::graph) fn validate_checkpoint<R: Error + 'static, J: Error + 'stat
     if checkpoint.plan_digest != digest {
         return Err(GraphError::PlanChanged);
     }
-    if checkpoint.nodes.len() != plan.nodes.len()
-        || plan
-            .decision_session
-            .as_ref()
-            .is_some_and(|session| crate::inbox::session_id(session).is_err())
-    {
+    if checkpoint.nodes.len() != plan.nodes.len() {
         return Err(GraphError::BadCheckpoint {
             node: plan.graph_id.clone(),
-            invariant: "node count and decision session must match plan",
+            invariant: "node count must match plan",
         });
     }
-    asks::validate(checkpoint, plan).map_err(|_| GraphError::BadCheckpoint {
+    wake::validate(checkpoint).map_err(|_| GraphError::BadCheckpoint {
         node: plan.graph_id.clone(),
-        invariant: "asks must match checkpoint identities and decision sessions",
+        invariant: "wake time must be the earliest deadline the checkpoint owes",
     })?;
     let positions: std::collections::BTreeMap<String, usize> = plan
         .nodes
@@ -113,9 +148,6 @@ pub(in crate::graph) fn validate_checkpoint<R: Error + 'static, J: Error + 'stat
         ) {
             (None, None, None) => true,
             (Some(NodeDecisionCause::LoopPaused), Some("loop_paused"), Some(_)) => {
-                node.loop_body.is_some()
-            }
-            (Some(NodeDecisionCause::LoopAskClosed), Some("loop_ask_closed"), Some(_)) => {
                 node.loop_body.is_some()
             }
             (
@@ -260,9 +292,8 @@ pub(in crate::graph) fn validate_checkpoint<R: Error + 'static, J: Error + 'stat
         }
         let parked = if let Some(park) = &progress.delivery_park {
             let valid = (plan.queue.is_some() || node.kind == Some(NodeKind::Hygiene))
-                && !park.operation_id.is_empty()
-                && park.operation_id == park.transition_id
-                && park.operation_id.len() <= 256
+                && !park.transition_id.is_empty()
+                && park.transition_id.len() <= 256
                 && park.item.as_deref()
                     == document
                         .context
@@ -279,13 +310,18 @@ pub(in crate::graph) fn validate_checkpoint<R: Error + 'static, J: Error + 'stat
                     .head
                     .as_deref()
                     .is_none_or(|head| head.parse::<provenant_core::GitOid>().is_ok())
-                && matches!(
-                    (progress.state, park.request_id.is_some()),
-                    (NodeState::Running, false) | (NodeState::Blocked, true)
-                );
+                // A CI timeout waits for checks and keeps the node Running;
+                // every other park settles it.
+                && match progress.state {
+                    NodeState::Running => {
+                        park.reason == provenant_records::graph::ParkReason::CiUnavailable
+                    }
+                    NodeState::Blocked => true,
+                    _ => false,
+                };
             if !valid {
                 return Err(bad(
-                    "delivery park intent and receipt must match the graph and state",
+                    "delivery park intent must match the graph and the node's state",
                 ));
             }
             true
@@ -468,11 +504,6 @@ pub(in crate::graph) fn validate_checkpoint<R: Error + 'static, J: Error + 'stat
         if node.composite.is_some() {
             composites::validate_progress(progress, node, plan, checkpoint, &positions)
                 .map_err(|_| bad("composite state and outputs must match member settlement"))?;
-            continue;
-        }
-        if node.decide.is_some() {
-            asks::validate_progress(progress, node, checkpoint)
-                .map_err(|_| bad("decision progress must match its ask"))?;
             continue;
         }
         if node.land.is_some() {
@@ -822,10 +853,7 @@ pub(in crate::graph) fn validate_checkpoint<R: Error + 'static, J: Error + 'stat
                         (intent.is_none() && progress.outputs.is_none())
                             || (outcome.is_some_and(|outcome| {
                                 outcome.kind == provenant_records::graph::HygieneOutcomeKind::Error
-                            }) && progress
-                                .delivery_park
-                                .as_ref()
-                                .is_some_and(|park| park.request_id.is_some()))
+                            }) && progress.delivery_park.is_some())
                     }
                 };
             if !valid {

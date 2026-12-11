@@ -39,10 +39,8 @@ fn pending_control_survives_checkpoint_restart_and_blocks_competitors() {
         target_node: Some("node".into()),
         retry_generations: BTreeMap::new(),
         gate_generations: BTreeMap::new(),
-        request_id: None,
         payload: json!({"op":"retry"}),
         phase: Phase::Pending,
-        answer_id: None,
         applied_revision: None,
     };
     let mut checkpoint: provenant_fabric_runtime::graph::GraphCheckpoint =
@@ -112,19 +110,17 @@ fn malformed_control_ledger_is_not_treated_as_absent() {
 fn operation_replay_digest_binds_target_and_payload() {
     let control = metadata(4, operation(1));
     let payload = json!({"op":"retry"});
-    let first = control_digest(&control, "queue-1", Some("node"), None, &payload).unwrap();
-    let replay = control_digest(&control, "queue-1", Some("node"), None, &payload).unwrap();
-    let changed = control_digest(&control, "queue-1", Some("other-node"), None, &payload).unwrap();
+    let first = control_digest(&control, "queue-1", Some("node"), &payload).unwrap();
+    let replay = control_digest(&control, "queue-1", Some("node"), &payload).unwrap();
+    let changed = control_digest(&control, "queue-1", Some("other-node"), &payload).unwrap();
     assert_eq!(first, replay);
     assert_ne!(first, changed);
 }
 
 #[test]
-fn accept_gate_retry_is_bound_to_saved_answer_and_failed_gate_generation() {
+fn accept_gate_retry_is_bound_to_saved_control_and_failed_gate_generation() {
     use provenant_core::GitOid;
     let operation_id = operation(8);
-    let request_id = HumanRequestId::from_bytes([1; 16]);
-    let answer_id = HumanAnswerId::from_bytes([2; 16]);
     let head = GitOid::parse(&"a".repeat(40)).unwrap();
     let reason = "accept this exact reviewed head";
     let control = Metadata {
@@ -135,18 +131,7 @@ fn accept_gate_retry_is_bound_to_saved_answer_and_failed_gate_generation() {
         review_head: Some(head),
         graph_id: Some("queue-1".into()),
     };
-    let payload = serde_json::to_value(InboxInput::Answer {
-        queue_control: None,
-        extra: Default::default(),
-        id: request_id,
-        action: AnswerAction::Reply,
-        option_id: None,
-        text: Some(reason.into()),
-        expect_revision: 4,
-        channel: provenant_records::inbox::InteractionChannel::Cli,
-        operation_id: Some(operation_id.clone()),
-    })
-    .unwrap();
+    let payload = json!({"op":"retry", "id":"queue-1/review", "brief":reason});
     let intent = Intent {
         digest: "saved-accept-intent".into(),
         metadata: control,
@@ -154,16 +139,12 @@ fn accept_gate_retry_is_bound_to_saved_answer_and_failed_gate_generation() {
         target_node: Some("review".into()),
         retry_generations: BTreeMap::new(),
         gate_generations: BTreeMap::from([("gate".into(), 2)]),
-        request_id: Some(request_id),
         payload,
         phase: Phase::DispositionAdmitted,
-        answer_id: Some(answer_id),
         applied_revision: Some(5),
     };
     let disposition = DeliveryReviewDisposition {
         operation_id: operation_id.clone(),
-        request_id,
-        answer_id,
         head,
         reason: reason.into(),
     };
@@ -226,10 +207,8 @@ fn only_pending_controls_that_can_wake_a_writer_need_a_parallel_slot() {
         target_node: Some("node".into()),
         retry_generations: BTreeMap::new(),
         gate_generations: BTreeMap::new(),
-        request_id: None,
         payload: json!({"op":"retry"}),
         phase: Phase::Pending,
-        answer_id: None,
         applied_revision: None,
     };
     let mut drop_intent = retry.clone();
@@ -237,7 +216,7 @@ fn only_pending_controls_that_can_wake_a_writer_need_a_parallel_slot() {
     drop_intent.phase = Phase::DropAdmitted;
     let mut accept = retry.clone();
     accept.metadata.action = Action::Accept;
-    accept.phase = Phase::Answered;
+    accept.phase = Phase::DispositionAdmitted;
     let mut applied = retry.clone();
     applied.phase = Phase::Applied;
 
@@ -282,10 +261,8 @@ fn admitted_drop_fences_retry_and_edit_after_restart() {
         target_node: None,
         retry_generations: BTreeMap::new(),
         gate_generations: BTreeMap::new(),
-        request_id: None,
         payload: json!({"op":"stop","id":"queue-1"}),
         phase: Phase::DropAdmitted,
-        answer_id: None,
         applied_revision: None,
     };
     let mut saved = Ledger::default();

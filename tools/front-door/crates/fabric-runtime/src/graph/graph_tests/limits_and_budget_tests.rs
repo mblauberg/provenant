@@ -193,7 +193,7 @@ fn unset_extensions_are_refused() {
         "per_graph.wall_time_seconds=10",
     ] {
         let err = apply_extension(&mut Default::default(), extension, false).unwrap_err();
-        assert_eq!(err.code(), "budget_extension_unconfigured");
+        assert_eq!(err.rule, refusal::ExtensionRule::Unconfigured);
     }
 }
 

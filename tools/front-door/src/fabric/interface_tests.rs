@@ -3843,7 +3843,6 @@ fn child_document_refuses_unapplied_controls_by_field_name() -> Result {
         "limits",
         "delivery",
         "review_base",
-        "decision_session",
         "retry",
         "exclude",
     ] {
@@ -4538,7 +4537,6 @@ fn generated_graph_id_preserves_document_binding_and_settings() -> Result {
         "delivery":"none",
         "review_base":"1111111111111111111111111111111111111111",
         "context":{"risk_tier":"substantial", "task_kind":"implementation"},
-        "decision_session":"chair-session",
         "review":{"risk_tier":"substantial"},
         "retry":{"retries":1},
         "exclude":["codex/gpt-6-luna"],

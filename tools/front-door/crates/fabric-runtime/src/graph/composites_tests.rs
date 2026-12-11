@@ -19,7 +19,7 @@ fn covered_review_pass_survives_replay() {
     let expanded = plans::expand(&document, &[], &[], &limits).unwrap();
     let (plan, positions) = validate_flat_plan(&expanded, &limits).unwrap();
     let mut checkpoint =
-        transitions::initial_checkpoint(&expanded, &plan, "digest".into(), None, None, None);
+        transitions::initial_checkpoint(&expanded, &plan, "digest".into(), None, None);
     let boundary = positions["panel"];
     let spec = plan.nodes[boundary].composite.as_ref().unwrap();
     let lens = positions[&spec.exports[0].node];
@@ -83,7 +83,7 @@ fn ledger_is_chain_scoped_materialises_overflow_and_uses_adjudicator() {
     let expanded = plans::expand(&document, &[], &[], &limits).unwrap();
     let (mut plan, mut positions) = validate_flat_plan(&expanded, &limits).unwrap();
     let mut checkpoint =
-        transitions::initial_checkpoint(&expanded, &plan, "digest".into(), None, None, None);
+        transitions::initial_checkpoint(&expanded, &plan, "digest".into(), None, None);
     let initial_head = "1".repeat(40);
     let current_head = "2".repeat(40);
     let finding = |id: String, disposition: Option<&str>| {
@@ -458,7 +458,7 @@ fn outer_adjudicator_updates_nested_identity_and_keeps_unmatched_for_repair() {
     let expanded = plans::expand(&document, &[], &[], &limits).unwrap();
     let (mut plan, mut positions) = validate_flat_plan(&expanded, &limits).unwrap();
     let mut checkpoint =
-        transitions::initial_checkpoint(&expanded, &plan, "digest".into(), None, None, None);
+        transitions::initial_checkpoint(&expanded, &plan, "digest".into(), None, None);
     let head = "4".repeat(40);
     let make_finding = |id: &str, file: &str, summary: &str, severity: &str| {
         serde_json::from_value::<Finding>(serde_json::json!({
@@ -663,7 +663,7 @@ fn later_collision_keeps_prior_ledger_display_id_for_same_origin() {
     let expanded = plans::expand(&panel, &[], &[], &limits).unwrap();
     let (plan, positions) = validate_flat_plan(&expanded, &limits).unwrap();
     let mut checkpoint =
-        transitions::initial_checkpoint(&expanded, &plan, "digest".into(), None, None, None);
+        transitions::initial_checkpoint(&expanded, &plan, "digest".into(), None, None);
     let head = "5".repeat(40);
     let finding = |file: &str| {
         serde_json::from_value::<Finding>(serde_json::json!({
@@ -805,7 +805,7 @@ fn incomplete_retry_reconciliation_keeps_the_persisted_head_snapshot() {
     let expanded = plans::expand(&document, &[], &[], &limits).unwrap();
     let (plan, positions) = validate_flat_plan(&expanded, &limits).unwrap();
     let mut checkpoint =
-        transitions::initial_checkpoint(&expanded, &plan, "digest".into(), None, None, None);
+        transitions::initial_checkpoint(&expanded, &plan, "digest".into(), None, None);
     let boundary = positions["panel"];
     let head = "4".repeat(40);
     let base = provenant_core::GitOid::parse(&"5".repeat(40)).unwrap();

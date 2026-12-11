@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 pub mod chairs;
 pub mod config;
+pub mod control;
 pub mod coordination;
 pub mod custody;
 pub mod git_transport;
@@ -10,7 +11,6 @@ pub mod handoff;
 pub mod home;
 pub mod hosts;
 pub mod identity;
-pub mod inbox;
 pub mod notes;
 pub mod peer_agent;
 pub mod read_roots;

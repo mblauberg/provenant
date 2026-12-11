@@ -185,7 +185,6 @@ fn hygiene_error_park_replays_the_saved_transition_once() {
         work_item: Some("issue:3972".into()),
         ..Default::default()
     });
-    let request_id = provenant_core::HumanRequestId::from_bytes([77; 16]);
     let mut owner = FakeOwner {
         observations: VecDeque::from([hygiene_writer_observation()]),
         hygiene_outcomes: VecDeque::from([provenant_records::graph::HygieneOutcome {
@@ -194,7 +193,6 @@ fn hygiene_error_park_replays_the_saved_transition_once() {
             after_head: Some("b".repeat(40)),
             handoff: None,
         }]),
-        park_receipt: Some(request_id),
         ..Default::default()
     };
     let mut journal = MemoryJournal::default();
@@ -205,7 +203,8 @@ fn hygiene_error_park_replays_the_saved_transition_once() {
         provenant_records::graph::ParkReason::OperationError
     );
     assert_eq!(park.item.as_deref(), Some("issue:3972"));
-    assert_eq!(park.request_id, Some(request_id));
+    assert!(!park.transition_id.is_empty());
+    assert_eq!(first.checkpoint.nodes[1].state, NodeState::Blocked);
     let writer_handoff = first.checkpoint.nodes[0]
         .outputs
         .as_ref()
@@ -218,11 +217,18 @@ fn hygiene_error_park_replays_the_saved_transition_once() {
         *writer_handoff
     );
     assert_eq!(owner.hygiene_calls, 1);
-    assert_eq!(owner.park_calls.len(), 1);
+    let transition = park.transition_id.clone();
     let replay = advance(&document, &mut owner, &mut journal).unwrap();
     assert_eq!(replay.checkpoint, first.checkpoint);
     assert_eq!(owner.hygiene_calls, 1);
-    assert_eq!(owner.park_calls.len(), 1);
+    assert_eq!(
+        replay.checkpoint.nodes[1]
+            .delivery_park
+            .as_ref()
+            .unwrap()
+            .transition_id,
+        transition
+    );
 }
 
 #[test]
@@ -243,7 +249,6 @@ fn hygiene_error_and_park_intent_survive_each_checkpoint_boundary() {
         }
     }
     let document = hygiene_graph();
-    let request_id = provenant_core::HumanRequestId::from_bytes([78; 16]);
     let mut owner = FakeOwner {
         observations: VecDeque::from([hygiene_writer_observation()]),
         hygiene_outcomes: VecDeque::from([provenant_records::graph::HygieneOutcome {
@@ -252,25 +257,27 @@ fn hygiene_error_and_park_intent_survive_each_checkpoint_boundary() {
             after_head: Some("b".repeat(40)),
             handoff: None,
         }]),
-        park_receipt: Some(request_id),
         ..Default::default()
     };
     let mut journal = RecordingJournal::default();
     let settled = advance(&document, &mut owner, &mut journal).unwrap();
-    let operation = owner.park_calls[0].clone();
+    let transition = settled.checkpoint.nodes[1]
+        .delivery_park
+        .as_ref()
+        .unwrap()
+        .transition_id
+        .clone();
     let snapshots: Vec<_> = journal
         .saves
         .into_iter()
         .filter(|checkpoint| {
-            let node = &checkpoint.nodes[1];
-            node.state == NodeState::Running
-                && node
-                    .delivery_hygiene
-                    .as_ref()
-                    .and_then(|intent| intent.outcome.as_ref())
-                    .is_some_and(|outcome| {
-                        outcome.kind == provenant_records::graph::HygieneOutcomeKind::Error
-                    })
+            checkpoint.nodes[1]
+                .delivery_hygiene
+                .as_ref()
+                .and_then(|intent| intent.outcome.as_ref())
+                .is_some_and(|outcome| {
+                    outcome.kind == provenant_records::graph::HygieneOutcomeKind::Error
+                })
         })
         .collect();
     assert!(
@@ -287,14 +294,18 @@ fn hygiene_error_and_park_intent_survive_each_checkpoint_boundary() {
         let mut replay = MemoryJournal(Some(
             serde_json::from_slice(&serde_json::to_vec(&checkpoint).unwrap()).unwrap(),
         ));
-        let mut resumed = FakeOwner {
-            park_receipt: Some(request_id),
-            ..Default::default()
-        };
+        let mut resumed = FakeOwner::default();
         let result = advance(&document, &mut resumed, &mut replay).unwrap();
         assert_eq!(result.checkpoint, settled.checkpoint);
         assert_eq!(resumed.hygiene_calls, 0);
-        assert_eq!(resumed.park_calls, vec![operation.clone()]);
+        assert_eq!(
+            result.checkpoint.nodes[1]
+                .delivery_park
+                .as_ref()
+                .unwrap()
+                .transition_id,
+            transition
+        );
     }
 }
 

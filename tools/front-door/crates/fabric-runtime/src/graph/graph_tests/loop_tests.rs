@@ -25,18 +25,6 @@ fn fixture(name: &str) -> GraphDocument {
     serde_json::from_str(text).unwrap()
 }
 
-/// The inbox reply that carries a loop decision.
-fn loop_reply(decision: &LoopDecision) -> AskReply {
-    match decision {
-        LoopDecision::Stop => reply(Some("stop"), None),
-        LoopDecision::Accept => reply(Some("accept"), None),
-        LoopDecision::Extend { rounds } => reply(
-            None,
-            Some(&format!(r#"{{"decision":"extend","rounds":{rounds}}}"#)),
-        ),
-    }
-}
-
 fn reviews(results: &[&str]) -> FakeOwner {
     FakeOwner {
         actor: "chair".into(),
@@ -112,7 +100,7 @@ fn bounded_recovery_retries_only_named_failed_gates() {
     .unwrap();
     let expanded = loops::expand(&document, &[], &Default::default()).unwrap();
     let (plan, positions) = validate_flat_plan(&expanded, &Default::default()).unwrap();
-    let mut checkpoint = initial_checkpoint(&expanded, &plan, "digest".into(), None, None, None);
+    let mut checkpoint = initial_checkpoint(&expanded, &plan, "digest".into(), None, None);
     let first = positions["cycle--r1--first"];
     let last = positions["cycle--r1--last"];
     let next = &plan.nodes[positions["cycle--r2--first"]];
@@ -342,7 +330,7 @@ fn clean_entry_selects_seed_only_after_recovery_is_inactive() {
     spec.selected_publication = Some("review".into());
     spec.initial_publication = Some("seed".into());
     plan.nodes[entry_index].on_fail = Some("revise".into());
-    let mut checkpoint = initial_checkpoint(&expanded, &plan, "digest".into(), None, None, None);
+    let mut checkpoint = initial_checkpoint(&expanded, &plan, "digest".into(), None, None);
     checkpoint.nodes[seed_index].state = NodeState::Succeeded;
     checkpoint.nodes[entry_index].state = NodeState::Succeeded;
     for progress in &mut checkpoint.nodes {
@@ -497,14 +485,13 @@ fn loop_outcome_edge_validates_target_and_replays_the_selected_branch() {
         node.id == "on_exhausted" && node.depends_on.contains(&"cycle".to_owned())
     }));
     let (plan, positions) = validate_flat_plan(&expanded, &Default::default()).unwrap();
-    let mut checkpoint = initial_checkpoint(&expanded, &plan, "digest".into(), None, None, None);
+    let mut checkpoint = initial_checkpoint(&expanded, &plan, "digest".into(), None, None);
     let loop_index = positions["cycle"];
     let target_index = positions["on_exhausted"];
     checkpoint.nodes[loop_index].state = NodeState::Blocked;
     checkpoint.nodes[loop_index].outputs = Some(NodeOutputs::default());
     checkpoint.nodes[loop_index].delivery_park = Some(DeliveryParkProgress {
         transition_id: "park-loop".into(),
-        operation_id: "park-loop".into(),
         item: None,
         attempt_key: None,
         attempt_ref: None,
@@ -512,13 +499,12 @@ fn loop_outcome_edge_validates_target_and_replays_the_selected_branch() {
         handoff: "bounded loop exhausted".into(),
         head: None,
         evidence: Vec::new(),
-        request_id: Some(provenant_core::HumanRequestId::from_bytes([41; 16])),
     });
 
     assert_eq!(
         dependency_state(&plan.nodes[target_index], &plan, &checkpoint, &positions),
         None,
-        "the exhausted branch becomes runnable after its park receipt"
+        "the exhausted branch becomes runnable after it parked"
     );
     let replay: GraphCheckpoint =
         serde_json::from_value(serde_json::to_value(&checkpoint).unwrap()).unwrap();
@@ -546,7 +532,7 @@ fn loop_outcome_edge_validates_target_and_replays_the_selected_branch() {
     let document = make_document("succeeded", "on_exhausted");
     let expanded = loops::expand(&document, &[], &Default::default()).unwrap();
     let (plan, positions) = validate_flat_plan(&expanded, &Default::default()).unwrap();
-    let mut checkpoint = initial_checkpoint(&expanded, &plan, "digest".into(), None, None, None);
+    let mut checkpoint = initial_checkpoint(&expanded, &plan, "digest".into(), None, None);
     let loop_index = positions["cycle"];
     let target_index = positions["on_exhausted"];
     checkpoint.nodes[loop_index].state = NodeState::Succeeded;
@@ -567,49 +553,6 @@ fn loop_outcome_edge_validates_target_and_replays_the_selected_branch() {
 
 #[test]
 fn delivery_loop_exhaustion_parks_once_and_replays_the_same_transition() {
-    struct ParkOwner {
-        calls: Vec<(String, String)>,
-        effects: std::collections::BTreeMap<String, provenant_core::HumanRequestId>,
-    }
-    impl AttemptOwner for ParkOwner {
-        type Error = Infallible;
-        fn worktree_layout(&self) -> provenant_config::WorktreeLayoutPort {
-            provenant_config::PortTable::builtin().worktree_layout
-        }
-        fn actor(&self) -> String {
-            "chair".into()
-        }
-        fn observe_or_start(
-            &mut self,
-            _: &AttemptKey,
-            _: NodeInput<'_>,
-            _: &GraphRoute,
-            _: AccessMode,
-            _: Option<&str>,
-            _: Replay<'_>,
-        ) -> Result<AttemptObservation, Infallible> {
-            unreachable!("loop settlement does not launch an attempt")
-        }
-        fn park_delivery(
-            &mut self,
-            request: DeliveryParkRequest<'_>,
-        ) -> Result<Option<provenant_core::HumanRequestId>, Infallible> {
-            assert_eq!(
-                request.reason,
-                provenant_records::graph::ParkReason::LoopExhausted
-            );
-            assert!(request.item.is_none());
-            self.calls
-                .push((request.transition_id.into(), request.operation_id.into()));
-            let request_id = *self
-                .effects
-                .entry(request.operation_id.into())
-                .or_insert_with(|| provenant_core::HumanRequestId::from_bytes([37; 16]));
-            // Simulate a lost reply after the inbox created the request.
-            Ok((self.calls.len() > 1).then_some(request_id))
-        }
-    }
-
     let mut document: GraphDocument = serde_json::from_value(serde_json::json!({
         "schema_version": 2, "graph_id": "delivery-loop-park",
         "nodes": [{"id":"cycle", "kind":"loop", "access":"read_only",
@@ -627,8 +570,7 @@ fn delivery_loop_exhaustion_parks_once_and_replays_the_same_transition() {
     let limits = crate::config::GraphLimits::default();
     let expanded = loops::expand(&document, &[], &limits).unwrap();
     let (plan, positions) = validate_flat_plan(&expanded, &limits).unwrap();
-    let mut checkpoint = initial_checkpoint(&expanded, &plan, "digest".into(), None, None, None);
-    checkpoint.ask_actor = Some("chair".into());
+    let mut checkpoint = initial_checkpoint(&expanded, &plan, "digest".into(), None, None);
     let loop_index = positions["cycle"];
     let writer_index = positions["cycle--r1--writer"];
     let attempt_key = AttemptKey {
@@ -677,10 +619,7 @@ fn delivery_loop_exhaustion_parks_once_and_replays_the_same_transition() {
     });
     checkpoint.nodes[positions["cycle--r1--ci"]].state = NodeState::Failed;
     let spec = plan.nodes[loop_index].loop_body.as_ref().unwrap().clone();
-    let mut owner = ParkOwner {
-        calls: Vec::new(),
-        effects: Default::default(),
-    };
+    let mut owner = FakeOwner::default();
     let mut journal = MemoryJournal::default();
 
     loops::settle(
@@ -702,7 +641,8 @@ fn delivery_loop_exhaustion_parks_once_and_replays_the_same_transition() {
     assert_eq!(pending.attempt_ref.as_deref(), Some("attempt-1"));
     let expected_head = "a".repeat(40);
     assert_eq!(pending.head.as_deref(), Some(expected_head.as_str()));
-    assert_eq!(pending.request_id, None);
+    assert_eq!(checkpoint.nodes[loop_index].state, NodeState::Blocked);
+    let transition = pending.transition_id.clone();
     let progress = checkpoint.nodes[loop_index].clone();
     assert!(
         loops::validate_progress(
@@ -741,7 +681,7 @@ fn delivery_loop_exhaustion_parks_once_and_replays_the_same_transition() {
         .is_ok()
     );
 
-    // A crash after filing but before the receipt replays the same operation.
+    // A replay of the same delivery transition keeps its identity.
     loops::settle(
         &document,
         loop_index,
@@ -754,13 +694,7 @@ fn delivery_loop_exhaustion_parks_once_and_replays_the_same_transition() {
     )
     .unwrap();
     let completed = checkpoint.nodes[loop_index].delivery_park.as_ref().unwrap();
-    assert_eq!(
-        completed.request_id,
-        Some(provenant_core::HumanRequestId::from_bytes([37; 16]))
-    );
-    assert_eq!(owner.calls.len(), 2);
-    assert_eq!(owner.calls[0], owner.calls[1]);
-    assert_eq!(owner.effects.len(), 1);
+    assert_eq!(completed.transition_id, transition);
     let progress = checkpoint.nodes[loop_index].clone();
     assert!(
         loops::validate_progress(
@@ -799,7 +733,14 @@ fn delivery_loop_exhaustion_parks_once_and_replays_the_same_transition() {
         &mut journal,
     )
     .unwrap();
-    assert_eq!(owner.calls.len(), 2);
+    assert_eq!(
+        checkpoint.nodes[loop_index]
+            .delivery_park
+            .as_ref()
+            .unwrap()
+            .transition_id,
+        transition
+    );
 }
 
 #[test]
@@ -833,7 +774,7 @@ fn loop_composite_review_pins_each_repaired_commit() {
         commit: Some(commit.to_owned()),
         settlement_class: Some(provenant_records::run::SettlementClass::Completed),
         stop: None,
-    cause: None,
+        cause: None,
     };
     let mut owner = FakeOwner {
         observations: [
@@ -936,7 +877,6 @@ fn loop_fixture_exhausts_and_pauses_without_delivery() {
     ));
     assert!(!run.checkpoint.successful());
     assert_eq!(owner.deliveries, 0);
-    assert_eq!(run.checkpoint.ask_actor.as_deref(), Some("chair"));
     assert_eq!(
         advance(&document, &mut reviews(&[]), &mut journal)
             .unwrap()
@@ -1289,97 +1229,6 @@ fn loop_rejects_unbounded_or_ambiguous_body_configuration() {
 }
 
 #[test]
-fn loop_inbox_extension_keeps_original_actor_and_applies_once() {
-    struct InboxOwner {
-        inner: FakeOwner,
-        decision: Option<LoopDecision>,
-        targets: Vec<(usize, String, String)>,
-    }
-    impl AttemptOwner for InboxOwner {
-        type Error = NoObservation;
-        fn worktree_layout(&self) -> provenant_config::WorktreeLayoutPort {
-            provenant_config::PortTable::builtin().worktree_layout
-        }
-        fn actor(&self) -> String {
-            self.inner.actor()
-        }
-        fn node_ask(&mut self, scope: AskScope<'_>) -> Result<Option<AskReply>, NoObservation> {
-            self.targets.push((
-                scope.ask.rounds.unwrap(),
-                scope.ask.session.clone(),
-                scope.actor.into(),
-            ));
-            Ok(self.decision.take().as_ref().map(loop_reply))
-        }
-        fn observe_or_start(
-            &mut self,
-            key: &AttemptKey,
-            node: NodeInput<'_>,
-            route: &GraphRoute,
-            access: AccessMode,
-            worktree: Option<&str>,
-            replay: Replay<'_>,
-        ) -> Result<AttemptObservation, NoObservation> {
-            self.inner
-                .observe_or_start(key, node, route, access, worktree, replay)
-        }
-    }
-    let mut document = fixture("extend");
-    document.nodes[0]
-        .loop_body
-        .as_mut()
-        .unwrap()
-        .decision_session = Some("chair-session".into());
-    let mut owner = InboxOwner {
-        inner: reviews(&["VERDICT: FAIL"]),
-        decision: None,
-        targets: vec![],
-    };
-    let mut journal = MemoryJournal::default();
-    let limits = crate::config::GraphLimits::default();
-    let paused = advance_with_budget(
-        &document,
-        &mut owner,
-        &mut journal,
-        &limits,
-        &Default::default(),
-    )
-    .unwrap();
-    assert_eq!(paused.status, GraphStatus::Paused);
-    owner.inner.actor = "guardian".into();
-    owner.inner.observations.push_back(terminal_with_result(
-        GraphAttemptOutcome::Succeeded,
-        "VERDICT: PASS",
-    ));
-    owner.decision = Some(LoopDecision::Extend { rounds: 1 });
-    let run = resume_with_budget(
-        &document,
-        &mut owner,
-        &mut journal,
-        &limits,
-        &Default::default(),
-        &[],
-    )
-    .unwrap();
-    assert_eq!(run.status, GraphStatus::Complete);
-    assert_eq!(
-        owner.targets,
-        vec![(1, "chair-session".into(), "chair".into()); 2]
-    );
-    assert_eq!(run.checkpoint.extensions, ["loop.revise.rounds=2"]);
-    let replay = advance_with_budget(
-        &document,
-        &mut owner,
-        &mut journal,
-        &limits,
-        &Default::default(),
-    )
-    .unwrap();
-    assert_eq!(run.checkpoint, replay.checkpoint);
-    assert_eq!(owner.targets.len(), 2);
-}
-
-#[test]
 fn loop_budget_counts_prior_round_attempts() {
     let document = fixture("exhaust");
     let mut owner = reviews(&["VERDICT: FAIL", "VERDICT: PASS"]);
@@ -1443,154 +1292,6 @@ fn loop_outside_dependencies_do_not_multiply_fan_out() {
     assert_eq!(run.status, GraphStatus::Complete);
     assert!(run.checkpoint.successful());
     assert_eq!(owner.calls.len(), 2);
-}
-
-#[test]
-fn loop_invalid_inbox_answers_pause_and_keep_observing_other_attempts() {
-    struct Owner {
-        inner: FakeOwner,
-        answer: AskReply,
-    }
-    impl AttemptOwner for Owner {
-        type Error = NoObservation;
-        fn worktree_layout(&self) -> provenant_config::WorktreeLayoutPort {
-            provenant_config::PortTable::builtin().worktree_layout
-        }
-        fn actor(&self) -> String {
-            self.inner.actor()
-        }
-        fn node_ask(&mut self, _: AskScope<'_>) -> Result<Option<AskReply>, NoObservation> {
-            Ok(Some(self.answer.clone()))
-        }
-        fn observe_or_start(
-            &mut self,
-            key: &AttemptKey,
-            node: NodeInput<'_>,
-            route: &GraphRoute,
-            access: AccessMode,
-            worktree: Option<&str>,
-            replay: Replay<'_>,
-        ) -> Result<AttemptObservation, NoObservation> {
-            self.inner
-                .observe_or_start(key, node, route, access, worktree, replay)
-        }
-    }
-    for answer in [
-        reply(None, Some("extend by two")),
-        loop_reply(&LoopDecision::Extend { rounds: 6 }),
-        loop_reply(&LoopDecision::Extend { rounds: 2000 }),
-        loop_reply(&LoopDecision::Extend { rounds: usize::MAX }),
-    ] {
-        let mut document = fixture("extend");
-        document.nodes[0]
-            .loop_body
-            .as_mut()
-            .unwrap()
-            .decision_session = Some("chair-session".into());
-        document.nodes.push(node("start", route("fixture")));
-        let mut middle = node("middle", route("fixture"));
-        middle.depends_on = vec!["start".into()];
-        document.nodes.push(middle);
-        let mut independent = node("independent", route("fixture"));
-        independent.depends_on = vec!["middle".into()];
-        document.nodes.push(independent);
-        let mut owner = Owner {
-            inner: reviews(&[]),
-            answer,
-        };
-        owner
-            .inner
-            .observations
-            .push_back(AttemptObservation::Pending {
-                attempt_ref: Some("review-attempt".into()),
-            });
-        owner.inner.observations.extend([
-            terminal(GraphAttemptOutcome::Succeeded),
-            terminal(GraphAttemptOutcome::Succeeded),
-        ]);
-        owner
-            .inner
-            .observations
-            .push_back(AttemptObservation::Pending {
-                attempt_ref: Some("independent-attempt".into()),
-            });
-        let mut journal = MemoryJournal::default();
-        let limits = crate::config::GraphLimits::default();
-        advance_with_budget(
-            &document,
-            &mut owner,
-            &mut journal,
-            &limits,
-            &Default::default(),
-        )
-        .unwrap();
-        owner.inner.observations.extend([
-            terminal_with_result(GraphAttemptOutcome::Succeeded, "VERDICT: FAIL"),
-            terminal(GraphAttemptOutcome::Succeeded),
-        ]);
-        let paused = advance_with_budget(
-            &document,
-            &mut owner,
-            &mut journal,
-            &limits,
-            &Default::default(),
-        )
-        .unwrap();
-        assert_eq!(paused.status, GraphStatus::Paused);
-        let wrapper = paused
-            .checkpoint
-            .nodes
-            .iter()
-            .position(|n| n.id == "revise")
-            .unwrap();
-        let observer = paused
-            .checkpoint
-            .nodes
-            .iter()
-            .position(|n| n.id == "independent")
-            .unwrap();
-        assert!(
-            observer > wrapper,
-            "regression requires polling after the invalid decision"
-        );
-        assert_eq!(
-            paused.checkpoint.pause_cause(),
-            Some(PauseCause::InvalidLoopDecision)
-        );
-        assert_eq!(
-            paused
-                .checkpoint
-                .nodes
-                .iter()
-                .find(|n| n.id == "independent")
-                .unwrap()
-                .state,
-            NodeState::Succeeded
-        );
-        assert_eq!(
-            advance_with_budget(
-                &document,
-                &mut owner,
-                &mut journal,
-                &limits,
-                &Default::default()
-            )
-            .unwrap()
-            .checkpoint,
-            paused.checkpoint
-        );
-        let accepted = resume_with_budget(
-            &document,
-            &mut owner,
-            &mut journal,
-            &limits,
-            &Default::default(),
-            &["loop.revise.decision=accept".into()],
-        )
-        .unwrap();
-        assert_eq!(accepted.status, GraphStatus::Complete);
-        assert!(accepted.checkpoint.successful());
-    }
 }
 
 #[test]
@@ -1681,73 +1382,6 @@ fn loop_delivery_retry_reopens_failed_wrapper_and_dependants() {
     assert_eq!(completed.status, GraphStatus::Complete);
     assert!(completed.checkpoint.successful());
     assert_eq!(owner.stored_refs[0], Some(format!("host/{attempt}")));
-}
-
-/// The link a filed ask leaves in the checkpoint.
-fn link_of(ask: AskRequest) -> AskLink {
-    AskLink {
-        extra: Default::default(),
-        request: ask.ask_id.clone(),
-        ask_id: ask.ask_id,
-        kind: ask.kind,
-        node: ask.node,
-        rounds: ask.rounds,
-        session: ask.session,
-        wake_at: ask.wake_at,
-        timeout: ask.timeout,
-    }
-}
-
-struct DecisionOwner {
-    inner: FakeOwner,
-    response: Result<Option<LoopDecision>, NoObservation>,
-    closed: Vec<(String, usize)>,
-}
-impl AttemptOwner for DecisionOwner {
-    type Error = NoObservation;
-    fn worktree_layout(&self) -> provenant_config::WorktreeLayoutPort {
-        provenant_config::PortTable::builtin().worktree_layout
-    }
-    fn actor(&self) -> String {
-        self.inner.actor()
-    }
-    fn file_ask(&mut self, filing: AskFiling<'_>) -> Result<AskFiled, Self::Error> {
-        // A request closed with no answer keeps its ID, as the inbox does.
-        let key = (
-            filing.ask.node.clone().unwrap_or_default(),
-            filing.ask.rounds.unwrap_or_default(),
-        );
-        Ok(AskFiled {
-            request: filing.ask.ask_id.clone(),
-            deadline: filing.ask.wake_at,
-            closed: self.closed.contains(&key),
-        })
-    }
-    fn node_ask(&mut self, _: AskScope<'_>) -> Result<Option<AskReply>, Self::Error> {
-        match &self.response {
-            Ok(decision) => Ok(decision.as_ref().map(loop_reply)),
-            Err(_) => Err(NoObservation),
-        }
-    }
-    fn close_node_ask(&mut self, scope: AskScope<'_>) -> Result<(), Self::Error> {
-        self.closed.push((
-            scope.ask.node.clone().unwrap_or_default(),
-            scope.ask.rounds.unwrap_or_default(),
-        ));
-        Ok(())
-    }
-    fn observe_or_start(
-        &mut self,
-        key: &AttemptKey,
-        node: NodeInput<'_>,
-        route: &GraphRoute,
-        access: AccessMode,
-        worktree: Option<&str>,
-        replay: Replay<'_>,
-    ) -> Result<AttemptObservation, Self::Error> {
-        self.inner
-            .observe_or_start(key, node, route, access, worktree, replay)
-    }
 }
 
 #[test]
@@ -1865,53 +1499,6 @@ fn loop_host_ceiling_rejects_third_round_before_saving_and_can_accept() {
 }
 
 #[test]
-fn loop_inbox_extension_respects_host_ceiling_and_keeps_the_rejected_ask_until_resume() {
-    let mut document = fixture("exhaust");
-    document.nodes[0]
-        .loop_body
-        .as_mut()
-        .unwrap()
-        .decision_session = Some("chair-session".into());
-    let mut owner = DecisionOwner {
-        inner: reviews(&["VERDICT: FAIL", "VERDICT: FAIL"]),
-        response: Ok(Some(LoopDecision::Extend { rounds: 1 })),
-        closed: vec![],
-    };
-    let limits = tight_limits();
-    let mut journal = MemoryJournal::default();
-    let paused = advance_with_budget(
-        &document,
-        &mut owner,
-        &mut journal,
-        &limits,
-        &Default::default(),
-    )
-    .unwrap();
-    assert_eq!(paused.status, GraphStatus::Paused);
-    assert_eq!(
-        paused.checkpoint.pause_cause(),
-        Some(PauseCause::StructuralLimit)
-    );
-    assert!(paused.checkpoint.extensions.is_empty());
-    // The rejected answer stays inspectable through its link until a resume
-    // settles the loop.
-    assert_eq!(paused.checkpoint.asks.len(), 1);
-    assert!(owner.closed.is_empty());
-    let stopped = resume_with_budget(
-        &document,
-        &mut owner,
-        &mut journal,
-        &limits,
-        &Default::default(),
-        &["loop.revise.decision=stop".into()],
-    )
-    .unwrap();
-    assert_eq!(stopped.status, GraphStatus::Complete);
-    assert!(stopped.checkpoint.asks.is_empty());
-    assert_eq!(owner.closed, [("revise".into(), 2)]);
-}
-
-#[test]
 fn loop_extension_uses_updated_host_limits_before_committing() {
     let document = fixture("exhaust");
     let limits = crate::config::GraphLimits::default();
@@ -1959,153 +1546,6 @@ fn loop_extension_default_cap_and_total_round_bound_are_enforced() {
         );
         assert!(journal.0.as_ref().unwrap().extensions.is_empty());
     }
-}
-
-#[test]
-fn loop_inbox_failure_pauses_without_stopping_later_attempt_observation() {
-    let mut document = fixture("extend");
-    document.nodes[0]
-        .loop_body
-        .as_mut()
-        .unwrap()
-        .decision_session = Some("chair-session".into());
-    for (name, parent) in [
-        ("start", None),
-        ("middle", Some("start")),
-        ("late", Some("middle")),
-    ] {
-        let mut task = node(name, route("fixture"));
-        if let Some(parent) = parent {
-            task.depends_on.push(parent.into());
-        }
-        document.nodes.push(task);
-    }
-    let mut owner = DecisionOwner {
-        inner: reviews(&[]),
-        response: Err(NoObservation),
-        closed: vec![],
-    };
-    owner.inner.observations.extend([
-        AttemptObservation::Pending {
-            attempt_ref: Some("review".into()),
-        },
-        terminal(GraphAttemptOutcome::Succeeded),
-        terminal(GraphAttemptOutcome::Succeeded),
-        AttemptObservation::Pending {
-            attempt_ref: Some("late".into()),
-        },
-    ]);
-    let limits = crate::config::GraphLimits::default();
-    let mut journal = MemoryJournal::default();
-    advance_with_budget(
-        &document,
-        &mut owner,
-        &mut journal,
-        &limits,
-        &Default::default(),
-    )
-    .unwrap();
-    owner.inner.observations.extend([
-        terminal_with_result(GraphAttemptOutcome::Succeeded, "VERDICT: FAIL"),
-        terminal(GraphAttemptOutcome::Succeeded),
-    ]);
-    let paused = advance_with_budget(
-        &document,
-        &mut owner,
-        &mut journal,
-        &limits,
-        &Default::default(),
-    )
-    .unwrap();
-    assert_eq!(paused.status, GraphStatus::Paused);
-    assert_eq!(
-        paused.checkpoint.pause_cause(),
-        Some(PauseCause::InvalidLoopDecision)
-    );
-    assert_eq!(
-        paused
-            .checkpoint
-            .nodes
-            .iter()
-            .find(|n| n.id == "late")
-            .unwrap()
-            .state,
-        NodeState::Succeeded
-    );
-    let complete = resume_with_budget(
-        &document,
-        &mut owner,
-        &mut journal,
-        &limits,
-        &Default::default(),
-        &["loop.revise.decision=accept".into()],
-    )
-    .unwrap();
-    assert!(complete.checkpoint.successful());
-}
-
-#[test]
-fn loop_simultaneous_exhaustion_keeps_both_reasons_and_resolves_individually() {
-    let mut document = fixture("extend");
-    let mut second = document.nodes[0].clone();
-    second.id = "second".into();
-    document.nodes.push(second);
-    let limits = crate::config::GraphLimits::default();
-    let mut journal = MemoryJournal::default();
-    let paused = advance_with_budget(
-        &document,
-        &mut reviews(&["VERDICT: FAIL", "VERDICT: FAIL"]),
-        &mut journal,
-        &limits,
-        &Default::default(),
-    )
-    .unwrap();
-    for name in ["revise", "second"] {
-        assert_eq!(
-            paused
-                .checkpoint
-                .nodes
-                .iter()
-                .find(|node| node.id == name)
-                .unwrap()
-                .loop_pause_code
-                .as_deref(),
-            Some("loop_paused")
-        );
-    }
-    let one = extension(
-        &document,
-        &mut reviews(&[]),
-        &mut journal,
-        &["loop.revise.decision=accept".into()],
-    );
-    assert_eq!(one.status, GraphStatus::Paused);
-    assert!(
-        one.checkpoint
-            .nodes
-            .iter()
-            .find(|node| node.id == "revise")
-            .unwrap()
-            .loop_pause_code
-            .is_none()
-    );
-    assert_eq!(
-        one.checkpoint
-            .nodes
-            .iter()
-            .find(|node| node.id == "second")
-            .unwrap()
-            .loop_pause_code
-            .as_deref(),
-        Some("loop_paused")
-    );
-    let both = extension(
-        &document,
-        &mut reviews(&[]),
-        &mut journal,
-        &["loop.second.decision=accept".into()],
-    );
-    assert!(both.checkpoint.successful());
 }
 
 #[test]
@@ -2238,7 +1678,7 @@ fn loop_conflict_recovery_is_bounded_and_replays_the_namespaced_target() {
 
     let gate_index = positions["delivery--r1--conflict"];
     let rebase_index = positions["delivery--r1--rebase"];
-    let mut checkpoint = initial_checkpoint(&expanded, &plan, "digest".into(), None, None, None);
+    let mut checkpoint = initial_checkpoint(&expanded, &plan, "digest".into(), None, None);
     checkpoint.nodes[positions["publish"]].state = NodeState::Succeeded;
     checkpoint.nodes[gate_index].state = NodeState::Failed;
     checkpoint.nodes[gate_index].outputs = Some(NodeOutputs::default());
@@ -2288,7 +1728,6 @@ fn loop_conflict_recovery_is_bounded_and_replays_the_namespaced_target() {
         ),
         "a failed initial conflict remains nonterminal while fresh CI is pending"
     );
-    checkpoint.ask_actor = Some("chair".into());
     let loop_index = positions["delivery"];
     let mut premature_failure = checkpoint.nodes[loop_index].clone();
     premature_failure.state = NodeState::Failed;
@@ -2588,7 +2027,7 @@ fn commit_terminal(commit: &str) -> AttemptObservation {
         commit: Some(commit.to_owned()),
         settlement_class: Some(provenant_records::run::SettlementClass::Completed),
         stop: None,
-    cause: None,
+        cause: None,
     }
 }
 
@@ -2732,300 +2171,6 @@ fn loop_recreated_state_has_new_instance_with_same_plan() {
 }
 
 #[test]
-fn loop_cancel_and_manual_decisions_close_unanswered_asks() {
-    for action in ["cancel", "stop", "accept", "extend"] {
-        let mut document = fixture("extend");
-        document.nodes[0]
-            .loop_body
-            .as_mut()
-            .unwrap()
-            .decision_session = Some("chair-session".into());
-        let mut owner = DecisionOwner {
-            inner: reviews(&["VERDICT: FAIL"]),
-            response: Ok(None),
-            closed: vec![],
-        };
-        let mut journal = MemoryJournal::default();
-        let limits = crate::config::GraphLimits::default();
-        advance_with_budget(
-            &document,
-            &mut owner,
-            &mut journal,
-            &limits,
-            &Default::default(),
-        )
-        .unwrap();
-        if action == "cancel" {
-            journal.0.as_mut().unwrap().cancelled = true;
-            let cancelled = advance_with_budget(
-                &document,
-                &mut owner,
-                &mut journal,
-                &limits,
-                &Default::default(),
-            )
-            .unwrap();
-            assert_eq!(cancelled.status, GraphStatus::Cancelled);
-            let resumed = resume_with_budget(
-                &document,
-                &mut owner,
-                &mut journal,
-                &limits,
-                &Default::default(),
-                &[],
-            )
-            .unwrap();
-            assert_eq!(
-                resumed.checkpoint.pause_cause(),
-                Some(PauseCause::LoopAskClosed)
-            );
-        } else {
-            let extension = if action == "extend" {
-                owner.inner.observations.push_back(terminal_with_result(
-                    GraphAttemptOutcome::Succeeded,
-                    "VERDICT: PASS",
-                ));
-                "loop.revise.rounds=2".into()
-            } else {
-                format!("loop.revise.decision={action}")
-            };
-            resume_with_budget(
-                &document,
-                &mut owner,
-                &mut journal,
-                &limits,
-                &Default::default(),
-                &[extension],
-            )
-            .unwrap();
-        }
-        assert_eq!(owner.closed, [("revise".into(), 1)], "{action}");
-    }
-}
-
-#[test]
-fn loop_inbox_large_extension_cannot_bypass_host_node_limit() {
-    let mut document = fixture("exhaust");
-    let spec = document.nodes[0].loop_body.as_mut().unwrap();
-    spec.decision_session = Some("chair-session".into());
-    spec.max_extension_rounds = 1024;
-    let mut owner = DecisionOwner {
-        inner: reviews(&["VERDICT: FAIL", "VERDICT: FAIL"]),
-        response: Ok(Some(LoopDecision::Extend { rounds: 500 })),
-        closed: vec![],
-    };
-    let limits = crate::config::GraphLimits {
-        expansion_depth: 2048,
-        ..Default::default()
-    };
-    let mut journal = MemoryJournal::default();
-    let paused = advance_with_budget(
-        &document,
-        &mut owner,
-        &mut journal,
-        &limits,
-        &Default::default(),
-    )
-    .unwrap();
-    assert_eq!(paused.status, GraphStatus::Paused);
-    assert_eq!(
-        paused.checkpoint.pause_cause(),
-        Some(PauseCause::StructuralLimit)
-    );
-    assert_eq!(paused.checkpoint.nodes.len(), 5);
-    assert!(paused.checkpoint.extensions.is_empty());
-    let accepted = resume_with_budget(
-        &document,
-        &mut owner,
-        &mut journal,
-        &limits,
-        &Default::default(),
-        &["loop.revise.decision=accept".into()],
-    )
-    .unwrap();
-    assert!(accepted.checkpoint.successful());
-}
-
-#[test]
-fn loop_cancelled_ask_cleanup_replays_after_failure_and_crash() {
-    struct CleanupOwner {
-        inner: DecisionOwner,
-        fail: bool,
-    }
-    impl AttemptOwner for CleanupOwner {
-        type Error = NoObservation;
-        fn worktree_layout(&self) -> provenant_config::WorktreeLayoutPort {
-            provenant_config::PortTable::builtin().worktree_layout
-        }
-        fn actor(&self) -> String {
-            self.inner.actor()
-        }
-        fn node_ask(&mut self, scope: AskScope<'_>) -> Result<Option<AskReply>, Self::Error> {
-            self.inner.node_ask(scope)
-        }
-        fn close_node_ask(&mut self, scope: AskScope<'_>) -> Result<(), Self::Error> {
-            if self.fail {
-                Err(NoObservation)
-            } else {
-                self.inner.close_node_ask(scope)
-            }
-        }
-        fn observe_or_start(
-            &mut self,
-            key: &AttemptKey,
-            node: NodeInput<'_>,
-            route: &GraphRoute,
-            access: AccessMode,
-            worktree: Option<&str>,
-            replay: Replay<'_>,
-        ) -> Result<AttemptObservation, Self::Error> {
-            self.inner
-                .observe_or_start(key, node, route, access, worktree, replay)
-        }
-    }
-    use provenant_os::{clock::SystemClock, fs::SystemPathResolver};
-    use std::os::unix::fs::PermissionsExt;
-    let temp = crate::test_support::tempdir().unwrap();
-    let base = std::fs::canonicalize(temp.path()).unwrap();
-    std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let inputs = provenant_test_support::root_inputs(&base).unwrap();
-    let root = StateRoot::resolve(&inputs, &SystemPathResolver).unwrap();
-    let project = ProjectId::from_bytes([1; 16]);
-    let clock = SystemClock::new();
-    let cancel = CancelToken::new();
-    let budget = WaitBudget::cli(clock.mono_now(), 5).unwrap();
-    let mut document = fixture("extend");
-    document.nodes[0]
-        .loop_body
-        .as_mut()
-        .unwrap()
-        .decision_session = Some("chair-session".into());
-    let limits = crate::config::GraphLimits::default();
-    let mut owner = CleanupOwner {
-        inner: DecisionOwner {
-            inner: reviews(&["VERDICT: FAIL"]),
-            response: Ok(None),
-            closed: vec![],
-        },
-        fail: true,
-    };
-    {
-        let mut journal =
-            FileJournal::open(&root, project, &document.graph_id, budget, &cancel, &clock).unwrap();
-        journal
-            .bind(GraphExecution {
-                peer_origin_context: None,
-                peer_submission_digest: None,
-                requester_path: None,
-                extra: Default::default(),
-                bases: None,
-                directory: inputs.checkout.clone(),
-                document: document.clone(),
-            })
-            .unwrap();
-        let mut paused = advance_with_budget(
-            &document,
-            &mut owner,
-            &mut journal,
-            &limits,
-            &Default::default(),
-        )
-        .unwrap()
-        .checkpoint;
-        paused.cancelled = true;
-        journal.save(&paused).unwrap();
-    }
-    assert!(
-        FileJournal::pending_execution(&root, project, &document.graph_id)
-            .unwrap()
-            .is_some(),
-        "crash after cancel fence must not lose cleanup"
-    );
-    {
-        let mut journal =
-            FileJournal::open(&root, project, &document.graph_id, budget, &cancel, &clock).unwrap();
-        let run = advance_with_budget(
-            &document,
-            &mut owner,
-            &mut journal,
-            &limits,
-            &Default::default(),
-        )
-        .unwrap();
-        assert_eq!(run.status, GraphStatus::Cancelled);
-        // The link stays until its request is closed.
-        assert!(!run.checkpoint.asks.is_empty());
-    }
-    assert!(
-        FileJournal::pending_execution(&root, project, &document.graph_id)
-            .unwrap()
-            .is_some()
-    );
-    owner.fail = false;
-    {
-        let mut journal =
-            FileJournal::open(&root, project, &document.graph_id, budget, &cancel, &clock).unwrap();
-        assert_eq!(
-            advance_with_budget(
-                &document,
-                &mut owner,
-                &mut journal,
-                &limits,
-                &Default::default()
-            )
-            .unwrap()
-            .status,
-            GraphStatus::Cancelled
-        );
-    }
-    assert_eq!(owner.inner.closed, [("revise".into(), 1)]);
-    assert!(
-        FileJournal::pending_execution(&root, project, &document.graph_id)
-            .unwrap()
-            .is_none()
-    );
-}
-
-#[test]
-fn loop_inbox_recovery_clears_stale_unavailable_pause_durably() {
-    let mut document = fixture("extend");
-    document.nodes[0]
-        .loop_body
-        .as_mut()
-        .unwrap()
-        .decision_session = Some("chair-session".into());
-    let mut owner = DecisionOwner {
-        inner: reviews(&["VERDICT: FAIL"]),
-        response: Err(NoObservation),
-        closed: vec![],
-    };
-    let mut journal = MemoryJournal::default();
-    let limits = crate::config::GraphLimits::default();
-    advance_with_budget(
-        &document,
-        &mut owner,
-        &mut journal,
-        &limits,
-        &Default::default(),
-    )
-    .unwrap();
-    owner.response = Ok(None);
-    let recovered = advance_with_budget(
-        &document,
-        &mut owner,
-        &mut journal,
-        &limits,
-        &Default::default(),
-    )
-    .unwrap();
-    assert_eq!(
-        recovered.checkpoint.pause_cause(),
-        Some(PauseCause::LoopPaused)
-    );
-    assert_eq!(journal.0.as_ref().unwrap(), &recovered.checkpoint);
-}
-
-#[test]
 fn loop_terminal_decisions_work_after_host_limits_fall() {
     for decision in ["stop", "accept"] {
         let document = fixture("exhaust");
@@ -3055,193 +2200,6 @@ fn loop_terminal_decisions_work_after_host_limits_fall() {
         assert_eq!(run.checkpoint.successful(), decision == "accept");
         assert!(owner.calls.is_empty());
     }
-}
-
-#[test]
-fn loop_refused_resume_preserves_cancellation_fence_and_status() {
-    let document = fixture("exhaust");
-    let mut journal = MemoryJournal::default();
-    advance(
-        &document,
-        &mut reviews(&["VERDICT: FAIL", "VERDICT: FAIL"]),
-        &mut journal,
-    )
-    .unwrap();
-    journal.0.as_mut().unwrap().cancelled = true;
-    let run = extension(
-        &document,
-        &mut reviews(&[]),
-        &mut journal,
-        &["loop.revise.rounds=3".into()],
-    );
-    assert_eq!(run.status, GraphStatus::Cancelled);
-    assert!(run.checkpoint.cancelled);
-    assert!(run.checkpoint.extensions.is_empty());
-}
-
-#[test]
-fn loop_close_success_does_not_hide_another_pending_close_failure() {
-    struct Owner {
-        inner: DecisionOwner,
-        fail_first: bool,
-    }
-    impl AttemptOwner for Owner {
-        type Error = NoObservation;
-        fn worktree_layout(&self) -> provenant_config::WorktreeLayoutPort {
-            provenant_config::PortTable::builtin().worktree_layout
-        }
-        fn actor(&self) -> String {
-            self.inner.actor()
-        }
-        fn node_ask(&mut self, scope: AskScope<'_>) -> Result<Option<AskReply>, Self::Error> {
-            self.inner.node_ask(scope)
-        }
-        fn close_node_ask(&mut self, scope: AskScope<'_>) -> Result<(), Self::Error> {
-            if scope.ask.rounds == Some(1) && self.fail_first {
-                Err(NoObservation)
-            } else {
-                self.inner.close_node_ask(scope)
-            }
-        }
-        fn observe_or_start(
-            &mut self,
-            key: &AttemptKey,
-            node: NodeInput<'_>,
-            route: &GraphRoute,
-            access: AccessMode,
-            worktree: Option<&str>,
-            replay: Replay<'_>,
-        ) -> Result<AttemptObservation, Self::Error> {
-            self.inner
-                .observe_or_start(key, node, route, access, worktree, replay)
-        }
-    }
-    let mut document = fixture("exhaust");
-    document.nodes[0]
-        .loop_body
-        .as_mut()
-        .unwrap()
-        .decision_session = Some("chair-session".into());
-    let mut owner = Owner {
-        inner: DecisionOwner {
-            inner: reviews(&["VERDICT: FAIL", "VERDICT: FAIL"]),
-            response: Ok(None),
-            closed: vec![],
-        },
-        fail_first: true,
-    };
-    let limits = crate::config::GraphLimits::default();
-    let mut journal = MemoryJournal::default();
-    let mut checkpoint = advance_with_budget(
-        &document,
-        &mut owner,
-        &mut journal,
-        &limits,
-        &Default::default(),
-    )
-    .unwrap()
-    .checkpoint;
-    let first = link_of(asks::loop_ask(
-        &checkpoint.graph_id,
-        "revise",
-        1,
-        "chair-session",
-    ));
-    checkpoint.asks.insert(0, first);
-    checkpoint.cancelled = true;
-    close_resolved_asks(&mut checkpoint, &mut owner, &mut journal).unwrap();
-    // The failed close keeps its link; the other one closed and went.
-    assert_eq!(checkpoint.asks.len(), 1);
-    assert_eq!(checkpoint.asks[0].rounds, Some(1));
-    owner.fail_first = false;
-    close_resolved_asks(&mut checkpoint, &mut owner, &mut journal).unwrap();
-    assert!(checkpoint.asks.is_empty());
-}
-
-#[test]
-fn loop_decision_recovery_resets_pause_even_after_prior_ask_cleanup() {
-    let mut document = fixture("exhaust");
-    document.nodes[0]
-        .loop_body
-        .as_mut()
-        .unwrap()
-        .decision_session = Some("chair-session".into());
-    let mut owner = DecisionOwner {
-        inner: reviews(&["VERDICT: FAIL", "VERDICT: FAIL"]),
-        response: Err(NoObservation),
-        closed: vec![],
-    };
-    let mut journal = MemoryJournal::default();
-    let limits = crate::config::GraphLimits::default();
-    let mut checkpoint = advance_with_budget(
-        &document,
-        &mut owner,
-        &mut journal,
-        &limits,
-        &Default::default(),
-    )
-    .unwrap()
-    .checkpoint;
-    let first = link_of(asks::loop_ask(
-        &checkpoint.graph_id,
-        "revise",
-        1,
-        "chair-session",
-    ));
-    checkpoint.asks.insert(0, first);
-    close_resolved_asks(&mut checkpoint, &mut owner, &mut journal).unwrap();
-    assert!(checkpoint.asks.iter().all(|ask| ask.rounds != Some(1)));
-    owner.response = Ok(None);
-    let run = advance_with_budget(
-        &document,
-        &mut owner,
-        &mut journal,
-        &limits,
-        &Default::default(),
-    )
-    .unwrap();
-    assert_eq!(run.checkpoint.pause_cause(), Some(PauseCause::LoopPaused));
-}
-
-#[test]
-fn loop_reply_rejects_zero_unknown_fields_and_unstructured_text() {
-    for text in [
-        "{\"decision\":\"extend\",\"rounds\":0}",
-        "{\"decision\":\"extend\",\"rounds\":-1}",
-        "{\"decision\":\"extend\",\"rounds\":2,\"other\":true}",
-        "{\"decision\":\"accept\",\"rounds\":2}",
-        "extend by two",
-    ] {
-        let error = LoopDecision::parse(None, Some(text)).unwrap_err();
-        assert_eq!(error.code(), "invalid_loop_decision", "{text}");
-        assert_eq!(error.to_string(), asks::LOOP_ANSWER_HELP);
-    }
-    assert_eq!(
-        LoopDecision::parse(Some("stop"), Some("{}"))
-            .unwrap_err()
-            .code(),
-        "invalid_loop_decision"
-    );
-    assert_eq!(
-        LoopDecision::parse(None, Some("{\"decision\":\"extend\",\"rounds\":2}")),
-        Ok(LoopDecision::Extend { rounds: 2 })
-    );
-}
-
-/// Repair writer fixtures report the checked root-cause item they handled.
-fn repair_reviews(results: &[&str]) -> FakeOwner {
-    let reports: Vec<String> = results.iter().map(|result| {
-        if result.starts_with("fix") && !result.contains("```findings") {
-            format!("{result}\n```findings\n{}\n```", serde_json::json!({
-                "schema_version":1,"findings":[],"repair_items":[{
-                    "id":"constraint","status":"fixed","reason":"The default-path defect is repaired"
-                }]
-            }))
-        } else {
-            (*result).to_owned()
-        }
-    }).collect();
-    reviews(&reports.iter().map(String::as_str).collect::<Vec<_>>())
 }
 
 fn review_repair_document() -> GraphDocument {
@@ -3291,6 +2249,22 @@ fn repair_finding(design: bool) -> String {
                 "root_cause":"constraint","blocking_class":"default_path_defect","shared_flaw":false}
         }]})
     )
+}
+
+/// Repair writer fixtures report the checked root-cause item they handled.
+fn repair_reviews(results: &[&str]) -> FakeOwner {
+    let reports: Vec<String> = results.iter().map(|result| {
+        if result.starts_with("fix") && !result.contains("```findings") {
+            format!("{result}\n```findings\n{}\n```", serde_json::json!({
+                "schema_version":1,"findings":[],"repair_items":[{
+                    "id":"constraint","status":"fixed","reason":"The default-path defect is repaired"
+                }]
+            }))
+        } else {
+            (*result).to_owned()
+        }
+    }).collect();
+    reviews(&reports.iter().map(String::as_str).collect::<Vec<_>>())
 }
 
 #[test]
@@ -3596,7 +2570,8 @@ fn round_one_rereview_uses_verified_delta_or_widens_before_lens_selection() {
     let repaired_head = "a".repeat(40);
     document.review_base = Some(original_base.clone());
     document.schema_version = 2;
-    document.nodes[0] = serde_json::from_value(ledger_initial_review(Some(&original_head))).unwrap();
+    document.nodes[0] =
+        serde_json::from_value(ledger_initial_review(Some(&original_head))).unwrap();
     let check = serde_json::from_value(serde_json::json!({
         "id":"check","kind":"composite","access":"read_only","depends_on":["fix"],
         "source":{"type":"node","node":"fix"},
@@ -3753,10 +2728,7 @@ fn later_repair_round_uses_latest_raising_lenses() {
             serde_json::json!({"schema_version":1,"findings":findings})
         )
     };
-    let initial_security = block(
-        vec![raised("F0", "security", "boundary", "open")],
-        "FAIL",
-    );
+    let initial_security = block(vec![raised("F0", "security", "boundary", "open")], "FAIL");
     let correctness_closes = block(
         vec![raised("F1", "correctness", "constraint", "closed")],
         "FAIL",
@@ -3796,7 +2768,11 @@ fn later_repair_round_uses_latest_raising_lenses() {
     assert!(
         run.checkpoint.successful(),
         "{:?}",
-        owner.calls.iter().map(|c| c.0.node_id.clone()).collect::<Vec<_>>()
+        owner
+            .calls
+            .iter()
+            .map(|c| c.0.node_id.clone())
+            .collect::<Vec<_>>()
     );
     let calls: Vec<_> = owner
         .calls
@@ -3815,7 +2791,12 @@ fn later_repair_round_uses_latest_raising_lenses() {
             "repair--r2--check--security"
         ],
         "{:?}",
-        run.checkpoint.nodes.iter().filter(|n| n.state != NodeState::Skipped).map(|n| (&n.id, n.state)).collect::<Vec<_>>()
+        run.checkpoint
+            .nodes
+            .iter()
+            .filter(|n| n.state != NodeState::Skipped)
+            .map(|n| (&n.id, n.state))
+            .collect::<Vec<_>>()
     );
 }
 
@@ -4182,7 +3163,6 @@ fn review_repair_exhaustion_runs_principal_instead_of_owner_wait() {
         Some("third review round requires design judgement")
     );
     assert_eq!(owner.calls.last().unwrap().0.node_id, "design");
-    assert!(run.checkpoint.asks.is_empty());
     assert_eq!(
         advance(&document, &mut FakeOwner::default(), &mut journal)
             .unwrap()
@@ -4253,6 +3233,9 @@ fn compiled_repair_design_continuation_keeps_the_original_writer() {
         "id":"initial","access":"read_only","depends_on":["implement"],"prompt":"review","route":{"alias":"senior"},"require_findings":true
     })).unwrap();
     let mut document = review_repair_document();
+    // The compiled `review-repair` body carries a typed repair-scope gate,
+    // which is a version-2 field.
+    document.schema_version = 2;
     document.nodes = vec![GraphNode::composite(
         "delivery".into(),
         vec![],
@@ -4285,7 +3268,7 @@ fn compiled_repair_design_continuation_keeps_the_original_writer() {
         commit: Some("1".repeat(40)),
         settlement_class: Some(provenant_records::run::SettlementClass::Completed),
         stop: None,
-    cause: None,
+        cause: None,
     };
     let mut owner = repair_reviews(&[
         &finding,
@@ -4688,7 +3671,11 @@ fn compiled_repair_rechecks_new_panel_lens_after_the_next_fix() {
     assert!(
         run.checkpoint.successful(),
         "{:?} {:?}",
-        owner.calls.iter().map(|c| c.0.node_id.clone()).collect::<Vec<_>>(),
+        owner
+            .calls
+            .iter()
+            .map(|c| c.0.node_id.clone())
+            .collect::<Vec<_>>(),
         run.checkpoint
             .nodes
             .iter()

@@ -16,7 +16,6 @@
       }
     ],
     "coverage": {
-      "linked_inbox_requests": "complete",
       "nested": "bounded_tree_search",
       "peer": "not_searched"
     },
@@ -28,7 +27,6 @@
       "run_id": "65656565656565656565656565656565",
       "task_id": "03030303030303030303030303030303"
     },
-    "linked_inbox_requests": [],
     "observed_route": null,
     "requested_route": {
       "effort": "high",

@@ -1,190 +1,6 @@
 use super::*;
-use serde_json::{Value, json};
-use std::collections::VecDeque;
+use serde_json::json;
 use std::convert::Infallible;
-
-#[derive(Default)]
-struct Journal(Option<GraphCheckpoint>);
-impl GraphJournal for Journal {
-    type Error = Infallible;
-    fn load(&mut self, graph_id: &str) -> Result<Option<GraphCheckpoint>, Self::Error> {
-        Ok(self
-            .0
-            .as_ref()
-            .filter(|cp| cp.graph_id == graph_id)
-            .cloned())
-    }
-    fn save(&mut self, checkpoint: &GraphCheckpoint) -> Result<(), Self::Error> {
-        self.0 = Some(checkpoint.clone());
-        Ok(())
-    }
-}
-
-fn route(adapter: &str) -> Value {
-    json!({"adapter": adapter, "model": format!("{adapter}/model")})
-}
-
-fn terminal(
-    outcome: GraphAttemptOutcome,
-    stop: Option<provenant_records::StopCause>,
-    text: Option<&str>,
-) -> AttemptObservation {
-    AttemptObservation::Terminal {
-        attempt_ref: Some("fixture/attempt".into()),
-        settlement_class: Some(provenant_records::run::SettlementClass::Completed),
-        outcome,
-        launched: true,
-        result: text.map(|text| {
-            let mut capture = crate::result_capture::ResultCapture::new(None);
-            capture.push(text.as_bytes());
-            let mut result = capture.finish();
-            result.handoff = text
-                .split_once("```handoff\n")
-                .and_then(|(_, remainder)| remainder.split_once("\n```").map(|(json, _)| json))
-                .map_or(Ok(None), |json| {
-                    provenant_records::handoff::Handoff::from_json(json.as_bytes()).map(Some)
-                });
-            Box::new(result)
-        }),
-        result_warning: None,
-        result_path: None,
-        branch: None,
-        commit: None,
-        stop,
-        cause: None,
-    }
-}
-
-#[derive(Default)]
-struct Owner {
-    observations: VecDeque<AttemptObservation>,
-    routes: Vec<GraphRoute>,
-    prompts: Vec<String>,
-    worktrees: Vec<Option<String>>,
-    filed: Vec<AskRequest>,
-    closed: Vec<String>,
-    reply: Option<AskReply>,
-}
-impl CiStatus for Owner {
-    fn host_stamp(&self) -> Option<CiHostStamp> {
-        Some(CiHostStamp {
-            extra: Default::default(),
-            boot_identity: "fixture".into(),
-            host_monotonic_micros: 1,
-        })
-    }
-    fn observe_ci(
-        &mut self,
-        _target: &str,
-        _checks: &[String],
-        _: bool,
-        _: usize,
-        _: usize,
-    ) -> CiObservation {
-        CiObservation {
-            quota_reset_at: None,
-            extra: Default::default(),
-            state: CiState::Passed,
-            summary: "passed".into(),
-            head_sha: Some("1111111111111111111111111111111111111111".into()),
-            failed_checks: Vec::new(),
-            check_names: Vec::new(),
-            truncated: false,
-        }
-    }
-}
-impl AttemptOwner for Owner {
-    type Error = Infallible;
-    fn worktree_layout(&self) -> provenant_config::WorktreeLayoutPort {
-        provenant_config::PortTable::builtin().worktree_layout
-    }
-    fn actor(&self) -> String {
-        "chair".into()
-    }
-    fn wall_now(&self) -> Option<provenant_core::WallTime> {
-        provenant_core::WallTime::from_unix_seconds(100).ok()
-    }
-    fn ci_status(&mut self) -> Option<&mut dyn CiStatus> {
-        Some(self)
-    }
-    fn land_policy(
-        &self,
-        _tier: provenant_records::workflow::RiskTier,
-    ) -> crate::config::LandChoice {
-        crate::config::LandChoice {
-            policy: crate::config::LandPolicy::Ask,
-            source: provenant_records::Layer::Project,
-        }
-    }
-    fn land(&mut self, request: LandRequest<'_>) -> Result<LandObservation, Self::Error> {
-        Ok(if request.pull_request.is_none() {
-            LandObservation::Identified { pull_request: 7 }
-        } else {
-            LandObservation::Pending {
-                reason: "awaiting chair".into(),
-            }
-        })
-    }
-    fn review_range(
-        &mut self,
-        _attempt_ref: &str,
-        _explicit_base: bool,
-    ) -> Result<ReviewRange, Self::Error> {
-        Ok(ReviewRange::Resolved {
-            base: "3333333333333333333333333333333333333333".into(),
-            head: "1111111111111111111111111111111111111111".into(),
-        })
-    }
-    fn node_ask(&mut self, _scope: AskScope<'_>) -> Result<Option<AskReply>, Self::Error> {
-        Ok(self.reply.clone())
-    }
-    fn observe_or_start(
-        &mut self,
-        _key: &AttemptKey,
-        node: NodeInput<'_>,
-        route: &GraphRoute,
-        access: AccessMode,
-        worktree: Option<&str>,
-        _replay: Replay<'_>,
-    ) -> Result<AttemptObservation, Self::Error> {
-        self.routes.push(route.clone());
-        self.prompts.push(node.prompt.to_owned());
-        self.worktrees.push(worktree.map(str::to_owned));
-        let mut observation = self
-            .observations
-            .pop_front()
-            .unwrap_or(AttemptObservation::Pending { attempt_ref: None });
-        if let AttemptObservation::Terminal {
-            attempt_ref,
-            outcome,
-            branch,
-            commit,
-            ..
-        } = &mut observation
-        {
-            *attempt_ref = Some(format!("fixture/{}", self.routes.len()));
-            if access == AccessMode::WorktreeWrite && *outcome == GraphAttemptOutcome::Succeeded {
-                *branch = Some("feature/x".into());
-                *commit = Some("1111111111111111111111111111111111111111".into());
-            }
-        }
-        Ok(observation)
-    }
-    fn file_ask(&mut self, filing: AskFiling<'_>) -> Result<AskFiled, Self::Error> {
-        if !self.filed.iter().any(|ask| ask.ask_id == filing.ask.ask_id) {
-            self.filed.push(filing.ask.clone());
-        }
-        Ok(AskFiled {
-            request: filing.ask.ask_id.clone(),
-            deadline: filing.ask.wake_at,
-            closed: self.closed.contains(&filing.ask.ask_id),
-        })
-    }
-    fn close_node_ask(&mut self, scope: AskScope<'_>) -> Result<(), Self::Error> {
-        self.closed.push(scope.ask.ask_id.clone());
-        Ok(())
-    }
-}
 
 fn pinned_depletion_document() -> GraphDocument {
     serde_json::from_value(json!({
@@ -221,7 +37,7 @@ fn depletion_keeps_the_pinned_account_and_refuses_a_higher_tier_candidate() {
         let limits = crate::config::GraphLimits::default();
         let (plan, _) = validate_flat_plan(&document, &limits).unwrap();
         let mut checkpoint =
-            transitions::initial_checkpoint(&document, &plan, "digest".into(), None, None, None);
+            transitions::initial_checkpoint(&document, &plan, "digest".into(), None, None);
         checkpoint.nodes[0].state = NodeState::Failed;
         checkpoint.nodes[0].attempts.push(GraphAttempt {
             placement_host: None,
@@ -439,24 +255,75 @@ fn review_panel_minimum_defaults_to_all_lenses_but_one_and_verification_to_one()
     }
 }
 
-fn decide_node(id: &str) -> Value {
-    json!({
-        "id":id, "kind":"decide", "access":"read_only",
-        "decide":{"on_unanswered":"block_dependants", "question":format!("Choose for {id}"),
-            "options":[{"id":"yes","label":"Yes"},{"id":"no","label":"No"}]}
-    })
-}
-
-fn two_inbox_requests() -> GraphDocument {
+fn ci_waiting_document() -> GraphDocument {
     serde_json::from_value(json!({
-        "schema_version":1, "graph_id":"cancel-linked-asks",
-        "decision_session":"chair", "nodes":[decide_node("first"), decide_node("second")]
+        "schema_version":1, "graph_id":"cancel-waiting",
+        "nodes":[{
+            "id":"ci", "kind":"gate", "access":"read_only",
+            "condition":{"type":"ci","target":"feature/x"}
+        }]
     }))
     .unwrap()
 }
 
+struct WaitingOwner;
+impl CiStatus for WaitingOwner {
+    fn host_stamp(&self) -> Option<CiHostStamp> {
+        Some(CiHostStamp {
+            extra: Default::default(),
+            boot_identity: "fixture".into(),
+            host_monotonic_micros: 1,
+        })
+    }
+    fn observe_ci(
+        &mut self,
+        _target: &str,
+        _checks: &[String],
+        _: bool,
+        _: usize,
+        _: usize,
+    ) -> CiObservation {
+        CiObservation {
+            quota_reset_at: None,
+            extra: Default::default(),
+            state: CiState::Pending,
+            summary: "checks pending".into(),
+            head_sha: Some("1111111111111111111111111111111111111111".into()),
+            failed_checks: Vec::new(),
+            check_names: Vec::new(),
+            truncated: false,
+        }
+    }
+}
+impl AttemptOwner for WaitingOwner {
+    type Error = Infallible;
+    fn worktree_layout(&self) -> provenant_config::WorktreeLayoutPort {
+        provenant_config::PortTable::builtin().worktree_layout
+    }
+    fn actor(&self) -> String {
+        "fixture".into()
+    }
+    fn wall_now(&self) -> Option<provenant_core::WallTime> {
+        provenant_core::WallTime::from_unix_seconds(100).ok()
+    }
+    fn ci_status(&mut self) -> Option<&mut dyn CiStatus> {
+        Some(self)
+    }
+    fn observe_or_start(
+        &mut self,
+        _key: &AttemptKey,
+        _node: NodeInput<'_>,
+        _route: &GraphRoute,
+        _access: AccessMode,
+        _worktree: Option<&str>,
+        _replay: Replay<'_>,
+    ) -> Result<AttemptObservation, Self::Error> {
+        Ok(AttemptObservation::Pending { attempt_ref: None })
+    }
+}
+
 #[test]
-fn a_cancel_after_checkpoint_reload_closes_every_linked_inbox_request() {
+fn a_cancel_after_checkpoint_reload_stops_a_waiting_graph() {
     use provenant_os::{clock::SystemClock, fs::SystemPathResolver};
     use std::os::unix::fs::PermissionsExt;
 
@@ -469,11 +336,11 @@ fn a_cancel_after_checkpoint_reload_closes_every_linked_inbox_request() {
     let clock = SystemClock::new();
     let cancel = CancelToken::new();
     let budget = WaitBudget::cli(clock.mono_now(), 5).unwrap();
-    let document = two_inbox_requests();
+    let document = ci_waiting_document();
     let limits = crate::config::GraphLimits::default();
 
-    // First process persists both linked asks, then exits without resolving them.
-    let mut owner = Owner::default();
+    // First process persists the waiting gate, then exits without settling it.
+    let mut owner = WaitingOwner;
     {
         let mut journal =
             FileJournal::open(&root, project, &document.graph_id, budget, &cancel, &clock).unwrap();
@@ -496,11 +363,12 @@ fn a_cancel_after_checkpoint_reload_closes_every_linked_inbox_request() {
             &Default::default(),
         )
         .unwrap();
-        assert_eq!(waiting.checkpoint.asks.len(), 2);
         assert_eq!(waiting.status, GraphStatus::Pending);
+        assert_eq!(
+            waiting.checkpoint.nodes[0].ci.as_ref().unwrap().state,
+            CiState::Pending
+        );
     }
-    let linked: Vec<_> = owner.filed.iter().map(|ask| ask.ask_id.clone()).collect();
-    assert_eq!(linked.len(), 2);
 
     // Reload the saved graph after that interruption, then cancel it.
     {
@@ -523,227 +391,4 @@ fn a_cancel_after_checkpoint_reload_closes_every_linked_inbox_request() {
         .unwrap()
     };
     assert_eq!(cancelled.status, GraphStatus::Cancelled);
-    assert!(cancelled.checkpoint.asks.is_empty());
-    assert_eq!(
-        owner
-            .closed
-            .iter()
-            .cloned()
-            .collect::<std::collections::BTreeSet<_>>(),
-        linked.into_iter().collect()
-    );
-}
-
-fn chair_reply(option: &str) -> AskReply {
-    AskReply {
-        option: Some(option.into()),
-        text: None,
-        actor: "chair".into(),
-        at: None,
-    }
-}
-
-fn stable_run(
-    document: &GraphDocument,
-    owner: &mut Owner,
-    journal: &mut Journal,
-) -> GraphCheckpoint {
-    let mut previous = None;
-    for _ in 0..20 {
-        let current = advance(document, owner, journal).unwrap().checkpoint;
-        if previous.as_ref() == Some(&current) {
-            return current;
-        }
-        previous = Some(current);
-    }
-    previous.expect("run reached a checkpoint")
-}
-
-fn retry_context<'a>(
-    library: &'a template::TemplateLibrary,
-    resolvers: &'a std::collections::BTreeMap<String, Vec<String>>,
-    limits: &'a crate::config::GraphLimits,
-) -> patch::PatchContext<'a> {
-    patch::PatchContext {
-        catalogue: None,
-        library,
-        resolvers,
-
-        journal: None,
-        limits,
-
-        worktree_layout: provenant_config::PortTable::builtin().worktree_layout,
-    }
-}
-
-fn land_retry_graph() -> GraphDocument {
-    serde_json::from_value(json!({
-        "schema_version":1, "graph_id":"land-retry", "decision_session":"chair",
-        "nodes":[
-            {"id":"write","access":"worktree_write","worktree":"/fixture/write",
-             "delivery":"pr","prompt":"write","route":route("fixture")},
-            {"id":"ci","kind":"gate","access":"read_only","depends_on":["write"],
-             "condition":{"type":"ci","target":"feature/x"}},
-            {"id":"review","access":"read_only","prompt":"review","depends_on":["write"],
-             "source":{"type":"head","node":"write"},"route":route("fixture")},
-            {"id":"accepted","kind":"gate","access":"read_only","depends_on":["review"],
-             "inputs":[{"node":"review","outputs":["verdict"]}],
-             "condition":{"type":"verdict","expected":"VERDICT: PASS","threshold":"all"}},
-            {"id":"land","kind":"land","access":"read_only","depends_on":["accepted","ci"],
-             "land":{"node":"write","tier":"crucial"}}
-        ]
-    }))
-    .unwrap()
-}
-
-#[test]
-fn retried_land_node_files_a_fresh_inbox_id() {
-    let document = land_retry_graph();
-    let mut owner = Owner {
-        observations: [
-            terminal(GraphAttemptOutcome::Succeeded, None, None),
-            terminal(GraphAttemptOutcome::Succeeded, None, Some("VERDICT: PASS")),
-        ]
-        .into(),
-        reply: Some(chair_reply("hold")),
-        ..Default::default()
-    };
-    let mut journal = Journal::default();
-    let failed = stable_run(&document, &mut owner, &mut journal);
-    assert_eq!(
-        failed.nodes.iter().find(|n| n.id == "land").unwrap().state,
-        NodeState::Failed
-    );
-    let original = owner
-        .filed
-        .iter()
-        .find(|ask| ask.kind == AskKind::Land)
-        .expect("initial land request")
-        .ask_id
-        .clone();
-
-    let library = template::TemplateLibrary::bundled();
-    let resolvers = std::collections::BTreeMap::new();
-    let limits = crate::config::GraphLimits::default();
-    let context = retry_context(&library, &resolvers, &limits);
-    let mut checkpoint = failed;
-    patch::retry_node(
-        &mut patch::LiveGraph {
-            document: &document,
-            checkpoint: &mut checkpoint,
-        },
-        "land",
-        None,
-        &context,
-    )
-    .unwrap();
-    journal.save(&checkpoint).unwrap();
-    owner.reply = None;
-    let retried = stable_run(&document, &mut owner, &mut journal);
-    let replacement = retried
-        .asks
-        .iter()
-        .find(|ask| ask.kind == AskKind::Land)
-        .expect("retry leaves a fresh request linked")
-        .ask_id
-        .clone();
-    assert_ne!(replacement, original);
-    assert_eq!(
-        owner
-            .filed
-            .iter()
-            .filter(|ask| ask.kind == AskKind::Land)
-            .map(|ask| ask.ask_id.as_str())
-            .collect::<Vec<_>>(),
-        [original.as_str(), replacement.as_str()]
-    );
-}
-
-fn loop_retry_graph() -> GraphDocument {
-    let mut document: GraphDocument =
-        serde_json::from_str(include_str!("../fixtures/loop-extends.json")).unwrap();
-    document.nodes[0]
-        .loop_body
-        .as_mut()
-        .unwrap()
-        .decision_session = Some("chair".into());
-    document
-}
-
-#[test]
-fn retried_loop_node_files_a_fresh_inbox_id() {
-    let document = loop_retry_graph();
-    let mut owner = Owner {
-        observations: [terminal(
-            GraphAttemptOutcome::Succeeded,
-            None,
-            Some("VERDICT: FAIL"),
-        )]
-        .into(),
-        reply: Some(chair_reply("stop")),
-        ..Default::default()
-    };
-    let mut journal = Journal::default();
-    let stopped = stable_run(&document, &mut owner, &mut journal);
-    let original = owner
-        .filed
-        .iter()
-        .find(|ask| ask.kind == AskKind::Loop)
-        .expect("initial loop request")
-        .ask_id
-        .clone();
-    assert!(
-        stopped
-            .nodes
-            .iter()
-            .find(|n| n.id == "revise")
-            .unwrap()
-            .state
-            .settled()
-    );
-
-    let library = template::TemplateLibrary::bundled();
-    let resolvers = std::collections::BTreeMap::new();
-    let limits = crate::config::GraphLimits {
-        expansion_depth: 64,
-        ..Default::default()
-    };
-    let context = retry_context(&library, &resolvers, &limits);
-    let mut checkpoint = stopped;
-    patch::retry_node(
-        &mut patch::LiveGraph {
-            document: &document,
-            checkpoint: &mut checkpoint,
-        },
-        "revise",
-        None,
-        &context,
-    )
-    .unwrap();
-    journal.save(&checkpoint).unwrap();
-
-    owner.reply = None;
-    owner.observations.push_back(terminal(
-        GraphAttemptOutcome::Succeeded,
-        None,
-        Some("VERDICT: FAIL"),
-    ));
-    let waiting = stable_run(&document, &mut owner, &mut journal);
-    let replacement = waiting
-        .asks
-        .iter()
-        .find(|ask| ask.kind == AskKind::Loop)
-        .expect("retry leaves a fresh request linked")
-        .ask_id
-        .clone();
-    assert_ne!(replacement, original);
-    assert_eq!(
-        owner
-            .filed
-            .iter()
-            .filter(|ask| ask.kind == AskKind::Loop)
-            .map(|ask| ask.ask_id.as_str())
-            .collect::<Vec<_>>(),
-        [original.as_str(), replacement.as_str()]
-    );
 }

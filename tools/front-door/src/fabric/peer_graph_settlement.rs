@@ -1125,12 +1125,13 @@ fn settlement_and_tick_read_only_owned_or_pending_graphs() -> Result<(), Box<dyn
             serde_json::json!([{"id":"one","prompt":"reply OK","access":"worktree_write",
             "worktree":fixture.worktree,"route":{"adapter":"fixture","model":"fixture/model"}}])
         } else {
-            serde_json::json!([{"id":"choose","kind":"decide","access":"read_only","decide":{"on_unanswered":"block_dependants",
-            "question":"Ship?","options":[{"id":"ship","label":"Ship"},{"id":"hold","label":"Hold"}],
-            "default":"hold","timeout_seconds":3600}}])
+            // A read-only task whose launch stays pending keeps the graph
+            // pending.
+            serde_json::json!([{"id":"one","prompt":"reply OK","access":"read_only",
+            "route":{"adapter":"fixture","model":"fixture/model"}}])
         };
         let document: graph::GraphDocument = serde_json::from_value(serde_json::json!({
-            "schema_version":1,"graph_id":id,"decision_session":"chair-session","nodes":nodes
+            "schema_version":1,"graph_id":id,"nodes":nodes
         }))?;
         let mut journal = graph::FileJournal::open(
             &fixture.roots.state,

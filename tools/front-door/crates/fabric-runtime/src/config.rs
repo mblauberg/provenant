@@ -301,8 +301,6 @@ pub enum HostNativeConfig {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct GraphConfig {
-    /// Deadline for decide requests that omit a node-specific timeout.
-    pub decide_timeout_seconds: u64,
     /// General command launch and read/wait allowance.
     pub launch_wait_seconds: u64,
     /// Allowance for one writer provisioning, independent of a reader wait.
@@ -338,14 +336,9 @@ pub struct GraphProject {
     pub on_stop: provenant_records::OnStop,
 }
 
-pub const DEFAULT_DECIDE_TIMEOUT_SECONDS: u64 = 300;
-/// The largest seconds value representable by the stored microsecond duration.
-pub const MAX_DECIDE_TIMEOUT_SECONDS: u64 = u64::MAX / 1_000_000;
-
 impl Default for GraphConfig {
     fn default() -> Self {
         Self {
-            decide_timeout_seconds: DEFAULT_DECIDE_TIMEOUT_SECONDS,
             launch_wait_seconds: 55,
             writer_provision_seconds: 120,
             limits: Default::default(),
@@ -366,8 +359,8 @@ impl Default for GraphConfig {
 pub enum LandPolicy {
     /// Merge through the repository's `land` workflow.
     Auto,
-    /// Raise a node ask and merge only on a `land` answer.
-    Ask,
+    /// Observe only: the chair merges the pull request by hand.
+    Chair,
 }
 
 /// One policy per risk tier. An unset tier falls through to the next layer.
@@ -432,12 +425,13 @@ pub struct LandChoice {
 }
 
 impl GraphLand {
-    /// Routine and substantial land automatically; crucial and terminal ask.
+    /// Routine and substantial land automatically; crucial and terminal wait
+    /// for the chair.
     pub fn default_policy(tier: provenant_records::workflow::RiskTier) -> LandPolicy {
         use provenant_records::workflow::RiskTier;
         match tier {
             RiskTier::Routine | RiskTier::Substantial => LandPolicy::Auto,
-            RiskTier::Crucial | RiskTier::Terminal => LandPolicy::Ask,
+            RiskTier::Crucial | RiskTier::Terminal => LandPolicy::Chair,
         }
     }
 
@@ -1007,11 +1001,6 @@ impl DomainConfig for FabricConfig {
         }
         for (key, seconds, maximum) in [
             (
-                "decide_timeout_seconds",
-                self.graph.decide_timeout_seconds,
-                MAX_DECIDE_TIMEOUT_SECONDS,
-            ),
-            (
                 "launch_wait_seconds",
                 self.graph.launch_wait_seconds,
                 14_400,
@@ -1095,11 +1084,6 @@ pub const FIELD_METADATA: &[FieldMetadata] = &[
     FieldMetadata::new("limits", "table"),
     FieldMetadata::new("implement", "table"),
     FieldMetadata::new("plan", "table"),
-    FieldMetadata::int(
-        "graph.decide_timeout_seconds",
-        1,
-        MAX_DECIDE_TIMEOUT_SECONDS as i64,
-    ),
     FieldMetadata::int("graph.launch_wait_seconds", 1, 14_400),
     FieldMetadata::int("graph.writer_provision_seconds", 1, 14_400),
     FieldMetadata::int("batch.max_parallel", 1, 64),
@@ -1155,7 +1139,6 @@ fn boundary_existing(error: &SectionError) -> bool {
     };
     [
         "limits",
-        "graph.decide_timeout_seconds",
         "graph.launch_wait_seconds",
         "graph.writer_provision_seconds",
         "graph.limits",
@@ -1177,28 +1160,6 @@ fn boundary_existing(error: &SectionError) -> bool {
 mod tests {
     use super::*;
     use std::path::PathBuf;
-
-    #[test]
-    fn decide_timeout_setting_must_fit_its_duration_representation() {
-        let mut config = config();
-        for seconds in [0, MAX_DECIDE_TIMEOUT_SECONDS + 1] {
-            config.graph.decide_timeout_seconds = seconds;
-            assert!(
-                config
-                    .validate()
-                    .iter()
-                    .any(|error| { error.field == "graph.decide_timeout_seconds" })
-            );
-        }
-        for seconds in [
-            1,
-            MAX_DECIDE_TIMEOUT_SECONDS,
-            DEFAULT_DECIDE_TIMEOUT_SECONDS,
-        ] {
-            config.graph.decide_timeout_seconds = seconds;
-            assert!(config.validate().is_empty());
-        }
-    }
 
     #[test]
     fn launch_allowances_validate_independently() {
@@ -1679,19 +1640,19 @@ mod tests {
         );
         assert_eq!(
             choose(&land, None, RiskTier::Crucial).policy,
-            LandPolicy::Ask
+            LandPolicy::Chair
         );
         assert_eq!(
             choose(&land, None, RiskTier::Terminal).policy,
-            LandPolicy::Ask
+            LandPolicy::Chair
         );
         land =
-            serde_json::from_str(r#"{"crucial":"auto","projects":{"p1":{"substantial":"ask"}}}"#)
+            serde_json::from_str(r#"{"crucial":"auto","projects":{"p1":{"substantial":"chair"}}}"#)
                 .unwrap();
         assert_eq!(
             choose(&land, Some("p1"), RiskTier::Substantial),
             LandChoice {
-                policy: LandPolicy::Ask,
+                policy: LandPolicy::Chair,
                 source: Layer::Project
             }
         );
@@ -1707,7 +1668,10 @@ mod tests {
             }
         );
         assert!(serde_json::from_str::<GraphLand>(r#"{"crucial":"never"}"#).is_err());
-        assert!(serde_json::from_str::<GraphLand>(r#"{"urgent":"ask"}"#).is_err());
+        // The retired `ask` value does not decode; the config loader warns and
+        // falls back rather than silently treating it as `chair`.
+        assert!(serde_json::from_str::<GraphLand>(r#"{"crucial":"ask"}"#).is_err());
+        assert!(serde_json::from_str::<GraphLand>(r#"{"urgent":"chair"}"#).is_err());
     }
 
     #[test]
@@ -1799,6 +1763,26 @@ mod tests {
         assert_eq!(
             loaded.domains.fabric.graph.writer_provision_seconds,
             config().graph.writer_provision_seconds
+        );
+        // The retired land policy value warns and falls back to the tier default.
+        let retired = b"schema_version=1\n[domains.fabric.graph.land]\ncrucial='ask'\n";
+        let loaded =
+            provenant_config::load_with_domains(&roots, Some(&retired[..]), &sections).unwrap();
+        let warning = loaded
+            .warnings
+            .iter()
+            .find(|warning| warning.message.contains("retired.land_ask"))
+            .unwrap();
+        assert!(warning.message.contains("retired"));
+        assert_eq!(
+            loaded
+                .domains
+                .fabric
+                .graph
+                .land
+                .choose(None, provenant_records::workflow::RiskTier::Crucial)
+                .policy,
+            LandPolicy::Chair
         );
         let unknown =
             b"schema_version = 1\n[domains.fabric.graph.limits]\nunknown_limit = 1\nnodes = 10\n";

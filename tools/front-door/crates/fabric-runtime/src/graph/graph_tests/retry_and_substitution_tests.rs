@@ -107,7 +107,6 @@ fn terminal_task_failure_does_not_try_a_fallback_route() {
         plan: None,
         write_scope: Vec::new(),
         acceptance_checks: Vec::new(),
-        decide: None,
         continues: None,
         land: None,
         loop_body: None,

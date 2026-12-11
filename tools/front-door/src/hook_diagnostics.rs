@@ -217,15 +217,15 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let failure = Failure::new(
             Some(temp.path()),
-            "post-tool-use",
-            Some("PostToolUse"),
+            "pre-compact",
+            Some("PreCompact"),
             Instant::now(),
         );
         assert_eq!(failure.note("hook input unreadable"), 0);
         let bytes = std::fs::read(temp.path().join("hooks/diagnostics/failures.jsonl")).unwrap();
         let line: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(line["action"], "post-tool-use");
-        assert_eq!(line["event"], "PostToolUse");
+        assert_eq!(line["action"], "pre-compact");
+        assert_eq!(line["event"], "PreCompact");
         assert_eq!(line["cause"], "hook input unreadable");
         assert!(line["at"].is_string());
         assert!(line["duration_ms"].is_u64());

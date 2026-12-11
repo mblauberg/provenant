@@ -3,11 +3,9 @@
   "data": {
     "counts": {
       "attention": 2,
-      "needs_you": 3,
       "running": 0
     },
     "coverage": {
-      "inbox": "complete",
       "nested_runs": "unavailable",
       "runs": "complete",
       "scope": "local"
@@ -52,29 +50,6 @@
         "state": "unknown",
         "superseded_by": null,
         "task_label": "Review the change set"
-      }
-    ],
-    "needs_you": [
-      {
-        "chair_session_id": "3f9c2a10d4e84b7f",
-        "id": "11111111111111111111111111111111",
-        "project_id": "dadadadadadadadadadadadadadadada",
-        "project_label": "Alpha",
-        "title": "Pick the storage layer"
-      },
-      {
-        "chair_session_id": "3f9c2a10d4e84b7f",
-        "id": "55555555555555555555555555555555",
-        "project_id": null,
-        "project_label": null,
-        "title": "Should the queue retry?"
-      },
-      {
-        "chair_session_id": "9a8b7c6d5e4f3a2b",
-        "id": "22222222222222222222222222222222",
-        "project_id": "dadadadadadadadadadadadadadadada",
-        "project_label": "Alpha",
-        "title": "Which name?"
       }
     ],
     "schema_version": 2

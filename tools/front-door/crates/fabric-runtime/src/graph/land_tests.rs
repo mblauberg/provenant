@@ -43,7 +43,7 @@ struct Owner {
     launches: Vec<Launch>,
     lands: Vec<(String, String, LandAuthority)>,
     land_requests: Vec<(String, String, Option<u64>)>,
-    /// Observe-only requests while a tier asks: branch and head.
+    /// Observe-only requests while a tier's policy is chair: branch and head.
     observed: Vec<(String, String)>,
     /// Whether the chair has merged by hand, which observation reports.
     chair_merged: bool,
@@ -52,10 +52,6 @@ struct Owner {
     merge_requests: usize,
     outcomes: VecDeque<LandObservation>,
     policy: Option<LandChoice>,
-    reply: Option<String>,
-    asked: usize,
-    /// Every request filed, in order.
-    filed: Vec<AskRequest>,
     /// Writer attempt references excluded from each launched node.
     distinctions: Vec<(String, Vec<String>)>,
     writer_branch: Option<String>,
@@ -260,25 +256,6 @@ impl AttemptOwner for Owner {
     }
     fn ci_status(&mut self) -> Option<&mut dyn CiStatus> {
         Some(self)
-    }
-    fn file_ask(&mut self, filing: AskFiling<'_>) -> Result<AskFiled, Self::Error> {
-        if !self.filed.iter().any(|ask| ask.ask_id == filing.ask.ask_id) {
-            self.filed.push(filing.ask.clone());
-        }
-        Ok(AskFiled {
-            request: filing.ask.ask_id.clone(),
-            deadline: filing.ask.wake_at,
-            closed: false,
-        })
-    }
-    fn node_ask(&mut self, _: AskScope<'_>) -> Result<Option<AskReply>, Self::Error> {
-        self.asked += 1;
-        Ok(self.reply.clone().map(|option| AskReply {
-            option: Some(option),
-            text: None,
-            actor: "chair".into(),
-            at: None,
-        }))
     }
     fn land_policy(&self, tier: provenant_records::workflow::RiskTier) -> LandChoice {
         self.policy
@@ -661,11 +638,8 @@ fn nodes(tier: &str) -> serde_json::Value {
     ])
 }
 
-fn document(tier: &str, session: Option<&str>) -> GraphDocument {
-    let mut value = json!({"schema_version":1, "graph_id":"g-land", "nodes":nodes(tier)});
-    if let Some(session) = session {
-        value["decision_session"] = session.into();
-    }
+fn document(tier: &str) -> GraphDocument {
+    let value = json!({"schema_version":1, "graph_id":"g-land", "nodes":nodes(tier)});
     serde_json::from_value(value).unwrap()
 }
 
@@ -1222,11 +1196,7 @@ fn queue_land_admission_requires_conflict_ci_and_verdict_after_publish() {
 #[test]
 fn repair_reuses_the_writer_worktree_and_pushes_only_to_its_branch() {
     let mut owner = owner();
-    let checkpoint = run(
-        &document("routine", None),
-        &mut owner,
-        &mut Journal::default(),
-    );
+    let checkpoint = run(&document("routine"), &mut owner, &mut Journal::default());
     use provenant_records::run::DeliveryMode;
     assert_eq!(
         owner.launches[0],
@@ -1254,11 +1224,7 @@ fn repair_reuses_the_writer_worktree_and_pushes_only_to_its_branch() {
 #[test]
 fn a_repair_without_a_delivered_branch_fails_before_launch() {
     let mut owner = Owner::default();
-    let checkpoint = run(
-        &document("routine", None),
-        &mut owner,
-        &mut Journal::default(),
-    );
+    let checkpoint = run(&document("routine"), &mut owner, &mut Journal::default());
     let repair = node(&checkpoint, "repair");
     assert_eq!(repair.state, NodeState::Failed);
     assert!(repair.attempts.is_empty());
@@ -1283,7 +1249,7 @@ fn land_scheduler_resolves_land_execution_with_graph_advance_in_scope() {
 fn an_auto_tier_lands_the_newest_delivered_head_through_the_host() {
     let mut owner = owner();
     let checkpoint = run(
-        &document("substantial", None),
+        &document("substantial"),
         &mut owner,
         &mut Journal::default(),
     );
@@ -1311,7 +1277,6 @@ fn an_auto_tier_lands_the_newest_delivered_head_through_the_host() {
     assert_eq!(outputs.commit.as_deref(), Some(REPAIR_HEAD));
     let excerpt = &outputs.result.as_ref().unwrap().excerpt;
     assert!(excerpt.contains("#7") && excerpt.contains("policy is auto (default)"));
-    assert!(checkpoint.asks.is_empty());
 }
 
 #[test]
@@ -1338,7 +1303,7 @@ fn land_identity_save_failure_prevents_merge() {
     }
     let mut owner = owner();
     let mut journal = FailingJournal::default();
-    let error = advance(&document("routine", None), &mut owner, &mut journal).unwrap_err();
+    let error = advance(&document("routine"), &mut owner, &mut journal).unwrap_err();
     assert!(matches!(error, GraphError::Journal(ref e) if e.to_string().contains("injected")));
     assert_eq!(owner.merge_requests, 0);
     let land = node(journal.0.as_ref().unwrap(), "land")
@@ -1356,7 +1321,7 @@ fn land_rejects_a_merge_observation_for_another_pr() {
         note: None,
     });
     let mut journal = Journal::default();
-    let error = advance(&document("routine", None), &mut owner, &mut journal).unwrap_err();
+    let error = advance(&document("routine"), &mut owner, &mut journal).unwrap_err();
     assert!(
         matches!(error, GraphError::Refused(ref reason) if reason.contains("saved PR identity"))
     );
@@ -1389,7 +1354,7 @@ fn merged_land_is_reobserved_after_its_checkpoint_save_fails() {
             Ok(())
         }
     }
-    let document = document("routine", None);
+    let document = document("routine");
     let mut owner = owner();
     let mut journal = FailingJournal::default();
     let error = advance(&document, &mut owner, &mut journal).unwrap_err();
@@ -1415,7 +1380,7 @@ fn merged_land_is_reobserved_after_its_checkpoint_save_fails() {
 
 #[test]
 fn pending_land_without_a_wall_clock_keeps_the_prior_checkpoint() {
-    let document = document("routine", None);
+    let document = document("routine");
     let mut owner = owner();
     owner.no_wall_clock = true;
     owner.outcomes.push_back(LandObservation::Pending {
@@ -1433,44 +1398,44 @@ fn pending_land_without_a_wall_clock_keeps_the_prior_checkpoint() {
 }
 
 #[test]
-fn a_crucial_tier_asks_and_succeeds_only_once_the_chair_merges_by_hand() {
-    let document = document("crucial", Some("chair"));
+fn a_crucial_tier_observes_and_succeeds_only_once_the_chair_merges_by_hand() {
+    let document = document("crucial");
     let mut owner = owner();
     let mut journal = Journal::default();
     let checkpoint = run(&document, &mut owner, &mut journal);
     let land = node(&checkpoint, "land");
     assert_eq!(land.state, NodeState::Running);
     assert!(owner.lands.is_empty());
+    assert!(!owner.observed.is_empty());
     assert!(
         owner
             .observed
             .iter()
             .all(|observed| *observed == ("feature/x".to_owned(), REPAIR_HEAD.to_owned()))
     );
-    let ask = &checkpoint.asks[0];
+    let record = land.land.as_ref().unwrap();
     assert_eq!(
-        (ask.ask_id.as_str(), ask.kind, ask.session.as_str()),
-        ("land.ask-1", AskKind::Land, "chair")
+        (
+            record.policy,
+            record.policy_source,
+            record.authorised_by.as_ref()
+        ),
+        (LandPolicy::Chair, Layer::Default, None)
     );
-    let filed = &owner.filed[0];
-    let options: Vec<_> = filed.options.iter().map(|o| o.id.as_str()).collect();
-    assert_eq!(options, ["hold"]);
-    assert!(filed.body.contains(REPAIR_HEAD) && filed.body.contains("crucial tier asks first"));
-    assert!(
-        filed
-            .body
-            .contains(&format!("provenant land N --head {REPAIR_HEAD}"))
-    );
+    assert!(record.wake_at.is_some());
 
     owner.chair_merged = true;
     let checkpoint = run(&document, &mut owner, &mut journal);
-    assert!(owner.lands.is_empty(), "the graph never merges an ask tier");
+    assert!(
+        owner.lands.is_empty(),
+        "the graph never merges a chair tier"
+    );
     let land = node(&checkpoint, "land");
     assert_eq!(land.state, NodeState::Succeeded);
-    let authority = LandAuthority::Chair {
-        ask_id: "land.ask-1".into(),
-    };
-    assert_eq!(land.land.as_ref().unwrap().authorised_by, Some(authority));
+    assert_eq!(
+        land.land.as_ref().unwrap().authorised_by,
+        Some(LandAuthority::Chair)
+    );
     assert!(
         land.outputs
             .as_ref()
@@ -1479,103 +1444,61 @@ fn a_crucial_tier_asks_and_succeeds_only_once_the_chair_merges_by_hand() {
             .as_ref()
             .unwrap()
             .excerpt
-            .contains("the chair landed it by hand after land.ask-1")
+            .contains("the chair landed it by hand")
     );
-    assert!(checkpoint.asks.is_empty());
 }
 
 #[test]
-fn an_inbox_answer_of_land_never_approves_a_land() {
-    let mut owner = owner();
-    owner.reply = Some("land".into());
-    let checkpoint = run(
-        &document("crucial", Some("chair")),
-        &mut owner,
-        &mut Journal::default(),
-    );
-    let land = node(&checkpoint, "land");
-    assert_eq!(land.state, NodeState::Failed);
-    assert!(owner.lands.is_empty(), "{:?}", owner.lands);
-    assert_eq!(
-        land.advance_code.as_deref(),
-        Some("land_answer_cannot_approve")
-    );
-    assert!(land.land.as_ref().unwrap().authorised_by.is_none());
-}
-
-#[test]
-fn an_answer_after_a_pending_observation_clears_the_land_deadline() {
-    let document = document("crucial", Some("chair"));
+fn a_land_node_never_merges_and_only_a_hand_merge_authorises_it() {
+    let document = document("crucial");
     let mut owner = owner();
     let mut journal = Journal::default();
-    let pending = run(&document, &mut owner, &mut journal);
-    let land = node(&pending, "land");
-    assert_eq!(land.state, NodeState::Running);
-    assert!(land.land.as_ref().unwrap().wake_at.is_some());
-
-    owner.reply = Some("land".into());
-    let answered = advance(&document, &mut owner, &mut journal).unwrap();
-    let land = node(&answered.checkpoint, "land");
-    assert_eq!(land.state, NodeState::Failed);
-    assert!(land.land.as_ref().unwrap().wake_at.is_none());
-    // The failed checkpoint stays valid for the next advance.
-    let again = advance(&document, &mut owner, &mut journal).unwrap();
-    assert_eq!(node(&again.checkpoint, "land").state, NodeState::Failed);
-    assert!(owner.lands.is_empty());
-}
-
-#[test]
-fn a_hold_answer_fails_the_land_without_merging() {
-    let mut owner = owner();
-    owner.reply = Some("hold".into());
-    let checkpoint = run(
-        &document("crucial", Some("chair")),
-        &mut owner,
-        &mut Journal::default(),
-    );
+    let checkpoint = run(&document, &mut owner, &mut journal);
     let land = node(&checkpoint, "land");
-    assert_eq!(land.state, NodeState::Failed);
-    assert_eq!(land.advance_code.as_deref(), Some("land_held"));
-    assert!(owner.lands.is_empty());
+    assert_eq!(land.state, NodeState::Running);
+    assert!(owner.lands.is_empty(), "{:?}", owner.lands);
+    assert_eq!(owner.merge_requests, 0);
+    assert!(land.land.as_ref().unwrap().authorised_by.is_none());
+    assert!(!owner.observed.is_empty());
+
+    owner.chair_merged = true;
+    let checkpoint = run(&document, &mut owner, &mut journal);
+    assert_eq!(node(&checkpoint, "land").state, NodeState::Succeeded);
+    assert_eq!(
+        owner.merge_requests, 0,
+        "the graph never merges for the chair"
+    );
+    assert_eq!(
+        node(&checkpoint, "land")
+            .land
+            .as_ref()
+            .unwrap()
+            .authorised_by,
+        Some(LandAuthority::Chair)
+    );
 }
 
 #[test]
 fn a_configured_policy_overrides_the_default_and_records_its_source() {
     let mut owner = owner();
     owner.policy = Some(LandChoice {
-        policy: LandPolicy::Ask,
+        policy: LandPolicy::Chair,
         source: Layer::Project,
     });
-    let checkpoint = run(
-        &document("routine", Some("chair")),
-        &mut owner,
-        &mut Journal::default(),
-    );
-    let record = node(&checkpoint, "land").land.as_ref().unwrap();
+    let checkpoint = run(&document("routine"), &mut owner, &mut Journal::default());
+    let land = node(&checkpoint, "land");
+    let record = land.land.as_ref().unwrap();
     assert_eq!(
         (
             record.policy,
             record.policy_source,
             record.authorised_by.as_ref()
         ),
-        (LandPolicy::Ask, Layer::Project, None)
+        (LandPolicy::Chair, Layer::Project, None)
     );
-    assert!(owner.filed[0].body.contains("project"));
+    assert_eq!(land.state, NodeState::Running);
+    assert!(!owner.observed.is_empty());
     assert!(owner.lands.is_empty());
-}
-
-#[test]
-fn an_ask_tier_without_a_session_fails_with_guidance() {
-    let mut owner = owner();
-    let checkpoint = run(
-        &document("crucial", None),
-        &mut owner,
-        &mut Journal::default(),
-    );
-    let land = node(&checkpoint, "land");
-    assert_eq!(land.state, NodeState::Failed);
-    assert_eq!(land.advance_code.as_deref(), Some("land_session_missing"));
-    assert!(owner.lands.is_empty() && checkpoint.asks.is_empty());
 }
 
 #[test]
@@ -1589,7 +1512,7 @@ fn a_pending_land_is_observed_again_and_a_refusal_fails_the_node() {
             reason: "HEAD_MOVED".into(),
         },
     ]);
-    let document = document("routine", None);
+    let document = document("routine");
     let mut journal = Journal::default();
     let mut checkpoint = run(&document, &mut owner, &mut journal);
     for _ in 0..4 {
@@ -1627,7 +1550,7 @@ fn a_pending_land_persists_a_retry_deadline_that_survives_restart() {
     owner.outcomes = VecDeque::from([LandObservation::Pending {
         reason: "CI_PENDING".into(),
     }]);
-    let document = document("routine", None);
+    let document = document("routine");
     let mut journal = Journal::default();
     let pending = run(&document, &mut owner, &mut journal);
     let record = node(&pending, "land").land.as_ref().unwrap();
@@ -1939,9 +1862,9 @@ fn a_loop_body_cannot_land() {
 
 #[test]
 fn land_records_keep_unknown_fields() {
-    let value = json!({"tier":"crucial", "policy":"ask", "policy_source":"project",
+    let value = json!({"tier":"crucial", "policy":"chair", "policy_source":"project",
         "branch":"feature/x", "head":REPAIR_HEAD,
-        "authorised_by":{"type":"chair", "ask_id":"land.ask-1"},
+        "authorised_by":{"type":"chair"},
         "receipt":"future"});
     let record: LandRecord = serde_json::from_value(value.clone()).unwrap();
     assert_eq!(serde_json::to_value(record).unwrap(), value);
@@ -2040,7 +1963,7 @@ fn a_composite_verdict_binds_to_the_head_its_producer_reviewed() {
 
 #[test]
 fn a_replaced_gate_accepting_rejection_never_lands() {
-    let document = document("routine", None);
+    let document = document("routine");
     let mut owner = owner();
     owner.pending_writer = true;
     owner.review_verdict = Some("VERDICT: FAIL");
@@ -2087,18 +2010,6 @@ fn a_replaced_gate_accepting_rejection_never_lands() {
         Some("land_review_required")
     );
     assert!(owner.lands.is_empty());
-}
-
-#[test]
-fn a_land_ask_id_carries_the_sequence_and_the_retry_generation() {
-    for (sequence, generation) in [(1, 0), (2, 0), (1, 3), (7, 12)] {
-        let id = land::ask_id("land", sequence, generation);
-        assert_eq!(land::parse(&id, "land"), Some((sequence, generation)));
-    }
-    assert_ne!(land::ask_id("land", 1, 0), land::ask_id("land", 1, 1));
-    assert_eq!(land::parse("land.ask-1.retry-0", "land"), None);
-    assert_eq!(land::parse("land.ask-0", "land"), None);
-    assert_eq!(land::parse("other.ask-1", "land"), None);
 }
 
 #[derive(Default)]

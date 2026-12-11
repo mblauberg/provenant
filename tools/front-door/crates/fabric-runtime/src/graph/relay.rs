@@ -857,7 +857,7 @@ pub fn cancel_subtree(
         }
     }
     if changed {
-        asks::refresh_wake(checkpoint);
+        wake::refresh_wake(checkpoint);
     }
     Ok(result)
 }
@@ -966,7 +966,7 @@ pub(super) fn settle_subtrees<R: AttemptOwner, J: GraphJournal>(
             node.cancelled_from = Some(node.state);
             node.state = NodeState::Skipped;
             node.skip_reason = Some(format!("parent {parent} cancelled"));
-            asks::refresh_wake(checkpoint);
+            wake::refresh_wake(checkpoint);
             journal.save(checkpoint).map_err(GraphError::Journal)?;
         }
     }

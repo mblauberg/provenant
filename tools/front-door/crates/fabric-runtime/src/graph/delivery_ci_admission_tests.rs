@@ -88,7 +88,7 @@ fn adopted_publication_is_the_expected_head_for_a_republish() {
     document.queue = Some(QueueKnobs::default());
     let (plan, _) = validate_flat_plan(&document, &Default::default()).unwrap();
     let mut checkpoint =
-        transitions::initial_checkpoint(&document, &plan, "digest".into(), None, None, None);
+        transitions::initial_checkpoint(&document, &plan, "digest".into(), None, None);
     checkpoint.nodes[0].state = NodeState::Succeeded;
     checkpoint.nodes[0].set_delivery_adoption(&DeliveryAdoptionProgress {
         operation_id: operation,

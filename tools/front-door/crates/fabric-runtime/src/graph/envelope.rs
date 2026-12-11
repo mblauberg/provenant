@@ -89,11 +89,6 @@ pub(super) fn latest() -> provenant_core::WallTime {
     provenant_core::WallTime::MAX
 }
 
-/// Worst-case link: the IDs, session and deadline of one ask. The question and
-/// its answer live in the inbox, so no text is counted.
-/// `.retry-` and the digits of a u64 generation.
-const RETRY_SUFFIX_BYTES: usize = 27;
-
 /// The largest configurable `on_stop` defaults a checkpoint can seal: one entry
 /// for every cause, each with the longest wire step. Config declares keys from
 /// this closed set only, so the bound stays an upper bound without a config
@@ -112,24 +107,6 @@ pub(super) fn worst_case_on_stop_defaults() -> provenant_records::OnStop {
             })
             .collect(),
     )
-}
-
-fn ask_bound(ask: &AskRequest) -> usize {
-    let link = AskLink {
-        extra: Default::default(),
-        ask_id: ask.ask_id.clone(),
-        kind: ask.kind,
-        node: ask.node.clone(),
-        rounds: ask.rounds,
-        session: ask.session.clone(),
-        wake_at: Some(latest()),
-        timeout: Some(asks::DecideTimeout {
-            seconds: u64::MAX,
-            source: Layer::Host,
-        }),
-        request: "f".repeat(asks::REQUEST_ID_BYTES),
-    };
-    canonical_len(&link) + 1
 }
 
 pub(super) fn checkpoint_bound_with_policy(
@@ -159,10 +136,7 @@ pub(super) fn checkpoint_bound_with_policy(
             continuations: usize::MAX,
         }),
         instance_id: Some(String::new()),
-        asks: Vec::new(),
-        ask_actor: Some(String::new()),
         wake_at: Some(latest()),
-        pause_asks: u64::MAX,
         delivery_required: true,
         delivered: true,
         pull_request: Some(String::new()),
@@ -242,28 +216,13 @@ pub(super) fn checkpoint_bound_with_policy(
             )),
         // A graph steer can be admitted while its exact owner is still appearing.
         MAX_PENDING_GRAPH_STEER_ENCODED_BYTES,
-        // instance ID, ask actor, PR URL, integration pin, pause reason and plan digest
-        64 + HOST_ID_BYTES
-            + OUTPUT_FIELD_BYTES
-            + 64
-            + PAUSE_REASON_BYTES
-            + 80
-            + 6 * MAX_CANCEL_REASON_BYTES,
+        // instance ID, PR URL, integration pin, pause reason and plan digest
+        64 + OUTPUT_FIELD_BYTES + 64 + PAUSE_REASON_BYTES + 80 + 6 * MAX_CANCEL_REASON_BYTES,
         MAX_UNKNOWN_USAGE * (UNKNOWN_USAGE_TEXT_BYTES + longest_id + 1),
         MAX_USAGE_EVENTS * (canonical_len(&event) + 64 + NOTE_BYTES + 1),
         canonical_len(&serde_json::json!({
             "delivery_ci_superseded": superseded_publications,
         })),
-        // The pause ask: one open at a time.
-        plan.decision_session.as_deref().map_or(0, |session| {
-            ask_bound(&asks::pause_ask(
-                &plan.graph_id,
-                u64::MAX,
-                session,
-                "",
-                None,
-            ))
-        }),
     ];
     let mut loop_rounds = std::collections::BTreeMap::<&str, usize>::new();
     for node in &plan.nodes {
@@ -314,9 +273,7 @@ fn land_skeleton(tier: provenant_records::workflow::RiskTier) -> LandRecord {
         policy_source: provenant_records::Layer::Project,
         branch: String::new(),
         head: String::new(),
-        authorised_by: Some(LandAuthority::Chair {
-            ask_id: String::new(),
-        }),
+        authorised_by: Some(LandAuthority::Chair),
         pull_request: Some(u64::MAX),
         note: Some(String::new()),
         wake_at: Some(latest()),
@@ -435,7 +392,6 @@ fn node_bound(
         attempt_key.previous_attempt_ref = Some("x".repeat(OUTPUT_FIELD_BYTES));
         DeliveryParkProgress {
             transition_id: "x".repeat(256),
-            operation_id: "x".repeat(256),
             item: plan.queue.as_ref().map(|_| "x".repeat(OUTPUT_FIELD_BYTES)),
             attempt_key: Some(attempt_key),
             attempt_ref: Some(format!("{}/{}", "x".repeat(HOST_ID_BYTES), "x".repeat(32))),
@@ -443,7 +399,6 @@ fn node_bound(
             handoff: "\\".repeat(plans::STORED_HANDOFF_BYTES),
             head: Some("1".repeat(64)),
             evidence: vec!["x".repeat(512); 8],
-            request_id: Some(provenant_core::HumanRequestId::from_bytes([u8::MAX; 16])),
         }
     });
     let boundary = gate || node.loop_body.is_some();
@@ -521,7 +476,6 @@ fn node_bound(
         writer_binding_pending: plans::writer(node),
         review_base: node.review_base.as_ref().map(|_| "1".repeat(64)),
         review_base_pending: false,
-        owner_notified: false,
         children_cancelled: false,
         detached_from_graph_cancel: false,
         subtree_cancel: None,
@@ -676,7 +630,6 @@ fn node_bound(
                 publication: None,
                 handoff: None,
                 schema_version: 2,
-                decide_outcome: None,
                 result: Some(ResultOutput {
                     extra: Default::default(),
                     digest: String::new(),
@@ -721,19 +674,15 @@ fn node_bound(
             grew: false,
         });
     }
-    if node.repair_scope_gate {
-        skeleton.owner_notified = true;
-    }
     // `substantial` is the longest accepted risk tier, and false is the
     // longest cached growth boolean. Commit IDs may be SHA-256 (64 bytes).
     if let Some(outputs) = &mut skeleton.outputs {
         outputs.partial = false;
         outputs.risk_tier = Some(provenant_records::workflow::RiskTier::Substantial);
-        if plan
-            .nodes
-            .iter()
-            .any(|consumer| consumer.repair_scope_gate && consumer.depends_on.contains(&node.id))
-        {
+        if plan.nodes.iter().any(|consumer| {
+            matches!(consumer.condition, Some(GateCondition::RepairScope { .. }))
+                && consumer.depends_on.contains(&node.id)
+        }) {
             outputs.repair_design = Some(RepairDesign {
                 within_scope: false,
                 one_way_door: false,
@@ -814,7 +763,7 @@ fn node_bound(
         bytes += NOTE_BYTES;
     }
     // The node's own bounded launch retry wait, kept while it is running.
-    if !boundary && node.composite.is_none() && node.decide.is_none() && node.land.is_none() {
+    if !boundary && node.composite.is_none() && node.land.is_none() {
         bytes += MAX_ADVANCE_NOTE_BYTES + 320; // retry reason, timing and bounded policy
     }
     if expands {
@@ -850,46 +799,13 @@ fn node_bound(
             + OUTPUT_FIELD_BYTES
             + 256;
     }
-    if let Some(spec) = &node.loop_body {
+    if let Some(_spec) = &node.loop_body {
         bytes += MAX_ADVANCE_NOTE_BYTES + LOOP_PAUSE_TEXT_BYTES + 3 * node.id.len();
-        if let Some(session) = &spec.decision_session {
-            let ask = asks::loop_ask(&plan.graph_id, &node.id, usize::MAX, session);
-            bytes += loop_rounds * (ask_bound(&ask) + RETRY_SUFFIX_BYTES);
-        }
     }
-    if let Some(spec) = &node.decide {
-        // One ask per decide node: a rejected answer's request replaces it.
-        let repair_scope = node.repair_scope_gate;
-        let session = asks::decide_session(spec, plan.decision_session.as_deref())
-            .unwrap_or(if repair_scope { &plan.graph_id } else { "" });
-        let ask = asks::decide_ask(
-            &plan.graph_id,
-            node,
-            spec,
-            session,
-            u64::MAX,
-            None,
-            asks::WORST_DECIDE_TIMEOUT,
-            Some(""),
-        );
-        bytes += ask_bound(&ask)
-            // A retried node's ask ID adds `.retry-` and a u64 generation.
-            + RETRY_SUFFIX_BYTES;
-    }
-    if let Some(spec) = &node.land {
-        // branch, head, ask ID, actor and note; and one ask link.
+    if node.land.is_some() {
+        // branch, head, actor and note.
         bytes +=
             2 * OUTPUT_FIELD_BYTES + node.id.len() + 32 + HOST_ID_BYTES + MAX_ADVANCE_NOTE_BYTES;
-        let session = land::session(spec, plan).unwrap_or("");
-        let ask = land::land_ask(
-            &plan.graph_id,
-            node,
-            &land_skeleton(spec.tier),
-            session,
-            1,
-            u64::MAX,
-        );
-        bytes += ask_bound(&ask);
     }
     if gate {
         bytes += OUTPUT_FIELD_BYTES; // gate reason

@@ -18,23 +18,20 @@ private let consoleReplies: [Replay.Reply] = [
     (["console", "projects"], "console-projects", 0), (["console", "search"], "console-search", 0),
     (["console", "detail"], "console-detail", 0), (["output"], "output-result", 0),
     (["quota", "show"], "quota-show", 0), (["quota", "history"], "quota-history", 0),
-    (["inbox"], "inbox-console", 0),
 ]
 
 final class DestinationTests: XCTestCase {
-    func testNumberedDestinationsMapToCommandOneThroughFive() {
-        XCTAssertEqual(Destination.numbered, [.overview, .inbox, .runs, .quota, .chairs])
-        XCTAssertEqual(Destination.numbered.compactMap(\.shortcut).map(String.init), ["1", "2", "3", "4", "5"])
+    func testNumberedDestinationsMapToCommandOneThroughFour() {
+        XCTAssertEqual(Destination.numbered, [.overview, .runs, .quota, .chairs])
+        XCTAssertEqual(Destination.numbered.compactMap(\.shortcut).map(String.init), ["1", "2", "3", "4"])
         XCTAssertNil(Destination.search.shortcut)
     }
 
     func testSidebarItemsRoundTripTheirDestination() {
         for destination in Destination.allCases { XCTAssertEqual(SidebarItem(destination).destination, destination) }
-        XCTAssertEqual(SidebarItem(.inbox), .inbox(.all))
     }
 
     func testSearchScopesMapToParts() {
-        XCTAssertNil(SearchScope.requests.part)
         XCTAssertEqual(SearchScope.prompts.part, .prompt)
         XCTAssertEqual(SearchScope.results.part, .result)
     }
@@ -42,16 +39,16 @@ final class DestinationTests: XCTestCase {
 
 final class ConsoleDeepLinkTests: XCTestCase {
     func testParsesOneEncodedIdentifierForSupportedRoutes() throws {
-        XCTAssertEqual(ConsoleDeepLink.parse(try XCTUnwrap(URL(string: "provenant-console://request/request%2Fchild"))),
-                       .request("request/child"))
+        XCTAssertEqual(ConsoleDeepLink.parse(try XCTUnwrap(URL(string: "provenant-console://attempt/attempt%2Fchild"))),
+                       .attempt("attempt/child"))
         XCTAssertEqual(ConsoleDeepLink.parse(try XCTUnwrap(URL(string: "provenant-console://attempt/attempt-1"))),
                        .attempt("attempt-1"))
     }
 
     func testRejectsUnknownOrAmbiguousRoutes() throws {
-        for value in ["other-console://request/id", "provenant-console://unknown/id",
-                      "provenant-console://request/", "provenant-console://request/id/extra",
-                      "provenant-console://request/id?query=value"] {
+        for value in ["other-console://attempt/id", "provenant-console://unknown/id",
+                      "provenant-console://attempt/", "provenant-console://attempt/id/extra",
+                      "provenant-console://attempt/id?query=value", "provenant-console://request/id"] {
             XCTAssertNil(ConsoleDeepLink.parse(try XCTUnwrap(URL(string: value))), value)
         }
     }
@@ -97,7 +94,7 @@ final class ConsoleModelTests: XCTestCase {
     }
 
     func testUnknownOverviewLaneKeepsItsStateInRowAndHeading() async throws {
-        let replay = Replay([(["console", "overview"], "console-overview-active", 0), (["inbox"], "inbox-console", 0)])
+        let replay = Replay([(["console", "overview"], "console-overview-active", 0)])
         let model = ConsoleModel(cli: replay.client, defaults: nil)
         await model.load(.overview)
         let lane = try XCTUnwrap(model.overview.reader.value?.overview.lanes.last)
@@ -115,9 +112,8 @@ final class ConsoleModelTests: XCTestCase {
     func testFailedOverviewStateKeepsItsRedRowAndHeadingStyle() throws {
         let json = #"""
         {
-          "counts": {"needs_you": 0, "running": 0, "attention": 0},
-          "coverage": {"scope": "local", "inbox": "complete", "runs": "complete", "nested_runs": "unavailable"},
-          "needs_you": [],
+          "counts": {"running": 0, "attention": 0},
+          "coverage": {"scope": "local", "runs": "complete", "nested_runs": "unavailable"},
           "lanes": [{
             "project_id": "01010101010101010101010101010101",
             "project_label": "provenant",
@@ -134,7 +130,7 @@ final class ConsoleModelTests: XCTestCase {
         let overview = try decoder.decode(Overview.self, from: Data(json.utf8))
         let lane = try XCTUnwrap(overview.lanes.first)
         let model = ConsoleModel(cli: Replay().client, defaults: nil)
-        model.overview.reader.replace(OverviewSnapshot(overview: overview, needsYou: [], inboxJoined: true))
+        model.overview.reader.replace(OverviewSnapshot(overview: overview))
 
         let row = LaneRow(lane)
         XCTAssertEqual(row.style, StatusStyle.attempt(state: "failed"))
@@ -151,7 +147,7 @@ final class ConsoleModelTests: XCTestCase {
         await model.load(.runs)
         let loaded = try XCTUnwrap(model.runs.board.loadedAt)
         XCTAssertEqual(loaded, clock)
-        XCTAssertEqual(Stamp.relative(loaded, now: model.inbox.displayNow), "just now")
+        XCTAssertEqual(Stamp.relative(loaded, now: model.displayNow), "just now")
     }
 
     func testStartsOnTheOverviewWithEverythingStale() {
@@ -174,19 +170,19 @@ final class ConsoleModelTests: XCTestCase {
         // Not on the screens being changed, so nothing is read here: the marks alone are the result.
         model.show(.chairs)
         await model.load(.chairs)
-        model.apply(try changed(#"{"inbox":true,"board":false,"chair":false,"quota":false,"configuration":false,"runs":false}"#))
-        XCTAssertEqual(model.stale, [.inbox, .overview])
-        model.apply(try changed(#"{"inbox":false,"board":false,"chair":false,"quota":true,"configuration":false,"runs":false}"#))
+        model.apply(try changed(#"{"board":true,"chair":false,"quota":false,"configuration":false,"runs":false}"#))
+        XCTAssertEqual(model.stale, [.runs, .overview, .search])
+        model.apply(try changed(#"{"board":false,"chair":false,"quota":true,"configuration":false,"runs":false}"#))
         XCTAssertTrue(model.stale.contains(.quota))
-        model.apply(try changed(#"{"inbox":false,"board":false,"chair":false,"quota":false,"configuration":false,"runs":true}"#))
+        model.apply(try changed(#"{"board":false,"chair":false,"quota":false,"configuration":false,"runs":true}"#))
         XCTAssertTrue(model.stale.isSuperset(of: [.runs, .overview, .search]))
     }
 
     func testNullScopesReloadEverythingAndTheShownViewReloads() async throws {
         let (model, replay) = model()
         for destination in Destination.allCases { await model.load(destination) }
-        model.apply(try changed(#"{"inbox":null,"board":null,"chair":null,"quota":null,"configuration":null,"runs":null}"#))
-        XCTAssertTrue(model.stale.isSuperset(of: [.overview, .inbox, .runs, .quota, .chairs]))
+        model.apply(try changed(#"{"board":null,"chair":null,"quota":null,"configuration":null,"runs":null}"#))
+        XCTAssertTrue(model.stale.isSuperset(of: [.overview, .runs, .quota, .chairs]))
         _ = replay
     }
 
@@ -200,24 +196,6 @@ final class ConsoleModelTests: XCTestCase {
         XCTAssertEqual(ConsoleModel(cli: replay.client, defaults: suite).destination, .quota)
     }
 
-    func testReturningToTheInboxKeepsTheChosenScope() {
-        let (model, _) = model()
-        model.select(.inbox(.filter(.blocking)))
-        model.show(.runs)
-        model.show(.inbox)
-        XCTAssertEqual(model.item, .inbox(.filter(.blocking)))
-    }
-
-    func testOpeningARequestRefreshesAndSelectsItInTheInbox() async {
-        let (model, _) = model()
-        model.searchText = "an old filter"
-        await model.openRequest("11111111111111111111111111111111")
-        XCTAssertEqual(model.destination, .inbox)
-        XCTAssertEqual(model.item, .inbox(.all))
-        XCTAssertEqual(model.inbox.selection, "11111111111111111111111111111111")
-        XCTAssertEqual(model.inbox.selected?.request.title, "Pick the storage layer")
-    }
-
     func testOpeningAnAttemptSelectsRunsAndTheInspector() async {
         let (model, _) = model()
         await model.openAttempt("65656565656565656565656565656565")
@@ -226,13 +204,9 @@ final class ConsoleModelTests: XCTestCase {
         XCTAssertEqual(model.attempt.attemptID, "65656565656565656565656565656565")
     }
 
-    func testRequestSearchStaysInTheInboxAndOtherScopesGoToResults() async {
-        let (model, replay) = model()
+    func testSubmittingAResultsSearchGoesToTheSearchScreen() async {
+        let (model, _) = model()
         model.searchText = "storage"
-        model.submitSearch()
-        XCTAssertEqual(model.destination, .inbox)
-        XCTAssertTrue(replay.recorded.filter { $0.first == "console" && $0.contains("search") }.isEmpty)
-
         model.searchScope = .results
         model.submitSearch()
         XCTAssertEqual(model.destination, .search)
@@ -250,32 +224,9 @@ final class ScreenModelTests: XCTestCase {
         return (ConsoleClient(cli: replay.client), replay)
     }
 
-    func testOverviewJoinsKindsFromTheInboxAndSortsBlockingFirst() async {
-        let (console, replay) = client()
-        let model = OverviewModel(console: console, inbox: InboxClient(cli: replay.client))
-        await model.refresh()
-        let snapshot = model.reader.value
-        XCTAssertNotNil(snapshot)
-        XCTAssertEqual(snapshot?.inboxJoined, true)
-        let rows = snapshot?.needsYou ?? []
-        let blocking = rows.map(\.blocking)
-        XCTAssertEqual(blocking, blocking.sorted { $0 && !$1 })
-    }
-
-    func testOverviewSurvivesAnInboxFailureAndSaysKindsAreUnknown() async {
-        let (console, replay) = client(Array(consoleReplies.filter { $0.prefix != ["inbox"] }))
-        let model = OverviewModel(console: console, inbox: InboxClient(cli: replay.client))
-        await model.refresh()
-        XCTAssertNil(model.reader.error)
-        XCTAssertEqual(model.reader.value?.inboxJoined, false)
-        XCTAssertEqual(model.reader.value?.notices,
-                       [.warning("Request kinds are unavailable: the inbox could not be read.")])
-        XCTAssertTrue(model.reader.value?.needsYou.allSatisfy { $0.kind == nil } == true)
-    }
-
     func testFailedRefreshKeepsTheLastGoodValueAndShowsTheError() async {
         let (console, replay) = client()
-        let model = OverviewModel(console: console, inbox: InboxClient(cli: replay.client))
+        let model = OverviewModel(console: console)
         await model.refresh()
         replay.set([])
         await model.refresh()
