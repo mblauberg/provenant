@@ -851,6 +851,9 @@ pub(in crate::fabric) fn wake_in_host(
         cancel: &'a CancelToken,
         graph_id: String,
         before: usize,
+        /// Claimed only to refuse a settled graph's steers past a pause or
+        /// queue hold; the hold still forbids advancing it.
+        steer_only: bool,
         journal: Option<FileJournal>,
     }
     impl WakeSource for HostWake<'_> {
@@ -976,44 +979,49 @@ pub(in crate::fabric) fn wake_in_host(
                     };
                 }
             };
-            // A settled graph with pending steers is claimed only to refuse
-            // them, so neither its pause nor queue admission may hold it idle.
-            let refuse_only = super::super::steer::graph_settled(&checkpoint)
-                && checkpoint.pending_steers.has_pending();
-            if (checkpoint.nodes.iter().all(|node| node.state.settled())
-                && !checkpoint.pending_steers.has_pending())
-                || (!refuse_only && checkpoint.pause_cause().is_some() && !checkpoint.cancelled)
-            {
-                return WakeClaim::Idle;
-            }
-            let execution = match FileJournal::pending_execution(root, project, &self.graph_id) {
-                Ok(Some(execution)) => execution,
-                _ => {
-                    return WakeClaim::Skipped {
-                        code: "WAKE_EXECUTION_UNAVAILABLE".into(),
-                    };
-                }
-            };
-            if !refuse_only {
-                match super::super::queue_scheduler::admit_graph_tick(
-                    self.factory,
-                    &self.graph_id,
-                    &execution,
-                    &checkpoint,
-                ) {
-                    Ok((true, warnings, waiting)) => {
-                        for warning in warnings.into_iter().chain(waiting) {
-                            super::super::interface::warn_operator(warning);
-                        }
-                    }
-                    Ok((false, _, _)) => return WakeClaim::Idle,
-                    Err(_) => {
-                        return WakeClaim::Skipped {
-                            code: "WAKE_ADMISSION_UNAVAILABLE".into(),
+            let claim = tick_claim(
+                GraphHold {
+                    all_settled: checkpoint.nodes.iter().all(|node| node.state.settled()),
+                    graph_settled: super::super::steer::graph_settled(&checkpoint),
+                    pending_steers: checkpoint.pending_steers.has_pending(),
+                    paused: checkpoint.pause_cause().is_some() && !checkpoint.cancelled,
+                },
+                || {
+                    let execution =
+                        match FileJournal::pending_execution(root, project, &self.graph_id) {
+                            Ok(Some(execution)) => execution,
+                            _ => {
+                                return Err(WakeClaim::Skipped {
+                                    code: "WAKE_EXECUTION_UNAVAILABLE".into(),
+                                });
+                            }
                         };
+                    match super::super::queue_scheduler::admit_graph_tick(
+                        self.factory,
+                        &self.graph_id,
+                        &execution,
+                        &checkpoint,
+                    ) {
+                        Ok((admitted, warnings, waiting)) => {
+                            if admitted {
+                                for warning in warnings.into_iter().chain(waiting) {
+                                    super::super::interface::warn_operator(warning);
+                                }
+                            }
+                            Ok(admitted)
+                        }
+                        Err(_) => Err(WakeClaim::Skipped {
+                            code: "WAKE_ADMISSION_UNAVAILABLE".into(),
+                        }),
                     }
-                }
-            }
+                },
+            );
+            let steer_only = match claim {
+                Ok(TickClaim::Idle) => return WakeClaim::Idle,
+                Ok(TickClaim::SteerOnly) => true,
+                Ok(TickClaim::Advance) => false,
+                Err(skipped) => return skipped,
+            };
             let journal = match FileJournal::try_open(root, project, &self.graph_id) {
                 Ok(journal) => journal,
                 Err(error) if error.is_lock_timeout() => {
@@ -1032,6 +1040,7 @@ pub(in crate::fabric) fn wake_in_host(
                 .iter()
                 .filter(|node| node.state.settled())
                 .count();
+            self.steer_only = steer_only;
             self.journal = Some(journal);
             WakeClaim::Ready {
                 revision: patch::revision(&checkpoint),
@@ -1103,8 +1112,9 @@ pub(in crate::fabric) fn wake_in_host(
                     };
                 }
             }
-            // Refusing a settled graph's steers is the whole wake: never advance it.
-            if super::super::steer::graph_settled(&checkpoint) {
+            // A held graph was claimed only for this refusal. An unheld settled
+            // graph still advances: that is where an undelivered graph delivers.
+            if self.steer_only {
                 return WakeOutcome::Advanced { transitions: 0 };
             }
             let mut owner = super::super::BoundGraphOwner {
@@ -1159,6 +1169,7 @@ pub(in crate::fabric) fn wake_in_host(
             cancel,
             graph_id,
             before: 0,
+            steer_only: false,
             journal: None,
         },
     );
@@ -1405,5 +1416,81 @@ mod wake_budget_tests {
             3_000_000
         );
         assert_eq!(wake_budget_micros(0, 2_000, 10_000, WakeScope::Peer), 0);
+    }
+}
+
+/// What a tick reads about a graph before claiming it.
+#[derive(Clone, Copy, Debug)]
+struct GraphHold {
+    all_settled: bool,
+    graph_settled: bool,
+    pending_steers: bool,
+    paused: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum TickClaim {
+    Idle,
+    SteerOnly,
+    Advance,
+}
+
+/// A settled graph with pending steers is claimed past a pause or a queue
+/// hold, but only to refuse them: the hold still forbids advancing it. An
+/// unheld settled graph advances, which is where a settled, undelivered graph
+/// delivers. Admission runs only for an unpaused graph.
+fn tick_claim<E>(hold: GraphHold, admit: impl FnOnce() -> Result<bool, E>) -> Result<TickClaim, E> {
+    let refuse_only = hold.graph_settled && hold.pending_steers;
+    if hold.all_settled && !hold.pending_steers {
+        return Ok(TickClaim::Idle);
+    }
+    let admitted = !hold.paused && admit()?;
+    Ok(match (admitted, refuse_only) {
+        (true, _) => TickClaim::Advance,
+        (false, true) => TickClaim::SteerOnly,
+        (false, false) => TickClaim::Idle,
+    })
+}
+
+#[cfg(test)]
+mod tick_claim_tests {
+    use super::*;
+
+    #[test]
+    fn a_hold_never_advances_a_graph_and_never_strands_a_settled_graphs_steer() {
+        for graph_settled in [false, true] {
+            for pending_steers in [false, true] {
+                for paused in [false, true] {
+                    for admitted in [false, true] {
+                        let hold = GraphHold {
+                            all_settled: graph_settled,
+                            graph_settled,
+                            pending_steers,
+                            paused,
+                        };
+                        let mut asked = false;
+                        let claim = tick_claim::<()>(hold, || {
+                            asked = true;
+                            Ok(admitted)
+                        })
+                        .unwrap();
+                        let case = format!("{hold:?} admitted={admitted}");
+                        assert!(!(paused && asked), "paused graphs skip admission: {case}");
+                        let held = paused || !admitted;
+                        if claim == TickClaim::Advance {
+                            assert!(!held, "a held graph never advances: {case}");
+                        }
+                        if graph_settled && pending_steers {
+                            assert_ne!(claim, TickClaim::Idle, "steer stranded: {case}");
+                            // An unheld settled graph still advances (delivery).
+                            assert_eq!(claim == TickClaim::Advance, !held, "{case}");
+                        }
+                        if graph_settled && !pending_steers {
+                            assert_eq!(claim, TickClaim::Idle, "{case}");
+                        }
+                    }
+                }
+            }
+        }
     }
 }
