@@ -632,7 +632,6 @@ fn node(id: &str, route: GraphRoute) -> GraphNode {
         plan: None,
         write_scope: Vec::new(),
         acceptance_checks: Vec::new(),
-        decide: None,
         continues: None,
         land: None,
         loop_body: None,
