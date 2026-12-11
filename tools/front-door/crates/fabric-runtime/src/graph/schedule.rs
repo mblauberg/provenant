@@ -1781,7 +1781,6 @@ pub(super) fn advance_schedule<R: AttemptOwner, J: GraphJournal>(
             journal.save(&checkpoint).map_err(GraphError::Journal)?;
         }
 
-        close_resolved_asks(&mut checkpoint, owner, journal)?;
         if checkpoint.cancelled {
             if !resume {
                 settle_cancelled_nodes(&mut checkpoint, owner, journal)?;

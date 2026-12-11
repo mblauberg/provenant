@@ -1797,11 +1797,7 @@ fn verdict_available(node: &PlannedNode, progress: &NodeProgress, outputs: &Node
     if outputs.verdict_error.is_some() {
         return false;
     }
-    if progress.gate.is_some()
-        || node.decide.is_some()
-        || node.land.is_some()
-        || node.composite.is_some()
-    {
+    if progress.gate.is_some() || node.land.is_some() || node.composite.is_some() {
         return true;
     }
     let mut capture = crate::result_capture::ResultCapture::new(None);

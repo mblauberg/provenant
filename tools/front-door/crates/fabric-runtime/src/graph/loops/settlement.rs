@@ -85,7 +85,6 @@ pub(in crate::graph) fn validate_progress(
                         && gate.on_fail == node.on_fail
                         && gate.reason.is_none() == gate.passed
                 }
-                (None, NodeState::Running) if park_pending => true,
                 (None, NodeState::Pending | NodeState::Skipped | NodeState::Blocked) => true,
                 _ => false,
             });

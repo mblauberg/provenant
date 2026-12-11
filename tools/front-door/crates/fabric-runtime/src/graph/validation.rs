@@ -806,7 +806,7 @@ fn validate_flat_plan_inner(
             }
             _ => {}
         }
-        if (is_gate || is_loop || is_composite || is_decide || is_land)
+        if (is_gate || is_loop || is_composite || is_land)
             && (node.source.is_some()
                 || !node.read_roots.is_empty()
                 || !node.attachments.is_empty())
@@ -836,7 +836,6 @@ fn validate_flat_plan_inner(
         if !is_gate
             && !is_loop
             && !is_composite
-            && !is_decide
             && !is_land
             && !is_hygiene
             && !is_publish
@@ -860,13 +859,7 @@ fn validate_flat_plan_inner(
 
         let routes = match (&node.route, &node.routes) {
             (None, None)
-                if is_gate
-                    || is_loop
-                    || is_composite
-                    || is_decide
-                    || is_land
-                    || is_hygiene
-                    || is_publish =>
+                if is_gate || is_loop || is_composite || is_land || is_hygiene || is_publish =>
             {
                 Vec::new()
             }
