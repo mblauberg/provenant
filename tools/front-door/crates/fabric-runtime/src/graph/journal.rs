@@ -4,7 +4,7 @@ mod migration;
 mod names;
 #[cfg(test)]
 pub(super) use migration::migrate_checkpoint_bytes;
-pub use migration::{migrate, migrate_store};
+pub use migration::{GRAPH_STORE_CUTOVER_ID, migrate, migrate_store};
 mod guidance;
 pub use guidance::{
     UnreadableCheckpointNotice, unreadable_graph_explanation, unreadable_graph_guidance,
@@ -1734,6 +1734,7 @@ impl FileJournal {
                 .map_err(|error| error.for_graph(graph_id))?;
             let recovered = bytes.as_deref().and_then(|bytes| {
                 let bytes = prompt_store::rehydrate(directory, graph_id, bytes).ok()?;
+                let bytes = migration::upgrade_on_read(&bytes).ok()?;
                 decode_verified_checkpoint(&bytes, graph_id, bytes.len() as u64).ok()
             });
             cleanup(recovered.as_ref().map(|stored| &stored.checkpoint))?;
@@ -2109,17 +2110,26 @@ impl GraphJournal for FileJournal {
             if bytes.as_bytes().len() as u64 > MAX_CHECKPOINT_BYTES {
                 return Err(JournalError::TooLarge);
             }
-            let previous = load_checkpoint(&self.directory, &self.graph_id)?;
-            // A save that changes nothing publishes nothing: no event, no
+            let previous_bytes = read_checkpoint_bytes(&self.directory, &self.graph_id)?;
+            let previous_current = !previous_bytes
+                .as_deref()
+                .is_some_and(migration::needs_upgrade);
+            let previous = previous_bytes
+                .map(|bytes| decode_checkpoint_in(&self.directory, &bytes, &self.graph_id))
+                .transpose()?;
+            // An older stored version is republished even when unchanged.
+            // Otherwise a save that changes nothing publishes nothing: no event, no
             // rewritten checkpoint or reservation, no observation. A waiter
             // watches those files, so rewriting them wakes the waiter that
             // read them. The reservation is already in place, because a
             // stored checkpoint exists only after its first publication.
-            if previous.as_ref().is_some_and(|previous| {
-                previous.schema_version == stored.schema_version
-                    && previous.digest == stored.digest
-                    && previous.extra == stored.extra
-            }) {
+            if previous_current
+                && previous.as_ref().is_some_and(|previous| {
+                    previous.schema_version == stored.schema_version
+                        && previous.digest == stored.digest
+                        && previous.extra == stored.extra
+                })
+            {
                 return self.confirm_unchanged(&stored);
             }
             self.reserve_name()?;
@@ -2456,6 +2466,7 @@ pub(super) fn decode_checkpoint_in(
     graph_id: &str,
 ) -> Result<StoredCheckpoint, JournalError> {
     let bytes = prompt_store::rehydrate(directory, graph_id, bytes)?;
+    let bytes = migration::upgrade_on_read(&bytes)?;
     decode_checkpoint_limited(&bytes, graph_id, bytes.len() as u64)
 }
 

@@ -3,8 +3,10 @@
 mod tests {
     use super::{
         AttemptScratchMove, ConfigKnobRewrite, PortConfigSourceSpellings, PortSourceSpellings,
-        ProjectGrantKeys, held_store_locks, quiesce_seconds, read_receipt, run, run_steps,
+        ProjectGrantKeys, cutover_pending, held_store_locks, quiesce_seconds, read_receipt, run,
+        run_steps,
     };
+    use provenant_fabric_runtime::graph::GRAPH_STORE_CUTOVER_ID;
     use provenant_os::fs::{Directory, LockMode};
     use provenant_records::migrate::{Migration, MigrationError, MigrationReport};
     use provenant_records::warning::{MIGRATION_STEP_FAILED, Warning, capture};
@@ -848,14 +850,14 @@ leaf_source = "dispatch"
         std::fs::write(path.join("migrating-4"), b"").expect("marker");
 
         let applied = run(path).expect("cutover");
-        assert!(applied.contains(&"batch1-graph-store-cutover".to_owned()));
+        assert!(applied.contains(&GRAPH_STORE_CUTOVER_ID.to_owned()));
         assert!(applied.contains(&"batch1-run-store-cutover".to_owned()));
         assert!(applied.contains(&"batch1-config-store-cutover".to_owned()));
         assert!(!path.join("migrating-4").exists());
         let text = std::fs::read_to_string(path.join("config.toml")).expect("read config");
         assert!(text.contains("read_source"), "{text}");
         let receipt = read_receipt(path).expect("read").expect("receipt");
-        assert!(receipt.migrations.contains(&"batch1-graph-store-cutover".to_owned()));
+        assert!(receipt.migrations.contains(&GRAPH_STORE_CUTOVER_ID.to_owned()));
         assert!(receipt.migrations.contains(&"batch1-run-store-cutover".to_owned()));
         assert!(receipt.migrations.contains(&"batch1-config-store-cutover".to_owned()));
 
@@ -881,7 +883,7 @@ leaf_source = "dispatch"
         std::fs::write(&checkpoint, bytes).expect("write checkpoint");
 
         let (applied, warnings) = provenant_records::warning::capture(|| run(path).expect("cutover"));
-        assert!(applied.contains(&"batch1-graph-store-cutover".to_owned()));
+        assert!(applied.contains(&GRAPH_STORE_CUTOVER_ID.to_owned()));
         assert!(
             warnings.iter().any(|warning| warning.message.contains("graph-g-old.json")
                 && warning.message.contains("bad_digest")),
@@ -889,7 +891,41 @@ leaf_source = "dispatch"
         );
         assert_eq!(std::fs::read(&checkpoint).expect("read checkpoint"), bytes);
         let receipt = read_receipt(path).expect("read").expect("receipt");
-        assert!(receipt.migrations.contains(&"batch1-graph-store-cutover".to_owned()));
+        assert!(receipt.migrations.contains(&GRAPH_STORE_CUTOVER_ID.to_owned()));
+    }
+
+    /// A receipt from an earlier graph cut-over does not satisfy the current
+    /// one, and the graph cut-over runs beside held store locks.
+    /// Spec: docs/specs/agent-native.md#310-store-migrations
+    #[test]
+    fn graph_cutover_reruns_for_a_new_schema_version_beside_live_locks() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let path = root.path();
+        write_receipt(
+            path,
+            ["batch1-graph-store-cutover", "batch1-run-store-cutover", "batch1-config-store-cutover"]
+                .map(str::to_owned)
+                .to_vec(),
+        );
+        let project = path.join("fabric/graphs/01010101010101010101010101010101");
+        std::fs::create_dir_all(&project).expect("graph dir");
+        let bytes = br#"{"checkpoint":{},"digest":"sha256:stale","execution":{},"schema_version":4}"#;
+        std::fs::write(project.join("graph-g-old.json"), bytes).expect("write checkpoint");
+        let queue_lock = crate::fabric::queue_registry::registry_lock_path(path);
+        std::fs::create_dir_all(queue_lock.parent().unwrap()).expect("queue dir");
+        let directory = Directory::open_anchor(queue_lock.parent().unwrap()).expect("queue anchor");
+        let _holder = directory
+            .try_lock(queue_lock.file_name().unwrap(), LockMode::Exclusive)
+            .expect("hold queue lock");
+
+        assert!(cutover_pending(path).expect("pending"));
+        let (applied, warnings) = provenant_records::warning::capture(|| run(path).expect("cutover"));
+        assert!(applied.contains(&GRAPH_STORE_CUTOVER_ID.to_owned()), "{applied:?}");
+        assert!(
+            warnings.iter().any(|warning| warning.message.contains("graph-g-old.json")),
+            "the graph pass ran: {warnings:?}"
+        );
+        assert!(!cutover_pending(path).expect("pending"));
     }
 
     /// Spec: docs/specs/agent-native.md#310-store-migrations
