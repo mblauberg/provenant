@@ -21,8 +21,7 @@ fn tick_advances_due_and_cancelled_graphs_and_skips_future_and_busy_graphs()
     let cancel = CancelToken::new();
     let budget = WaitBudget::cli(clock.mono_now(), 10)?;
     let future = now
-        .checked_add(provenant_core::DurationMicros::from_seconds(3600)?)
-        .ok_or("future wake")?;
+        .checked_add(provenant_core::DurationMicros::from_seconds(3600)?)?;
     for id in ["a-busy", "b-due", "c-future", "d-cancelled"] {
         let document: graph::GraphDocument = serde_json::from_value(serde_json::json!({
             "schema_version":1, "graph_id":id,
