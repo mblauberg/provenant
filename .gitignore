@@ -41,3 +41,6 @@ target/
 
 # Lane notes are scratch; they must never be committed.
 /scratchpad/
+
+# Quality atlas output (scripts/quality-audit).
+/.local-tools/

@@ -82,7 +82,10 @@ unrelated failures). Record which axis changed the outcome.
 `ci-status` and always exits 0: `scripts/assertion-diff` flags weakened
 assertions (a noisy line heuristic), the stress run repeats added or changed
 tests, and `scripts/run-mutants` mutates diffs nightly and on PRs labelled
-`mutants`.
+`mutants`. `scripts/quality-audit` is an advisory quality atlas (complexity,
+change coupling, dependency cycles and instability) for planning a refactor or
+checking a change; it gates nothing, and [MAINTAINING.md](../../MAINTAINING.md)
+describes its output.
 
 Quarantine a flaky test in `tools/front-door/.config/quarantine.toml` only while
 it has an open issue, an owner and an expiry within 30 days. CI also reads open

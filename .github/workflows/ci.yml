@@ -330,6 +330,7 @@ jobs:
           scripts/test-verify-tier
           scripts/test-download-with-retry
           scripts/test-check-generated
+          scripts/test-quality-audit
       - name: Check CI suite wiring
         run: '"$RUNNER_TEMP/harness-venv/bin/python" scripts/check-ci-suites'
       - name: Test native inventory evidence

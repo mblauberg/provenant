@@ -1,0 +1,2274 @@
+#!/usr/bin/env python3
+"""Quality atlas: where the Rust code is complex, changing together and tangled.
+
+Advisory only: nothing gates on this, and a number here is a prompt to read the
+code, not a verdict. The measures are defined beside their implementation:
+
+- ``analyse_rust``: function metrics from a token scan (cyclomatic, cognitive,
+  nesting, iteration depth, growth patterns) and module references.
+- ``parse_history``: change frequency and change coupling from one
+  ``git log --numstat`` pass.
+- ``build_dependency_graph``: the crate and module graph, its cycles and each
+  node's instability.
+- ``create_atlas`` / ``create_comparison``: the whole-tree atlas and the
+  function-by-function change report.
+
+Scope comes from ``tools/front-door/workspace-policy.json``, the same file the
+line-ceiling policy test reads: production Rust is everything under its source
+roots that its test-source patterns do not name.
+
+    scripts/quality-audit                      whole tree -> .local-tools/quality/
+    scripts/quality-audit --path PREFIX        narrow to path prefixes (repeatable)
+    scripts/quality-audit --compare [BASE]     what the working tree changed
+    scripts/quality-audit --compare --head REF what a commit changed
+
+The atlas writes ``audit.md`` (the top of each ranking, also printed),
+``atlas.json`` (the summary, small enough to load whole) and one JSON Lines file
+per detail set (functions, files, edges, coupling). Nothing here is a gate.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import posixpath
+import re
+import subprocess
+import sys
+import tomllib
+from bisect import bisect_right
+from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path, PurePosixPath
+from typing import NamedTuple
+
+ROOT = Path(__file__).resolve().parent.parent
+SCHEMA_VERSION = 1
+FRONT_DOOR = "tools/front-door"
+POLICY_PATH = f"{FRONT_DOOR}/workspace-policy.json"
+DEFAULT_OUTPUT_DIR = ".local-tools/quality"
+DEFAULT_SINCE = "90 days ago"
+DEFAULT_TOP = 25
+
+# History measures. A commit touching more files than the sweep limit is a
+# rename, codemod or format and says nothing about coupling, so it adds
+# revisions but no pairs.
+MAX_COUPLING_FILES = 30
+MIN_SHARED_COMMITS = 5
+MIN_COUPLING_DEGREE = 0.3
+COUPLING_LIMIT = 300
+
+# A new function at this cognitive complexity or more is reported as harder to
+# change by a comparison.
+NEW_FUNCTION_COGNITIVE = 10
+
+GROWTH_PATTERNS = (
+    {
+        "id": "linear-search-in-loop",
+        "title": "Linear search inside a loop",
+        "why": (
+            "A find, any, all or position over a collection inside another "
+            "iteration costs O(n*m)."
+        ),
+        "fix": (
+            "Index the searched collection once (a map or set keyed by the "
+            "looked-up value) outside the loop."
+        ),
+    },
+    {
+        "id": "front-shift-in-loop",
+        "title": "Front insert or remove inside a loop",
+        "why": "Vec::remove(0) and Vec::insert(0, _) shift every element, so a loop of them is O(n^2).",
+        "fix": "Use a VecDeque, iterate in reverse, or drain once.",
+    },
+)
+PATTERN_IDS = tuple(pattern["id"] for pattern in GROWTH_PATTERNS)
+
+
+# ---------------------------------------------------------------------------
+# Policy scope
+# ---------------------------------------------------------------------------
+
+
+def load_scope(root: Path = ROOT) -> dict:
+    """The shared scope definition from workspace-policy.json.
+
+    Fails on a missing or mistyped key, as the line-ceiling policy test does,
+    so a policy edit cannot quietly shrink the scope.
+    """
+    scope = json.loads((root / POLICY_PATH).read_text(encoding="utf-8"))["scope"]
+    lists = ("source_roots", "test_path_component_exact", "test_path_component_suffix",
+             "test_stem_exact", "test_stem_prefix", "test_stem_suffix")
+    for key in lists:
+        value = scope.get(key)
+        if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+            raise SystemExit(f"{POLICY_PATH}: scope.{key} must be a list of strings")
+    if not isinstance(scope.get("rust_extension"), str):
+        raise SystemExit(f"{POLICY_PATH}: scope.rust_extension must be a string")
+    if not scope.get("source_roots"):
+        raise SystemExit(f"{POLICY_PATH}: scope.source_roots is missing or empty")
+    base = (root / POLICY_PATH).parent
+    missing = [item for item in scope["source_roots"] if not (base / item).exists()]
+    if missing:
+        raise SystemExit(f"{POLICY_PATH}: source roots do not exist: {', '.join(missing)}")
+    return scope
+
+
+def _matches(value: str, exact: list[str], prefix: list[str], suffix: list[str]) -> bool:
+    return (
+        value in exact
+        or any(value.startswith(item) for item in prefix)
+        or any(value.endswith(item) for item in suffix)
+    )
+
+
+def is_test_source(name: str, scope: dict | None = None) -> bool:
+    """Whether a front-door-relative path is test code, by the shared policy.
+
+    Mirrors the line-ceiling policy's rule: a test path component (``tests`` or
+    a ``*_tests`` directory) or a test stem (``tests``, ``tests_*``, ``*_test``,
+    ``*_tests``, ``*-fixtures``).
+    """
+    scope = scope or load_scope()
+    path = PurePosixPath(name.replace("\\", "/").removeprefix("./"))
+    parent = any(
+        _matches(
+            part,
+            scope["test_path_component_exact"],
+            [],
+            scope["test_path_component_suffix"],
+        )
+        for part in path.parent.parts
+    )
+    stem = _matches(
+        path.stem,
+        scope["test_stem_exact"],
+        scope["test_stem_prefix"],
+        scope["test_stem_suffix"],
+    )
+    return parent or stem
+
+
+def front_door_relative(path: str) -> str:
+    prefix = f"{FRONT_DOOR}/"
+    return path[len(prefix) :] if path.startswith(prefix) else path
+
+
+def in_audit_scope(path: str, prefixes: tuple[str, ...] = (), scope: dict | None = None) -> bool:
+    """Whether a repository path is production Rust in the shared scope."""
+    scope = scope or load_scope()
+    if not path.startswith(f"{FRONT_DOOR}/"):
+        return False
+    relative = front_door_relative(path)
+    if not relative.endswith(f".{scope['rust_extension']}"):
+        return False
+    if not any(
+        relative == root or relative.startswith(f"{root.rstrip('/')}/")
+        for root in scope["source_roots"]
+    ):
+        return False
+    if is_test_source(relative, scope):
+        return False
+    return not prefixes or any(
+        path == prefix or path.startswith(f"{prefix.rstrip('/')}/") for prefix in prefixes
+    )
+
+
+def source_roots(root: Path = ROOT) -> list[Path]:
+    return [root / FRONT_DOOR / item for item in load_scope(root)["source_roots"]]
+
+
+def tracked_sources(root: Path = ROOT, prefixes: tuple[str, ...] = ()) -> list[str]:
+    """Production Rust files under the shared scope, repository-relative."""
+    scope = load_scope(root)
+    extension = scope["rust_extension"]
+    found: set[str] = set()
+    for base in source_roots(root):
+        if base.is_file():
+            found.add(base.relative_to(root).as_posix())
+        elif base.is_dir():
+            for path in base.rglob(f"*.{extension}"):
+                if path.is_file():
+                    found.add(path.relative_to(root).as_posix())
+    return sorted(
+        path for path in found if in_audit_scope(path, prefixes, scope)
+    )
+
+
+# ---------------------------------------------------------------------------
+# Rust tokenizer
+# ---------------------------------------------------------------------------
+
+
+class Token(NamedTuple):
+    kind: str
+    value: str
+    start: int
+
+
+_PUNCTUATION = (
+    "::",
+    "=>",
+    "->",
+    "&&",
+    "||",
+    "..",
+    "==",
+    "!=",
+    "<=",
+    ">=",
+    "+=",
+    "-=",
+)
+_TOKEN = re.compile(
+    r"""
+      (?P<space>\s+)
+    | (?P<line_comment>//[^\n]*)
+    | (?P<block_comment>/\*)
+    | (?P<string>")
+    | (?P<quote>')
+    | (?P<ident>[A-Za-z_\u0080-\U0010ffff][A-Za-z0-9_\u0080-\U0010ffff]*)
+    | (?P<number>[0-9][A-Za-z0-9_]*(?:\.[0-9][A-Za-z0-9_]*)*)
+    | (?P<punct>::|=>|->|&&|\|\||\.\.|==|!=|<=|>=|\+=|-=|[^\s])
+    """,
+    re.VERBOSE,
+)
+_STRING = re.compile(r'"(?:\\.|[^"\\])*"', re.S)
+
+
+def _is_ident_start(character: str) -> bool:
+    return character == "_" or character.isalpha() or ord(character) > 127
+
+
+def _end_of_ident(source: str, index: int) -> int:
+    while index < len(source) and (
+        source[index].isalnum() or source[index] == "_" or ord(source[index]) > 127
+    ):
+        index += 1
+    return index
+
+
+def _raw_string_end(source: str, index: int) -> int:
+    hashes = 0
+    cursor = index
+    while cursor < len(source) and source[cursor] == "#":
+        hashes += 1
+        cursor += 1
+    if cursor >= len(source) or source[cursor] != '"':
+        return -1
+    close = '"' + "#" * hashes
+    end = source.find(close, cursor + 1)
+    return len(source) if end == -1 else end + len(close)
+
+
+def _block_comment_end(source: str, index: int) -> int:
+    depth = 1
+    cursor = index + 2
+    while cursor < len(source) and depth:
+        if source.startswith("/*", cursor):
+            depth += 1
+            cursor += 2
+        elif source.startswith("*/", cursor):
+            depth -= 1
+            cursor += 2
+        else:
+            cursor += 1
+    return cursor
+
+
+def _char_end(source: str, index: int) -> int:
+    """The index after a char literal at ``index``, or -1 for a lifetime."""
+    if index + 1 < len(source) and source[index + 1] == "\\":
+        end = source.find("'", index + 3)
+        return -1 if end == -1 else end + 1
+    if index + 2 < len(source) and source[index + 2] == "'":
+        return index + 3
+    return -1
+
+
+def tokenize_rust(source: str) -> list[Token]:
+    """Tokens of a Rust source; comments, strings, chars and lifetimes are one token."""
+    tokens: list[Token] = []
+    position = 0
+    length = len(source)
+    while position < length:
+        match = _TOKEN.match(source, position)
+        if match is None:  # pragma: no cover - the punct fallback matches anything
+            position += 1
+            continue
+        kind = match.lastgroup or ""
+        value = match.group()
+        start = position
+        if kind in ("space", "line_comment"):
+            position = match.end()
+            continue
+        if kind == "block_comment":
+            position = _block_comment_end(source, position)
+            continue
+        if kind == "string":
+            end = _STRING.match(source, position)
+            tokens.append(Token("literal", '""', start))
+            position = end.end() if end else length
+            continue
+        if kind == "quote":
+            end = _char_end(source, position)
+            if end > 0:
+                tokens.append(Token("literal", "''", start))
+                position = end
+            else:
+                cursor = _end_of_ident(source, position + 1)
+                tokens.append(Token("lifetime", source[position:cursor], start))
+                position = cursor
+            continue
+        if kind == "ident":
+            cursor = match.end()
+            if value in ("r", "br", "cr") and cursor < length and source[cursor] in '"#':
+                end = _raw_string_end(source, cursor)
+                if end != -1:
+                    tokens.append(Token("literal", '""', start))
+                    position = end
+                    continue
+                if value == "r" and source[cursor] == "#" and cursor + 1 < length and _is_ident_start(
+                    source[cursor + 1]
+                ):
+                    name_end = _end_of_ident(source, cursor + 1)
+                    tokens.append(Token("id", source[cursor + 1 : name_end], start))
+                    position = name_end
+                    continue
+            if value in ("b", "c") and cursor < length and source[cursor] == '"':
+                end = _STRING.match(source, cursor)
+                tokens.append(Token("literal", '""', start))
+                position = end.end() if end else length
+                continue
+            if value == "b" and cursor < length and source[cursor] == "'":
+                if cursor + 1 < length and source[cursor + 1] == "\\":
+                    quote = source.find("'", cursor + 3)
+                    end = quote + 1 if quote != -1 else cursor + 1
+                else:
+                    end = cursor + 3
+                tokens.append(Token("literal", "''", start))
+                position = min(end, length)
+                continue
+            tokens.append(Token("id", value, start))
+            position = cursor
+            continue
+        if kind == "number":
+            tokens.append(Token("literal", value, start))
+            position = match.end()
+            continue
+        tokens.append(Token("punct", value, start))
+        position = match.end()
+    return tokens
+
+
+# ---------------------------------------------------------------------------
+# Rust items, metrics and references
+# ---------------------------------------------------------------------------
+
+_ITERATING_ADAPTERS = frozenset(
+    {
+        "map",
+        "for_each",
+        "try_for_each",
+        "filter",
+        "filter_map",
+        "flat_map",
+        "fold",
+        "try_fold",
+        "any",
+        "all",
+        "find",
+        "find_map",
+        "position",
+        "take_while",
+        "skip_while",
+        "map_while",
+        "scan",
+        "inspect",
+        "partition",
+        "max_by_key",
+        "min_by_key",
+        "max_by",
+        "min_by",
+        "sort_by",
+        "sort_by_key",
+        "sort_unstable_by",
+        "sort_unstable_by_key",
+        "retain",
+    }
+)
+_LINEAR_SEARCH_ADAPTERS = frozenset({"find", "position", "any", "all", "find_map"})
+_ITERATOR_SOURCES = frozenset({"iter", "into_iter", "iter_mut", "chars", "bytes", "keys", "values"})
+_OPERAND_KEYWORDS = frozenset(
+    {
+        "move",
+        "return",
+        "in",
+        "if",
+        "while",
+        "match",
+        "let",
+        "mut",
+        "else",
+        "break",
+        "async",
+        "yield",
+    }
+)
+_IMPL_TYPE_CONTEXT = frozenset({"(", ",", "<", ":", "&"})
+_RELATIVE_PATH_HEADS = frozenset({"self", "Self", "super"})
+_NESTING = {"<": 1, "(": 1, "[": 1, ">": -1, ")": -1, "]": -1}
+_SELF_TYPE_QUALIFIERS = frozenset({"dyn", "mut", "impl"})
+_MODIFIERS = frozenset(
+    {"pub", "async", "const", "unsafe", "extern", "default", "crate", "in", "self", "super"}
+)
+
+
+def line_starts(source: str) -> list[int]:
+    return [0] + [index + 1 for index, character in enumerate(source) if character == "\n"]
+
+
+def line_at(starts: list[int], offset: int) -> int:
+    return bisect_right(starts, offset)
+
+
+def closing(tokens: list[Token], open_index: int) -> int:
+    pairs = {"{": "}", "(": ")", "[": "]"}
+    want = pairs.get(tokens[open_index].value)
+    if want is None:
+        return len(tokens) - 1
+    depth = 0
+    for index in range(open_index, len(tokens)):
+        token = tokens[index]
+        if token.kind != "punct":
+            continue
+        if token.value == tokens[open_index].value:
+            depth += 1
+        elif token.value == want:
+            depth -= 1
+            if depth == 0:
+                return index
+    return len(tokens) - 1
+
+
+def outermost(tokens: list[Token], start: int, stop: set[str]) -> tuple[list[int], int]:
+    indices: list[int] = []
+    depth = 0
+    for index in range(start, len(tokens)):
+        step = _NESTING.get(tokens[index].value, 0)
+        depth += step
+        if step != 0 or depth != 0:
+            continue
+        if tokens[index].value in stop:
+            return indices, index
+        indices.append(index)
+    return indices, len(tokens)
+
+
+def preceding_attributes(tokens: list[Token], index: int) -> list[list[str]]:
+    attributes: list[list[str]] = []
+    cursor = index - 1
+    while cursor >= 0:
+        token = tokens[cursor]
+        if token.kind == "id" and token.value in _MODIFIERS:
+            cursor -= 1
+        elif token.kind == "literal":
+            cursor -= 1
+        elif token.value == ")":
+            depth = 0
+            while cursor >= 0:
+                if tokens[cursor].value == ")":
+                    depth += 1
+                elif tokens[cursor].value == "(":
+                    depth -= 1
+                    if depth == 0:
+                        break
+                cursor -= 1
+            cursor -= 1
+        elif token.value == "]":
+            depth = 0
+            start = cursor
+            while start >= 0:
+                if tokens[start].value == "]":
+                    depth += 1
+                elif tokens[start].value == "[":
+                    depth -= 1
+                    if depth == 0:
+                        break
+                start -= 1
+            if start - 1 < 0 or tokens[start - 1].value != "#":
+                break
+            attributes.append([item.value for item in tokens[start + 1 : cursor]])
+            cursor = start - 2
+        else:
+            break
+    return attributes
+
+
+def cfg_requires_test(values: list[str], at: int) -> tuple[bool, int]:
+    head = values[at]
+    if at + 1 < len(values) and values[at + 1] == "=":
+        return False, at + 3
+    if at + 1 >= len(values) or values[at + 1] != "(":
+        return head == "test", at + 1
+    cursor = at + 2
+    members: list[bool] = []
+    while cursor < len(values) and values[cursor] != ")":
+        requires, after = cfg_requires_test(values, cursor)
+        members.append(requires)
+        cursor = after + 1 if after < len(values) and values[after] == "," else after
+    if head == "all":
+        requires = any(members)
+    elif head == "any":
+        requires = bool(members) and all(members)
+    else:
+        requires = False
+    return requires, cursor + 1
+
+
+def is_test_attribute(attributes: list[list[str]]) -> bool:
+    for values in attributes:
+        path_end = next(
+            (index for index, value in enumerate(values) if value in ("(", "=")), -1
+        )
+        path = values if path_end == -1 else values[:path_end]
+        if path and path[-1] == "test":
+            return True
+        if (
+            len(path) == 1
+            and path[0] == "cfg"
+            and len(values) > 1
+            and values[1] == "("
+            and cfg_requires_test(["all", *values[1:]], 0)[0]
+        ):
+            return True
+    return False
+
+
+def header_name(tokens: list[Token], start: int) -> str:
+    indices, _ = outermost(tokens, start + 1, {"{", ";", "where"})
+    split = -1
+    for position, index in enumerate(indices):
+        if tokens[index].value == "for" and (
+            index + 1 >= len(tokens) or tokens[index + 1].value != "<"
+        ):
+            split = position
+            break
+    name = None
+    for index in indices[split + 1 :]:
+        if tokens[index].kind == "id" and tokens[index].value not in _SELF_TYPE_QUALIFIERS:
+            name = index
+    return "<impl>" if name is None else tokens[name].value
+
+
+@dataclass(slots=True)
+class Scope:
+    name: str
+    start: int
+    close: int
+    test: bool
+
+
+@dataclass(slots=True)
+class Item:
+    own: str
+    owner: str
+    start: int
+    open: int
+    close: int
+    params: int
+    test: bool
+
+
+def type_scope(tokens: list[Token], index: int, outer: Scope | None) -> Scope | None:
+    keyword = tokens[index].value
+    if keyword not in ("impl", "trait"):
+        return None
+    if index and tokens[index - 1].value == "->":
+        return None
+    if keyword == "impl" and index and tokens[index - 1].value in _IMPL_TYPE_CONTEXT:
+        return None
+    open_index = outermost(tokens, index + 1, {"{", ";"})[1]
+    if open_index >= len(tokens) or tokens[open_index].value != "{":
+        return None
+    if keyword == "impl":
+        name = header_name(tokens, index)
+    else:
+        name = tokens[index + 1].value if index + 1 < len(tokens) and tokens[index + 1].kind == "id" else "<trait>"
+    return Scope(name, index, closing(tokens, open_index), outer.test if outer else False)
+
+
+def module_scope(tokens: list[Token], index: int, outer: Scope | None) -> Scope | None:
+    if (
+        tokens[index].value != "mod"
+        or index + 2 >= len(tokens)
+        or tokens[index + 1].kind != "id"
+        or tokens[index + 2].value != "{"
+    ):
+        return None
+    test = is_test_attribute(preceding_attributes(tokens, index)) or bool(outer and outer.test)
+    return Scope("", index, closing(tokens, index + 2), test)
+
+
+def test_module_declaration(tokens: list[Token], index: int, outer: Scope | None) -> str | None:
+    if (
+        tokens[index].value != "mod"
+        or index + 2 >= len(tokens)
+        or tokens[index + 1].kind != "id"
+        or tokens[index + 2].value != ";"
+    ):
+        return None
+    if (outer and outer.test) or is_test_attribute(preceding_attributes(tokens, index)):
+        return tokens[index + 1].value
+    return None
+
+
+def signature_end(tokens: list[Token], start: int) -> tuple[int, int]:
+    depth = 0
+    params_open = -1
+    end = start
+    while end < len(tokens):
+        value = tokens[end].value
+        if value in ("(", "["):
+            if value == "(" and depth == 0 and params_open == -1:
+                params_open = end
+            depth += 1
+        elif value in (")", "]"):
+            depth -= 1
+        elif depth == 0 and value in ("{", ";"):
+            break
+        end += 1
+    return end, params_open
+
+
+def count_params(tokens: list[Token], params_open: int) -> int:
+    params_close = closing(tokens, params_open)
+    level = 0
+    current: list[str] = []
+    groups: list[list[str]] = []
+    for index in range(params_open + 1, params_close):
+        value = tokens[index].value
+        if value in ("(", "[", "<", "{"):
+            level += 1
+        elif value in (")", "]", ">", "}"):
+            level -= 1
+        if level == 0 and value == ",":
+            groups.append(current)
+            current = []
+        else:
+            current.append(value)
+    if current:
+        groups.append(current)
+
+    def receiver(group: list[str]) -> bool:
+        at = group.index("self") if "self" in group else -1
+        return at != -1 and at < 3
+
+    return len([group for group in groups if not receiver(group)])
+
+
+def fn_item(tokens: list[Token], index: int, scope: Scope | None) -> Item | None:
+    if (
+        tokens[index].value != "fn"
+        or index + 1 >= len(tokens)
+        or tokens[index + 1].kind != "id"
+    ):
+        return None
+    open_index, params_open = signature_end(tokens, index + 2)
+    if open_index >= len(tokens) or tokens[open_index].value != "{":
+        return None
+    return Item(
+        tokens[index + 1].value,
+        scope.name if scope else "",
+        index,
+        open_index,
+        closing(tokens, open_index),
+        0 if params_open == -1 else count_params(tokens, params_open),
+        (scope.test if scope else False) or is_test_attribute(preceding_attributes(tokens, index)),
+    )
+
+
+def scan_items(tokens: list[Token]) -> tuple[list[Item], list[Scope], list[str]]:
+    open_scopes: list[Scope] = []
+    scopes: list[Scope] = []
+    items: list[Item] = []
+    test_modules: list[str] = []
+    for index in range(len(tokens)):
+        while open_scopes and index > open_scopes[-1].close:
+            open_scopes.pop()
+        if tokens[index].kind != "id":
+            continue
+        outer = open_scopes[-1] if open_scopes else None
+        scope = type_scope(tokens, index, outer) or module_scope(tokens, index, outer)
+        if scope:
+            open_scopes.append(scope)
+            scopes.append(scope)
+            continue
+        item = fn_item(tokens, index, outer)
+        if item:
+            items.append(item)
+        else:
+            declaration = test_module_declaration(tokens, index, outer)
+            if declaration:
+                test_modules.append(declaration)
+    return items, scopes, test_modules
+
+
+def test_mask(length: int, scopes: list[Scope], items: list[Item]) -> bytearray:
+    mask = bytearray(length)
+    for span in (*scopes, *items):
+        if span.test:
+            mask[span.start : span.close + 1] = b"\x01" * (span.close + 1 - span.start)
+    return mask
+
+
+def enclosing_items(items: list[Item]) -> list[int]:
+    open_items: list[int] = []
+    parents: list[int] = []
+    for index, item in enumerate(items):
+        while open_items:
+            top = items[open_items[-1]]
+            if top.open < item.start and top.close > item.close:
+                break
+            open_items.pop()
+        parents.append(open_items[-1] if open_items else -1)
+        open_items.append(index)
+    return parents
+
+
+def qualified_name(item: Item) -> str:
+    return f"{item.owner}::{item.own}" if item.owner else item.own
+
+
+class BodyWalk:
+    """One function body being measured."""
+
+    __slots__ = (
+        "tokens",
+        "start",
+        "frame",
+        "stack",
+        "pending",
+        "nesting",
+        "iter_depth",
+        "last_logical",
+    )
+
+    def __init__(self, tokens: list[Token], start: int, frame: dict):
+        self.tokens = tokens
+        self.start = start
+        self.frame = frame
+        self.stack: list[dict] = []
+        self.pending: list[dict] = []
+        self.nesting = 0
+        self.iter_depth = 0
+        self.last_logical = ""
+
+    def reach(self, depth: int) -> None:
+        if depth > self.frame["iterationDepth"]:
+            self.frame["iterationDepth"] = depth
+
+    def hit(self, pattern_id: str, token: Token) -> None:
+        for pattern in self.frame["patterns"]:
+            if pattern["id"] == pattern_id:
+                pattern["count"] += 1
+                return
+        self.frame["patterns"].append({"id": pattern_id, "start": token.start, "count": 1})
+
+    def expect(self, iterate: bool, guard: bool = False) -> None:
+        entry = {"depth": len(self.stack), "iterate": iterate}
+        if guard:
+            entry["guard"] = True
+        self.pending.append(entry)
+
+    def claim(self) -> dict | None:
+        for position in range(len(self.pending) - 1, -1, -1):
+            if self.pending[position]["depth"] == len(self.stack):
+                return self.pending.pop(position)
+        return None
+
+    def open(self, nest: bool, iterate: bool) -> None:
+        self.stack.append({"nest": nest, "iterate": iterate})
+        if nest:
+            self.nesting += 1
+        if iterate:
+            self.iter_depth += 1
+        if self.nesting > self.frame["nesting"]:
+            self.frame["nesting"] = self.nesting
+
+    def close(self) -> None:
+        group = self.stack.pop() if self.stack else None
+        if group and group["nest"]:
+            self.nesting -= 1
+        if group and group["iterate"]:
+            self.iter_depth -= 1
+        self.pending = [entry for entry in self.pending if entry["depth"] <= len(self.stack)]
+        self.last_logical = ""
+
+
+def _loop_keyword(walk: BodyWalk, _index: int) -> None:
+    walk.frame["cyclomatic"] += 1
+    walk.frame["cognitive"] += 1 + walk.nesting
+    walk.reach(walk.iter_depth + 1)
+    walk.expect(True)
+
+
+def _labelled_jump(walk: BodyWalk, index: int) -> None:
+    if index + 1 < len(walk.tokens) and walk.tokens[index + 1].kind == "lifetime":
+        walk.frame["cognitive"] += 1
+
+
+def _reads_iterator_source(tokens: list[Token], index: int, start: int) -> bool:
+    for back in range(index - 3, max(start, index - 14) - 1, -1):
+        candidate = tokens[back]
+        if candidate.value in (";", "{", "}"):
+            return False
+        if candidate.kind == "id" and candidate.value in _ITERATOR_SOURCES:
+            return True
+    return False
+
+
+def _is_front_shift(tokens: list[Token], index: int, method: str) -> bool:
+    if index + 1 >= len(tokens) or tokens[index + 1].value != "0":
+        return False
+    after = tokens[index + 2].value if index + 2 < len(tokens) else None
+    return (method == "remove" and after == ")") or (method == "insert" and after == ",")
+
+
+def _open_call(walk: BodyWalk, index: int) -> None:
+    tokens = walk.tokens
+    following = tokens[index + 1].value if index + 1 < len(tokens) else None
+    previous = tokens[index - 1] if index else None
+    closure = following in ("|", "||", "move")
+    method = (
+        previous.value
+        if previous is not None
+        and previous.kind == "id"
+        and index >= 2
+        and tokens[index - 2].value == "."
+        else ""
+    )
+    if method in _ITERATING_ADAPTERS or method in _LINEAR_SEARCH_ADAPTERS:
+        walk.reach(walk.iter_depth + 1)
+        if (
+            walk.iter_depth > 0
+            and method in _LINEAR_SEARCH_ADAPTERS
+            and _reads_iterator_source(tokens, index, walk.start)
+        ):
+            walk.hit("linear-search-in-loop", tokens[index])
+    if walk.iter_depth > 0 and _is_front_shift(tokens, index, method):
+        walk.hit("front-shift-in-loop", tokens[index])
+    walk.open(closure, closure and method in _ITERATING_ADAPTERS)
+
+
+def _is_operator_position(previous: Token | None) -> bool:
+    if previous is None:
+        return False
+    if previous.kind in ("literal", "lifetime"):
+        return True
+    if previous.kind == "id":
+        return previous.value not in _OPERAND_KEYWORDS
+    return previous.value in (")", "]", "?")
+
+
+def _logical_operator(walk: BodyWalk, index: int) -> None:
+    value = walk.tokens[index].value
+    if not _is_operator_position(walk.tokens[index - 1] if index else None):
+        return
+    walk.frame["cyclomatic"] += 1
+    if walk.last_logical != value:
+        walk.frame["cognitive"] += 1
+    walk.last_logical = value
+
+
+def _keyword_if(walk: BodyWalk, index: int) -> None:
+    walk.frame["cyclomatic"] += 1
+    if index == 0 or walk.tokens[index - 1].value != "else":
+        walk.frame["cognitive"] += 1 + walk.nesting
+    walk.expect(False, guard=True)
+
+
+def _keyword_else(walk: BodyWalk, index: int) -> None:
+    walk.frame["cognitive"] += 1
+    if index + 1 < len(walk.tokens) and walk.tokens[index + 1].value == "{":
+        walk.expect(False)
+
+
+def _keyword_match(walk: BodyWalk, _index: int) -> None:
+    walk.frame["cognitive"] += 1 + walk.nesting
+    walk.frame["cyclomatic"] -= 1
+    walk.expect(False)
+
+
+def _keyword_for(walk: BodyWalk, index: int) -> None:
+    if index + 1 >= len(walk.tokens) or walk.tokens[index + 1].value != "<":
+        _loop_keyword(walk, index)
+
+
+_KEYWORD_RULES = {
+    "if": _keyword_if,
+    "else": _keyword_else,
+    "match": _keyword_match,
+    "for": _keyword_for,
+    "while": _loop_keyword,
+    "loop": _loop_keyword,
+    "break": _labelled_jump,
+    "continue": _labelled_jump,
+}
+
+
+def _punct_arrow(walk: BodyWalk, _index: int) -> None:
+    walk.frame["cyclomatic"] += 1
+    walk.last_logical = ""
+    walk.pending = [
+        entry
+        for entry in walk.pending
+        if not (entry["depth"] == len(walk.stack) and entry.get("guard"))
+    ]
+
+
+def _punct_open_brace(walk: BodyWalk, _index: int) -> None:
+    entry = walk.claim()
+    walk.open(bool(entry), bool(entry and entry["iterate"]))
+    walk.last_logical = ""
+
+
+def _punct_open_paren(walk: BodyWalk, index: int) -> None:
+    _open_call(walk, index)
+
+
+def _punct_open_bracket(walk: BodyWalk, _index: int) -> None:
+    walk.open(False, False)
+
+
+def _punct_close(walk: BodyWalk, _index: int) -> None:
+    walk.close()
+
+
+def _punct_reset(walk: BodyWalk, _index: int) -> None:
+    walk.last_logical = ""
+
+
+_PUNCTUATION_RULES = {
+    "=>": _punct_arrow,
+    "&&": _logical_operator,
+    "||": _logical_operator,
+    ";": _punct_reset,
+    ",": _punct_reset,
+    "{": _punct_open_brace,
+    "(": _punct_open_paren,
+    "[": _punct_open_bracket,
+    "}": _punct_close,
+    ")": _punct_close,
+    "]": _punct_close,
+}
+
+
+def measure(
+    tokens: list[Token],
+    start: int,
+    end: int,
+    skip: dict[int, int],
+    frame: dict,
+) -> None:
+    walk = BodyWalk(tokens, start, frame)
+    index = start
+    while index <= end:
+        jump = skip.get(index)
+        if jump is not None:
+            index = jump + 1
+            continue
+        token = tokens[index]
+        if token.kind == "id":
+            rule = _KEYWORD_RULES.get(token.value)
+        elif token.kind == "punct":
+            rule = _PUNCTUATION_RULES.get(token.value)
+        else:
+            rule = None
+        if rule is not None:
+            rule(walk, index)
+        index += 1
+
+
+def function_metrics(
+    tokens: list[Token],
+    starts: list[int],
+    item: Item,
+    parent: Item | None,
+    nested: list[Item],
+) -> dict:
+    line = line_at(starts, tokens[item.start].start)
+    end_line = line_at(starts, tokens[item.close].start)
+    frame = {
+        "name": f"{qualified_name(parent)} \u203a {item.own}" if parent else qualified_name(item),
+        "line": line,
+        "endLine": end_line,
+        "lines": end_line - line + 1,
+        "params": item.params,
+        "cyclomatic": 1,
+        "cognitive": 0,
+        "nesting": 0,
+        "iterationDepth": 0,
+        "patterns": [],
+        "test": item.test,
+    }
+    skip = {other.start: other.close for other in nested}
+    measure(tokens, item.open + 1, item.close - 1, skip, frame)
+    frame["patterns"] = [
+        {"id": pattern["id"], "line": line_at(starts, pattern["start"]), "count": pattern["count"]}
+        for pattern in frame["patterns"]
+    ]
+    return frame
+
+
+def _starts_path(tokens: list[Token], index: int) -> bool:
+    before = tokens[index - 1].value if index else None
+    return (
+        index + 2 < len(tokens)
+        and tokens[index + 1].value == "::"
+        and before not in ("::", ".")
+        and tokens[index + 2].value != "<"
+    )
+
+
+def _add_crate_modules(tokens: list[Token], index: int, crate_modules: set[str]) -> None:
+    if index + 2 >= len(tokens):
+        return
+    after = tokens[index + 2]
+    if after.kind == "id":
+        crate_modules.add(after.value)
+    if after.value != "{":
+        return
+    end = closing(tokens, index + 2)
+    depth = 0
+    for position in range(index + 2, end):
+        value = tokens[position].value
+        if value == "{":
+            depth += 1
+        elif value == "}":
+            depth -= 1
+        elif (
+            depth == 1
+            and tokens[position].kind == "id"
+            and tokens[position - 1].value in (",", "{")
+        ):
+            crate_modules.add(value)
+
+
+def _use_depth_after(depth: int, value: str) -> int:
+    if value == "{":
+        return depth + 1
+    if value == "}":
+        return depth - 1
+    return -1 if value == ";" else depth
+
+
+def scan_references(tokens: list[Token], test: bytearray) -> dict:
+    crate_modules: set[str] = set()
+    roots: set[str] = set()
+    use_depth = -1
+    for index, token in enumerate(tokens):
+        if use_depth >= 0:
+            use_depth = _use_depth_after(use_depth, token.value)
+        if token.kind != "id" or test[index]:
+            continue
+        if token.value == "use" and (index == 0 or tokens[index - 1].value != "::"):
+            use_depth = 0
+        if use_depth > 0 or not _starts_path(tokens, index):
+            continue
+        if token.value == "crate":
+            _add_crate_modules(tokens, index, crate_modules)
+        elif token.value not in _RELATIVE_PATH_HEADS:
+            roots.add(token.value)
+    return {"crateModules": sorted(crate_modules), "roots": sorted(roots)}
+
+
+def _included_paths(source: str, tokens: list[Token], test: bytearray) -> list[str]:
+    paths: set[str] = set()
+    for index in range(len(tokens) - 4):
+        if (
+            test[index]
+            or tokens[index].value != "include"
+            or tokens[index + 1].value != "!"
+            or tokens[index + 2].value != "("
+            or tokens[index + 4].value != ")"
+        ):
+            continue
+        literal = tokens[index + 3]
+        if literal.kind != "literal" or source[literal.start] != '"':
+            continue
+        end = _STRING.match(source, literal.start)
+        if end:
+            paths.add(source[literal.start + 1 : end.end() - 1])
+    return sorted(paths)
+
+
+def analyse_rust(source: str) -> dict:
+    """Functions, references, out-of-line test modules and line count of one source."""
+    starts = line_starts(source)
+    tokens = tokenize_rust(source)
+    items, scopes, test_modules = scan_items(tokens)
+    test = test_mask(len(tokens), scopes, items)
+    parents = enclosing_items(items)
+    nested: list[list[Item]] = [[] for _ in items]
+    for index, parent in enumerate(parents):
+        if parent != -1:
+            nested[parent].append(items[index])
+    functions = [
+        function_metrics(tokens, starts, item, items[parents[index]] if parents[index] != -1 else None, nested[index])
+        for index, item in enumerate(items)
+    ]
+    functions.sort(key=lambda function: function["line"])
+    references = {
+        **scan_references(tokens, test),
+        "includes": _included_paths(source, tokens, test),
+    }
+    return {
+        "functions": functions,
+        "references": references,
+        "testModules": test_modules,
+        "lines": len(starts),
+    }
+
+
+def indentation_complexity(source: str) -> int:
+    total = 0.0
+    for line in source.split("\n"):
+        if not line.strip():
+            continue
+        indent = len(line) - len(line.lstrip(" \t"))
+        total += sum(1 if character == "\t" else 0.25 for character in line[:indent])
+    return round(total)
+
+
+# ---------------------------------------------------------------------------
+# Git history
+# ---------------------------------------------------------------------------
+
+
+def git(root: Path, *args: str) -> str:
+    return subprocess.run(
+        ["git", *args],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+
+
+def parse_history(
+    output: str,
+    tracked: set[str],
+    max_coupling_files: int = MAX_COUPLING_FILES,
+    min_shared: int = MIN_SHARED_COMMITS,
+    min_degree: float = MIN_COUPLING_DEGREE,
+) -> dict:
+    """Change frequency and coupling from ``git log --format=%x1e%at --numstat``."""
+    files: dict[str, dict] = {}
+    pairs: dict[tuple[str, str], int] = defaultdict(int)
+    commits = 0
+    for chunk in output.split("\x1e"):
+        lines = chunk.split("\n")
+        if not lines or not lines[0].strip():
+            continue
+        try:
+            changed_at = int(lines[0])
+        except ValueError:
+            continue
+        commits += 1
+        touched: dict[str, list[int]] = {}
+        for line in lines[1:]:
+            if not line:
+                continue
+            parts = line.split("\t", 2)
+            if len(parts) != 3:
+                continue
+            added, deleted, path = parts
+            if path not in tracked:
+                continue
+            stats = touched.setdefault(path, [0, 0])
+            stats[0] += int(added) if added.isdigit() else 0
+            stats[1] += int(deleted) if deleted.isdigit() else 0
+        for path, (added, deleted) in touched.items():
+            entry = files.get(path)
+            if entry is None:
+                files[path] = {
+                    "revisions": 1,
+                    "lastChanged": changed_at,
+                    "added": added,
+                    "deleted": deleted,
+                }
+            else:
+                entry["revisions"] += 1
+                entry["lastChanged"] = max(entry["lastChanged"], changed_at)
+                entry["added"] += added
+                entry["deleted"] += deleted
+        names = sorted(touched)
+        if len(names) < 2 or len(names) > max_coupling_files:
+            continue
+        for left in range(len(names)):
+            for right in range(left + 1, len(names)):
+                pairs[(names[left], names[right])] += 1
+    coupling = []
+    for (left, right), shared in pairs.items():
+        if shared < min_shared:
+            continue
+        mean = (
+            files.get(left, {}).get("revisions", 0) + files.get(right, {}).get("revisions", 0)
+        ) / 2
+        degree = 0 if mean == 0 else shared / mean
+        if degree < min_degree:
+            continue
+        coupling.append(
+            {
+                "a": left,
+                "b": right,
+                "shared": shared,
+                "degree": round(degree, 2),
+            }
+        )
+    coupling.sort(key=lambda pair: (-(pair["shared"] * pair["degree"]), pair["a"], pair["b"]))
+    return {"commits": commits, "files": files, "coupling": coupling}
+
+
+def read_history(root: Path, since: str, tracked: set[str], ref: str = "HEAD") -> dict:
+    output = git(
+        root,
+        "-c",
+        "core.quotePath=false",
+        "log",
+        "--no-merges",
+        "--no-renames",
+        "--numstat",
+        "--format=%x1e%at",
+        f"--since={since}",
+        ref,
+        "--",
+        *[f"{FRONT_DOOR}/{item}" for item in load_scope(root)["source_roots"]],
+    )
+    shallow = git(root, "rev-parse", "--is-shallow-repository").strip() == "true"
+    return {"since": since, "shallow": shallow, **parse_history(output, tracked)}
+
+
+# ---------------------------------------------------------------------------
+# Dependency graph
+# ---------------------------------------------------------------------------
+
+
+@dataclass(slots=True)
+class Unit:
+    dir: str
+    name: str
+    crate: str
+
+
+def workspace_units(root: Path = ROOT) -> list[Unit]:
+    units: list[Unit] = []
+    manifest = root / FRONT_DOOR / "Cargo.toml"
+    package = tomllib.loads(manifest.read_text(encoding="utf-8")).get("package", {})
+    name = package.get("name", "provenant")
+    units.append(Unit(FRONT_DOOR, name, name.replace("-", "_")))
+    for path in sorted((root / FRONT_DOOR / "crates").glob("*/Cargo.toml")):
+        data = tomllib.loads(path.read_text(encoding="utf-8"))
+        name = data.get("package", {}).get("name", path.parent.name)
+        units.append(
+            Unit(
+                path.parent.relative_to(root).as_posix(),
+                name,
+                name.replace("-", "_"),
+            )
+        )
+    return units
+
+
+def unit_of(path: str) -> str:
+    """The crate directory that owns a module path."""
+    parts = path.split("/")
+    if len(parts) >= 4 and parts[:3] == ["tools", "front-door", "crates"]:
+        return "/".join(parts[:4])
+    return FRONT_DOOR
+
+
+def module_of(path: str) -> str:
+    """The Rust module a file belongs to: ``foo.rs`` is ``foo``, ``mod.rs`` its directory."""
+    path = path.removesuffix(".rs")
+    base = posixpath.basename(path)
+    if base in ("lib", "main", "mod"):
+        return posixpath.dirname(path)
+    return path
+
+
+def cycles_of(nodes: list[str], adjacency: dict[str, list[str]]) -> list[list[str]]:
+    """Strongly connected components with more than one member (iterative Tarjan)."""
+    index = 0
+    indices: dict[str, int] = {}
+    low: dict[str, int] = {}
+    on_stack: set[str] = set()
+    stack: list[str] = []
+    components: list[list[str]] = []
+    for start in nodes:
+        if start in indices:
+            continue
+        work = [{"node": start, "next": 0}]
+        indices[start] = index
+        low[start] = index
+        index += 1
+        stack.append(start)
+        on_stack.add(start)
+        while work:
+            top = work[-1]
+            targets = adjacency.get(top["node"], [])
+            if top["next"] < len(targets):
+                target = targets[top["next"]]
+                top["next"] += 1
+                if target not in indices:
+                    indices[target] = index
+                    low[target] = index
+                    index += 1
+                    stack.append(target)
+                    on_stack.add(target)
+                    work.append({"node": target, "next": 0})
+                elif target in on_stack:
+                    low[top["node"]] = min(low[top["node"]], indices[target])
+                continue
+            work.pop()
+            if work:
+                parent = work[-1]["node"]
+                low[parent] = min(low[parent], low[top["node"]])
+            if low[top["node"]] == indices[top["node"]]:
+                component = []
+                while True:
+                    member = stack.pop()
+                    on_stack.discard(member)
+                    component.append(member)
+                    if member == top["node"]:
+                        break
+                if len(component) > 1:
+                    components.append(sorted(component))
+    components.sort(key=lambda component: (-len(component), component[0]))
+    return components
+
+
+def measure_nodes(node_ids: list[str], edges: list[dict]) -> tuple[list[dict], list[list[str]]]:
+    fan_in: dict[str, set[str]] = {node: set() for node in node_ids}
+    fan_out: dict[str, set[str]] = {node: set() for node in node_ids}
+    adjacency: dict[str, list[str]] = {node: [] for node in node_ids}
+    for edge in edges:
+        if edge["from"] in fan_out:
+            fan_out[edge["from"]].add(edge["to"])
+        if edge["to"] in fan_in:
+            fan_in[edge["to"]].add(edge["from"])
+        if edge["from"] in adjacency:
+            adjacency[edge["from"]].append(edge["to"])
+    cycles = cycles_of(node_ids, adjacency)
+    cycle_of: dict[str, int] = {}
+    for position, members in enumerate(cycles):
+        for member in members:
+            cycle_of[member] = position
+    measures = []
+    for node in node_ids:
+        incoming = len(fan_in[node])
+        outgoing = len(fan_out[node])
+        measures.append(
+            {
+                "id": node,
+                "fanIn": incoming,
+                "fanOut": outgoing,
+                "instability": round(outgoing / (incoming + outgoing), 2)
+                if incoming + outgoing
+                else 0,
+                "cycle": cycle_of.get(node),
+            }
+        )
+    return measures, cycles
+
+
+def build_dependency_graph(files: dict[str, dict], units: list[Unit]) -> dict:
+    crate_dirs = {unit.crate: unit.dir for unit in units}
+    module_unit: dict[str, str] = {
+        module_of(path): unit_of(path) for path in files
+    }
+    edge_counts: dict[tuple[str, str], int] = defaultdict(int)
+
+    def add_edge(source: str, target: str) -> None:
+        if source != target:
+            edge_counts[(source, target)] += 1
+
+    for path, references in files.items():
+        source = module_of(path)
+        unit_dir = unit_of(path)
+        own_crate = next((unit.crate for unit in units if unit.dir == unit_dir), None)
+        for name in references["crateModules"]:
+            candidate = f"{unit_dir}/src/{name}"
+            target = candidate if candidate in module_unit else unit_dir
+            add_edge(source, target)
+            module_unit.setdefault(unit_dir, unit_dir)
+        for name in references["roots"]:
+            if name == own_crate:
+                continue
+            target = crate_dirs.get(name)
+            if target is None:
+                continue
+            add_edge(source, target)
+            module_unit.setdefault(target, target)
+
+    edges = [
+        {"from": source, "to": target, "count": count}
+        for (source, target), count in sorted(edge_counts.items())
+    ]
+    module_ids = sorted(module_unit)
+    module_measures, module_cycles = measure_nodes(module_ids, edges)
+
+    crate_counts: dict[tuple[str, str], int] = defaultdict(int)
+    for (source, target), count in edge_counts.items():
+        source_unit = unit_of(source)
+        target_unit = unit_of(target)
+        if source_unit != target_unit:
+            crate_counts[(source_unit, target_unit)] += count
+    crate_edges = [
+        {"from": source, "to": target, "count": count}
+        for (source, target), count in sorted(crate_counts.items())
+    ]
+    crate_ids = sorted({unit_of(node) for node in module_unit})
+    crate_measures, crate_cycles = measure_nodes(crate_ids, crate_edges)
+    names = {unit.dir: unit.name for unit in units}
+    for measure in crate_measures:
+        measure["name"] = names.get(measure["id"], measure["id"])
+    for measure in module_measures:
+        measure["unit"] = module_unit[measure["id"]]
+    return {
+        "modules": module_measures,
+        "edges": edges,
+        "cycles": module_cycles,
+        "units": crate_measures,
+        "unitEdges": crate_edges,
+        "unitCycles": crate_cycles,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Atlas
+# ---------------------------------------------------------------------------
+
+
+def read_source(root: Path, path: str, ref: str | None = None) -> str | None:
+    if ref is None:
+        try:
+            return (root / path).read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return None
+    try:
+        return git(root, "show", f"{ref}:{path}")
+    except subprocess.CalledProcessError:
+        return None
+
+
+def percentiles(values: list[float]) -> list[float]:
+    ordered = sorted(values)
+    total = len(ordered)
+
+    def bound(value: float, after: bool) -> int:
+        low, high = 0, total
+        while low < high:
+            middle = (low + high) // 2
+            if ordered[middle] < value or (after and ordered[middle] == value):
+                low = middle + 1
+            else:
+                high = middle
+        return low
+
+    return [
+        0 if value <= 0 else (bound(value, False) + bound(value, True)) / 2 / total
+        for value in values
+    ]
+
+
+def hotspot_ranks(files: list[dict]) -> list[float]:
+    change = percentiles([file["revisions"] for file in files])
+    complexity = [0.0] * len(files)
+    groups: dict[tuple[str, str], list[int]] = defaultdict(list)
+    for index, file in enumerate(files):
+        groups[(file["language"], file.get("complexityKind", ""))].append(index)
+    for members in groups.values():
+        ranks = percentiles([files[index]["complexity"] for index in members])
+        for index, rank in zip(members, ranks):
+            complexity[index] = rank
+    return [round(left * right, 3) for left, right in zip(change, complexity)]
+
+
+def priority_of(function: dict, revisions: int) -> float:
+    return round(function["cognitive"] * math.log2(2 + revisions), 1)
+
+
+def create_atlas(options: argparse.Namespace, root: Path = ROOT) -> dict:
+    paths = tracked_sources(root, options.paths)
+    units = workspace_units(root)
+    # The history walk is one Git process; analyse the sources while it runs.
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        history_future = pool.submit(read_history, root, options.since, set(paths))
+        analysed = []
+        for path in paths:
+            source = read_source(root, path)
+            if source is None:
+                continue
+            analysed.append((path, source, analyse_rust(source)))
+        history = history_future.result()
+    files: list[dict] = []
+    functions: list[dict] = []
+    records: dict[str, dict] = {}
+    for path, source, analysis in analysed:
+        changes = history["files"].get(path, {})
+        revisions = changes.get("revisions", 0)
+        measured = []
+        for function in analysis["functions"]:
+            entry = {"file": path, **function, "revisions": revisions}
+            entry["priority"] = priority_of(entry, revisions)
+            measured.append(entry)
+        functions.extend(measured)
+        cyclomatic = sum(function["cyclomatic"] for function in analysis["functions"])
+        cognitive = sum(function["cognitive"] for function in analysis["functions"])
+        added = changes.get("added", 0)
+        deleted = changes.get("deleted", 0)
+        files.append(
+            {
+                "path": path,
+                "language": "rust",
+                "role": "source",
+                "lines": analysis["lines"],
+                "functions": len(analysis["functions"]),
+                "cyclomatic": cyclomatic,
+                "cognitive": cognitive,
+                "maxCognitive": max(
+                    (function["cognitive"] for function in analysis["functions"]), default=0
+                ),
+                "complexity": cyclomatic
+                if analysis["functions"]
+                else indentation_complexity(source),
+                "complexityKind": "cyclomatic" if analysis["functions"] else "indentation",
+                "revisions": revisions,
+                "lastChanged": changes.get("lastChanged"),
+                "added": added,
+                "deleted": deleted,
+                "growth": added - deleted,
+                "churn": added + deleted,
+                "hotspot": 0,
+            }
+        )
+        records[path] = analysis["references"]
+    for file, rank in zip(files, hotspot_ranks(files)):
+        file["hotspot"] = rank
+
+    dependencies = build_dependency_graph(records, units)
+    module_links = {(edge["from"], edge["to"]) for edge in dependencies["edges"]}
+    coupling = []
+    for pair in history["coupling"][:COUPLING_LIMIT]:
+        module_a = module_of(pair["a"])
+        module_b = module_of(pair["b"])
+        cross = module_a != module_b
+        # A module and the module it lives in are structurally related even
+        # without an import path between them.
+        related = module_a.startswith(f"{module_b}/") or module_b.startswith(f"{module_a}/")
+        coupling.append(
+            {
+                **pair,
+                "test": is_test_source(front_door_relative(pair["a"]))
+                or is_test_source(front_door_relative(pair["b"])),
+                "crossModule": cross,
+                "hidden": cross
+                and not related
+                and (module_a, module_b) not in module_links
+                and (module_b, module_a) not in module_links,
+            }
+        )
+
+    production = [function for function in functions if not function["test"]]
+    rankings = {
+        "functions_by_cognitive": sorted(
+            production, key=lambda function: (-function["cognitive"], function["file"], function["line"])
+        )[: options.top],
+        "files_by_size": sorted(files, key=lambda file: (-file["lines"], file["path"]))[
+            : options.top
+        ],
+        "files_by_growth": sorted(
+            files, key=lambda file: (-file["growth"], -file["churn"], file["path"])
+        )[: options.top],
+        "refactor_candidates": sorted(
+            production, key=lambda function: (-function["priority"], -function["cognitive"])
+        )[: options.top],
+        "module_edges": sorted(
+            dependencies["edges"], key=lambda edge: (-edge["count"], edge["from"], edge["to"])
+        )[: options.top],
+        "crate_edges": sorted(
+            dependencies["unitEdges"],
+            key=lambda edge: (-edge["count"], edge["from"], edge["to"]),
+        )[: options.top],
+        "module_instability": sorted(
+            dependencies["modules"],
+            key=lambda node: (-node["instability"], -(node["fanIn"] + node["fanOut"]), node["id"]),
+        )[: options.top],
+        "crate_instability": sorted(
+            dependencies["units"],
+            key=lambda node: (-node["instability"], -(node["fanIn"] + node["fanOut"]), node["id"]),
+        )[: options.top],
+        "coupling": coupling[: options.top],
+    }
+    pattern_counts = {
+        pattern: sum(
+            1
+            for function in production
+            if any(hit["id"] == pattern for hit in function["patterns"])
+        )
+        for pattern in PATTERN_IDS
+    }
+    edge_rows = [
+        {"kind": "module", **edge} for edge in dependencies["edges"]
+    ] + [{"kind": "crate", **edge} for edge in dependencies["unitEdges"]]
+    return {
+        "schema": SCHEMA_VERSION,
+        "generatedAt": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "commit": git(root, "rev-parse", "HEAD").strip(),
+        "scope": {
+            "paths": list(options.paths),
+            "policy": POLICY_PATH,
+            "files": len(files),
+        },
+        "history": {
+            "since": history["since"],
+            "shallow": history["shallow"],
+            "commits": history["commits"],
+        },
+        "totals": {
+            "files": len(files),
+            "lines": sum(file["lines"] for file in files),
+            "functions": len(functions),
+            "testFunctions": len(functions) - len(production),
+            "growthFindings": sum(len(function["patterns"]) for function in production),
+            "modules": len(dependencies["modules"]),
+            "crateEdges": len(dependencies["unitEdges"]),
+            "moduleEdges": len(dependencies["edges"]),
+            "moduleCycles": len(dependencies["cycles"]),
+            "crateCycles": len(dependencies["unitCycles"]),
+            "couplingPairs": len(coupling),
+        },
+        "patterns": [
+            {**pattern, "functions": pattern_counts[pattern["id"]]}
+            for pattern in GROWTH_PATTERNS
+        ],
+        "rankings": rankings,
+        "cycles": {
+            "modules": dependencies["cycles"][:10],
+            "crates": dependencies["unitCycles"][:10],
+        },
+        "files": files,
+        "functions": functions,
+        "edges": edge_rows,
+        "coupling": coupling,
+        "dependency": {
+            "modules": dependencies["modules"],
+            "units": dependencies["units"],
+            "edges": dependencies["edges"],
+            "unitEdges": dependencies["unitEdges"],
+        },
+    }
+
+
+def atlas_index(atlas: dict) -> dict:
+    return {
+        "schema": atlas["schema"],
+        "generatedAt": atlas["generatedAt"],
+        "commit": atlas["commit"],
+        "scope": atlas["scope"],
+        "history": atlas["history"],
+        "totals": atlas["totals"],
+        "patterns": atlas["patterns"],
+        "rankings": atlas["rankings"],
+        "cycles": atlas["cycles"],
+        "details": {
+            "functions": "functions.jsonl",
+            "files": "files.jsonl",
+            "edges": "edges.jsonl",
+            "coupling": "coupling.jsonl",
+        },
+    }
+
+
+def detail_rows(atlas: dict) -> dict[str, list[dict]]:
+    return {
+        "functions": atlas["functions"],
+        "files": atlas["files"],
+        "edges": atlas["edges"],
+        "coupling": atlas["coupling"],
+    }
+
+
+def _cell(text: object) -> str:
+    return str(text).replace("|", "\\|")
+
+
+def _table(lines: list[str], header: list[str], rows: list[list[object]]) -> None:
+    lines.append("| " + " | ".join(header) + " |")
+    lines.append("| " + " | ".join("---" for _ in header) + " |")
+    for row in rows:
+        lines.append("| " + " | ".join(_cell(value) for value in row) + " |")
+
+
+def markdown(atlas: dict, options: argparse.Namespace) -> str:
+    rankings = atlas["rankings"]
+    totals = atlas["totals"]
+    lines = [
+        "# Quality atlas",
+        "",
+        (
+            f"Commit `{atlas['commit'][:12]}`, generated {atlas['generatedAt']}. "
+            f"{totals['files']} production Rust files, {totals['lines']} lines, "
+            f"{totals['functions']} functions"
+            + (
+                f" under {', '.join(f'`{path}`' for path in atlas['scope']['paths'])}"
+                if atlas["scope"]["paths"]
+                else ""
+            )
+            + "."
+        ),
+        (
+            f"Scope is `{atlas['scope']['policy']}` (the line-ceiling policy's own scope). "
+            f"History since {atlas['history']['since']}: {atlas['history']['commits']} commits"
+            + (" (shallow clone: change counts are partial)." if atlas["history"]["shallow"] else ".")
+        ),
+        "Advisory only: nothing gates on this, and a number is a prompt to read the code.",
+        "",
+        f"## Functions by cognitive complexity (top {len(rankings['functions_by_cognitive'])})",
+        "",
+    ]
+    _table(
+        lines,
+        ["Function", "Location", "Cyclomatic", "Cognitive", "Nesting", "Iteration depth", "Growth patterns", "Changes"],
+        [
+            [
+                function["name"],
+                f"`{function['file']}:{function['line']}`",
+                function["cyclomatic"],
+                function["cognitive"],
+                function["nesting"],
+                function["iterationDepth"],
+                ", ".join(hit["id"] for hit in function["patterns"]) or "-",
+                function["revisions"],
+            ]
+            for function in rankings["functions_by_cognitive"]
+        ],
+    )
+    lines += ["", f"## Files by size (top {len(rankings['files_by_size'])})", ""]
+    _table(
+        lines,
+        ["File", "Lines", "Functions", "Cyclomatic", "Cognitive", "Changes"],
+        [
+            [
+                f"`{file['path']}`",
+                file["lines"],
+                file["functions"],
+                file["cyclomatic"],
+                file["cognitive"],
+                file["revisions"],
+            ]
+            for file in rankings["files_by_size"]
+        ],
+    )
+    lines += [
+        "",
+        f"## Files by growth (top {len(rankings['files_by_growth'])})",
+        "",
+        "Growth is net lines (added minus deleted) in the history window; churn is added plus deleted.",
+        "",
+    ]
+    _table(
+        lines,
+        ["File", "Net growth", "Added", "Deleted", "Churn", "Changes"],
+        [
+            [
+                f"`{file['path']}`",
+                file["growth"],
+                file["added"],
+                file["deleted"],
+                file["churn"],
+                file["revisions"],
+            ]
+            for file in rankings["files_by_growth"]
+        ],
+    )
+    lines += [
+        "",
+        f"## Refactor candidates: complexity x change frequency (top {len(rankings['refactor_candidates'])})",
+        "",
+        "Priority is cognitive complexity weighted by log2(2 + the file's changes).",
+        "",
+    ]
+    _table(
+        lines,
+        ["Function", "Location", "Cognitive", "Changes", "Priority"],
+        [
+            [
+                function["name"],
+                f"`{function['file']}:{function['line']}`",
+                function["cognitive"],
+                function["revisions"],
+                function["priority"],
+            ]
+            for function in rankings["refactor_candidates"]
+        ],
+    )
+    lines += ["", "## Growth patterns", ""]
+    for pattern in atlas["patterns"]:
+        lines.append(
+            f"- **{pattern['title']}** (`{pattern['id']}`): {pattern['functions']} functions. {pattern['fix']}"
+        )
+    lines += [
+        "",
+        f"## Dependency edges: crates (top {len(rankings['crate_edges'])})",
+        "",
+    ]
+    crate_names = {node["id"]: node["name"] for node in atlas["dependency"]["units"]}
+    _table(
+        lines,
+        ["From", "To", "Uses"],
+        [
+            [
+                f"`{crate_names.get(edge['from'], edge['from'])}`",
+                f"`{crate_names.get(edge['to'], edge['to'])}`",
+                edge["count"],
+            ]
+            for edge in rankings["crate_edges"]
+        ],
+    )
+    lines += [
+        "",
+        f"## Dependency edges: modules (top {len(rankings['module_edges'])})",
+        "",
+    ]
+    _table(
+        lines,
+        ["From", "To", "Uses"],
+        [
+            [f"`{edge['from']}`", f"`{edge['to']}`", edge["count"]]
+            for edge in rankings["module_edges"]
+        ],
+    )
+    lines += [
+        "",
+        "## Cycles and instability",
+        "",
+        (
+            f"{totals['crateCycles']} crate cycles and {totals['moduleCycles']} module cycles. "
+            "Instability is fan-out / (fan-in + fan-out): high means it depends on more than depends on it."
+        ),
+        "",
+    ]
+    _table(
+        lines,
+        ["Crate", "Fan-in", "Fan-out", "Instability"],
+        [
+            [f"`{node['name']}`", node["fanIn"], node["fanOut"], node["instability"]]
+            for node in rankings["crate_instability"]
+        ],
+    )
+    lines.append("")
+    _table(
+        lines,
+        ["Module", "Fan-in", "Fan-out", "Instability"],
+        [
+            [f"`{node['id']}`", node["fanIn"], node["fanOut"], node["instability"]]
+            for node in rankings["module_instability"]
+        ],
+    )
+    for kind in ("crates", "modules"):
+        for cycle in atlas["cycles"][kind][:5]:
+            members = " <-> ".join(f"`{member}`" for member in cycle[:6])
+            if len(cycle) > 6:
+                members += ", ..."
+            lines.append(f"- {kind[:-1]} cycle ({len(cycle)}): {members}")
+    lines += [
+        "",
+        f"## Change coupling (top {len(rankings['coupling'])})",
+        "",
+        "Files that keep changing in the same commit. Across modules with no import between them, the dependency is hidden: one concept split in two, or a contract kept by hand.",
+        "",
+    ]
+    _table(
+        lines,
+        ["File", "Changes with", "Shared commits", "Degree", "Modules import each other"],
+        [
+            [
+                f"`{pair['a']}`",
+                f"`{pair['b']}`",
+                pair["shared"],
+                pair["degree"],
+                "**no (hidden)**" if pair["hidden"] else ("yes" if pair["crossModule"] else "same module"),
+            ]
+            for pair in rankings["coupling"]
+        ],
+    )
+    return "\n".join(lines) + "\n"
+
+
+# ---------------------------------------------------------------------------
+# Comparison
+# ---------------------------------------------------------------------------
+
+
+def functions_at(root: Path, path: str, ref: str | None) -> list[dict]:
+    source = read_source(root, path, ref)
+    return [] if source is None else analyse_rust(source)["functions"]
+
+
+def compare_functions(before: list[dict], after: list[dict]) -> dict:
+    remaining: dict[str, list[dict]] = defaultdict(list)
+    for function in before:
+        remaining[function["name"]].append(function)
+    harder = []
+    easier = []
+    added = []
+    for function in after:
+        queue = remaining.get(function["name"])
+        previous = queue.pop(0) if queue else None
+        if previous is None:
+            added.append(function)
+        old_patterns = {hit["id"] for hit in previous["patterns"]} if previous else set()
+        new_patterns = [
+            hit["id"] for hit in function["patterns"] if hit["id"] not in old_patterns
+        ]
+        if previous is None:
+            worse = function["cognitive"] >= NEW_FUNCTION_COGNITIVE or bool(new_patterns)
+        else:
+            worse = (
+                function["cognitive"] > previous["cognitive"]
+                or function["cyclomatic"] > previous["cyclomatic"]
+                or function["iterationDepth"] > previous["iterationDepth"]
+                or bool(new_patterns)
+            )
+        if worse:
+            harder.append(
+                {
+                    "name": function["name"],
+                    "line": function["line"],
+                    "before": previous,
+                    "after": function,
+                    "newPatterns": new_patterns,
+                }
+            )
+            continue
+        if previous is None:
+            continue
+        new_ids = {hit["id"] for hit in function["patterns"]}
+        dropped = [hit["id"] for hit in previous["patterns"] if hit["id"] not in new_ids]
+        if (
+            function["cognitive"] < previous["cognitive"]
+            or function["cyclomatic"] < previous["cyclomatic"]
+            or function["iterationDepth"] < previous["iterationDepth"]
+            or dropped
+        ):
+            easier.append(
+                {
+                    "name": function["name"],
+                    "line": function["line"],
+                    "before": previous,
+                    "after": function,
+                    "droppedPatterns": dropped,
+                }
+            )
+    removed = [function for queue in remaining.values() for function in queue]
+    return {
+        "harder": harder,
+        "easier": easier,
+        "added": added,
+        "removed": removed,
+        "cognitive": {
+            "before": sum(function["cognitive"] for function in before),
+            "after": sum(function["cognitive"] for function in after),
+        },
+    }
+
+
+def create_comparison(options: argparse.Namespace, root: Path = ROOT) -> dict:
+    base = options.compare or "origin/main"
+    head = options.head
+    try:
+        merge_base = git(root, "merge-base", base, head or "HEAD").strip()
+    except subprocess.CalledProcessError as error:
+        detail = (error.stderr or "").strip()
+        raise SystemExit(
+            f"quality-audit: cannot resolve a merge base for {base!r} and "
+            f"{head or 'HEAD'!r}{': ' + detail if detail else ''}"
+        ) from error
+    untracked = (
+        []
+        if head
+        else [path for path in git(root, "ls-files", "--others", "--exclude-standard").splitlines() if path]
+    )
+    diff = git(
+        root, "diff", "--name-only", "--no-renames", merge_base, *([head] if head else [])
+    ).splitlines()
+    scope = load_scope(root)
+    changed = {
+        path
+        for path in (*diff, *untracked)
+        if path and in_audit_scope(path, options.paths, scope)
+    }
+    files = []
+    totals = {
+        "files": 0,
+        "harder": 0,
+        "easier": 0,
+        "added": 0,
+        "removed": 0,
+        "cognitiveBefore": 0,
+        "cognitiveAfter": 0,
+    }
+    for path in sorted(changed):
+        before = [function for function in functions_at(root, path, merge_base) if not function["test"]]
+        after = [function for function in functions_at(root, path, head) if not function["test"]]
+        result = compare_functions(before, after)
+        totals["files"] += 1
+        totals["harder"] += len(result["harder"])
+        totals["easier"] += len(result["easier"])
+        totals["added"] += len(result["added"])
+        totals["removed"] += len(result["removed"])
+        totals["cognitiveBefore"] += result["cognitive"]["before"]
+        totals["cognitiveAfter"] += result["cognitive"]["after"]
+        if any(result[key] for key in ("harder", "easier", "added", "removed")):
+            files.append({"path": path, **result})
+    tracked = set(tracked_sources(root, options.paths)) | changed
+    history = read_history(root, options.since, tracked, head or "HEAD")
+    companions = []
+    seen = set()
+    for pair in history["coupling"]:
+        for changed_path, partner in ((pair["a"], pair["b"]), (pair["b"], pair["a"])):
+            key = (changed_path, partner)
+            if (
+                changed_path in changed
+                and partner not in changed
+                and key not in seen
+                and in_audit_scope(partner, options.paths, scope)
+            ):
+                seen.add(key)
+                companions.append(
+                    {
+                        "changed": changed_path,
+                        "partner": partner,
+                        "shared": pair["shared"],
+                        "degree": pair["degree"],
+                    }
+                )
+    return {
+        "schema": SCHEMA_VERSION,
+        "base": base,
+        "mergeBase": merge_base,
+        "head": head,
+        "totals": totals,
+        "files": files,
+        "companions": companions[:COUPLING_LIMIT],
+    }
+
+
+def _change(before: object, after: object) -> str:
+    if before is None:
+        return f"{after} (new)"
+    return f"{after}" if before == after else f"{before} -> {after}"
+
+
+def comparison_markdown(comparison: dict) -> str:
+    totals = comparison["totals"]
+    head = comparison["head"] or "the working tree"
+    net = totals["cognitiveAfter"] - totals["cognitiveBefore"]
+    lines = [
+        f"# Quality change: {head} against {comparison['base']} (`{comparison['mergeBase'][:12]}`)",
+        "",
+        (
+            f"{totals['files']} changed production Rust files: {totals['harder']} functions harder "
+            f"to change, {totals['easier']} easier, {totals['added']} added, {totals['removed']} "
+            f"removed. Cognitive complexity {totals['cognitiveBefore']} -> "
+            f"{totals['cognitiveAfter']} ({net:+d})."
+        ),
+        "",
+    ]
+    if comparison["companions"]:
+        lines += [
+            "## Usually changes with what you touched",
+            "",
+            "Files that changed in the same commits as a file in this diff, and are not in it. Check whether they need the same change.",
+            "",
+        ]
+        _table(
+            lines,
+            ["You changed", "Usually changes with", "Shared commits", "Degree"],
+            [
+                [f"`{pair['changed']}`", f"`{pair['partner']}`", pair["shared"], pair["degree"]]
+                for pair in comparison["companions"]
+            ],
+        )
+        lines.append("")
+    harder = [
+        (file["path"], row) for file in comparison["files"] for row in file["harder"]
+    ]
+    lines += ["## Functions that got harder to change", ""]
+    if not harder:
+        lines += ["No changed function became more complex or gained a growth pattern.", ""]
+    else:
+        _table(
+            lines,
+            ["Function", "Location", "Cyclomatic", "Cognitive", "Iteration depth", "New growth patterns"],
+            [
+                [
+                    row["name"],
+                    f"`{path}:{row['line']}`",
+                    _change(row["before"]["cyclomatic"] if row["before"] else None, row["after"]["cyclomatic"]),
+                    _change(row["before"]["cognitive"] if row["before"] else None, row["after"]["cognitive"]),
+                    _change(
+                        row["before"]["iterationDepth"] if row["before"] else None,
+                        row["after"]["iterationDepth"],
+                    ),
+                    ", ".join(f"`{item}`" for item in row["newPatterns"]) or "-",
+                ]
+                for path, row in harder
+            ],
+        )
+        lines.append("")
+    easier = sorted(
+        ((file["path"], row) for file in comparison["files"] for row in file["easier"]),
+        key=lambda entry: -(
+            entry[1]["before"]["cognitive"] - entry[1]["after"]["cognitive"]
+        ),
+    )
+    if easier:
+        lines += [
+            f"## Functions that got easier to change ({len(easier)})",
+            "",
+        ]
+        _table(
+            lines,
+            ["Function", "Location", "Cyclomatic", "Cognitive", "Growth patterns gone"],
+            [
+                [
+                    row["name"],
+                    f"`{path}:{row['line']}`",
+                    _change(row["before"]["cyclomatic"], row["after"]["cyclomatic"]),
+                    _change(row["before"]["cognitive"], row["after"]["cognitive"]),
+                    ", ".join(f"`{item}`" for item in row["droppedPatterns"]) or "-",
+                ]
+                for path, row in easier
+            ],
+        )
+        lines.append("")
+    added = sorted(
+        ((file["path"], function) for file in comparison["files"] for function in file["added"]),
+        key=lambda entry: (-entry[1]["cognitive"], entry[0], entry[1]["line"]),
+    )
+    if added:
+        lines += [f"## Added functions ({len(added)})", ""]
+        _table(
+            lines,
+            ["Function", "Location", "Cyclomatic", "Cognitive"],
+            [
+                [
+                    function["name"],
+                    f"`{path}:{function['line']}`",
+                    function["cyclomatic"],
+                    function["cognitive"],
+                ]
+                for path, function in added[:25]
+            ],
+        )
+        lines.append("")
+    removed = [
+        (file["path"], function) for file in comparison["files"] for function in file["removed"]
+    ]
+    if removed:
+        lines += [
+            f"## Removed functions ({len(removed)})",
+            "",
+            *[
+                f"- `{path}:{function['line']}` {_cell(function['name'])}"
+                for path, function in removed[:25]
+            ],
+            "",
+        ]
+    return "\n".join(lines).rstrip() + "\n"
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        prog="quality-audit",
+        description="Advisory quality atlas for the Rust sources. Nothing gates on it.",
+    )
+    parser.add_argument(
+        "--path",
+        action="append",
+        default=[],
+        metavar="PREFIX",
+        help="narrow to a path prefix (repeatable)",
+    )
+    parser.add_argument(
+        "--compare",
+        nargs="?",
+        const="",
+        default=None,
+        metavar="BASE",
+        help="compare the working tree (or --head) against BASE, default origin/main",
+    )
+    parser.add_argument(
+        "--head",
+        metavar="REF",
+        help="the commit to compare, instead of the working tree (needs --compare)",
+    )
+    parser.add_argument("--output-dir", default=DEFAULT_OUTPUT_DIR, metavar="DIR")
+    parser.add_argument("--since", default=DEFAULT_SINCE, metavar="DATE")
+    parser.add_argument("--top", type=int, default=DEFAULT_TOP, metavar="N")
+    options = parser.parse_args(argv)
+    if options.head is not None and options.compare is None:
+        parser.error("--head needs --compare")
+    if options.top < 1:
+        parser.error("--top needs a positive integer")
+    options.paths = tuple(path.removeprefix("./").rstrip("/") for path in options.path)
+    return options
+
+
+def main(argv: list[str] | None = None, root: Path = ROOT) -> int:
+    options = parse_args(sys.argv[1:] if argv is None else argv)
+    output = root / options.output_dir
+    output.mkdir(parents=True, exist_ok=True)
+    if options.compare is not None:
+        comparison = create_comparison(options, root)
+        text = comparison_markdown(comparison)
+        (output / "compare.json").write_text(
+            json.dumps(comparison, indent=2) + "\n", encoding="utf-8"
+        )
+        (output / "compare.md").write_text(text, encoding="utf-8")
+        sys.stdout.write(text)
+        return 0
+    atlas = create_atlas(options, root)
+    text = markdown(atlas, options)
+    (output / "atlas.json").write_text(
+        json.dumps(atlas_index(atlas)) + "\n", encoding="utf-8"
+    )
+    rows = detail_rows(atlas)
+    for name, entries in rows.items():
+        (output / f"{name}.jsonl").write_text(
+            "".join(json.dumps(entry) + "\n" for entry in entries), encoding="utf-8"
+        )
+    (output / "audit.md").write_text(text, encoding="utf-8")
+    sys.stdout.write(text)
+    sys.stdout.write(
+        f"\nWritten to {output}: audit.md, atlas.json, "
+        + ", ".join(f"{name}.jsonl" for name in rows)
+        + "\n"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
