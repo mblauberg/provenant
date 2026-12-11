@@ -28,6 +28,20 @@ pub fn give_way(nice: i32) -> io::Result<i32> {
     Ok(read())
 }
 
+/// CPU microseconds this thread has used, for attributing work inside one
+/// process. A failed sample reads as zero.
+pub fn thread_cpu_micros() -> u64 {
+    let mut usage = std::mem::MaybeUninit::<libc::timespec>::zeroed();
+    // SAFETY: usage is writable storage for one timespec; clock_gettime keeps no
+    // pointer to it.
+    if unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, usage.as_mut_ptr()) } != 0 {
+        return 0;
+    }
+    // SAFETY: a successful clock_gettime filled the record.
+    let usage = unsafe { usage.assume_init() };
+    (usage.tv_sec.max(0) as u64) * 1_000_000 + (usage.tv_nsec.max(0) as u64) / 1_000
+}
+
 /// CPU milliseconds this process and its reaped children have used.
 pub fn cpu_millis() -> u64 {
     let used = |who| {
@@ -431,6 +445,21 @@ mod tests {
         let available = super::available_bytes(&file).unwrap();
         let total = super::total_bytes(&file).unwrap();
         assert!(available > 0 && available <= total);
+    }
+
+    #[test]
+    fn thread_cpu_advances_with_work() {
+        let before = super::thread_cpu_micros();
+        let mut spent = 0_u64;
+        let mut seen = before;
+        for _ in 0..100_000_000_u64 {
+            spent = std::hint::black_box(spent.wrapping_add(1));
+            seen = super::thread_cpu_micros();
+            if seen > before {
+                break;
+            }
+        }
+        assert!(seen > before, "thread CPU time never advanced");
     }
 
     #[test]

@@ -402,6 +402,14 @@ pub fn stage(job: &Job, context: &RunContext, index: u64) -> Result<PreparedSlot
         }
     }
     drop(store_lock);
+    // Recreate `tmp` after any staging reset that freed it, and create its
+    // short `TMPDIR` alias before every job env below is built (toolchain
+    // probe, prepare and the main job). This follows the lane lifecycle:
+    // the alias is long-lived per slot while `tmp` exists, is reused by
+    // later jobs of the slot, and is unlinked when a full reset frees `tmp`
+    // (see `hygiene::full_reset`). Host staging keeps the real path.
+    fs::create_dir_all(&paths.tmp).map_err(|_| Exception::PoolUnavailable)?;
+    let _ = crate::short_temporary::ensure(&paths.tmp);
     let target = target::resolve_target(job, context, &paths);
     warnings.extend(target.warnings);
     paths.target = paths.keyed_target(&target.key);

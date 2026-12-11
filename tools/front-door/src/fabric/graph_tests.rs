@@ -4544,3 +4544,36 @@ mod provisioned_writer_submission_tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod graph_rest_tests {
+    use super::graph_execution::not_due_visit;
+    use provenant_core::{DurationMicros, WallTime};
+
+    #[test]
+    fn a_not_due_graph_waits_for_its_wake_at() {
+        let now = WallTime::from_micros(1_000_000).unwrap();
+        let wake_at = now
+            .checked_add(DurationMicros::from_seconds(60).unwrap())
+            .unwrap();
+        let mut checkpoint: provenant_fabric_runtime::graph::GraphCheckpoint =
+            serde_json::from_value(serde_json::json!({
+                "schema_version": 1,
+                "graph_id": "not-due",
+                "plan_digest": "digest",
+                "nodes": [],
+            }))
+            .unwrap();
+        assert_eq!(not_due_visit(&checkpoint, now), crate::tick::Visit::Nothing);
+        checkpoint.wake_at = Some(wake_at);
+        assert_eq!(
+            not_due_visit(&checkpoint, now),
+            crate::tick::Visit::StuckUntil(wake_at)
+        );
+        checkpoint.wake_at = Some(now);
+        assert_eq!(not_due_visit(&checkpoint, now), crate::tick::Visit::Nothing);
+        checkpoint.cancelled = true;
+        checkpoint.wake_at = Some(wake_at);
+        assert_eq!(not_due_visit(&checkpoint, now), crate::tick::Visit::Stuck);
+    }
+}

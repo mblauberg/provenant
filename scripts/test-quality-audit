@@ -1,0 +1,206 @@
+#!/usr/bin/env python3
+"""Pin the quality audit's rules with small fixtures, not repository counts.
+
+Each check names the rule it holds: a nested fn is its own unit, a string's
+contents never count, a closure passed to an iterator adapter adds one iteration
+level, test code is marked, history pairs are thresholded, and a comparison
+matches functions by name.
+"""
+
+from pathlib import Path
+import runpy
+
+audit = runpy.run_path(str(Path(__file__).with_name("quality-audit")))
+analyse = audit["analyse_rust"]
+compare_functions = audit["compare_functions"]
+cycles_of = audit["cycles_of"]
+hotspot_ranks = audit["hotspot_ranks"]
+in_audit_scope = audit["in_audit_scope"]
+is_test_source = audit["is_test_source"]
+load_scope = audit["load_scope"]
+parse_history = audit["parse_history"]
+priority_of = audit["priority_of"]
+
+
+def functions(source):
+    return analyse(source)["functions"]
+
+
+def only(source):
+    found = functions(source)
+    assert len(found) == 1, found
+    return found[0]
+
+
+def pattern_ids(function):
+    return [hit["id"] for hit in function["patterns"]]
+
+
+# A nested fn item is its own unit, and its tokens never count toward its parent.
+nested = {fn["name"]: fn for fn in functions("fn outer() { if true {} fn inner() { if true {} if false {} } }")}
+assert nested["outer"]["cognitive"] == 1
+assert nested["outer"]["cyclomatic"] == 2
+assert nested["outer \u203a inner"]["cognitive"] == 2
+assert nested["outer \u203a inner"]["cyclomatic"] == 3
+
+# Comments and string contents never count as code.
+quoted = only(
+    'fn quoted() { let _ = "if while for match && || { }"; let _ = r#"if"#; let _ = b"while"; }'
+)
+assert (quoted["cyclomatic"], quoted["cognitive"], quoted["nesting"]) == (1, 0, 0)
+commented = only("fn commented() { // if while\n /* if /* nested */ for */ }")
+assert (commented["cyclomatic"], commented["cognitive"]) == (1, 0)
+
+# A char literal is not a lifetime, and its bracket does not open a block.
+chars = only("fn chars<'a>(x: &'a str) -> char { let _ = '{'; let _ = '\\''; 'x' }")
+assert chars["params"] == 1
+assert chars["cyclomatic"] == 1
+assert chars["nesting"] == 0
+
+# A closure passed to an iterator adapter adds one iteration level; a plain
+# closure does not.
+mapped = only(
+    "fn mapped(items: Vec<Vec<u32>>) { items.iter().map(|x| x.iter().map(|y| *y)); }"
+)
+assert mapped["iterationDepth"] == 2
+plain = only("fn plain(items: Vec<u32>) { items.iter().map(|x| x + 1); let f = |x| x; }")
+assert plain["iterationDepth"] == 1
+
+# One match arm is the baseline; every later arm adds a branch.
+matched = only("fn m(x: u32) { match x { 1 => 1, 2 => 2, _ => 3 } }")
+assert matched["cyclomatic"] == 3
+assert matched["cognitive"] == 1
+
+# && and || count, alternating between them adds cognitive load, and a closure's
+# || is an operand, not an operator.
+logic = only("fn logic(a: bool, b: bool) { if a && b || a {} let f = || 1; }")
+assert logic["cyclomatic"] == 4
+assert logic["cognitive"] == 3
+
+# A receiver is not a parameter; a tuple parameter is one.
+params = only("fn p(&self, a: u32, b: (u32, u32)) {}")
+assert params["params"] == 2
+
+# Test attributes and test modules mark their functions, and an out-of-line
+# test module is named so its file can be marked too.
+marked = {fn["name"]: fn for fn in functions(
+    "#[test]\nfn t() {}\n#[tokio::test]\nasync fn async_t() {}\n"
+    "#[cfg(test)]\nmod tests { fn helper() {} }\n#[cfg(not(test))]\nfn shipped() {}"
+)}
+assert marked["t"]["test"]
+assert marked["async_t"]["test"]
+assert marked["helper"]["test"]
+assert not marked["shipped"]["test"]
+assert analyse("#[cfg(test)] mod tests;")["testModules"] == ["tests"]
+
+# References keep crate modules and other crate roots, drop super::, and ignore
+# test code.
+references = analyse(
+    "use crate::{alpha, beta::gamma};\n"
+    "use provenant_core::Thing;\n"
+    "use super::local;\n"
+    "fn f() { crate::delta::x(); }\n"
+    "#[cfg(test)] mod tests { use crate::hidden; use other_crate::Thing; }\n"
+)["references"]
+assert references["crateModules"] == ["alpha", "beta", "delta"]
+assert references["roots"] == ["provenant_core"]
+
+# The growth patterns name the shape, not a count.
+front = only("fn drain(q: &mut Vec<u32>) { while !q.is_empty() { q.remove(0); } }")
+assert pattern_ids(front) == ["front-shift-in-loop"]
+linear = only(
+    "fn join(rows: &[u32], people: &[u32]) { for row in rows { people.iter().find(|p| *p == *row); } }"
+)
+assert "linear-search-in-loop" in pattern_ids(linear)
+indexed = only(
+    "fn join(rows: &[u32], by_id: &std::collections::HashMap<u32, u32>) "
+    "{ for row in rows { by_id.get(row); } }"
+)
+assert pattern_ids(indexed) == []
+
+# The line span is the function's own, from its signature to its closing brace.
+multi = only("fn multi(\n  a: u32,\n) {\n  if a > 0 {\n  }\n}")
+assert (multi["line"], multi["endLine"], multi["lines"]) == (1, 6, 6)
+
+# History counts revisions and lines per file from one numstat pass, and a pair
+# is coupling when it clears both thresholds.
+history = parse_history(
+    "\x1e100\n1\t0\ta.rs\n2\t1\tb.rs\n"
+    "\x1e200\n1\t1\ta.rs\n1\t0\tb.rs\n"
+    "\x1e300\n1\t0\ta.rs\n",
+    {"a.rs", "b.rs"},
+    min_shared=2,
+    min_degree=0.5,
+)
+assert history["commits"] == 3
+assert history["files"]["a.rs"] == {
+    "revisions": 3,
+    "lastChanged": 300,
+    "added": 3,
+    "deleted": 1,
+}
+assert history["coupling"] == [{"a": "a.rs", "b": "b.rs", "shared": 2, "degree": 0.8}]
+# A sweep adds revisions but no pairs.
+sweep = parse_history(
+    "\x1e100\n1\t0\ta.rs\n1\t0\tb.rs\n1\t0\tc.rs\n",
+    {"a.rs", "b.rs", "c.rs"},
+    max_coupling_files=2,
+    min_shared=1,
+    min_degree=0.1,
+)
+assert sweep["files"]["a.rs"]["revisions"] == 1
+assert sweep["coupling"] == []
+
+# A cycle is a strongly connected component with more than one member.
+assert cycles_of(["a", "b", "c", "d"], {"a": ["b"], "b": ["a"], "c": ["d"], "d": []}) == [
+    ["a", "b"]
+]
+
+# Scope comes from the shared policy: test paths by component or stem, and only
+# production Rust under the front-door's source roots counts.
+scope = load_scope()
+assert is_test_source("src/tests.rs", scope)
+assert is_test_source("src/run_tests/helper.rs", scope)
+assert is_test_source("src/tests_helper.rs", scope)
+assert not is_test_source("src/run.rs", scope)
+assert in_audit_scope("tools/front-door/src/run.rs", (), scope)
+assert not in_audit_scope("tools/front-door/tests/integration.rs", (), scope)
+assert not in_audit_scope("scripts/quality-audit", (), scope)
+
+# Hotspots rank change frequency against complexity, so both move the rank.
+ranks = hotspot_ranks(
+    [
+        {"language": "rust", "complexityKind": "cyclomatic", "revisions": 1, "complexity": 10},
+        {"language": "rust", "complexityKind": "cyclomatic", "revisions": 10, "complexity": 10},
+    ]
+)
+assert ranks[0] < ranks[1]
+assert priority_of({"cognitive": 5}, 0) < priority_of({"cognitive": 5}, 10)
+
+
+def function(name, cognitive, cyclomatic=1, depth=0, patterns=()):
+    return {
+        "name": name,
+        "line": 1,
+        "cognitive": cognitive,
+        "cyclomatic": cyclomatic,
+        "iterationDepth": depth,
+        "patterns": [{"id": pattern, "line": 1, "count": 1} for pattern in patterns],
+    }
+
+
+# A comparison matches by name: worse is harder, better is easier, and a new
+# function is harder only when it is already complex.
+comparison = compare_functions(
+    [function("same", 2), function("improved", 5), function("gone", 3)],
+    [function("same", 4), function("improved", 2), function("brand_new", 10)],
+)
+assert {row["name"] for row in comparison["harder"]} == {"same", "brand_new"}
+assert {row["name"] for row in comparison["easier"]} == {"improved"}
+assert len(comparison["removed"]) == 1
+assert comparison["cognitive"] == {"before": 10, "after": 16}
+small = compare_functions([], [function("small", 3)])
+assert small["harder"] == []
+assert len(small["added"]) == 1
+
+print("Quality audit fixtures passed.")

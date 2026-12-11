@@ -80,6 +80,7 @@
       "domains.tick.tasks.gc.enabled",
       "domains.tick.subject_budget_seconds",
       "domains.tick.concurrency",
+      "domains.tick.settlement_backstop_seconds",
       "domains.wait.advance",
       "domains.wait.advance_budget_ms",
       "domains.wait.remote_advance_budget_ms",
@@ -1523,6 +1524,12 @@
       "default": 4,
       "status": "declared",
       "effect": "Maximum number of independent tick task workers running at once."
+    },
+    "domains.tick.settlement_backstop_seconds": {
+      "type": "int",
+      "default": 900,
+      "status": "declared",
+      "effect": "How often settlement takes its full pass over every registered project, including a host process census and writable store opens. Between passes a project with no nonterminal or retained attempt is skipped after one read-only existence check; the full pass is the orphan safety net."
     },
     "domains.wait.advance": {
       "type": "enum",

@@ -143,7 +143,11 @@ still veto the success. The stop never upgrades a declaration other than `done`.
 ### Tick-driven settlement
 
 `provenant tick` queues recovery for settling and unattended attempts in every
-registered project from one bounded process census per pass; a binding whose
+registered project from one bounded process census per pass; a project with no
+nonterminal or retained attempt costs one read-only existence check and no
+census, reap or writable open, while a full pass still covers every project
+every `domains.tick.settlement_backstop_seconds` (default 15 minutes) because
+this pass is the orphan safety net. A binding whose
 common directory or verified primary checkout is gone is reported once with
 `PROJECT_ROOT_VANISHED` and the `provenant gc --apply` unregister command, then
 skipped, and a failed project never blocks the others. A temporary checkout can

@@ -70,10 +70,19 @@ impl TickTask for TaskDef {
     }
 }
 
+/// What one visit cost: wall time on the task clock and CPU time on the
+/// worker thread. Waiting for a slot or a lease is not part of a task's cost.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Cost {
+    pub wall_micros: u64,
+    pub cpu_micros: u64,
+}
+
 /// One task's durable outcome, paired with its name for the report.
 pub(super) struct TaskOutcome {
     pub name: &'static str,
     pub result: TaskResult,
+    pub cost: Cost,
 }
 
 /// Host-wide task locks remain held by the actual worker until it exits.
@@ -127,6 +136,12 @@ struct Rest {
 pub(crate) const REST_SECONDS: u64 = 300;
 pub(crate) const TRANSIENT_REST_SECONDS: u64 = 120;
 
+fn rest_until(now: WallTime, seconds: u64) -> Option<WallTime> {
+    DurationMicros::from_seconds(seconds)
+        .ok()
+        .and_then(|rest| now.checked_add(rest).ok())
+}
+
 /// What a visit to a subject came to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Visit {
@@ -138,6 +153,9 @@ pub(crate) enum Visit {
     Busy,
     /// It can do nothing until its record changes.
     Stuck,
+    /// It can do nothing until its record changes or this time comes, whichever
+    /// is first; the subject rest still caps the wait.
+    StuckUntil(WallTime),
     /// A failure that may clear without any change to the record.
     Transient,
 }
@@ -198,19 +216,25 @@ impl Cursor {
     ) {
         let (rest, retry) = match (visit, overran) {
             (Visit::Advanced, overran) => (None, overran),
-            (_, true) => (Some(REST_SECONDS), false),
+            (Visit::StuckUntil(until), true) => {
+                // An overrun still never rests past the subject's next timer.
+                let cap = rest_until(now, REST_SECONDS);
+                (Some(cap.map_or(until, |cap| until.min(cap))), false)
+            }
+            (_, true) => (rest_until(now, REST_SECONDS), false),
             (Visit::Busy, false) => (None, true),
             (Visit::Nothing, false) => (None, false),
-            (Visit::Stuck, false) => (Some(REST_SECONDS), false),
-            (Visit::Transient, false) => (Some(TRANSIENT_REST_SECONDS), false),
+            (Visit::Stuck, false) => (rest_until(now, REST_SECONDS), false),
+            (Visit::StuckUntil(until), false) => {
+                let cap = rest_until(now, REST_SECONDS);
+                (Some(cap.map_or(until, |cap| until.min(cap))), false)
+            }
+            (Visit::Transient, false) => (rest_until(now, TRANSIENT_REST_SECONDS), false),
         };
         if visit == Visit::Advanced {
             self.resting.remove(key);
         }
-        if let Some(until) = rest
-            .and_then(|seconds| DurationMicros::from_seconds(seconds).ok())
-            .and_then(|rest| now.checked_add(rest).ok())
-        {
+        if let Some(until) = rest {
             self.resting.insert(key.to_owned(), Rest { until, seen });
         }
         self.advance(key, retry);
@@ -251,7 +275,7 @@ pub(super) fn run_tasks<V: TickTask + 'static>(
     tasks: Vec<V>,
     concurrency: usize,
     leases: &TaskLeases,
-    clock: &impl Clock,
+    clock: &(impl Clock + Clone + Send + 'static),
     wall: WallTime,
     holder: &str,
 ) -> Result<Vec<TaskOutcome>, String> {
@@ -279,19 +303,25 @@ pub(super) fn run_tasks<V: TickTask + 'static>(
                         break;
                     };
                     let name = task.name();
-                    let result = if !task.enabled() {
-                        TaskResult::disabled(wall)
+                    let (result, cost) = if !task.enabled() {
+                        (TaskResult::disabled(wall), Cost::default())
                     } else {
                         let now = clock.mono_now();
                         let deadline = Deadline::after(now, task.budget())
                             .unwrap_or_else(|_| Deadline::at(now));
                         match leases.try_hold(name) {
-                            Err(error) => TaskResult::busy(wall, &format!("{holder}: {error}")),
+                            Err(error) => (
+                                TaskResult::busy(wall, &format!("{holder}: {error}")),
+                                Cost::default(),
+                            ),
                             Ok(guard) if !reserve_slot(&active, slots) => {
                                 drop(guard);
-                                TaskResult::busy(
-                                    wall,
-                                    "tick concurrency occupied by overrunning workers",
+                                (
+                                    TaskResult::busy(
+                                        wall,
+                                        "tick concurrency occupied by overrunning workers",
+                                    ),
+                                    Cost::default(),
                                 )
                             }
                             Ok(guard) => {
@@ -300,43 +330,71 @@ pub(super) fn run_tasks<V: TickTask + 'static>(
                                 // A task may read and advance graphs, so its worker takes
                                 // the shared graph stack, not the default thread stack.
                                 let slot_active = Arc::clone(&worker_active);
+                                // The worker may outlive this call (an overrunning task), so it
+                                // owns a clone of the clock instead of borrowing it.
+                                let worker_clock = clock.clone();
                                 let spawned = std::thread::Builder::new()
                                     .stack_size(provenant_fabric_runtime::graph::GRAPH_STACK_BYTES)
                                     .spawn(move || {
                                         let _guard = guard;
+                                        let started = worker_clock.mono_now();
+                                        let cpu_started =
+                                            provenant_os::sys::resources::thread_cpu_micros();
                                         let result =
                                             std::panic::catch_unwind(std::panic::AssertUnwindSafe(
                                                 || task.run(TaskContext { wall, deadline }),
                                             ));
+                                        let cost = Cost {
+                                            wall_micros: worker_clock
+                                                .mono_now()
+                                                .as_micros()
+                                                .saturating_sub(started.as_micros()),
+                                            cpu_micros:
+                                                provenant_os::sys::resources::thread_cpu_micros()
+                                                    .saturating_sub(cpu_started),
+                                        };
                                         worker_active.fetch_sub(1, Ordering::SeqCst);
                                         if let Ok(result) = result {
-                                            let _ = send.send(result);
+                                            let _ = send.send((result, cost));
                                         }
                                     });
                                 if let Err(error) = spawned {
                                     slot_active.fetch_sub(1, Ordering::SeqCst);
-                                    TaskResult::busy(
-                                        wall,
-                                        &format!("worker failed to start: {error}"),
+                                    (
+                                        TaskResult::busy(
+                                            wall,
+                                            &format!("worker failed to start: {error}"),
+                                        ),
+                                        Cost::default(),
                                     )
                                 } else {
                                     match receive.recv_timeout(Duration::from_micros(
                                         deadline.remaining(clock.mono_now()).as_micros(),
                                     )) {
-                                        Ok(result) => result,
-                                        Err(mpsc::RecvTimeoutError::Timeout) => {
-                                            TaskResult::over_budget(wall, name)
-                                        }
-                                        Err(mpsc::RecvTimeoutError::Disconnected) => {
-                                            TaskResult::busy(wall, "worker failed")
-                                        }
+                                        Ok((result, cost)) => (result, cost),
+                                        Err(mpsc::RecvTimeoutError::Timeout) => (
+                                            TaskResult::over_budget(wall, name),
+                                            Cost {
+                                                wall_micros: clock
+                                                    .mono_now()
+                                                    .as_micros()
+                                                    .saturating_sub(now.as_micros()),
+                                                cpu_micros: 0,
+                                            },
+                                        ),
+                                        Err(mpsc::RecvTimeoutError::Disconnected) => (
+                                            TaskResult::busy(wall, "worker failed"),
+                                            Cost::default(),
+                                        ),
                                     }
                                 }
                             }
                         }
                     };
                     match outcomes.lock() {
-                        Ok(mut outcomes) => outcomes.push((index, TaskOutcome { name, result })),
+                        Ok(mut outcomes) => {
+                            outcomes.push((index, TaskOutcome { name, result, cost }))
+                        }
                         Err(_) => {
                             lock_failed.store(true, Ordering::SeqCst);
                             break;
@@ -571,6 +629,69 @@ mod tests {
         cursor.finish("k", after(1), "s".into(), Visit::Advanced, false);
         assert!(!cursor.is_resting("k", after(1), "s"));
     }
+    // A subject waiting for a deadline rests until it, and never longer than
+    // one subject rest.
+    #[test]
+    fn a_deadline_rest_ends_at_its_deadline_or_the_subject_rest() {
+        let now = WallTime::from_micros(1_000_000_000_000).unwrap();
+        let after = |seconds: u64| {
+            now.checked_add(DurationMicros::from_seconds(seconds).unwrap())
+                .unwrap()
+        };
+        let mut cursor = Cursor::default();
+        cursor.finish("k", now, "s".into(), Visit::StuckUntil(after(60)), false);
+        assert!(cursor.is_resting("k", after(59), "s"));
+        assert!(!cursor.is_resting("k", after(60), "s"));
+        let mut cursor = Cursor::default();
+        cursor.finish("k", now, "s".into(), Visit::StuckUntil(after(600)), false);
+        assert!(cursor.is_resting("k", after(REST_SECONDS - 1), "s"));
+        assert!(!cursor.is_resting("k", after(REST_SECONDS), "s"));
+        // Overrunning the subject budget never rests past the deadline either.
+        let mut cursor = Cursor::default();
+        cursor.finish("k", now, "s".into(), Visit::StuckUntil(after(60)), true);
+        assert!(cursor.is_resting("k", after(59), "s"));
+        assert!(!cursor.is_resting("k", after(60), "s"));
+        let mut cursor = Cursor::default();
+        cursor.finish("k", now, "s".into(), Visit::StuckUntil(after(600)), true);
+        assert!(cursor.is_resting("k", after(REST_SECONDS - 1), "s"));
+        assert!(!cursor.is_resting("k", after(REST_SECONDS), "s"));
+    }
+    #[test]
+    fn a_task_reports_its_wall_and_thread_cpu() {
+        let temp = tempfile::tempdir().unwrap();
+        let leases = TaskLeases::new(temp.path().to_owned());
+        let clock = provenant_os::clock::SystemClock;
+        let worker_clock = clock.clone();
+        let task = TaskDef::new(
+            "graphs",
+            true,
+            DurationMicros::from_seconds(5).unwrap(),
+            move |_| {
+                let started = worker_clock.mono_now();
+                while worker_clock
+                    .mono_now()
+                    .as_micros()
+                    .saturating_sub(started.as_micros())
+                    < 10_000
+                {
+                    std::hint::spin_loop();
+                }
+                TaskResult::sample(crate::tick::test_wall())
+            },
+        );
+        let outcomes = run_tasks(
+            vec![task],
+            1,
+            &leases,
+            &clock,
+            crate::tick::test_wall(),
+            "first",
+        )
+        .unwrap();
+        assert!(outcomes[0].cost.wall_micros >= 10_000);
+        assert!(outcomes[0].cost.cpu_micros > 0);
+        assert!(outcomes[0].cost.cpu_micros <= outcomes[0].cost.wall_micros);
+    }
     #[test]
     fn task_summary_contains_every_registry_entry() {
         let names = ["settlement", "graphs", "forge_events", "gc", "steward"];
@@ -581,6 +702,8 @@ mod tests {
                 state: "observed".into(),
                 error: None,
                 diagnostic: None,
+                wall_micros: 0,
+                cpu_micros: 0,
             })
             .collect();
         let summary = super::super::task_summary(&rows);

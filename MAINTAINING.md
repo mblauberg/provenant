@@ -69,6 +69,17 @@ The [deliver skill](skills/deliver/SKILL.md) owns the engineering stance and
 [test-design](skills/test-design/SKILL.md) the test invariants. Checks allow or
 warn by default; hard holds protect only the three boundaries.
 
+### Quality atlas
+
+`scripts/quality-audit` is an advisory atlas of where the Rust code is complex,
+changing together and tangled: it helps plan a restructure and lets an agent
+check its own change, and it gates nothing. It reads the scope and line ceilings
+from `tools/front-door/workspace-policy.json`, the same file the line-ceiling
+policy test reads, writes `audit.md`, `atlas.json` and JSON Lines detail under
+`.local-tools/quality/`, and with `--compare [BASE]` (optionally `--head REF`)
+reports function by function what a change did. `scripts/test-quality-audit`
+pins its rules.
+
 ## Documentation and skills
 
 Code and schemas own implemented fields, flags and defaults

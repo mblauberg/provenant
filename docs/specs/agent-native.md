@@ -92,12 +92,14 @@ The steps run in this fixed order and are shared by tick:
 | Caps | Task budget, then the per-subject cap, then each I/O call. |
 | Blocking I/O | Git and forge calls run as bounded subprocesses through the existing process runner, with `timeout = remaining`. Filesystem work stays in-process and is checked between subjects. |
 | Overrun | A task whose worker outlives its deadline reports `over_budget`. It keeps its single-flight lease until the worker actually ends, so the next tick sees `Busy` and never runs the task twice. |
-| Fairness cursor | Persisted per task as the last visited `(project, subject)`. It advances past each visited subject whether it was `Advanced`, `Busy`, `Skipped`, `OverBudget` or failed. A subject that was `Busy`, or that advanced and then overran its own budget, is retried first on the next pass; a subject that advanced is never rested. A subject that advanced nothing rests for 5 minutes (one that failed or found its worktree missing, which can clear without any change to its checkpoint, for 2 minutes). A rest ends early when the checkpoint is saved, judged against its stamp taken before the visit, so a save during the visit counts; a rest dated more than 5 minutes ahead (a clock that moved back) is ignored. A cancelled graph with nothing left to settle has its pending marker cleared. |
+| Fairness cursor | Persisted per task as the last visited `(project, subject)`. It advances past each visited subject whether it was `Advanced`, `Busy`, `Skipped`, `OverBudget` or failed. A subject that was `Busy`, or that advanced and then overran its own budget, is retried first on the next pass; a subject that advanced is never rested. A subject that advanced nothing rests for 5 minutes (one that failed or found its worktree missing, which can clear without any change to its checkpoint, for 2 minutes); a pending graph that is not due rests until its `wake_at`, still capped at 5 minutes. A rest ends early when the checkpoint is saved, judged against its stamp taken before the visit, so a save during the visit counts; a rest dated more than 5 minutes ahead (a clock that moved back) is ignored. A cancelled graph with nothing left to settle has its pending marker cleared. |
 
 **Tick.** `tick` keeps its `TaskResult` (`src/tick.rs:49`) and gains a `TickTask` registry.
 - **Tasks:** `settlement`, `graphs` (wakes each due subject, oldest wake first, from the cursor), `forge_events`, `gc` (dispatch only) and `steward`.
 - **Concurrency:** tasks run on their own worker threads under a `domains.tick.concurrency` cap.
-- **Forge events:** the network page fetch is split from local event indexing. Indexing runs after the fetch in the same task, so a slow page delays only `forge_events`.
+- **Measured:** each `tick --json` task row reports `wall_micros` and `cpu_micros` for its worker, so a pass can be compared before and after a change.
+- **Forge events:** the network page fetch is split from local event indexing. Indexing runs after the fetch in the same task, so a slow page delays only `forge_events`. Feed and subscription progress is read before a context is opened: a project with nothing due still indexes locally but pays no context or network work.
+- **Steward:** the schedule is read before a factory is built, so a repository whose cadence has not come costs one file read.
 - **Doc:** `docs/specs/cli.md:127` changes from "graph advancement completes before forge polling" to "graph and forge tasks run concurrently, each under its own deadline". The test changes with it.
 - **Placeholders:** `notice_batch_flush` and `quota_refresh` print only "unwired". They are deleted, and their rows are removed from `tick --json`.
 
@@ -121,6 +123,7 @@ The steps run in this fixed order and are shared by tick:
 | `domains.tick.tasks.<task>.enabled` | H | `true` |
 | `domains.tick.subject_budget_seconds` | H | 10 |
 | `domains.tick.concurrency` | H | 4 |
+| `domains.tick.settlement_backstop_seconds` | H | 900 |
 | `domains.wait.advance` | H/P/L | `on` (`off` makes every reader a pure snapshot, even of a graph that is behind) |
 | `domains.wait.advance_budget_ms` | H/P/L | 2000 |
 | `domains.wait.remote_advance_budget_ms` | H/P/L | 10000 |

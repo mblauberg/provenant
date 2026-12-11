@@ -15,6 +15,118 @@ mod tests {
         (temp, roots, ProjectId::from_bytes([34; 16]))
     }
 
+    // Spec: docs/specs/agent-native.md#31-who-advances-a-graph
+    #[test]
+    fn forge_preflight_reads_progress_before_opening_a_context() -> Result<()> {
+        let (_temp, roots, project) = fixture();
+        let dir = directory(&roots, project)?;
+        assert!(forge_due(&dir, 0)?, "no progress is due");
+        save(
+            &dir,
+            "feed-progress.json",
+            &PollProgress {
+                next_micros: 1_000,
+                ..Default::default()
+            },
+        )?;
+        assert!(!forge_due(&dir, 999)?);
+        assert!(forge_due(&dir, 1_000)?);
+        // A registered subscription with no progress file is due, mirroring
+        // the poll loop's read() default, even while the feed waits.
+        save(
+            &dir,
+            "pr-a.json",
+            &Subscription {
+                repository: "owner/name".into(),
+                number: 1,
+                head: None,
+            },
+        )?;
+        assert!(
+            forge_due(&dir, 0)?,
+            "a subscription without progress is due"
+        );
+        save(
+            &dir,
+            "progress-pr-a.json",
+            &PollProgress {
+                next_micros: 500,
+                ..Default::default()
+            },
+        )?;
+        assert!(!forge_due(&dir, 499)?);
+        assert!(
+            forge_due(&dir, 500)?,
+            "a subscription can be due while the feed waits"
+        );
+        save(
+            &dir,
+            "progress-pr-a.json",
+            &PollProgress {
+                next_micros: 500,
+                closed: true,
+                ..Default::default()
+            },
+        )?;
+        assert!(
+            !forge_due(&dir, 500)?,
+            "a closed subscription is not polled"
+        );
+        Ok(())
+    }
+
+    // Spec: docs/specs/agent-native.md#31-who-advances-a-graph
+    #[test]
+    fn a_corrupt_progress_file_does_not_stop_another_project() -> Result<()> {
+        let (_temp, roots, project_a) = fixture();
+        let project_b = ProjectId::from_bytes([35; 16]);
+        let dir_a = directory(&roots, project_a)?;
+        let dir_b = directory(&roots, project_b)?;
+        save(
+            &dir_a,
+            "feed-progress.json",
+            &PollProgress {
+                next_micros: 1_000,
+                ..Default::default()
+            },
+        )?;
+        save(
+            &dir_a,
+            "pr-a.json",
+            &Subscription {
+                repository: "owner/name".into(),
+                number: 1,
+                head: None,
+            },
+        )?;
+        dir_a.atomic_write(
+            "progress-pr-a.json".as_ref(),
+            ".event-delivery",
+            b"not json",
+            PublishMode::Replace,
+        )?;
+        save(
+            &dir_b,
+            "feed-progress.json",
+            &PollProgress {
+                next_micros: 1_000,
+                ..Default::default()
+            },
+        )?;
+        let mut errors = Vec::new();
+        assert!(
+            forge_preflight(&roots, project_a, 0, &mut errors).is_some(),
+            "a preflight error is treated as due so the poll branch reports it"
+        );
+        assert!(
+            forge_preflight(&roots, project_b, 0, &mut errors).is_none(),
+            "project B is still not due"
+        );
+        assert_eq!(errors.len(), 1, "only project A failed: {errors:?}");
+        assert!(errors[0].contains(&project_a.to_string()));
+        Ok(())
+    }
+
     // Spec: docs/specs/lane-contracts.md#observation-events
     #[test]
     fn forge_tick_skips_a_binding_whose_common_directory_is_gone() -> Result<()> {

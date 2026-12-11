@@ -375,12 +375,55 @@ fn rust_sources(path: &Path, sources: &mut Vec<PathBuf>) -> Result<(), Box<dyn E
     Ok(())
 }
 
+// One definition of the workspace's production scope and line ceilings, shared
+// with the repository's quality audit (scripts/quality-audit).
+fn workspace_policy() -> &'static serde_json::Value {
+    static POLICY: std::sync::OnceLock<serde_json::Value> = std::sync::OnceLock::new();
+    POLICY.get_or_init(|| {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("workspace-policy.json");
+        serde_json::from_str(&fs::read_to_string(&path).expect("read workspace policy"))
+            .expect("parse workspace policy")
+    })
+}
+
+// A missing or mistyped key fails the test rather than reading as an empty
+// list, so a policy edit cannot quietly shrink what the guards scan.
+fn policy_strings(section: &str, key: &str) -> Vec<String> {
+    workspace_policy()[section][key]
+        .as_array()
+        .unwrap_or_else(|| panic!("workspace-policy.json {section}.{key} must be an array"))
+        .iter()
+        .map(|value| {
+            value
+                .as_str()
+                .unwrap_or_else(|| {
+                    panic!("workspace-policy.json {section}.{key} holds a non-string")
+                })
+                .to_owned()
+        })
+        .collect()
+}
+
 // The directories whose Rust sources the Git guards scan.
 fn source_roots() -> Vec<PathBuf> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    ["src", "tests", "crates", "build.rs"]
-        .map(|path| root.join(path))
-        .into()
+    let roots = policy_strings("scope", "source_roots");
+    assert!(
+        !roots.is_empty(),
+        "workspace-policy.json scope.source_roots is empty"
+    );
+    roots
+        .iter()
+        .map(|path| {
+            let path = root.join(path.as_str());
+            assert!(
+                path.exists(),
+                "workspace-policy.json source root {} does not exist",
+                path.display()
+            );
+            path
+        })
+        .collect()
 }
 
 fn check_fixture_git_sources(path: &Path, pattern: &regex::Regex) -> Result<(), Box<dyn Error>> {
@@ -469,7 +512,8 @@ fn fixture_git_violation(source: &str, test_file: bool, pattern: &regex::Regex) 
 }
 
 // Whether a path names a test source, including split test modules and files
-// beneath a test module directory.
+// beneath a test module directory. The patterns are in workspace-policy.json,
+// so the quality audit reads the same definition.
 fn is_test_source(name: &str) -> bool {
     let path = Path::new(name);
     let path = if path.is_absolute() {
@@ -484,19 +528,28 @@ fn is_test_source(name: &str) -> bool {
         .file_stem()
         .and_then(|stem| stem.to_str())
         .unwrap_or_default();
+    let matches = |name: &str, exact: &[String], prefix: &[String], suffix: &[String]| {
+        exact.iter().any(|value| value.as_str() == name)
+            || prefix.iter().any(|value| name.starts_with(value.as_str()))
+            || suffix.iter().any(|value| name.ends_with(value.as_str()))
+    };
     path.parent().is_some_and(|parent| {
         parent.components().any(|component| {
-            component
-                .as_os_str()
-                .to_str()
-                .is_some_and(|name| name == "tests" || name.ends_with("_tests"))
+            component.as_os_str().to_str().is_some_and(|name| {
+                matches(
+                    name,
+                    &policy_strings("scope", "test_path_component_exact"),
+                    &[],
+                    &policy_strings("scope", "test_path_component_suffix"),
+                )
+            })
         })
-    }) || stem == "tests"
-        || stem.starts_with("tests_")
-        || stem.ends_with("_test")
-        || stem.ends_with("_tests")
-        // A fixture generator binary writes test data, so it is fixture source.
-        || stem.ends_with("-fixtures")
+    }) || matches(
+        stem,
+        &policy_strings("scope", "test_stem_exact"),
+        &policy_strings("scope", "test_stem_prefix"),
+        &policy_strings("scope", "test_stem_suffix"),
+    )
 }
 
 // Method-level bans (including direct sleep) live in clippy.toml. The remaining
@@ -2126,128 +2179,35 @@ fn usage_verbs_keep_their_persisted_spelling() {
 // become an owner of unrelated mechanisms. Entries sit on 250-line bands with at
 // least 100 lines of headroom, so ordinary growth does not edit this shared list
 // and concurrent pull requests do not conflict on it; a raise moves an entry to
-// the next band above its size plus 100.
+// the next band above its size plus 100. The scope and ceilings live in
+// workspace-policy.json so the quality audit reads the same definitions.
 #[test]
 fn production_files_stay_within_their_line_ceilings() -> Result<(), Box<dyn Error>> {
-    const DEFAULT_CEILING: usize = 2_000;
-    const BAND: usize = 250;
-    const CEILINGS: &[(&str, usize)] = &[
-        ("crates/cli/src/fabric/graph_relay.rs", 2750),
-        ("crates/cli/src/lib.rs", 4000),
-        ("crates/cli/src/quota.rs", 7250),
-        ("crates/cli/src/run.rs", 2750),
-        // Compact output leads with settlement facts and bounded tails (#3807).
-        ("crates/cli/src/run/output.rs", 2250),
-        ("crates/cli/src/run/provider/confinement.rs", 3000),
-        // Offer-mismatch refusals and portable fixture staging (#3892, #3979).
-        ("crates/cli/src/run/provider/preparation.rs", 8250),
-        ("crates/config/src/loader.rs", 3000),
-        ("crates/config/src/managed.rs", 3250),
-        ("crates/config/src/ports.rs", 2500),
-        ("crates/config/src/project_binding.rs", 2500),
-        ("crates/confinement/src/cache.rs", 4250),
-        ("crates/confinement/src/repo.rs", 2250),
-        ("crates/confinement/src/utility.rs", 6750),
-        ("crates/confinement/src/worktrees/census.rs", 2750),
-        ("crates/confinement/src/worktrees/gc.rs", 3500),
-        ("crates/confinement/src/worktrees/lifecycle.rs", 3000),
-        ("crates/fabric-runtime/src/coordination/facade.rs", 2000),
-        ("crates/fabric-runtime/src/graph.rs", 4500),
-        ("crates/fabric-runtime/src/graph/journal.rs", 2750),
-        // Review machinery wiring (#4121); split tracked in #4143.
-        ("crates/fabric-runtime/src/graph/model.rs", 3500),
-        ("crates/fabric-runtime/src/graph/outputs.rs", 2750),
-        ("crates/fabric-runtime/src/graph/patch.rs", 2750),
-        ("crates/fabric-runtime/src/graph/plans.rs", 2500),
-        // Review machinery wiring (#4121); split tracked in #4143.
-        ("crates/fabric-runtime/src/graph/schedule.rs", 2750),
-        // Review-minimum default (#4121); split tracked in #4143.
-        ("crates/fabric-runtime/src/graph/template.rs", 3500),
-        ("crates/fabric-runtime/src/graph/transitions.rs", 2750),
-        ("crates/fabric-runtime/src/hosts.rs", 4000),
-        ("crates/os/src/sys/pid.rs", 2750),
-        ("crates/providers/src/lane.rs", 3750),
-        ("crates/providers/src/launch.rs", 3000),
-        ("crates/providers/src/opencode.rs", 1500),
-        ("crates/providers/src/package_cache.rs", 2500),
-        ("crates/quota/src/admission.rs", 2500),
-        ("crates/quota/src/schedule.rs", 3000),
-        ("crates/records/src/adapters.rs", 2500),
-        // The persisted offer-mismatch fact and its owner-facing detail (#3892).
-        ("crates/records/src/run.rs", 4500),
-        ("crates/redact/src/lib.rs", 2500),
-        ("crates/routing/src/catalog.rs", 2500),
-        // One owner for offer evidence, pinned-account judgement and the
-        // same-reason refusal detail (#3892, #3933).
-        ("crates/routing/src/resolve.rs", 4750),
-        ("crates/routing/src/review.rs", 3000),
-        ("crates/run/src/build_dir_gc.rs", 6250),
-        // Static-check launch guidance and receipt provenance (#3652).
-        ("crates/run/src/completion.rs", 2750),
-        // Stall detection and its opt-in policy (#3903); unreadable-record
-        // writer-lease reclaim under writer exclusion (#3829).
-        // Agent-native wiring of reclaim and custody grace (#4121).
-        ("crates/run/src/controls.rs", 5750),
-        ("crates/run/src/delivery.rs", 4750),
-        ("crates/run/src/git_context.rs", 3000),
-        // One host phase and one sealed settlement assembly (#4020, #4024).
-        ("crates/run/src/holder.rs", 5750),
-        ("crates/run/src/launch.rs", 4250),
-        // Scratch-root pruning and its pinned-Git invariants (#3947).
-        ("crates/run/src/retention.rs", 5250),
-        // The #3906 abandoned-lane registration prune and its pinned test.
-        ("crates/run/src/settlement.rs", 4750),
-        ("crates/run/src/store.rs", 2750),
-        // The pushed tip sealed at the cut joined the writer terminal record
-        // (#4020): 4255 lines. Next 250-band above size + 100.
-        ("crates/run/src/writer.rs", 4250),
-        ("crates/supervisor/src/custody.rs", 4000),
-        ("crates/supervisor/src/guardian.rs", 3250),
-        ("crates/workflow/src/session.rs", 3500),
-        ("src/ci.rs", 2500),
-        ("src/fabric/graph_execution.rs", 3000),
-        // The #4064 reused-worktree review-base binding, typed writer-base
-        // report and node-sourced panel helpers, #4066's authored repair writer
-        // resolution and per-node route preview, and the #4062 adapter
-        // capability integration's queue-knob sealing, observation seam and
-        // capability-gap reporting grew this owner to 4504 lines; #4107 supplied
-        // structured warning sources. 4750 is the next 250-line band above size
-        // + 100.
-        ("src/fabric/interface.rs", 4750),
-        // Peer fixture transport and writer boundary coverage (#3979).
-        ("src/fabric/owner.rs", 6000),
-        ("src/fabric/peer.rs", 2500),
-        ("src/fabric/run_owner.rs", 3000),
-        // #4104's terminal remote-attempt recovery export grew this owner to
-        // 4503 lines; 4750 is the next 250-line band above size + 100.
-        ("src/fabric/unified.rs", 4750),
-        ("src/session_handoff.rs", 1750),
-        // The #4028 hook budget, overrun warning and diagnostic reader grew this
-        // owner deliberately: 2770 lines on the CI merge base. Next 250-band
-        // above size + 100, with headroom for routine growth.
-        // The answer hook leaves before opening config or SQLite when nothing waits (#4212).
-        ("src/hooks.rs", 3250),
-        ("src/install.rs", 3250),
-        ("src/lane_cleanup.rs", 3250),
-        // The #4042 CI observer passes declared review-gate contexts to the
-        // shared status poll; 2250 is the next band above size + 100.
-        ("src/event_delivery.rs", 2250),
-        ("src/pr/landing/adapters.rs", 3250),
-        ("src/pr/landing/driver.rs", 4250),
-        ("src/pr/observer.rs", 2750),
-        ("src/status_wait.rs", 3500),
-        // The #3966 one-pass dweller census and settled-candidate progress
-        // reporting moved here from the per-project census helper.
-        ("src/worktrees.rs", 6000),
-    ];
-    let off_band: Vec<_> = CEILINGS
+    let band = workspace_policy()["line_ceiling"]["band"]
+        .as_u64()
+        .expect("line-ceiling band") as usize;
+    let default_ceiling = workspace_policy()["line_ceiling"]["default"]
+        .as_u64()
+        .expect("default line ceiling") as usize;
+    let ceilings: Vec<(String, usize)> = workspace_policy()["line_ceiling"]["overrides"]
+        .as_object()
+        .expect("workspace-policy.json line_ceiling.overrides must be an object")
         .iter()
-        .filter(|(_, ceiling)| ceiling % BAND != 0)
+        .map(|(file, ceiling)| {
+            (
+                file.clone(),
+                ceiling.as_u64().expect("line ceiling") as usize,
+            )
+        })
+        .collect();
+    let off_band: Vec<_> = ceilings
+        .iter()
+        .filter(|(_, ceiling)| ceiling % band != 0)
         .map(|(file, ceiling)| format!("{file}: {ceiling}"))
         .collect();
     assert!(
         off_band.is_empty(),
-        "line ceilings must sit on {BAND}-line bands so routine growth does not edit them:\n{}",
+        "line ceilings must sit on {band}-line bands so routine growth does not edit them:\n{}",
         off_band.join("\n")
     );
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -2256,6 +2216,7 @@ fn production_files_stay_within_their_line_ceilings() -> Result<(), Box<dyn Erro
         rust_sources(&path, &mut sources)?;
     }
     let mut violations = Vec::new();
+    let mut production = std::collections::BTreeSet::new();
     for path in sources {
         let relative = path
             .strip_prefix(root)
@@ -2265,19 +2226,37 @@ fn production_files_stay_within_their_line_ceilings() -> Result<(), Box<dyn Erro
         if is_test_source(&relative) {
             continue;
         }
+        production.insert(relative.clone());
         let lines = fs::read_to_string(&path)?.lines().count();
-        let ceiling = CEILINGS
+        let ceiling = ceilings
             .iter()
-            .find(|(file, _)| *file == relative.as_str())
-            .map_or(DEFAULT_CEILING, |(_, ceiling)| *ceiling);
+            .find(|(file, _)| file.as_str() == relative.as_str())
+            .map_or(default_ceiling, |(_, ceiling)| *ceiling);
         if lines > ceiling {
             violations.push(format!(
                 "{relative} is {lines} lines, over its ceiling of {ceiling}; split the file, or raise \
-                 its ceiling to the next {BAND}-line band above {lines} + 100 in the same PR that \
+                 its ceiling to the next {band}-line band above {lines} + 100 in the same PR that \
                  justifies the growth"
             ));
         }
     }
+    assert!(
+        !production.is_empty(),
+        "the workspace policy scope selects no production file"
+    );
+    // The overrides are an expectation independent of the scope: each names a
+    // production file, so a dropped or mistyped root, or a stale override,
+    // fails here instead of quietly shrinking the scan.
+    let unscanned: Vec<_> = ceilings
+        .iter()
+        .filter(|(file, _)| !production.contains(file))
+        .map(|(file, _)| file.as_str())
+        .collect();
+    assert!(
+        unscanned.is_empty(),
+        "line-ceiling overrides name files the scope did not scan as production:\n{}",
+        unscanned.join("\n")
+    );
     assert!(
         violations.is_empty(),
         "production files grew past their line ceilings:\n{}",
