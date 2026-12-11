@@ -3447,32 +3447,36 @@ fn v4_checkpoint_cut_over_retires_asks_and_inbox_receipts() {
     });
     // Exercise the complete legacy shape as a raw transform. Some fields belong
     // to different node kinds, so this synthetic combination is not a valid plan.
-    let transformed = migrate(4, CHECKPOINT_SCHEMA_VERSION, value.clone()).unwrap();
-    let node = &transformed["checkpoint"]["nodes"][0];
-    assert!(node["delivery_park"].get("request_id").is_none());
-    assert!(node["delivery_park"].get("operation_id").is_none());
-    assert!(
-        node["delivery_review_disposition"]
-            .get("request_id")
-            .is_none()
-    );
-    assert!(
-        node["delivery_review_disposition"]
-            .get("answer_id")
-            .is_none()
-    );
-    assert_eq!(
-        node["loop_cause"],
-        serde_json::json!({"kind":"loop_paused"})
-    );
-    assert_eq!(node["loop_pause_code"], "loop_paused");
-    assert_eq!(node["land"]["policy"], "chair");
-    assert!(node["land"]["authorised_by"].get("ask_id").is_none());
-    let intent =
-        &transformed["checkpoint"]["delivery_queue_controls"]["intents"]["queue-control-op"];
-    assert_eq!(intent["phase"], "pending");
-    assert!(intent.get("request_id").is_none());
-    assert!(intent.get("answer_id").is_none());
+    for version in 2..CHECKPOINT_SCHEMA_VERSION {
+        let mut legacy = value.clone();
+        legacy["schema_version"] = version.into();
+        let transformed = migrate(version, CHECKPOINT_SCHEMA_VERSION, legacy).unwrap();
+        let node = &transformed["checkpoint"]["nodes"][0];
+        assert!(node["delivery_park"].get("request_id").is_none());
+        assert!(node["delivery_park"].get("operation_id").is_none());
+        assert!(
+            node["delivery_review_disposition"]
+                .get("request_id")
+                .is_none()
+        );
+        assert!(
+            node["delivery_review_disposition"]
+                .get("answer_id")
+                .is_none()
+        );
+        assert_eq!(
+            node["loop_cause"],
+            serde_json::json!({"kind":"loop_paused"})
+        );
+        assert_eq!(node["loop_pause_code"], "loop_paused");
+        assert_eq!(node["land"]["policy"], "chair");
+        assert!(node["land"]["authorised_by"].get("ask_id").is_none());
+        let intent =
+            &transformed["checkpoint"]["delivery_queue_controls"]["intents"]["queue-control-op"];
+        assert_eq!(intent["phase"], "pending");
+        assert!(intent.get("request_id").is_none());
+        assert!(intent.get("answer_id").is_none());
+    }
 
     // Cut over a valid checkpoint with ask-owned fields and a stale deadline.
     let mut value = serde_json::to_value(stored_fixture()).unwrap();
