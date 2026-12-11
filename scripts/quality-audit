@@ -94,8 +94,23 @@ PATTERN_IDS = tuple(pattern["id"] for pattern in GROWTH_PATTERNS)
 
 
 def load_scope(root: Path = ROOT) -> dict:
-    """The shared scope definition from workspace-policy.json."""
-    return json.loads((root / POLICY_PATH).read_text(encoding="utf-8"))["scope"]
+    """The shared scope definition from workspace-policy.json.
+
+    Fails on a missing or mistyped key, as the line-ceiling policy test does,
+    so a policy edit cannot quietly shrink the scope.
+    """
+    scope = json.loads((root / POLICY_PATH).read_text(encoding="utf-8"))["scope"]
+    lists = ("source_roots", "test_path_component_exact", "test_path_component_suffix",
+             "test_stem_exact", "test_stem_prefix", "test_stem_suffix")
+    for key in lists:
+        value = scope.get(key)
+        if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+            raise SystemExit(f"{POLICY_PATH}: scope.{key} must be a list of strings")
+    if not isinstance(scope.get("rust_extension"), str):
+        raise SystemExit(f"{POLICY_PATH}: scope.rust_extension must be a string")
+    if not scope.get("source_roots"):
+        raise SystemExit(f"{POLICY_PATH}: scope.source_roots is missing or empty")
+    return scope
 
 
 def _matches(value: str, exact: list[str], prefix: list[str], suffix: list[str]) -> bool:

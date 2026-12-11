@@ -386,25 +386,33 @@ fn workspace_policy() -> &'static serde_json::Value {
     })
 }
 
+// A missing or mistyped key fails the test rather than reading as an empty
+// list, so a policy edit cannot quietly shrink what the guards scan.
 fn policy_strings(section: &str, key: &str) -> Vec<String> {
     workspace_policy()[section][key]
         .as_array()
-        .map(|values| {
-            values
-                .iter()
-                .filter_map(|value| value.as_str().map(str::to_owned))
-                .collect()
+        .unwrap_or_else(|| panic!("workspace-policy.json {section}.{key} must be an array"))
+        .iter()
+        .map(|value| {
+            value
+                .as_str()
+                .unwrap_or_else(|| {
+                    panic!("workspace-policy.json {section}.{key} holds a non-string")
+                })
+                .to_owned()
         })
-        .unwrap_or_default()
+        .collect()
 }
 
 // The directories whose Rust sources the Git guards scan.
 fn source_roots() -> Vec<PathBuf> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    policy_strings("scope", "source_roots")
-        .iter()
-        .map(|path| root.join(path.as_str()))
-        .collect()
+    let roots = policy_strings("scope", "source_roots");
+    assert!(
+        !roots.is_empty(),
+        "workspace-policy.json scope.source_roots is empty"
+    );
+    roots.iter().map(|path| root.join(path.as_str())).collect()
 }
 
 fn check_fixture_git_sources(path: &Path, pattern: &regex::Regex) -> Result<(), Box<dyn Error>> {
@@ -2177,8 +2185,8 @@ fn production_files_stay_within_their_line_ceilings() -> Result<(), Box<dyn Erro
         .expect("default line ceiling") as usize;
     let ceilings: Vec<(String, usize)> = workspace_policy()["line_ceiling"]["overrides"]
         .as_object()
-        .into_iter()
-        .flatten()
+        .expect("workspace-policy.json line_ceiling.overrides must be an object")
+        .iter()
         .map(|(file, ceiling)| {
             (
                 file.clone(),
@@ -2202,6 +2210,7 @@ fn production_files_stay_within_their_line_ceilings() -> Result<(), Box<dyn Erro
         rust_sources(&path, &mut sources)?;
     }
     let mut violations = Vec::new();
+    let mut production = 0usize;
     for path in sources {
         let relative = path
             .strip_prefix(root)
@@ -2211,6 +2220,7 @@ fn production_files_stay_within_their_line_ceilings() -> Result<(), Box<dyn Erro
         if is_test_source(&relative) {
             continue;
         }
+        production += 1;
         let lines = fs::read_to_string(&path)?.lines().count();
         let ceiling = ceilings
             .iter()
@@ -2224,6 +2234,10 @@ fn production_files_stay_within_their_line_ceilings() -> Result<(), Box<dyn Erro
             ));
         }
     }
+    assert!(
+        production > 0,
+        "the workspace policy scope selects no production file"
+    );
     assert!(
         violations.is_empty(),
         "production files grew past their line ceilings:\n{}",
