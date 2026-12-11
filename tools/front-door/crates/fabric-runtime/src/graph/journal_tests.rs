@@ -3374,6 +3374,18 @@ fn v3_checkpoint_cut_over_types_warnings_and_renames_sealed_settings() {
     assert_eq!(std::fs::read(&path).unwrap(), valid);
     drop(holder);
 
+    // A graph the pass skipped converges on its next save, even one that
+    // changes nothing logically.
+    let budget = WaitBudget::cli(clock.mono_now(), 5).unwrap();
+    let mut journal = FileJournal::open(&root, project, "g-test", budget, &cancel, &clock).unwrap();
+    let loaded = journal.load("g-test").unwrap().unwrap();
+    journal.save(&loaded).unwrap();
+    drop(journal);
+    let republished: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(republished["schema_version"], CHECKPOINT_SCHEMA_VERSION);
+    std::fs::write(&path, &valid).unwrap();
+
     let changed = migrate_store(root.as_path()).unwrap();
     assert_eq!(changed.changed.len(), 1, "{changed:?}");
     assert!(changed.unverified.is_empty(), "{changed:?}");

@@ -535,19 +535,25 @@ pub const GRAPH_STORE_CUTOVER_ID: &str = "graph-store-cutover-v5";
 /// same transform the cut-over persists, so no reader depends on the cut-over
 /// having run. Current bytes pass through unparsed beyond their version.
 pub(super) fn upgrade_on_read(bytes: &[u8]) -> Result<std::borrow::Cow<'_, [u8]>, JournalError> {
+    if needs_upgrade(bytes) {
+        Ok(std::borrow::Cow::Owned(migrate_checkpoint_bytes(bytes)?))
+    } else {
+        Ok(std::borrow::Cow::Borrowed(bytes))
+    }
+}
+
+/// True when stored bytes carry an older checkpoint version the cut-over
+/// transform upgrades. A save publishes such a record even when its logical
+/// contents are unchanged, so the store converges on the current form.
+pub(super) fn needs_upgrade(bytes: &[u8]) -> bool {
     #[derive(serde::Deserialize)]
     struct Version {
         schema_version: Option<u64>,
     }
-    let version = serde_json::from_slice::<Version>(bytes)
+    serde_json::from_slice::<Version>(bytes)
         .ok()
-        .and_then(|version| version.schema_version);
-    match version {
-        Some(version) if (2..CHECKPOINT_SCHEMA_VERSION).contains(&version) => {
-            Ok(std::borrow::Cow::Owned(migrate_checkpoint_bytes(bytes)?))
-        }
-        _ => Ok(std::borrow::Cow::Borrowed(bytes)),
-    }
+        .and_then(|version| version.schema_version)
+        .is_some_and(|version| (2..CHECKPOINT_SCHEMA_VERSION).contains(&version))
 }
 
 /// One cut-over for the graph store. Each checkpoint is migrated and written

@@ -2110,17 +2110,26 @@ impl GraphJournal for FileJournal {
             if bytes.as_bytes().len() as u64 > MAX_CHECKPOINT_BYTES {
                 return Err(JournalError::TooLarge);
             }
-            let previous = load_checkpoint(&self.directory, &self.graph_id)?;
-            // A save that changes nothing publishes nothing: no event, no
+            let previous_bytes = read_checkpoint_bytes(&self.directory, &self.graph_id)?;
+            let previous_current = !previous_bytes
+                .as_deref()
+                .is_some_and(migration::needs_upgrade);
+            let previous = previous_bytes
+                .map(|bytes| decode_checkpoint_in(&self.directory, &bytes, &self.graph_id))
+                .transpose()?;
+            // An older stored version is republished even when unchanged.
+            // Otherwise a save that changes nothing publishes nothing: no event, no
             // rewritten checkpoint or reservation, no observation. A waiter
             // watches those files, so rewriting them wakes the waiter that
             // read them. The reservation is already in place, because a
             // stored checkpoint exists only after its first publication.
-            if previous.as_ref().is_some_and(|previous| {
-                previous.schema_version == stored.schema_version
-                    && previous.digest == stored.digest
-                    && previous.extra == stored.extra
-            }) {
+            if previous_current
+                && previous.as_ref().is_some_and(|previous| {
+                    previous.schema_version == stored.schema_version
+                        && previous.digest == stored.digest
+                        && previous.extra == stored.extra
+                })
+            {
                 return self.confirm_unchanged(&stored);
             }
             self.reserve_name()?;
