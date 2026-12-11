@@ -34,21 +34,6 @@ fn envelope(command: &str, data: Value) -> Result<Value, String> {
         .map_err(|error| format!("command envelope: {error}"))
 }
 
-fn error_envelope(command: &str, code: &str, message: &str, repair: &str) -> Result<Value, String> {
-    let result = CommandResult {
-        schema_version: provenant_records::wire::ENVELOPE_VERSION,
-        command: command.to_owned(),
-        status: Outcome::Error,
-        data: Value::Null,
-        error: Some(provenant_records::CommandError::new(
-            code, message, None, repair,
-        )),
-        warnings: Vec::new(),
-        next: Vec::new(),
-    };
-    serde_json::to_value(result).map_err(|error| format!("error envelope: {error}"))
-}
-
 fn write(directory: &Path, name: &str, value: &Value) -> Result<PathBuf, String> {
     let path = directory.join(format!("{name}.json"));
     let mut text =
