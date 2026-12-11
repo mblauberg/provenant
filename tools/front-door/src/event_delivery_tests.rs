@@ -15,6 +15,47 @@ mod tests {
         (temp, roots, ProjectId::from_bytes([34; 16]))
     }
 
+    // Spec: docs/specs/agent-native.md#31-who-advances-a-graph
+    #[test]
+    fn forge_preflight_reads_progress_before_opening_a_context() -> Result<()> {
+        let (_temp, roots, project) = fixture();
+        let dir = directory(&roots, project)?;
+        assert!(forge_due(&dir, 0)?, "no progress is due");
+        save(
+            &dir,
+            "feed-progress.json",
+            &PollProgress {
+                next_micros: 1_000,
+                ..Default::default()
+            },
+        )?;
+        assert!(!forge_due(&dir, 999)?);
+        assert!(forge_due(&dir, 1_000)?);
+        save(
+            &dir,
+            "progress-pr-a.json",
+            &PollProgress {
+                next_micros: 500,
+                ..Default::default()
+            },
+        )?;
+        assert!(
+            forge_due(&dir, 500)?,
+            "a subscription can be due while the feed waits"
+        );
+        save(
+            &dir,
+            "progress-pr-a.json",
+            &PollProgress {
+                next_micros: 500,
+                closed: true,
+                ..Default::default()
+            },
+        )?;
+        assert!(!forge_due(&dir, 500)?, "a closed subscription is not polled");
+        Ok(())
+    }
+
     // Spec: docs/specs/lane-contracts.md#observation-events
     #[test]
     fn forge_tick_skips_a_binding_whose_common_directory_is_gone() -> Result<()> {

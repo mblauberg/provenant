@@ -657,6 +657,10 @@ pub(crate) struct Graphs {
 struct Task {
     task: &'static str,
     state: String,
+    /// Wall time the task worker spent, in microseconds.
+    wall_micros: u64,
+    /// CPU time the task worker's thread spent, in microseconds.
+    cpu_micros: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -674,6 +678,8 @@ impl Task {
         Self {
             task,
             state: "failed".into(),
+            wall_micros: 0,
+            cpu_micros: 0,
             error: Some(error),
             diagnostic: None,
         }
@@ -690,6 +696,8 @@ impl Task {
         Self {
             task,
             state: state.into(),
+            wall_micros: 0,
+            cpu_micros: 0,
             error: None,
             diagnostic,
         }
@@ -738,25 +746,66 @@ pub(crate) fn read_cursor(directory: &Directory, task: &str) -> Result<Cursor, S
     }
 }
 
+/// Settlement's durable progress: when its last full safety pass ran.
+#[derive(Default, Serialize, Deserialize)]
+struct SettlementCursor {
+    #[serde(flatten)]
+    extra: provenant_records::ExtraFields,
+    last_full_pass: Option<WallTime>,
+}
+
+impl SettlementCursor {
+    /// Whether the periodic full pass is due. It is the backstop for anything
+    /// the cheap existence gate cannot see, and a stamp from a clock that has
+    /// since moved back is retried at once rather than waited out.
+    fn full_pass_due(&self, now: WallTime, interval: DurationMicros) -> bool {
+        self.last_full_pass.is_none_or(|last| {
+            last >= now
+                || last
+                    .checked_add(interval)
+                    .ok()
+                    .is_none_or(|next| now >= next)
+        })
+    }
+}
+
+fn read_settlement_cursor(directory: &Directory) -> Result<SettlementCursor, String> {
+    match directory.read_bounded("settlement-backstop.json".as_ref(), 64 * 1024) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|error| error.to_string()),
+        Err(error) if error.is_not_found() => Ok(SettlementCursor::default()),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
 /// Recovery is independent of graph journals: even an orphaned attempt must
-/// eventually settle. Share one host census across all registered projects.
+/// eventually settle. Share one host census across all registered projects,
+/// and take it only when a project has work or the periodic full pass is due.
 fn reap_projects(
     resolved: &crate::roots::Resolved,
     deadline: Deadline,
+    backstop: DurationMicros,
 ) -> Result<&'static str, String> {
     use provenant_supervisor::census::{MAX_CENSUS_ENTRIES, SystemProcessObserver};
-    let census = SystemProcessObserver.census(MAX_CENSUS_ENTRIES).ok();
     let clock = SystemClock;
+    let now = clock.wall_now().map_err(|error| error.to_string())?;
+    let directory =
+        provenant_config::private_directory(&resolved.roots.state.as_path().join("tick"), true)
+            .map_err(|error| error.to_string())?;
+    let mut cursor = read_settlement_cursor(&directory)?;
+    let full_pass = cursor.full_pass_due(now, backstop);
     let cancel = provenant_core::CancelToken::new();
     let call = provenant_run::Request {
         clock: &clock,
         cancel: &cancel,
     };
+    let mut census: Option<Option<provenant_supervisor::census::Census>> = None;
     let mut errors = Vec::new();
+    let mut complete = true;
     for binding in
         provenant_config::registered_projects(&resolved.roots).map_err(|e| e.to_string())?
     {
         if deadline.is_expired(clock.mono_now()) {
+            complete = false;
             break;
         }
         // A vanished checkout or common directory has nothing to settle. Report
@@ -779,9 +828,16 @@ fn reap_projects(
             };
             if let Some(store) = provenant_run::RunStore::open_disk_read_only(&execution, &call)? {
                 let store = store.with_writer_registry(resolved.roots.state.as_path());
+                // An idle project costs one existence query: no census, reap,
+                // writable open or lifecycle index until the backstop is due.
+                if !full_pass && !store.has_reapable_attempts(&call)? {
+                    return Ok(());
+                }
+                let census: &Option<provenant_supervisor::census::Census> = &*census
+                    .get_or_insert_with(|| SystemProcessObserver.census(MAX_CENSUS_ENTRIES).ok());
                 reap_before_index(
                     || -> Result<(), Box<dyn std::error::Error>> {
-                        match &census {
+                        match census {
                             Some(census) => {
                                 store.reap_with_census(&call, census)?;
                             }
@@ -808,6 +864,17 @@ fn reap_projects(
         })();
         if let Err(error) = result {
             errors.push(format!("{}: {error}", binding.project_id()));
+        }
+    }
+    if full_pass && complete && errors.is_empty() {
+        cursor.last_full_pass = Some(now);
+        if let Err(error) = publish(
+            &directory,
+            "settlement-backstop.json",
+            "tick-cursor",
+            &cursor,
+        ) {
+            errors.push(format!("settlement cursor: {error}"));
         }
     }
     if errors.is_empty() {
@@ -860,6 +927,14 @@ fn tick(
     let concurrency = knob("domains.tick.concurrency")
         .and_then(|value| value.as_u64())
         .unwrap_or(4) as usize;
+    // The full settlement pass is the orphan safety net; everything cheaper
+    // runs only when a project has nonterminal or retained attempts.
+    let settlement_backstop = DurationMicros::from_seconds(
+        knob("domains.tick.settlement_backstop_seconds")
+            .and_then(|value| value.as_u64())
+            .unwrap_or(900),
+    )
+    .unwrap_or(DurationMicros::from_micros(900_000_000));
     let selected = |name: &str| only.is_empty() || only.iter().any(|entry| entry == name);
     let holder = format!("tick:{}", std::process::id());
     let graphs = Arc::new(Mutex::new(Graphs::default()));
@@ -873,7 +948,9 @@ fn tick(
             budget("settlement", 30),
             move |ctx| {
                 result_from_task(
-                    Task::run("settlement", || reap_projects(&resolved, ctx.deadline)),
+                    Task::run("settlement", || {
+                        reap_projects(&resolved, ctx.deadline, settlement_backstop)
+                    }),
                     ctx.wall,
                 )
             },
@@ -1014,6 +1091,8 @@ fn tick(
         .map(|outcome| Task {
             task: outcome.name,
             state: outcome.result.state,
+            wall_micros: outcome.cost.wall_micros,
+            cpu_micros: outcome.cost.cpu_micros,
             error: outcome.result.error,
             diagnostic: outcome.result.diagnostic,
         })
@@ -1159,7 +1238,12 @@ mod tests {
             codex_home: None,
         };
         assert_eq!(
-            reap_projects(&resolved, Deadline::at(MonoTime::from_micros(u64::MAX))).unwrap(),
+            reap_projects(
+                &resolved,
+                Deadline::at(MonoTime::from_micros(u64::MAX)),
+                DurationMicros::from_seconds(900).unwrap()
+            )
+            .unwrap(),
             "queued"
         );
     }
@@ -1212,7 +1296,11 @@ mod tests {
             codex_home: None,
         };
         let (result, warnings) = provenant_records::warning::capture(|| {
-            reap_projects(&resolved, Deadline::at(MonoTime::from_micros(u64::MAX)))
+            reap_projects(
+                &resolved,
+                Deadline::at(MonoTime::from_micros(u64::MAX)),
+                DurationMicros::from_seconds(900).unwrap(),
+            )
         });
         assert_eq!(
             result.unwrap(),
@@ -1236,6 +1324,29 @@ mod tests {
             "the warning names the unregister command: {:?}",
             warned[0]
         );
+    }
+
+    // Spec: docs/specs/supervisor.md#tick-driven-settlement
+    #[test]
+    fn the_settlement_backstop_comes_due_after_its_interval() {
+        let now = WallTime::from_micros(10_000_000).unwrap();
+        let interval = DurationMicros::from_seconds(900).unwrap();
+        assert!(
+            SettlementCursor::default().full_pass_due(now, interval),
+            "the first pass is always full"
+        );
+        let cursor = SettlementCursor {
+            extra: Default::default(),
+            last_full_pass: Some(now),
+        };
+        assert!(!cursor.full_pass_due(now, interval));
+        assert!(!cursor.full_pass_due(after(now, 899), interval));
+        assert!(cursor.full_pass_due(after(now, 900), interval));
+        // A stamp from a clock that moved back is retried now, not waited out.
+        assert!(cursor.full_pass_due(
+            WallTime::from_micros(now.as_micros() - 1).unwrap(),
+            interval
+        ));
     }
 
     #[allow(dead_code)] // The worktree driver includes this module without libtest.

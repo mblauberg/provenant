@@ -308,6 +308,30 @@ impl PollProgress {
     }
 }
 
+/// Whether any forge poll is due: the repository feed or one subscription.
+/// Progress is saved before every poll, so a future `next_micros` means the
+/// poller already ran and has nothing to do until then.
+fn forge_due(directory: &Directory, now: i64) -> Result<bool> {
+    let feed: PollProgress = read(directory, "feed-progress.json")?;
+    if now >= feed.next_micros {
+        return Ok(true);
+    }
+    for name in directory.entries()? {
+        let name = name?;
+        let Some(name) = name
+            .to_str()
+            .filter(|name| name.starts_with("progress-") && name.ends_with(".json"))
+        else {
+            continue;
+        };
+        let progress: PollProgress = read(directory, name)?;
+        if !progress.closed && now >= progress.next_micros {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// One invocation belongs to the existing host tick. A project lock shares all
 /// subscriptions across concurrent manual/scheduled ticks, never across chairs.
 pub(crate) fn tick(
@@ -328,14 +352,25 @@ pub(crate) fn tick(
             crate::project_root::warn_vanished(&binding);
             continue;
         }
+        let project = binding.project_id();
+        let dir = directory(&resolved.roots, project)?;
+        if !forge_due(&dir, SystemClock.wall_now()?.as_micros())? {
+            // No network poll is due, but local indexing is independent of it
+            // and stays on its own cadence.
+            fetch_then_index(
+                project,
+                || Ok(()),
+                || index_graphs(&resolved.roots, project),
+                || index_notes(&resolved.roots, project),
+            )?;
+            continue;
+        }
         let result = (|| -> Result<()> {
             let context = provenant_cli::fabric::Context::open_for_project(
                 resolved.roots.clone(),
                 &resolved.home,
                 &binding,
             )?;
-            let project = binding.project_id();
-            let dir = directory(&resolved.roots, project)?;
             let _guard = match dir.try_lock("poll.lock".as_ref(), LockMode::Exclusive) {
                 Ok(guard) => guard,
                 Err(provenant_os::fs::FsError::LockTimeout { .. }) => return Ok(()),

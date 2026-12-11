@@ -3957,6 +3957,26 @@ fn completed_legacy_reactions_are_requeued_for_journal_indexing() -> TestResult 
     Ok(())
 }
 
+// Spec: docs/specs/supervisor.md#tick-driven-settlement
+#[test]
+fn settlement_work_exists_only_for_nonterminal_or_retained_attempts() -> TestResult {
+    let (clock, cancel) = (clock(), CancelToken::new());
+    let call = call(&clock, &cancel);
+    let running_dir = tempfile::tempdir()?;
+    let running = RunStore::open(&context(running_dir.path())?, &call)?;
+    running.create(&input(), &call)?;
+    assert!(running.has_reapable_attempts(&call)?);
+
+    let settled_dir = tempfile::tempdir()?;
+    let settled = RunStore::open(&context(settled_dir.path())?, &call)?;
+    let attempt = settle_one(&settled, &call)?;
+    settled.set_temporary_retained(attempt.attempt_id, false, &call)?;
+    assert!(!settled.has_reapable_attempts(&call)?);
+    settled.set_temporary_retained(attempt.attempt_id, true, &call)?;
+    assert!(settled.has_reapable_attempts(&call)?);
+    Ok(())
+}
+
 #[test]
 fn a_forged_row_cannot_carry_launch_authority() -> TestResult {
     let temp = tempfile::tempdir()?;
