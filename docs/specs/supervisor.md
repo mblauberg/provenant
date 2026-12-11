@@ -204,6 +204,23 @@ detaches cannot retain the lane's writer lease.
 - Why: losing the caller must not lose custody or double-launch a writer.
 - Owner: `crates/supervisor/src/guardian/`
 
+### Idle full-census backstop
+
+The full host census is a backstop, not the watch. While every known live
+identity carries a healthy kqueue fork/exit watch, an idle lane takes a full
+census at most every 30 seconds, and retained custody looks on the same
+backstop; process events still trigger a scoped walk at the 100 ms walk
+rate. A missed or overflowed event, a failed watch registration or a failed
+reactor falls back to the five-second full-census cadence and forces a full
+census on that turn. Cleanup, exit and quiescence proof never read the
+backstop: each pass takes a fresh full census, and release still needs two
+complete censuses showing no survivor.
+- Why: with healthy watches nothing watched can fork or exit silently, so
+  five-second host censuses per lane only re-proved the last proof; a lost
+  watch removes that reason and must shorten the backstop at once.
+- Owner: `crates/supervisor/src/guardian.rs`,
+  `crates/supervisor/src/guardian/cleanup.rs`
+
 ### Quiescence before release
 
 A writer stays fenced until the provider is reaped, two complete censuses show
@@ -268,7 +285,8 @@ descriptor paths grant no signal authority.
 ### Retention is bounded and event-driven
 
 While retaining unresolved custody the guardian blocks on process, cancellation
-and signal events and costs no CPU between them. Its reactor latches every
+and signal events, with the watched full-census backstop above bounding its
+timer-only looks. Its reactor latches every
 kqueue edge until the loop that acts on it takes it, and a supervisor signal
 stays visible to every later loop. A supervisor signal during cleanup or
 retention gets one more bounded stop (TERM, grace, KILL); then the guardian ends

@@ -3779,6 +3779,7 @@ fn main() -> Result<()> {
                     .then_some(&jumping as &dyn provenant_core::Clock),
                 census_cadence: fast_census.then_some(CensusCadence {
                     full_ms: 100,
+                    watched_full_ms: 100,
                     tracking_ms: 20,
                 }),
                 exit_publisher: tracking_publisher

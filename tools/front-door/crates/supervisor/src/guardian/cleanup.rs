@@ -294,6 +294,9 @@ impl Driver<'_> {
         }
     }
 
+    /// One fresh full host census. Cleanup, exit and quiescence proof call
+    /// this on every pass; no census cadence or backstop gates it, so a
+    /// thirty-second idle backstop can never age a custody proof.
     pub(super) fn refresh_census(
         &mut self,
         child: &mut crate::process_os::provider::ProviderGroup,

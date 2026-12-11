@@ -43,62 +43,61 @@ fn event_bursts_coalesce_census_walks_and_failures_request_a_full_scan() {
 }
 
 /// An idle lane gets a census eventually, with no repeated walk before its
-/// full-scan backstop is due. Event-driven work can still request a walk.
+/// full-scan backstop is due. While watches are healthy the backstop is
+/// thirty seconds; a lost watch reverts to the five-second cadence.
+/// Event-driven work can still request a walk at the walk rate.
 #[test]
 fn idle_lane_census_walks_respect_the_full_backstop() {
-    let mut last_walk = None;
-    let mut last_full = None;
-    let mut walks = Vec::new();
-    for now in (0..60_000).step_by(100) {
-        if super::census_turn_due(
-            now,
-            last_walk,
-            last_full,
-            false,
-            super::FULL_CENSUS_INTERVAL_MS,
-        ) {
-            last_walk = Some(now);
-            if super::census_full_due(now, last_full, false, super::FULL_CENSUS_INTERVAL_MS) {
-                last_full = Some(now);
+    const { assert!(super::WATCHED_FULL_CENSUS_INTERVAL_MS == 30_000) };
+    const { assert!(super::FULL_CENSUS_INTERVAL_MS == 5_000) };
+    const { assert!(super::WATCHED_FULL_CENSUS_INTERVAL_MS > super::FULL_CENSUS_INTERVAL_MS) };
+    let cadence = super::CensusCadence::default();
+    for (healthy, expected) in [
+        (true, super::WATCHED_FULL_CENSUS_INTERVAL_MS),
+        (false, super::FULL_CENSUS_INTERVAL_MS),
+    ] {
+        let interval = super::full_census_interval_ms(cadence, healthy);
+        assert_eq!(interval, expected);
+        let mut last_walk = None;
+        let mut last_full = None;
+        let mut walks = Vec::new();
+        for now in (0..60_000).step_by(100) {
+            if super::census_turn_due(now, last_walk, last_full, false, interval) {
+                last_walk = Some(now);
+                if super::census_full_due(now, last_full, false, interval) {
+                    last_full = Some(now);
+                }
+                walks.push(now);
             }
-            walks.push(now);
         }
+        assert!(!walks.is_empty(), "an idle lane still needs a full census");
+        assert!(
+            walks.windows(2).all(|pair| pair[1] - pair[0] == expected),
+            "idle walks at {walks:?} missed the {expected} ms backstop"
+        );
     }
-    assert!(!walks.is_empty(), "an idle lane still needs a full census");
-    assert!(
-        walks
-            .windows(2)
-            .all(|pair| pair[1] - pair[0] >= super::FULL_CENSUS_INTERVAL_MS)
-    );
+    let watched = super::full_census_interval_ms(cadence, true);
+    // A failure forces a full census now; a healthy lane waits the backstop.
+    assert!(super::census_full_due(0, Some(0), true, watched));
+    assert!(!super::census_full_due(0, Some(0), false, watched));
+    assert!(super::census_full_due(watched, Some(0), false, watched));
     // Events can request a walk as soon as the walk throttle permits it.
     assert!(super::census_turn_due(
         super::CENSUS_INTERVAL_MS,
         Some(0),
         Some(u64::MAX),
         true,
-        super::FULL_CENSUS_INTERVAL_MS
+        watched
     ));
     assert!(!super::census_turn_due(
         super::CENSUS_INTERVAL_MS.saturating_sub(1),
         Some(0),
         Some(u64::MAX),
         true,
-        super::FULL_CENSUS_INTERVAL_MS
+        watched
     ));
-    assert!(!super::census_turn_due(
-        0,
-        Some(0),
-        Some(0),
-        false,
-        super::FULL_CENSUS_INTERVAL_MS
-    ));
-    assert!(super::census_turn_due(
-        0,
-        None,
-        None,
-        false,
-        super::FULL_CENSUS_INTERVAL_MS
-    ));
+    assert!(!super::census_turn_due(0, Some(0), Some(0), false, watched));
+    assert!(super::census_turn_due(0, None, None, false, watched));
 }
 
 #[test]
@@ -224,10 +223,27 @@ fn retained_custody_idles_on_events_instead_of_repeating_cleanup() {
         wakes <= window / super::RETAINED_OBSERVE_MS + 1,
         "{wakes} wakes"
     );
-    // Healthy exit watches stretch looks to the full-census backstop.
+    // Healthy exit watches stretch looks to the thirty-second full-census
+    // backstop; a lost watch keeps the one-second observation cadence.
+    assert_eq!(
+        super::RetainedSchedule {
+            watched: true,
+            ..Default::default()
+        }
+        .observation_interval(),
+        super::WATCHED_FULL_CENSUS_INTERVAL_MS
+    );
+    assert_eq!(
+        super::RetainedSchedule {
+            watched: false,
+            ..Default::default()
+        }
+        .observation_interval(),
+        super::RETAINED_OBSERVE_MS
+    );
     let (escalations, observations, _) = drive_retained(window, true, None);
     assert_eq!(escalations, stops);
-    assert!(observations + escalations <= window / super::FULL_CENSUS_INTERVAL_MS + stops);
+    assert!(observations + escalations <= window / super::WATCHED_FULL_CENSUS_INTERVAL_MS + stops);
 }
 
 #[test]
@@ -252,7 +268,16 @@ fn retained_custody_looks_promptly_after_an_event_but_never_faster_than_the_walk
     assert_eq!(schedule.wait_ms(2_000), 0);
     assert_eq!(schedule.next(2_000), super::RetainedStep::Observe);
     assert!(!schedule.process_event);
-    assert_eq!(schedule.wait_ms(2_000), super::FULL_CENSUS_INTERVAL_MS);
+    // The next deadline is the escalation backstop, sooner than the
+    // thirty-second watched observation backstop from this look.
+    assert_eq!(
+        schedule.wait_ms(2_000),
+        super::RETAINED_ESCALATION_MS - 2_000
+    );
+    assert_eq!(
+        schedule.observation_interval(),
+        super::WATCHED_FULL_CENSUS_INTERVAL_MS
+    );
 }
 
 /// A fake retained stop that counts censuses (looks) and waits.
@@ -317,6 +342,8 @@ impl super::cleanup::RetainedStopPasses for CountedStop {
 
 #[test]
 fn a_retained_stop_takes_at_most_three_censuses() {
+    // Every look is a fresh census and the flow never reuses one across the
+    // TERM and KILL phases, whatever the idle backstop is.
     // Nothing the guardian may signal: one census, no wait (the 20 ms
     // cleanup poll ran about 130 per stop).
     let mut idle = CountedStop::new(0, false, false);

@@ -82,9 +82,15 @@ fn census_fallback_notice(fallback: bool, recorded: &mut bool) -> Option<&'stati
 }
 
 // Bound live walks to the former 10 Hz census rate, even during fork storms.
-// A five-second backstop finds missed events; wait errors back off by one tick.
+// While every known identity carries a healthy fork/exit watch, the full
+// host census is only a backstop and an idle lane reaches it every thirty
+// seconds; process events still trigger a scoped walk at the walk rate. A
+// missed or overflowed event, failed watch registration or failed reactor
+// falls back to the five-second cadence and forces a full census on that
+// turn. Cleanup and exit never read the backstop: they always census fresh.
 const CENSUS_INTERVAL_MS: u64 = 100;
 pub(crate) const FULL_CENSUS_INTERVAL_MS: u64 = 5_000;
+pub(crate) const WATCHED_FULL_CENSUS_INTERVAL_MS: u64 = 30_000;
 const EVENT_DRAIN_BACKOFF_MS: u64 = 10;
 const JOURNAL_RETRY_INTERVAL_MS: u64 = 100;
 pub(crate) const TRACKING_INTERVAL_MS: u64 = 1_000;
@@ -109,13 +115,19 @@ const SIGNALLED_RETRY_BUDGET_MS: u64 = 5_000;
 /// observed within a few seconds instead of waiting for several full backstops.
 #[derive(Clone, Copy, Debug)]
 pub struct CensusCadence {
+    /// Full-census backstop while a watch is unavailable, overflowed or the
+    /// reactor has failed.
     pub full_ms: u64,
+    /// Full-census backstop while every known identity carries a healthy
+    /// fork/exit watch.
+    pub watched_full_ms: u64,
     pub tracking_ms: u64,
 }
 impl Default for CensusCadence {
     fn default() -> Self {
         Self {
             full_ms: FULL_CENSUS_INTERVAL_MS,
+            watched_full_ms: WATCHED_FULL_CENSUS_INTERVAL_MS,
             tracking_ms: TRACKING_INTERVAL_MS,
         }
     }
@@ -155,8 +167,9 @@ enum RetainedStep {
 /// cancellation. Otherwise the stop repeats only at the escalation backstop,
 /// for authority that changes without an event (graph children settling).
 /// Between stops a signal-free check runs after a process event, at most at
-/// the census walk rate, or at the observation backstop: one second, or the
-/// five-second full-census backstop while every blocking identity is watched.
+/// the census walk rate, or at the observation backstop: one second while a
+/// blocking identity is unwatched, or the thirty-second watched full-census
+/// backstop while every blocking identity is watched.
 /// Repeating the whole stop every 100 ms kept a census, a sandbox probe per
 /// host process and a decode of every pending graph checkpoint running at
 /// 50 Hz for as long as a detached service lived (#3560).
@@ -199,7 +212,7 @@ impl RetainedSchedule {
 
     fn observation_interval(&self) -> u64 {
         if self.watched {
-            FULL_CENSUS_INTERVAL_MS
+            WATCHED_FULL_CENSUS_INTERVAL_MS
         } else {
             RETAINED_OBSERVE_MS
         }
@@ -270,6 +283,18 @@ fn tracking_publication_due(
     })
 }
 
+/// The full-census backstop for this turn: the watched interval only while
+/// every watch is healthy, otherwise the short fallback cadence. A failure
+/// turn still forces a full census through `event_failure` in
+/// `census_full_due`; this chooses how long the next backstop may rest.
+fn full_census_interval_ms(cadence: CensusCadence, watches_healthy: bool) -> u64 {
+    if watches_healthy {
+        cadence.watched_full_ms
+    } else {
+        cadence.full_ms
+    }
+}
+
 fn census_full_due(
     now: u64,
     last_full: Option<u64>,
@@ -286,8 +311,10 @@ fn census_walk_due(now: u64, last_walk: Option<u64>) -> bool {
 /// Whether this turn walks at all. Every known PID carries a fork and exit
 /// filter, so with healthy watches the tree can only change after an event;
 /// a walk with no event repeats the last one. An idle lane therefore walks
-/// only at the full backstop. A pending event, a newly added watch, failed
-/// watches or a failed reactor keep the former 100 ms rate.
+/// only at the full backstop for this turn (`full_interval_ms`: thirty
+/// seconds while watches are healthy, five seconds after a lost watch). A
+/// pending event, a newly added watch, failed watches or a failed reactor
+/// keep the former 100 ms walk rate.
 fn census_turn_due(
     now: u64,
     last_walk: Option<u64>,
@@ -1879,9 +1906,16 @@ impl Driver<'_> {
             }
             // Process events wake the scoped tree and provider-group walk, at
             // most every 100 ms. Without an event nothing watched has forked
-            // or exited, so an idle lane walks only at the five-second full
-            // backstop, which is also mandatory for cleanup. Failed events,
-            // overflow, failed watches or a racing walk require a full scan.
+            // or exited, so an idle lane walks only at the full backstop:
+            // thirty seconds while watches are healthy, five seconds after a
+            // lost watch. The backstop never gates cleanup, which always
+            // censuses fresh. Failed events, overflow, failed watches or a
+            // racing walk require a full scan on this turn.
+            let watches_healthy = !process_watch_unavailable
+                && !census_event_failed
+                && !census_reactor_failed
+                && !census_retry;
+            let full_interval_ms = full_census_interval_ms(cadence, watches_healthy);
             if census_turn_due(
                 now,
                 last_census_ms,
@@ -1891,14 +1925,14 @@ impl Driver<'_> {
                     || census_reactor_failed
                     || process_watch_unavailable
                     || census_retry,
-                cadence.full_ms,
+                full_interval_ms,
             ) {
                 last_census_ms = Some(now);
                 census_event_pending = false;
                 let event_fallback =
                     std::mem::take(&mut census_event_failed) || process_watch_unavailable;
                 let full_due =
-                    census_full_due(now, last_full_census_ms, event_fallback, cadence.full_ms);
+                    census_full_due(now, last_full_census_ms, event_fallback, full_interval_ms);
                 let (mut census, mut fallback) = if full_due {
                     (self.refresh_census(&mut child), false)
                 } else {
@@ -2038,13 +2072,13 @@ impl Driver<'_> {
             let watches = child.watches();
             // Pipes, signals and process events wake the reactor. Timer-only
             // work wakes at its next deadline: the cancellation backstop
-            // and the five-second full census.
+            // and this turn's full-census backstop.
             let wait_now = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
             let wall_ms = wall_started.zip(wall_now()).map_or(0, |(began, current)| {
                 u64::try_from(current.as_micros().saturating_sub(began.as_micros()) / 1000)
                     .unwrap_or(0)
             });
-            let mut wait_ms = cadence.full_ms;
+            let mut wait_ms = full_interval_ms;
             if exit.is_none() && self.holder.is_some() {
                 wait_ms = wait_ms.min(
                     last_activity_policy_ms
@@ -2055,7 +2089,7 @@ impl Driver<'_> {
             }
             if let Some(last) = last_full_census_ms {
                 wait_ms = wait_ms.min(
-                    last.saturating_add(cadence.full_ms)
+                    last.saturating_add(full_interval_ms)
                         .saturating_sub(wait_now),
                 );
             }

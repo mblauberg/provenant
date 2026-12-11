@@ -9,10 +9,11 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 
 /// Cadence allowance for a full census followed by durable tracking publication.
-/// Native census acquisition is entry-bounded, not time-bounded.
+/// Native census acquisition is entry-bounded, not time-bounded. The allowance
+/// spans the watched thirty-second backstop of a default cadence.
 pub fn census_publication_cadence() -> std::time::Duration {
     std::time::Duration::from_millis(
-        crate::guardian::FULL_CENSUS_INTERVAL_MS + crate::guardian::TRACKING_INTERVAL_MS,
+        crate::guardian::WATCHED_FULL_CENSUS_INTERVAL_MS + crate::guardian::TRACKING_INTERVAL_MS,
     )
 }
 
