@@ -2955,24 +2955,6 @@ impl RunStore {
                 });
                 continue;
             }
-            if let Err(error) = self.seal_work(&record, &plan, call) {
-                if self.cancel_preparation_if_requested(id, &record, &attempt_dir, now()?, call)? {
-                    started.push(Started::Refused {
-                        attempt: id,
-                        reason: "cancelled before launch".into(),
-                        kind: RefusalKind::Preparation,
-                    });
-                    continue;
-                }
-                let reason = format!("launch preparation failed: {error}");
-                self.settle_starting_refusal(id, &reason, now()?, call)?;
-                started.push(Started::Refused {
-                    attempt: id,
-                    reason,
-                    kind: RefusalKind::Preparation,
-                });
-                continue;
-            }
             started.push(
                 match self.hand_off(
                     task,
