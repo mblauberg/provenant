@@ -3669,7 +3669,11 @@ fn v3_checkpoint_cut_over_reads_2_10_causes_and_write_scope_sources() {
     node["attempts"][0]["key"]["graph_id"] = "g-test".into();
     node["attempts"][0]["key"]["node_id"] = node["id"].clone();
     node["outputs"] = serde_json::json!({"commit":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","findings":[],"findings_available":false,"handoff":{"decisions":[],"note":"done","remaining":[],"schema_version":2,"spec_concerns":[],"status":"done","verify":[],"write_scope":{"base":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","code":"WRITE_SCOPE","head":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","kind":"full","out_of_scope_paths":[],"schema_version":1,"source":"compiled_default","strength":"warn"}},"schema_version":2,"spec_concern_count":0,"spec_concerns":[],"warnings":[]});
+    // Intermediate steps stay raw; the cut-over reads the result once in
+    // current types, so assert on that typed read.
     let migrated = migrate(3, CHECKPOINT_SCHEMA_VERSION, value).unwrap();
+    let stored: StoredCheckpoint = serde_json::from_value(migrated).unwrap();
+    let migrated = serde_json::to_value(stored).unwrap();
     let node = &migrated["checkpoint"]["nodes"][0];
     assert_eq!(
         node["attempts"][0]["outcome"]["preparation_refused"],
