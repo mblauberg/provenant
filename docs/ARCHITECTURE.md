@@ -17,8 +17,7 @@ credentials reach only the lane, provider or output granted them; nothing
 moves, rewrites or deletes another lane's refs, commits or uncommitted work;
 merge, release and ruleset changes need the owner. Everything else warns and
 proceeds, with its source shown. [Global rules](../GLOBAL-AGENTS.md) define
-authority and user gates; a message is not a grant
-([human inbox](runbooks/human-inbox.md)).
+authority and user gates; a message is not a grant.
 
 ## Ownership
 
@@ -41,7 +40,7 @@ is a defect: fix it or link the issue that tracks it.
 | Run | `run` | the attempt: admission ledger, holder, launch hand-off, settlement, delivery, writer, controls, run store | coordination across attempts |
 | Builds and caches | `run::build`, `confinement::cache` | the chair's one host-owned warm check, build slots, host caches | lane builds (lanes run fmt only) |
 | Reclamation | retention and gc owners in `run`, `confinement` and `src/` (one engine: #3775) | what is reclaimable, budgets, sweeps driven by `tick` | another lane's refs or uncommitted work |
-| Fabric | `fabric-store`, `fabric-runtime` | the coordination store, graphs, lane relay, peers over SSH, inbox, notes, event journal | a second run status |
+| Fabric | `fabric-store`, `fabric-runtime` | the coordination store, graphs, lane relay, peers over SSH, mail, notes, event journal | a second run status |
 | Workflow and landing | `workflow`, `records::landing`, `src/pr` | risk, review coverage, receipts, session checkpoints; PR, CI evidence and landing | merging without the owner's rules |
 | Telemetry | `telemetry` | usage ledger, cost and value | live probes |
 | Command surface | `cli` (grammar, render, external contract), `src/` (composition and process edge) | verbs, envelopes, help, hooks, `tick`, `wait` | domain policy (split: #3774) |

@@ -11,8 +11,7 @@ not a claim that the interfaces below are implemented. Paths are relative to
 ## Intent and boundaries
 
 A queue delivers independent tracker items through ordinary graph instances.
-No resident process or product REPL is needed: durable graph state, receipts and
-inbox survive restarts; each scheduled or invoked `tick` advances due work. Tick
+No resident process or product REPL is needed: durable graph state and receipts survive restarts; each scheduled or invoked `tick` advances due work. Tick
 must not be assumed to run continuously. Existing authority, custody, scope and
 landing policies still apply. Every policy below is sourced, inspectable and
 overridable at the appropriate layer; thresholds warn before refusing unless a
@@ -77,7 +76,7 @@ plan and replay semantics; new fields are versioned and validated on admission.
 | `review` | `single` (default, one independent review after green CI) or `panel` (one existing review panel after green CI). `domains.review.accept_below` sets the exclusive severity ceiling; agent-native.md §3.7 owns this field and its default. Only valid, complete structured findings with no open blocking-class finding qualify. The reported severity applies even when a finding has no trigger. Missing or malformed evidence triggers bounded re-review; it never becomes repair findings or silent acceptance. A FAIL or blocking finding routes to repair. |
 | `plan` | Existing sourced boolean; default follows `domains.fabric.implement.plan`. When true, a read-only scope result joins the writer brief; failure or missing required plan parks instead of pretending a plan exists. |
 | `hygiene` | A generic post-writer step runs the configured repository formatter in the retained worktree and commits only its changes. Outputs are `clean`, `no_commit`, `uncommitted_edits` or `error`, with before/after heads and handoff. Check all tracked and untracked edits before formatting; never absorb a writer's edits. Compare the attempt's input and output heads, not merely commits ahead of main. Formatter or commit failure is `error`, not success. The two named non-success outcomes feed escalation; errors park with diagnostics. |
-| `park` | An idempotent ask/inbox request records graph/item/node/attempt, typed reason (`loop_exhausted`, `ladder_exhausted`, `no_commit`, `uncommitted_edits`, `ci_unavailable`, `conflict`, `review_evidence`, `operation_error`), bounded lane handoff, head and evidence references. One open request per parking transition; answer alone neither resumes nor grants landing authority. |
+| `park` | An idempotent park, keyed by its transition ID, records graph/item/node/attempt, typed reason (`loop_exhausted`, `ladder_exhausted`, `no_commit`, `uncommitted_edits`, `ci_unavailable`, `conflict`, `review_evidence`, `operation_error`), bounded lane handoff, head and evidence references, and leaves the node blocked. One park per parking transition; nothing about it resumes the item or grants landing authority. |
 | Queue | `max_parallel` bounds active item graphs; `ci_slots` configures the `ci` admission class. Both have effective values and source. Zero CI slots uses the existing admission convention of disabling the cap. A cap wait is visible, bounded and warns before proceeding under the existing advisory admission policy; it cannot bypass an independent hard boundary. |
 
 Launch preparation refusals (for example a retained worktree whose writer
@@ -123,7 +122,7 @@ run and head; it cannot produce a green verdict from stale or absent checks.
 
 Record each gate observation, loop transition, rung, launch intent and operation
 receipt before its dependent effect. Replaying tick or recovering after a crash
-must not duplicate a writer, PR, loop increment, inbox request or merge; reconcile
+must not duplicate a writer, PR, loop increment or merge; reconcile
 an uncertain external effect against its operation identity before retrying it.
 Release or recover admission leases on completion, cancellation and crash, with
 no leaked slot or concurrent duplicate ownership. At landing, re-read current PR
@@ -161,19 +160,18 @@ lease registry lock is a stable owner lock reused across acquisitions, including
 uncapped requests which need no waiter directory. Waiting items retain their place
 and show why they wait. A park transition persists the corresponding graph wake
 with its state, so an interrupted transition can be replayed. `src/tick.rs` advances due graphs and retries pending
-observations; `src/fabric/graph_status.rs` and the existing inbox show item,
-phase, head, round, rung, active lane, last event, source, wait and parked handoff as the board. A stalled attempt and delivery progress share one selected-attempt last event and source in the digest. The checkpoint retains the bounded full writer handoff, including completed reports; the inbox request may show a truncated summary.
+observations; `src/fabric/graph_status.rs` and `queue status --parked` show item,
+phase, head, round, rung, active lane, last event, source, wait and parked handoff as the board. A stalled attempt and delivery progress share one selected-attempt last event and source in the digest. The checkpoint retains the bounded full writer handoff, including completed reports; status may show a truncated summary.
 
 Controls act on the exact graph and recorded revision with operation-idempotent
 receipts. `fix` is a chair intent mapped to `steer` for a live attempt or
 `retry` with findings for a settled repair; `retry` uses the existing retry or
-an admitted graph `edit` for an explicit bound change; `drop` uses `stop` and
-closes the owned ask. `accept` records a reason via `answer` and an admitted
-edit to the review disposition, then rechecks all landing gates. It cannot waive
+an admitted graph `edit` for an explicit bound change; `drop` uses `stop`.
+`accept` is `retry GRAPH --queue-control accept` with the reason in `--brief`;
+it admits an edit to the review disposition, then rechecks all landing gates. It cannot waive
 CI, scope or merge authority. No new public verb is required: aliases, if
 provided, are compositions of these operations, not a separate command queue.
-Answer receipts and graph transition intents must reconcile on tick because an
-answer alone does not resume a graph. Repeated or competing controls cannot
+Control receipts and graph transition intents reconcile on tick. Repeated or competing controls cannot
 apply twice or target a newer attempt accidentally.
 
 ## Layering and migration
@@ -245,9 +243,9 @@ below are acceptance properties, not an instruction to run builds in this lane.
    Test query snapshot and duplicate ownership, item concurrency, CI class
    contention and warning, recovery of a lease, and independent progress after
    a restart with an item parked.
-5. **Inbox, status and landing:** `src/fabric/{graph_human,graph_status}.rs`,
-   `crates/fabric-runtime/src/inbox.rs`, `src/pr/landing/` and their tests.
-   Test idempotent park and controls, stale revision and conflicting answer,
+5. **Status and landing:** `src/fabric/{graph_human,graph_status}.rs`,
+   `src/pr/landing/` and their tests.
+   Test idempotent park and controls, stale revision,
    malformed review evidence, INCONCLUSIVE with and without blocking findings,
    and refusal to land on red, absent, conflicting or moved-head CI.
 

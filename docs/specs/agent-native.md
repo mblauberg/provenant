@@ -213,7 +213,7 @@ pub struct CommandError { pub code, pub message, pub cause: Option<String>, pub 
   - `PacingSettingSource` and `PortSettingSource` (`records/src/diagnostic.rs:314,340`);
   - `lane_contract::Sourced` (`records/src/lane_contract.rs:65`) and `pr::landing::policy::Sourced` (`src/pr/landing/policy.rs:74`);
   - `PolicySource` and `ConfinementSource` (`confinement/src/permissions/{policy.rs:622, resolved.rs:36}`);
-  - `DecideTimeoutSource` (`graph/asks.rs:151`), and `CiLimitSource` and `InputCapSource` (`graph/model.rs:1450,2336`).
+  - `CiLimitSource` and `InputCapSource` (`graph/model.rs:1450,2336`).
   - Data-origin enums are kept, for example `IdentityEvidenceSource`, `UsageSource`, `PriceSource`, `BriefSource`, `WeightSource` (config or catalogue), `LandingSource`, `WriteSource`, `WriterBaseSource`, `OfferSource` and `PriorSource`.
   - `QUEUE_KNOB_PRECEDENCE` and `seal_queue_knob(s)` give way to the generic `seal_settings` over a map of shipped defaults.
 
@@ -427,7 +427,7 @@ Owned paths must be disjoint across the slices that can run in parallel. An over
 | wide repair | a ladder rung with `min_failures = 10` and `brief = "wide"` |
 | WIP on timeout | `lanes.writer_dirty = wip_commit` (existing) |
 | `hooks.mjs` | template layers, plus `command` stages |
-| `needs-chair.md` | `queue status --parked` and the inbox |
+| `needs-chair.md` | `queue status --parked` |
 | `batch.mjs` | `deliver.batch` |
 
 ### 3.10 Store migrations

@@ -23,8 +23,9 @@ State in the request:
 - the reversal plan with an owner and a time bound, or that it is irreversible;
 - what proves success, where it is observed and for how long.
 
-Post it through `provenant ask` with a recommended default and carry on with
-independent work while it waits.
+Tell the owner in chat with a recommended default, list it in the session
+summary `needs_you` and the tracker issue, and carry on with independent work
+while it waits.
 
 ## Promote and observe
 

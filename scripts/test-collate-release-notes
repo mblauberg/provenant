@@ -122,7 +122,7 @@ grep -F 'unknown area' "$tmp/err" > /dev/null
 grep -F 'unknown section' "$tmp/err" > /dev/null
 # Both warnings list the canonical choices and name file:line.
 grep -F 'choose one of: Breaking changes, Behaviour changes, Additions, Fixes' "$tmp/err" > /dev/null
-grep -F 'choose one of: CLI and install, Lanes and settlement, Git and safety, Accounts, quota and routing, Pipelines and graphs, Chair, inbox and console, Fabric, Telemetry and providers' "$tmp/err" > /dev/null
+grep -F 'choose one of: CLI and install, Lanes and settlement, Git and safety, Accounts, quota and routing, Pipelines and graphs, Chair and console, Fabric, Telemetry and providers' "$tmp/err" > /dev/null
 grep -F "$dir/f.md:1: warning: unknown section" "$tmp/err" > /dev/null
 grep -F "$dir/e.md:2: warning: unknown area" "$tmp/err" > /dev/null
 "$script" > "$tmp/out" 2> "$tmp/err"

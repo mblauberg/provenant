@@ -97,12 +97,11 @@ re-derive a wait by polling; `orchestrate` owns the wait rule.
   instead of state, and a wait already reports its own event.
 - Owner: `skills/session/SKILL.md`
 
-### Structured summary revisions and inbox coverage
+### Structured summary revisions
 
-Summary edits share the checkpoint's lock and revision guard. Inbox
-reconciliation compares only the matching host, project and chair; anything
-observed elsewhere or missed by an incomplete scan is unknown, not stale.
-- Why: partial observation must not represent a live request as resolved.
+Summary edits share the checkpoint's lock and revision guard. `needs_you` is
+free text, never checked against another store.
+- Why: concurrent saves must not silently overwrite each other.
 
 A console catalogue row derives its display line from the current checkpoint
 without a model call: a structured `now` wins, then the first meaningful line of

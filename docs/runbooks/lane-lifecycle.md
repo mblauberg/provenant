@@ -120,6 +120,28 @@ uncertain or reset a worktree with edits.
   which other signals hold a lane for review; `run --explain` shows each
   key's effective value and source.
 
+## Steering
+
+`provenant steer TARGET --brief TEXT` (or `--brief-file PATH`) durably queues
+guidance for the exact running graph attempt. By default the attempt keeps
+running and settlement delivers the text at its next turn boundary, resuming the
+retained session when one is available. `domains.fabric.steer.delivery` sets the
+host default (`queued` or `now`); `provenant steer --explain` shows the effective
+mode and its source without steering. Pass `--now` to request the
+session-preserving restart instead: once the text is durable and a route-bound
+session identity is validated, custody requests a `Steered` stop and the graph
+resumes that same session with the saved text. Without a retained session
+`--now` refuses and leaves the attempt running; queued delivery has no such
+gate. This is next-turn continuation, not live input injection. Status reports
+operation and message IDs and successor state, never the steering text.
+A steer for a lane on a peer is delivered through that peer; a peer on an older
+release refuses it until upgraded ([fabric hosts](fabric-hosts.md)).
+`chair message SESSION --text-stdin --channel CHANNEL` queues guidance as Fabric
+mail for that session's own mailbox, read with
+`provenant fabric mail read --session SESSION`. Per-adapter steering support is
+`provider_controls` in `provenant help --all --json`. Replay and idempotency are
+in the [Fabric spec](../specs/fabric.md#control-messages).
+
 ## Waiting
 
 One blocking call covers mixed work; never poll or sleep in a loop:

@@ -22,3 +22,4 @@ stable.
 | [0040](0040-open-lane-policy-with-explicit-boundaries.md) | Accepted | Ambient lane access with explicit mandatory boundaries |
 | [0041](0041-tiered-ci-from-green-evidence.md) | Accepted | Tiered CI that starts pull requests from green `main` evidence |
 | [0042](0042-lane-access-host-by-default.md) | Accepted | Resolve one lane access model, host by default |
+| [0043](0043-retire-the-human-inbox.md) | Accepted | Retire the human inbox: owners are told through chat, the session summary and the tracker; lane controls share one path |
