@@ -4,7 +4,50 @@ use super::{
     CHECKPOINT_SCHEMA_VERSION, JournalError, MAX_CHECKPOINT_BYTES, MAX_CHECKPOINT_MEMBERS,
     StoredCheckpoint, checkpoint_digest, checkpoint_file_name, read_checkpoint_bytes,
 };
+use super::{
+    GraphCheckpoint, GraphError, plan_digest, plans, replay_limits, validate_flat_plan,
+    validate_replay_plan, validated_checkpoint_view,
+};
 use std::ffi::{OsStr, OsString};
+
+impl StoredCheckpoint {
+    /// Cut-over validates the same prepared view as runtime advancement.
+    /// It never changes the stored cancellation representation.
+    pub(in crate::graph) fn validated_view(&self) -> Result<GraphCheckpoint, JournalError> {
+        let document = &self.execution.document;
+        let limits = replay_limits();
+        let (base, _) =
+            validate_replay_plan(document, &limits).map_err(|_| JournalError::InvalidTopology)?;
+        let digest = plan_digest(&base)?.to_string();
+        plans::validate_persisted_topology(
+            document,
+            &self.checkpoint.extensions,
+            &self.checkpoint.expansions,
+            &limits,
+        )
+        .map_err(|_| JournalError::InvalidTopology)?;
+        let expanded = plans::expand(
+            document,
+            &self.checkpoint.extensions,
+            &self.checkpoint.expansions,
+            &limits,
+        )
+        .map_err(|_| JournalError::InvalidTopology)?;
+        let (plan, _) =
+            validate_flat_plan(&expanded, &limits).map_err(|_| JournalError::InvalidTopology)?;
+        validated_checkpoint_view::<std::convert::Infallible, JournalError>(
+            document,
+            &self.checkpoint,
+            self.execution.bases,
+            &plan,
+            &digest,
+        )
+        .map_err(|error| match error {
+            GraphError::PlanChanged => JournalError::BadDigest,
+            _ => JournalError::BadEnvelope,
+        })
+    }
+}
 
 pub(in crate::graph) fn migrate_checkpoint_bytes(bytes: &[u8]) -> Result<Vec<u8>, JournalError> {
     let value: serde_json::Value = provenant_records::decode(
@@ -171,36 +214,84 @@ pub fn migrate(
     Ok(record)
 }
 
-/// Visit every progress-shaped value under the checkpoint, independent of its
-/// location: live nodes, recursive dependency snapshots and retired expansions.
-/// Requiring the progress identity/state/attempt fields excludes plan nodes and
-/// result projections (whose plain-text warnings must stay plain text).
+/// A rewrite applied to one schema-located raw record.
+type Rewrite<'a> =
+    &'a mut dyn FnMut(&mut serde_json::Map<String, serde_json::Value>) -> Result<(), JournalError>;
+
+/// Visit every node progress record at its schema location: live nodes,
+/// their settled dependency snapshots and retired expansions' progress, each
+/// recursively. Flattened extra fields and output payloads stay opaque, so a
+/// retained value that merely looks like progress is never rewritten.
 fn walk_progress_values(
-    value: &mut serde_json::Value,
-    rewrite: &mut impl FnMut(
-        &mut serde_json::Map<String, serde_json::Value>,
-    ) -> Result<(), JournalError>,
+    checkpoint: &mut serde_json::Value,
+    rewrite: Rewrite<'_>,
 ) -> Result<(), JournalError> {
-    match value {
-        serde_json::Value::Object(object) => {
-            if object.contains_key("id")
-                && object.contains_key("state")
-                && object.contains_key("attempts")
+    fn progress(value: &mut serde_json::Value, rewrite: Rewrite<'_>) -> Result<(), JournalError> {
+        let node = value.as_object_mut().ok_or(JournalError::BadEnvelope)?;
+        rewrite(node)?;
+        if let Some(snapshots) = node.get_mut("settled_dependency_snapshots") {
+            for snapshot in snapshots
+                .as_object_mut()
+                .ok_or(JournalError::BadEnvelope)?
+                .values_mut()
             {
-                rewrite(object)?;
-            }
-            for value in object.values_mut() {
-                walk_progress_values(value, rewrite)?;
+                progress(snapshot, rewrite)?;
             }
         }
-        serde_json::Value::Array(values) => {
-            for value in values {
-                walk_progress_values(value, rewrite)?;
+        Ok(())
+    }
+    for node in located_array(checkpoint, "nodes")? {
+        progress(node, rewrite)?;
+    }
+    walk_expansions(checkpoint, &mut |expansion| {
+        if let Some(retired) = expansion
+            .get_mut("retired")
+            .filter(|value| !value.is_null())
+        {
+            for node in located_array(retired, "progress")? {
+                progress(node, rewrite)?;
             }
         }
-        _ => {}
+        Ok(())
+    })
+}
+
+/// Visit every expansion record: the checkpoint's own and each retired
+/// expansion it replaced, recursively.
+fn walk_expansions(
+    checkpoint: &mut serde_json::Value,
+    rewrite: Rewrite<'_>,
+) -> Result<(), JournalError> {
+    fn expansion(value: &mut serde_json::Value, rewrite: Rewrite<'_>) -> Result<(), JournalError> {
+        let record = value.as_object_mut().ok_or(JournalError::BadEnvelope)?;
+        rewrite(record)?;
+        if let Some(inner) = record
+            .get_mut("retired")
+            .filter(|value| !value.is_null())
+            .and_then(|retired| retired.get_mut("expansion"))
+        {
+            expansion(inner, rewrite)?;
+        }
+        Ok(())
+    }
+    for record in located_array(checkpoint, "expansions")? {
+        expansion(record, rewrite)?;
     }
     Ok(())
+}
+
+/// A schema-owned array field; absent means empty, any other shape is corrupt.
+fn located_array<'a>(
+    value: &'a mut serde_json::Value,
+    field: &str,
+) -> Result<std::slice::IterMut<'a, serde_json::Value>, JournalError> {
+    match value.get_mut(field) {
+        None => Ok([].iter_mut()),
+        Some(items) => Ok(items
+            .as_array_mut()
+            .ok_or(JournalError::BadEnvelope)?
+            .iter_mut()),
+    }
 }
 
 fn migrate_3_4(record: &mut serde_json::Value) -> Result<(), JournalError> {
@@ -355,34 +446,28 @@ fn migrate_4_5(record: &mut serde_json::Value) -> Result<(), JournalError> {
         Ok(())
     }
 
-    // Expansions also retain dispositions outside their progress copies.
-    fn migrate_dispositions(value: &mut serde_json::Value) {
-        match value {
-            serde_json::Value::Object(object) => {
-                if let Some(disposition) = object
-                    .get_mut("delivery_review_disposition")
-                    .and_then(serde_json::Value::as_object_mut)
-                {
-                    disposition.remove("request_id");
-                    disposition.remove("answer_id");
-                }
-                for value in object.values_mut() {
-                    migrate_dispositions(value);
-                }
-            }
-            serde_json::Value::Array(values) => {
-                for value in values {
-                    migrate_dispositions(value);
-                }
-            }
-            _ => {}
+    /// Progress and expansion records each carry a disposition; its ask
+    /// receipt ids are retired.
+    fn strip_disposition(record: &mut serde_json::Map<String, serde_json::Value>) {
+        if let Some(disposition) = record
+            .get_mut("delivery_review_disposition")
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            disposition.remove("request_id");
+            disposition.remove("answer_id");
         }
     }
     let checkpoint = record
         .get_mut("checkpoint")
         .ok_or(JournalError::BadEnvelope)?;
-    walk_progress_values(checkpoint, &mut migrate_progress)?;
-    migrate_dispositions(checkpoint);
+    walk_progress_values(checkpoint, &mut |node| {
+        strip_disposition(node);
+        migrate_progress(node)
+    })?;
+    walk_expansions(checkpoint, &mut |expansion| {
+        strip_disposition(expansion);
+        Ok(())
+    })?;
     let checkpoint = record
         .get_mut("checkpoint")
         .and_then(serde_json::Value::as_object_mut)

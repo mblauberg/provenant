@@ -41,20 +41,28 @@ struct LaunchBinding<'a> {
     host: provenant_core::HostId,
 }
 
+/// A graph whose every node has settled accepts no steer, whatever its
+/// attempts' state: a Blocked node may still retain a non-terminal attempt.
+/// Queued dispatch, direct steering and the tick claim share this rule.
+pub(super) fn graph_settled(checkpoint: &GraphCheckpoint) -> bool {
+    !checkpoint.nodes.is_empty() && checkpoint.nodes.iter().all(|node| node.state.settled())
+}
+
 pub(super) fn selected_is_settled(
     resolved: &provenant_cli::target::Resolved,
     checkpoint: &GraphCheckpoint,
 ) -> bool {
-    checkpoint
-        .nodes
-        .iter()
-        .find(|node| resolved.node.as_deref() == Some(node.id.as_str()))
-        .and_then(|node| {
-            node.recorded_attempts().find(|attempt| {
-                resolved.number.map(|number| number.get()) == Some(attempt.key.attempt)
+    graph_settled(checkpoint)
+        || checkpoint
+            .nodes
+            .iter()
+            .find(|node| resolved.node.as_deref() == Some(node.id.as_str()))
+            .and_then(|node| {
+                node.recorded_attempts().find(|attempt| {
+                    resolved.number.map(|number| number.get()) == Some(attempt.key.attempt)
+                })
             })
-        })
-        .is_some_and(|attempt| attempt.state == GraphAttemptState::Terminal)
+            .is_some_and(|attempt| attempt.state == GraphAttemptState::Terminal)
 }
 
 /// Resolve only the selected graph/node/attempt. Temporary owner/placement
@@ -85,7 +93,7 @@ pub(super) fn verified_target(
     else {
         return TargetProof::Conflict;
     };
-    if graph_attempt.state == GraphAttemptState::Terminal {
+    if graph_settled(checkpoint) || graph_attempt.state == GraphAttemptState::Terminal {
         return TargetProof::Settled;
     }
     if index + 1 != attempts.len()
@@ -319,8 +327,8 @@ pub(super) fn dispatch_pending_steers(
 
 /// Refuse graph-scoped steers once every node has settled. Attempt liveness is
 /// deliberately irrelevant here: a settled node cannot receive another steer.
-fn refuse_pending_steers_for_settled_graph(checkpoint: &mut GraphCheckpoint) -> bool {
-    if checkpoint.nodes.is_empty() || checkpoint.nodes.iter().any(|node| !node.state.settled()) {
+pub(super) fn refuse_pending_steers_for_settled_graph(checkpoint: &mut GraphCheckpoint) -> bool {
+    if !graph_settled(checkpoint) {
         return false;
     }
     let pending: Vec<_> = checkpoint
@@ -873,6 +881,16 @@ mod tests {
             .enqueue(second_operation.to_string(), second)
             .unwrap();
 
+        // Direct steering shares the graph-level rule: the live attempt on the
+        // Blocked node is never selectable once the graph has settled.
+        let resolved = provenant_cli::target::Resolved {
+            graph: "settled-graph".into(),
+            node: Some("blocked".into()),
+            number: std::num::NonZeroU32::new(1),
+            attempt_ref: Some("local/17".into()),
+        };
+        assert!(graph_settled(&checkpoint));
+        assert!(selected_is_settled(&resolved, &checkpoint));
         assert!(refuse_pending_steers_for_settled_graph(&mut checkpoint));
         assert!(!checkpoint.pending_steers.has_pending());
         for operation in [operation, second_operation] {

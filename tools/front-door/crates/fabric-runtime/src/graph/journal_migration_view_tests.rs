@@ -215,3 +215,34 @@ fn old_publication_intents_validate_against_execution_hydration() {
         );
     }
 }
+
+/// Spec: docs/specs/agent-native.md#310-store-migrations
+/// Migration rewrites records at their schema locations only: a retained
+/// extra value that looks like progress or a disposition survives unchanged.
+#[test]
+fn opaque_values_shaped_like_progress_survive_every_migration_step() {
+    let opaque = serde_json::json!({
+        "id": "lookalike",
+        "state": "running",
+        "attempts": [],
+        "warnings": ["plain text stays plain"],
+        "delivery_park": {"reason": "operation_error", "request_id": "kept"},
+        "nested": {"delivery_review_disposition": {"request_id": "kept", "answer_id": "kept"}},
+    });
+    for version in 2..CHECKPOINT_SCHEMA_VERSION {
+        let mut stored = stored_fixture();
+        stored
+            .checkpoint
+            .extra
+            .insert("x_opaque".into(), opaque.clone());
+        let bytes = legacy_bytes(&mut stored, version);
+        let migrated = journal::migrate_checkpoint_bytes(&bytes)
+            .unwrap_or_else(|error| panic!("version {version}: {error}"));
+        let value: serde_json::Value = serde_json::from_slice(&migrated).unwrap();
+        assert_eq!(value["checkpoint"]["x_opaque"], opaque, "version {version}");
+        decode_checkpoint(&migrated, "g-test")
+            .unwrap()
+            .validated_view()
+            .unwrap_or_else(|error| panic!("version {version}: {error}"));
+    }
+}

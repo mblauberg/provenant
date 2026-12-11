@@ -229,14 +229,35 @@ fn tick_refuses_steer_for_blocked_node_with_nonterminal_attempt()
     let roots = crate::roots::child(&rig.home, &rig.project, rig.state.clone())?;
     let context = Context::open(roots.clone(), &rig.home, &rig.project)?;
     let project = context.identity.project;
-    seed_pending_steer_graph(
-        &roots,
-        project,
-        "blocked-steer",
-        "blocked",
-        &rig.project,
-        Some(context.identity.host),
-    )?;
+    // A pause must not hold a settled graph idle with its steer pending.
+    for (id, paused) in [("blocked-steer", false), ("paused-steer", true)] {
+        seed_pending_steer_graph(
+            &roots,
+            project,
+            id,
+            "blocked",
+            &rig.project,
+            Some(context.identity.host),
+        )?;
+        if paused {
+            let clock = SystemClock;
+            let cancel = CancelToken::new();
+            let mut journal = graph::FileJournal::open(
+                &roots.state,
+                project,
+                id,
+                WaitBudget::cli(clock.mono_now(), 10)?,
+                &cancel,
+                &clock,
+            )?;
+            let mut checkpoint = graph::GraphJournal::load(&mut journal, id)?.ok_or("seeded graph")?;
+            checkpoint.set_pause(
+                provenant_records::pause::PauseCause::BudgetExceeded,
+                "fixture pause",
+            );
+            graph::GraphJournal::save(&mut journal, &checkpoint)?;
+        }
+    }
     let resolved = crate::roots::Resolved {
         assets: rig.project.clone(),
         home: rig.home.clone(),
@@ -253,7 +274,8 @@ fn tick_refuses_steer_for_blocked_node_with_nonterminal_attempt()
     )?;
     assert!(report.errors.is_empty(), "{:?}", report.errors);
 
-    let checkpoint = graph::FileJournal::read_checkpoint(&roots.state, project, "blocked-steer")?
+    for id in ["blocked-steer", "paused-steer"] {
+    let checkpoint = graph::FileJournal::read_checkpoint(&roots.state, project, id)?
         .ok_or("blocked graph")?;
     let node = &checkpoint.nodes[0];
     assert_eq!(node.state, graph::NodeState::Blocked);
@@ -278,7 +300,8 @@ fn tick_refuses_steer_for_blocked_node_with_nonterminal_attempt()
         1,
         "the steer was not delivered"
     );
-    assert!(!checkpoint.pending_steers.has_pending());
+    assert!(!checkpoint.pending_steers.has_pending(), "{id}");
+    }
     Ok(())
 }
 

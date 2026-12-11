@@ -976,9 +976,13 @@ pub(in crate::fabric) fn wake_in_host(
                     };
                 }
             };
+            // A settled graph with pending steers is claimed only to refuse
+            // them, so neither its pause nor queue admission may hold it idle.
+            let refuse_only = super::super::steer::graph_settled(&checkpoint)
+                && checkpoint.pending_steers.has_pending();
             if (checkpoint.nodes.iter().all(|node| node.state.settled())
                 && !checkpoint.pending_steers.has_pending())
-                || (checkpoint.pause_cause().is_some() && !checkpoint.cancelled)
+                || (!refuse_only && checkpoint.pause_cause().is_some() && !checkpoint.cancelled)
             {
                 return WakeClaim::Idle;
             }
@@ -990,22 +994,24 @@ pub(in crate::fabric) fn wake_in_host(
                     };
                 }
             };
-            match super::super::queue_scheduler::admit_graph_tick(
-                self.factory,
-                &self.graph_id,
-                &execution,
-                &checkpoint,
-            ) {
-                Ok((true, warnings, waiting)) => {
-                    for warning in warnings.into_iter().chain(waiting) {
-                        super::super::interface::warn_operator(warning);
+            if !refuse_only {
+                match super::super::queue_scheduler::admit_graph_tick(
+                    self.factory,
+                    &self.graph_id,
+                    &execution,
+                    &checkpoint,
+                ) {
+                    Ok((true, warnings, waiting)) => {
+                        for warning in warnings.into_iter().chain(waiting) {
+                            super::super::interface::warn_operator(warning);
+                        }
                     }
-                }
-                Ok((false, _, _)) => return WakeClaim::Idle,
-                Err(_) => {
-                    return WakeClaim::Skipped {
-                        code: "WAKE_ADMISSION_UNAVAILABLE".into(),
-                    };
+                    Ok((false, _, _)) => return WakeClaim::Idle,
+                    Err(_) => {
+                        return WakeClaim::Skipped {
+                            code: "WAKE_ADMISSION_UNAVAILABLE".into(),
+                        };
+                    }
                 }
             }
             let journal = match FileJournal::try_open(root, project, &self.graph_id) {
@@ -1096,6 +1102,10 @@ pub(in crate::fabric) fn wake_in_host(
                         code: "WAKE_STEER_FAILED".into(),
                     };
                 }
+            }
+            // Refusing a settled graph's steers is the whole wake: never advance it.
+            if super::super::steer::graph_settled(&checkpoint) {
+                return WakeOutcome::Advanced { transitions: 0 };
             }
             let mut owner = super::super::BoundGraphOwner {
                 writer_launch_budget: None,
