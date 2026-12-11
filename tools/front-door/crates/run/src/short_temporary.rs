@@ -1,8 +1,12 @@
-//! A short symlink to an attempt's temporary directory, so a lane's `TMPDIR`
-//! fits macOS's 104-byte `sun_path` limit. The target is `attempt-scratch/<id>/tmp`,
-//! outside the attempt record directory (#3947). Only the `TMPDIR` string uses
-//! the alias: grants, staging, settlement and retention keep the real path, and
-//! the sandbox evaluates the resolved link target.
+//! A short symlink to a temporary directory, so a job's `TMPDIR` fits
+//! macOS's 104-byte `sun_path` limit. Targets are an attempt's
+//! `attempt-scratch/<id>/tmp`, outside the attempt record directory (#3947),
+//! and a build slot's `tmp` under the host slot cache. Only the `TMPDIR`
+//! string uses the alias: grants, staging, settlement, retention and slot
+//! snapshots and resets keep the real path, and the sandbox evaluates the
+//! resolved link target. An alias is unlinked when its target is freed: a
+//! lane temporary at terminal cleanup or trim, a slot temporary at full
+//! reset.
 
 use sha2::{Digest as _, Sha256};
 use std::{

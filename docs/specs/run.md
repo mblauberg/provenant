@@ -95,7 +95,9 @@ build's process tree, so a slot stays occupied until every child is gone. A work
 snapshot is a deterministic commit built from a copy of the lane's index; the lane's own
 index, refs, worktree files and mtimes are never written. Nothing in a slot is copied back,
 and a nonzero `slot_changes` count is reported on stderr. Stream output maps slot paths to
-the worktree; no `--message-format` flag is injected.
+the worktree; no `--message-format` flag is injected. A slot job's `TMPDIR` is the short
+alias to the slot's real `tmp` in the host cache, so a socket path under it fits `sun_path`;
+only that env string uses the alias, and it is unlinked when a full reset frees `tmp`.
 
 The slot's Cargo target uses `build.target` (default `toolchain,worktree`).
 `toolchain` is derived from the compiler selected by Cargo, including an

@@ -181,6 +181,10 @@ pub fn full_reset(slot: &SlotPaths, _custody: &SlotCustody) -> Result<(), BuildE
             detail: e.to_string(),
         })?;
     }
+    // The short `TMPDIR` alias is unlinked with its target, as a lane
+    // temporary is when retention frees it; the next job of a reused slot
+    // recreates both.
+    crate::short_temporary::remove(&slot.tmp);
     Ok(())
 }
 
@@ -1089,6 +1093,33 @@ mod tests {
         let custody = SlotCustody::acquire(&paths).unwrap();
         full_reset(&paths, &custody).unwrap();
         assert!(!paths.tmp.exists());
+    }
+
+    #[test]
+    fn full_reset_removes_the_tmp_short_alias_with_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let paths = SlotPaths::new(&home, "project", 0);
+        std::fs::create_dir_all(&paths.tmp).unwrap();
+        std::fs::write(paths.tmp.join("index-copy"), b"scratch").unwrap();
+        let short_parent = temp.path().join("short");
+        std::fs::create_dir(&short_parent).unwrap();
+        crate::short_temporary::use_parent_in_tests(&short_parent);
+        let alias = crate::short_temporary::ensure(&paths.tmp).expect("alias created");
+        struct Unlink(PathBuf);
+        impl Drop for Unlink {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        let _unlink = Unlink(alias.clone());
+        let custody = SlotCustody::acquire(&paths).unwrap();
+        full_reset(&paths, &custody).unwrap();
+        assert!(!paths.tmp.exists());
+        assert!(
+            std::fs::symlink_metadata(&alias).is_err(),
+            "the alias is unlinked with its target"
+        );
     }
 
     #[test]
