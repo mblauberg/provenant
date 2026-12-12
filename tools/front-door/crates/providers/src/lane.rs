@@ -3724,13 +3724,7 @@ mod tests {
         let mut env = Vec::new();
         let mut setup = Vec::new();
         let error = lane
-            .git_environment(
-                Path::new("/fixture/scratch"),
-                &mut env,
-                &mut setup,
-                false,
-                policy,
-            )
+            .launcher(Path::new("/fixture/scratch"), &mut env, &mut setup, policy)
             .expect_err("the required command context cannot encode the selected executable");
         assert_eq!(
             error.boundary_class(),

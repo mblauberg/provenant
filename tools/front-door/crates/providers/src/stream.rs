@@ -199,7 +199,9 @@ fn skipped_item_kind(adapter: &str, head: &[u8]) -> Option<String> {
     let rest = head
         .strip_prefix(br#"{"type":"item.completed","item":{"#)
         .or_else(|| head.strip_prefix(br#"{"type":"item.started","item":{"#))?;
-    let at = rest.windows(8).position(|window| window == br#""type":"#)?;
+    let at = rest
+        .windows(8)
+        .position(|window| window == b"\"type\":\"")?;
     let tail = &rest[at + 8..];
     let end = tail.iter().position(|byte| *byte == b'"')?;
     let kind = std::str::from_utf8(&tail[..end]).ok()?;
