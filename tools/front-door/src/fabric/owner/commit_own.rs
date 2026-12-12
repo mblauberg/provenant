@@ -1,11 +1,9 @@
-//! Commit a shared child's declared paths after its custody is released.
+//! Preserve shared edits whose ownership cannot be established.
 use super::*;
-use std::path::{Path, PathBuf};
 
-/// Commit a finished shared child's claimed paths in the checkout it was
-/// admitted to. `None` when the attempt did not run in a shared checkout.
+/// Inspect a finished shared child's checkout without staging ambiguous edits.
 pub(super) fn commit_shared_child(
-    owner: &BoundGraphOwner<'_>,
+    owner: &mut BoundGraphOwner<'_>,
     store: &provenant_run::RunStore,
     call: &provenant_run::Request<'_>,
     attempt: &provenant_records::run::AttemptRecord,
@@ -36,76 +34,32 @@ pub(super) fn commit_shared_child(
             writer.worktree.display()
         )));
     }
-    commit(
-        &writer.worktree,
-        &request.task.profile.write_scope,
-        attempt.attempt_id,
-        &owner.factory.home,
-        &owner.factory.executor,
-        owner.cancel,
-    )
-    .map(Some)
+    // A scope is an advisory scheduling hint, not evidence that the child
+    // produced the current bytes. In particular, pre-existing or concurrent
+    // changes inside it are indistinguishable from the child's edits.
+    if let Some(warning) = ambiguous_warning(&writer.worktree)? {
+        warn(warning.clone());
+        owner.launch_warnings.push(warning);
+    }
+    Ok(None)
 }
 
-pub(super) fn commit(
-    worktree: &Path,
-    claims: &[String],
-    attempt: provenant_core::AttemptId,
-    home: &Path,
-    executor: &provenant_os::exec::SystemExecutor,
-    cancel: &provenant_core::CancelToken,
-) -> Result<String, FacadeError> {
-    let git = |args: &[&str]| -> Result<String, FacadeError> {
-        let bytes = delivery_git_output(worktree, args)
-            .map_err(|error| FacadeError::io(error.to_string()))?;
-        String::from_utf8(bytes)
-            .map(|s| s.trim().to_owned())
-            .map_err(|error| FacadeError::io(error.to_string()))
-    };
-    let reference = git(&["symbolic-ref", "--quiet", "HEAD"])?;
-    let marker = format!("Provenant-own-attempt: {attempt}");
-    let grep = format!("--grep={marker}");
-    let prior = git(&[
-        "log",
-        "-1",
-        "--format=%H",
-        "--fixed-strings",
-        &grep,
-        &reference,
-    ])?;
-    if !prior.is_empty() {
-        return Ok(prior);
+fn ambiguous_warning(worktree: &std::path::Path) -> Result<Option<Warning>, FacadeError> {
+    let status = delivery_git_output(worktree, &["status", "--porcelain=v1", "-uall"])
+        .map_err(FacadeError::io)?;
+    if !status.is_empty() {
+        let code = WarningCode("OWN_COMMIT_AMBIGUOUS");
+        let detail = delivery_hygiene_text(&String::from_utf8_lossy(&status), 2048);
+        let warning = Warning::new(
+            code,
+            format!(
+                "OWN_COMMIT_AMBIGUOUS: shared edits were left for the parent to commit: {detail}"
+            ),
+            provenant_records::warning::detected_source(code),
+        );
+        return Ok(Some(warning));
     }
-    let head = git(&["rev-parse", "--verify", "HEAD"])?
-        .parse::<provenant_core::GitOid>()
-        .map_err(|error| FacadeError::io(error.to_string()))?;
-    let git_dir =
-        provenant_os::git::repository_path(worktree, provenant_os::git::RepositoryPath::GitDir)
-            .map_err(|error| FacadeError::io(error.to_string()))?;
-    let paths: Vec<PathBuf> = super::claims::effective_claims(claims)
-        .map(PathBuf::from)
-        .collect();
-    let env = provenant_run::build::prepare::lane_environment(home);
-    let result = provenant_run::commit_own_paths(provenant_run::OwnCommitRequest {
-        worktree,
-        git_dir: &git_dir,
-        ref_name: &reference,
-        expected: head,
-        input: provenant_run::OwnCommitInput::Paths(&paths),
-        message: &format!("lane: commit claimed paths\n\n{marker}"),
-        retries: 1,
-        env: &env,
-        executor,
-        cancel,
-        pause: &provenant_core::ThreadPause,
-        timeout: std::time::Duration::from_secs(30),
-    })
-    .map_err(|error| {
-        run_error(provenant_run::RunError::Writer(
-            provenant_confinement::worktrees::WorktreeError::CustodyCommand(Box::new(error)),
-        ))
-    })?;
-    Ok(result.head.to_string())
+    Ok(None)
 }
 
 #[cfg(test)]
@@ -113,67 +67,33 @@ mod tests {
     use super::*;
     use std::fs;
 
-    fn git(path: &Path, args: &[&str]) -> String {
-        String::from_utf8(provenant_os::fixture::run_git(path, args).unwrap())
-            .unwrap()
-            .trim()
-            .to_owned()
-    }
-
     #[test]
-    fn commits_only_claims_and_reconciles_repeated_observation() {
+    fn shared_edits_remain_untouched_when_ownership_is_unknown() {
         let temp = tempfile::tempdir().unwrap();
-        let repo = temp.path().join("repo");
-        fs::create_dir(&repo).unwrap();
-        git(&repo, &["init", "-q", "-b", "main"]);
-        git(&repo, &["config", "user.name", "Test"]);
-        git(&repo, &["config", "user.email", "test@example.invalid"]);
-        fs::write(repo.join("own"), "before").unwrap();
-        fs::write(repo.join("sibling"), "before").unwrap();
-        git(&repo, &["add", "."]);
-        git(&repo, &["commit", "-qm", "base"]);
-        fs::write(repo.join("own"), "after").unwrap();
-        fs::write(repo.join("sibling"), "sibling edit").unwrap();
-        let executor = provenant_os::exec::SystemExecutor::new(1).unwrap();
-        let cancel = provenant_core::CancelToken::new();
-        let id = provenant_core::AttemptId::from_bytes([42; 16]);
-        let first = commit(&repo, &["own".into()], id, temp.path(), &executor, &cancel).unwrap();
-        assert_eq!(git(&repo, &["show", "HEAD:own"]), "after");
-        assert_eq!(git(&repo, &["show", "HEAD:sibling"]), "before");
+        let repo = temp.path();
+        let git = |args: &[&str]| provenant_os::fixture::run_git(repo, args).unwrap();
+        git(&["init", "-q", "-b", "main"]);
+        fs::write(repo.join("claimed"), "base").unwrap();
+        fs::write(repo.join("sibling"), "base").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-qm", "base"]);
+        fs::write(repo.join("claimed"), "ambiguous").unwrap();
+        fs::write(repo.join("sibling"), "sibling").unwrap();
+        fs::write(repo.join("untracked"), "new").unwrap();
+        git(&["add", "sibling"]);
+        let head = git(&["rev-parse", "HEAD"]);
+        let index = git(&["diff", "--cached", "--binary"]);
+        let warning = ambiguous_warning(repo).unwrap().unwrap();
+        assert!(warning.message.contains("claimed"));
+        assert!(warning.message.contains("sibling"));
+        assert!(warning.message.contains("untracked"));
+        assert_eq!(git(&["rev-parse", "HEAD"]), head);
+        assert_eq!(git(&["diff", "--cached", "--binary"]), index);
         assert_eq!(
-            fs::read_to_string(repo.join("sibling")).unwrap(),
-            "sibling edit"
+            fs::read_to_string(repo.join("claimed")).unwrap(),
+            "ambiguous"
         );
-        let again = commit(&repo, &["own".into()], id, temp.path(), &executor, &cancel).unwrap();
-        assert_eq!(first, again);
-        assert_eq!(git(&repo, &["rev-parse", "HEAD"]), first);
-    }
-
-    #[test]
-    fn empty_claims_commit_the_whole_worktree() {
-        let temp = tempfile::tempdir().unwrap();
-        let repo = temp.path().join("repo");
-        fs::create_dir(&repo).unwrap();
-        git(&repo, &["init", "-q", "-b", "main"]);
-        git(&repo, &["config", "user.name", "Test"]);
-        git(&repo, &["config", "user.email", "test@example.invalid"]);
-        fs::write(repo.join("tracked"), "before").unwrap();
-        git(&repo, &["add", "."]);
-        git(&repo, &["commit", "-qm", "base"]);
-        fs::write(repo.join("tracked"), "after").unwrap();
-        fs::write(repo.join("new"), "new file").unwrap();
-        let executor = provenant_os::exec::SystemExecutor::new(1).unwrap();
-        let cancel = provenant_core::CancelToken::new();
-        commit(
-            &repo,
-            &[],
-            provenant_core::AttemptId::from_bytes([43; 16]),
-            temp.path(),
-            &executor,
-            &cancel,
-        )
-        .unwrap();
-        assert_eq!(git(&repo, &["show", "HEAD:tracked"]), "after");
-        assert_eq!(git(&repo, &["show", "HEAD:new"]), "new file");
+        assert_eq!(fs::read_to_string(repo.join("sibling")).unwrap(), "sibling");
+        assert_eq!(fs::read_to_string(repo.join("untracked")).unwrap(), "new");
     }
 }
