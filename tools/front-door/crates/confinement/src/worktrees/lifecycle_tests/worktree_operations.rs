@@ -1,5 +1,51 @@
 use super::*;
 
+#[test]
+fn new_worktree_creation_does_not_census_host_processes() -> Result<(), Box<dyn Error>> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingWorkers {
+        host_processes: usize,
+        inspected: AtomicUsize,
+    }
+    impl WorkerObserver for CountingWorkers {
+        fn observe_roots(&self, roots: &[PathBuf]) -> BTreeMap<PathBuf, Occupancy> {
+            self.inspected
+                .fetch_add(self.host_processes, Ordering::SeqCst);
+            roots
+                .iter()
+                .cloned()
+                .map(|root| (root, Occupancy::Available))
+                .collect()
+        }
+    }
+
+    for host_processes in [20, 200] {
+        let fixture = Fixture::new()?;
+        let test_context = TestContext::new(&fixture)?;
+        let workers = CountingWorkers {
+            host_processes,
+            inspected: AtomicUsize::new(0),
+        };
+        let context = WorktreeContext {
+            workers: &workers,
+            ..test_context.context()
+        };
+        let created = create(
+            &context,
+            WorktreeCreate {
+                branch: format!("uncensused-{host_processes}"),
+                base: None,
+            },
+            &cancel(),
+        )?;
+
+        assert!(created.occupancy.is_unknown(), "{host_processes}");
+        assert_eq!(workers.inspected.load(Ordering::SeqCst), 0);
+    }
+    Ok(())
+}
+
 struct CollectorRetirementFixture {
     custody_clear: bool,
     forge: ForgeObservation,
@@ -641,7 +687,7 @@ fn create_list_remove_deletes_landed_branch_and_refuses_primary() -> Result<(), 
     );
     assert_eq!(created.head, fixture.head()?);
     assert_eq!(created.dirty, WorktreeCondition::Clean);
-    assert!(created.occupancy.is_available());
+    assert!(created.occupancy.is_unknown());
 
     let listed = list(&context, &cancellation)?;
     assert!(listed.iter().any(|entry| {

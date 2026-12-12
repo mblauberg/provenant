@@ -597,13 +597,23 @@ fn watching_the_checkpoint_observes_publication_after_the_precommit_event_log() 
     let fixture: StoredCheckpoint =
         serde_json::from_str(include_str!("../fixtures/graph-checkpoint.json")).unwrap();
     let mut journal = FileJournal::open(&root, project, "g-test", budget, &cancel, &clock).unwrap();
-    journal.bind(fixture.execution).unwrap();
+    journal.bind(fixture.execution.clone()).unwrap();
     journal.save(&fixture.checkpoint).unwrap();
     let request = provenant_fabric_store::Request {
         clock: &clock,
         cancel: &cancel,
     };
     let store = provenant_fabric_store::Store::open(&root, &request).unwrap();
+    let before_index = store.observations(project, 0, 100, &request).unwrap();
+    assert!(
+        before_index.items.is_empty(),
+        "save leaves shared indexing to tick"
+    );
+    drop(journal);
+    assert_eq!(
+        FileJournal::index_pending_observations(&root, project).unwrap(),
+        1
+    );
     let first = store.observations(project, 0, 100, &request).unwrap();
     assert_eq!(first.items.len(), 1);
     assert_eq!(
@@ -611,21 +621,26 @@ fn watching_the_checkpoint_observes_publication_after_the_precommit_event_log() 
         provenant_records::lane_contract::ObservationKind::GraphCheckpoint
     );
     assert_eq!(first.items[0].detail["graph"], "g-test");
-    // Host recovery replays one committed marker; a new source save has its own identity.
-    FileJournal::index_observation(&root, project, "g-test").unwrap();
+    // Re-ingestion after a completed pass has no graph work to do.
     assert_eq!(
-        store.observation_tip(project, &request).unwrap(),
-        first.items[0].cursor.seq
+        FileJournal::index_pending_observations(&root, project).unwrap(),
+        0
     );
     let paths = FileJournal::observation_paths(&root, project, "g-test").unwrap();
-    let directory = journal.directory.current_path().unwrap();
-    let checkpoint = directory.join(journal.checkpoint_name());
+    let directory = root
+        .as_path()
+        .join("fabric/graphs")
+        .join(project.to_string());
+    let checkpoint = paths[1].clone();
     assert!(paths.contains(&checkpoint));
     let mut watcher = Watcher::subscribe(&[checkpoint]).unwrap();
+    let mut journal = FileJournal::open(&root, project, "g-test", budget, &cancel, &clock).unwrap();
 
     // An identical save publishes nothing, so the watcher needs a real change.
     let mut changed = fixture.checkpoint.clone();
     changed.nodes[0].advance_note = Some("changed".into());
+    journal.save(&changed).unwrap();
+    changed.nodes[0].advance_note = Some("changed again".into());
     journal.save(&changed).unwrap();
 
     assert_eq!(
@@ -634,7 +649,22 @@ fn watching_the_checkpoint_observes_publication_after_the_precommit_event_log() 
             .unwrap()
             .items
             .len(),
+        1,
+        "both saves leave indexing to the host tick"
+    );
+    drop(journal);
+    assert_eq!(
+        FileJournal::index_pending_observations(&root, project).unwrap(),
         2
+    );
+
+    assert_eq!(
+        store
+            .observations(project, 0, 100, &request)
+            .unwrap()
+            .items
+            .len(),
+        3
     );
     assert!(
         directory
@@ -644,6 +674,503 @@ fn watching_the_checkpoint_observes_publication_after_the_precommit_event_log() 
     assert_eq!(
         watcher.wait(Duration::from_secs(2)).unwrap(),
         WaitOutcome::Changed
+    );
+}
+
+#[test]
+fn deferred_index_keeps_each_commit_and_waits_for_a_live_graph_writer() {
+    use super::journal::{CRASH_POINT, CrashPoint};
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    let temp = crate::test_support::tempdir().unwrap();
+    std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let base = std::fs::canonicalize(temp.path()).unwrap();
+    let inputs = provenant_test_support::root_inputs(&base).unwrap();
+    let root = StateRoot::resolve(&inputs, &SystemPathResolver).unwrap();
+    let project = ProjectId::from_bytes([7; 16]);
+    let clock = SystemClock::new();
+    let cancel = CancelToken::new();
+    let budget = WaitBudget::cli(clock.mono_now(), 5).unwrap();
+    let fixture = stored_fixture();
+    let mut checkpoint = fixture.checkpoint.clone();
+    let mut journal = FileJournal::open(&root, project, "g-test", budget, &cancel, &clock).unwrap();
+    journal
+        .bind(GraphExecution {
+            peer_origin_context: None,
+            peer_submission_digest: None,
+            requester_path: None,
+            extra: Default::default(),
+            bases: fixture.execution.bases,
+            directory: inputs.checkout,
+            document: fixture.execution.document,
+        })
+        .unwrap();
+
+    journal.save(&checkpoint).unwrap();
+    checkpoint.nodes[0].advance_note = Some("second committed checkpoint".into());
+    journal.save(&checkpoint).unwrap();
+    checkpoint.nodes[0].advance_note = Some("third committed checkpoint".into());
+    CRASH_POINT.with(|point| point.set(Some(CrashPoint::TerminalCheckpoint)));
+    assert!(catch_unwind(AssertUnwindSafe(|| journal.save(&checkpoint))).is_err());
+
+    let marker = root
+        .as_path()
+        .join("fabric/graphs")
+        .join(project.to_string())
+        .join("observation-pending/g-test.pending");
+    assert!(
+        marker.is_file(),
+        "the durable marker survives a post-publication crash"
+    );
+    assert_eq!(
+        FileJournal::index_pending_observations(&root, project).unwrap(),
+        0,
+        "tick does not clear a marker while the writer still holds the graph lock"
+    );
+    assert!(marker.is_file());
+    drop(journal);
+
+    assert_eq!(
+        FileJournal::index_pending_observations(&root, project).unwrap(),
+        3
+    );
+    assert!(!marker.exists());
+    assert_eq!(
+        FileJournal::index_pending_observations(&root, project).unwrap(),
+        0
+    );
+
+    let request = provenant_fabric_store::Request {
+        clock: &clock,
+        cancel: &cancel,
+    };
+    let store = provenant_fabric_store::Store::open(&root, &request).unwrap();
+    let observations = store.observations(project, 0, 100, &request).unwrap();
+    assert_eq!(observations.items.len(), 3);
+    assert_ne!(
+        observations.items[0].detail["publication_digest"],
+        observations.items[1].detail["publication_digest"]
+    );
+    assert_ne!(
+        observations.items[1].detail["publication_digest"],
+        observations.items[2].detail["publication_digest"]
+    );
+}
+
+#[test]
+fn prepublication_crash_indexes_only_the_old_commit_then_retry_once() {
+    use super::journal::{CRASH_POINT, CrashPoint};
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    let temp = crate::test_support::tempdir().unwrap();
+    std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let base = std::fs::canonicalize(temp.path()).unwrap();
+    let inputs = provenant_test_support::root_inputs(&base).unwrap();
+    let root = StateRoot::resolve(&inputs, &SystemPathResolver).unwrap();
+    let project = ProjectId::from_bytes([17; 16]);
+    let clock = SystemClock::new();
+    let cancel = CancelToken::new();
+    let budget = WaitBudget::cli(clock.mono_now(), 5).unwrap();
+    let fixture = stored_fixture();
+    let mut checkpoint = fixture.checkpoint.clone();
+    checkpoint.nodes[0].state = NodeState::Running;
+    let mut journal = FileJournal::open(&root, project, "g-test", budget, &cancel, &clock).unwrap();
+    journal.bind(fixture.execution.clone()).unwrap();
+    journal.save(&checkpoint).unwrap();
+    drop(journal);
+
+    assert_eq!(
+        FileJournal::index_pending_observations(&root, project).unwrap(),
+        1
+    );
+    let request = provenant_fabric_store::Request {
+        clock: &clock,
+        cancel: &cancel,
+    };
+    let store = provenant_fabric_store::Store::open(&root, &request).unwrap();
+    assert_eq!(
+        store
+            .observations(project, 0, 100, &request)
+            .unwrap()
+            .items
+            .len(),
+        1
+    );
+
+    checkpoint.nodes[0].advance_note = Some("candidate before checkpoint publication".into());
+    let mut journal = FileJournal::open(&root, project, "g-test", budget, &cancel, &clock).unwrap();
+    journal.bind(fixture.execution.clone()).unwrap();
+    CRASH_POINT.with(|point| point.set(Some(CrashPoint::PendingMarker)));
+    assert!(catch_unwind(AssertUnwindSafe(|| journal.save(&checkpoint))).is_err());
+    drop(journal);
+
+    assert_eq!(
+        FileJournal::index_pending_observations(&root, project).unwrap(),
+        0
+    );
+    assert_eq!(
+        store
+            .observations(project, 0, 100, &request)
+            .unwrap()
+            .items
+            .len(),
+        1
+    );
+
+    let mut journal = FileJournal::open(&root, project, "g-test", budget, &cancel, &clock).unwrap();
+    journal.bind(fixture.execution).unwrap();
+    journal.save(&checkpoint).unwrap();
+    drop(journal);
+    assert_eq!(
+        FileJournal::index_pending_observations(&root, project).unwrap(),
+        1
+    );
+    assert_eq!(
+        FileJournal::index_pending_observations(&root, project).unwrap(),
+        0
+    );
+    let observations = store.observations(project, 0, 100, &request).unwrap();
+    assert_eq!(observations.items.len(), 2);
+    assert_ne!(
+        observations.items[0].detail["digest"],
+        observations.items[1].detail["digest"]
+    );
+    assert_ne!(
+        observations.items[0].detail["publication_digest"],
+        observations.items[1].detail["publication_digest"]
+    );
+}
+
+#[test]
+fn read_upgraded_legacy_checkpoint_can_retry_its_first_linked_publication() {
+    use super::journal::{CRASH_POINT, CrashPoint};
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    let temp = crate::test_support::tempdir().unwrap();
+    std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let base = std::fs::canonicalize(temp.path()).unwrap();
+    let inputs = provenant_test_support::root_inputs(&base).unwrap();
+    let root = StateRoot::resolve(&inputs, &SystemPathResolver).unwrap();
+    let project = ProjectId::from_bytes([20; 16]);
+    let clock = SystemClock::new();
+    let cancel = CancelToken::new();
+    let budget = WaitBudget::cli(clock.mono_now(), 5).unwrap();
+    let mut fixture = stored_fixture();
+    let mut checkpoint = fixture.checkpoint.clone();
+    checkpoint.nodes[0].state = NodeState::Pending;
+    checkpoint.nodes[0].attempts.clear();
+    let mut journal = FileJournal::open(&root, project, "g-test", budget, &cancel, &clock).unwrap();
+    journal.bind(fixture.execution.clone()).unwrap();
+    journal.save(&checkpoint).unwrap();
+    let directory = journal.directory.current_path().unwrap();
+    drop(journal);
+
+    let request = provenant_fabric_store::Request {
+        clock: &clock,
+        cancel: &cancel,
+    };
+    let store = provenant_fabric_store::Store::open(&root, &request).unwrap();
+    assert_eq!(
+        FileJournal::index_pending_observations(&root, project).unwrap(),
+        1
+    );
+
+    let checkpoint_path = directory.join("graph-g-test.json");
+    fixture.checkpoint = checkpoint.clone();
+    let mut legacy: serde_json::Value = serde_json::to_value(&fixture).unwrap();
+    legacy["schema_version"] = 4.into();
+    legacy["checkpoint"]["asks"] = serde_json::json!([{"ask_id":"old-ask"}]);
+    legacy["checkpoint"]["ask_actor"] = "chair".into();
+    legacy["checkpoint"]["pause_asks"] = 1.into();
+    legacy["checkpoint"]["nodes"][0]["owner_notified"] = true.into();
+    legacy["digest"] = CanonicalV1::record_digest(
+        "fabric-graph-checkpoint",
+        2,
+        &(&legacy["checkpoint"], &legacy["execution"]),
+    )
+    .unwrap()
+    .to_string()
+    .into();
+    let legacy_checkpoint = legacy["checkpoint"].clone();
+    let legacy_event_digest =
+        CanonicalV1::record_digest("fabric-graph-event", 1, &legacy_checkpoint)
+            .unwrap()
+            .to_string();
+    let checkpoint_path_events = directory.join(super::journal::events::name("g-test"));
+    let mut events: Vec<serde_json::Value> = std::fs::read_to_string(&checkpoint_path_events)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let legacy_event = events
+        .iter_mut()
+        .rev()
+        .find(|event| event["details"]["publication_digest"].is_string())
+        .unwrap();
+    legacy_event["digest"] = legacy_event_digest.into();
+    let details = legacy_event["details"].as_object_mut().unwrap();
+    for field in [
+        "publication_digest",
+        "previous_publication_digest",
+        "previous_checkpoint_digest",
+        "publication_link_digest",
+    ] {
+        details.remove(field);
+    }
+    std::fs::write(
+        &checkpoint_path_events,
+        events
+            .iter()
+            .map(serde_json::Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &checkpoint_path,
+        CanonicalV1::bytes(&legacy).unwrap().as_bytes(),
+    )
+    .unwrap();
+    let cutover = super::journal::migrate_store(root.as_path()).unwrap();
+    assert_eq!(cutover.changed.len(), 1, "{cutover:?}");
+
+    checkpoint.nodes[0].advance_note = Some("first linked revision".into());
+    let mut journal = FileJournal::open(&root, project, "g-test", budget, &cancel, &clock).unwrap();
+    journal.bind(fixture.execution.clone()).unwrap();
+    CRASH_POINT.with(|point| point.set(Some(CrashPoint::PendingMarker)));
+    assert!(catch_unwind(AssertUnwindSafe(|| journal.save(&checkpoint))).is_err());
+    drop(journal);
+    assert_eq!(
+        FileJournal::index_pending_observations(&root, project).unwrap(),
+        0
+    );
+    assert_eq!(
+        store
+            .observations(project, 0, 100, &request)
+            .unwrap()
+            .items
+            .len(),
+        1
+    );
+
+    let mut journal = FileJournal::open(&root, project, "g-test", budget, &cancel, &clock).unwrap();
+    journal.bind(fixture.execution).unwrap();
+    journal.save(&checkpoint).unwrap();
+    drop(journal);
+    assert_eq!(
+        FileJournal::index_pending_observations(&root, project).unwrap(),
+        1
+    );
+    assert_eq!(
+        FileJournal::index_pending_observations(&root, project).unwrap(),
+        0
+    );
+    let observations = store.observations(project, 0, 100, &request).unwrap();
+    assert_eq!(observations.items.len(), 2);
+    assert_ne!(
+        observations.items[0].detail["publication_digest"],
+        observations.items[1].detail["publication_digest"]
+    );
+}
+
+#[test]
+fn damaged_publication_link_keeps_marker_and_does_not_silently_skip_commits() {
+    let temp = crate::test_support::tempdir().unwrap();
+    std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let base = std::fs::canonicalize(temp.path()).unwrap();
+    let inputs = provenant_test_support::root_inputs(&base).unwrap();
+    let root = StateRoot::resolve(&inputs, &SystemPathResolver).unwrap();
+    let project = ProjectId::from_bytes([18; 16]);
+    let clock = SystemClock::new();
+    let cancel = CancelToken::new();
+    let budget = WaitBudget::cli(clock.mono_now(), 5).unwrap();
+    let fixture = stored_fixture();
+    let mut checkpoint = fixture.checkpoint.clone();
+    checkpoint.nodes[0].state = NodeState::Running;
+    let mut journal = FileJournal::open(&root, project, "g-test", budget, &cancel, &clock).unwrap();
+    journal.bind(fixture.execution.clone()).unwrap();
+    journal.save(&checkpoint).unwrap();
+    checkpoint.nodes[0].advance_note = Some("second commit".into());
+    journal.save(&checkpoint).unwrap();
+    let events_path = journal
+        .directory
+        .current_path()
+        .unwrap()
+        .join(super::journal::events::name("g-test"));
+    drop(journal);
+
+    let original_events = std::fs::read_to_string(&events_path).unwrap();
+    let mut records: Vec<serde_json::Value> = original_events
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let current = records
+        .iter_mut()
+        .rev()
+        .find(|record| record["details"]["publication_digest"].is_string())
+        .unwrap();
+    current["details"]["previous_publication_digest"] = "sha256:tampered".into();
+    let mut damaged = records
+        .iter()
+        .map(serde_json::Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    damaged.push('\n');
+    std::fs::write(&events_path, damaged).unwrap();
+
+    assert!(FileJournal::index_pending_observations(&root, project).is_err());
+    let marker = events_path
+        .parent()
+        .unwrap()
+        .join("observation-pending/g-test.pending");
+    assert!(
+        marker.is_file(),
+        "a broken committed chain keeps durable work pending"
+    );
+    let request = provenant_fabric_store::Request {
+        clock: &clock,
+        cancel: &cancel,
+    };
+    let store = provenant_fabric_store::Store::open(&root, &request).unwrap();
+    assert!(
+        store
+            .observations(project, 0, 100, &request)
+            .unwrap()
+            .items
+            .is_empty()
+    );
+
+    let mut records: Vec<serde_json::Value> = original_events
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let current = records
+        .iter_mut()
+        .rev()
+        .find(|record| record["details"]["publication_digest"].is_string())
+        .unwrap();
+    let event_digest = current["digest"].as_str().unwrap().to_owned();
+    let details = &current["details"];
+    let publication_digest = details["publication_digest"].as_str().unwrap().to_owned();
+    let previous_checkpoint_digest = details["previous_checkpoint_digest"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let missing_predecessor = "sha256:missing";
+    let link_digest = CanonicalV1::record_digest(
+        "fabric-graph-publication-link",
+        1,
+        &(
+            event_digest.as_str(),
+            publication_digest.as_str(),
+            Some(missing_predecessor),
+            Some(previous_checkpoint_digest.as_str()),
+        ),
+    )
+    .unwrap()
+    .to_string();
+    current["details"]["previous_publication_digest"] = missing_predecessor.into();
+    current["details"]["publication_link_digest"] = link_digest.into();
+    let damaged = records
+        .iter()
+        .map(serde_json::Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    std::fs::write(&events_path, damaged).unwrap();
+    assert!(FileJournal::index_pending_observations(&root, project).is_err());
+    assert!(
+        marker.is_file(),
+        "an absent linked predecessor remains dirty"
+    );
+    assert!(
+        store
+            .observations(project, 0, 100, &request)
+            .unwrap()
+            .items
+            .is_empty()
+    );
+}
+
+#[test]
+fn corrupt_checkpoint_warns_once_keeps_its_marker_and_allows_changed_bytes_to_retry() {
+    let temp = crate::test_support::tempdir().unwrap();
+    std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let base = std::fs::canonicalize(temp.path()).unwrap();
+    let inputs = provenant_test_support::root_inputs(&base).unwrap();
+    let root = StateRoot::resolve(&inputs, &SystemPathResolver).unwrap();
+    let project = ProjectId::from_bytes([19; 16]);
+    let clock = SystemClock::new();
+    let cancel = CancelToken::new();
+    let budget = WaitBudget::cli(clock.mono_now(), 5).unwrap();
+    let fixture = stored_fixture();
+    let mut checkpoint = fixture.checkpoint.clone();
+    checkpoint.nodes[0].state = NodeState::Running;
+    for graph_id in ["a-bad", "z-good"] {
+        let mut execution = fixture.execution.clone();
+        execution.document.graph_id = graph_id.to_owned();
+        let mut graph_checkpoint = checkpoint.clone();
+        graph_checkpoint.graph_id = graph_id.to_owned();
+        graph_checkpoint.plan_digest = fixture_plan_digest(&execution.document);
+        let mut journal =
+            FileJournal::open(&root, project, graph_id, budget, &cancel, &clock).unwrap();
+        journal.bind(execution).unwrap();
+        journal.save(&graph_checkpoint).unwrap();
+    }
+    let graph_directory = root
+        .as_path()
+        .join("fabric/graphs")
+        .join(project.to_string());
+    let bad_checkpoint = graph_directory.join("graph-a-bad.json");
+    let valid_bytes = std::fs::read(&bad_checkpoint).unwrap();
+    std::fs::write(&bad_checkpoint, b"not a checkpoint").unwrap();
+
+    assert!(FileJournal::index_pending_observations(&root, project).is_err());
+    let bad_marker = graph_directory.join("observation-pending/a-bad.pending");
+    assert!(
+        bad_marker.is_file(),
+        "the unreadable graph keeps its marker"
+    );
+    let request = provenant_fabric_store::Request {
+        clock: &clock,
+        cancel: &cancel,
+    };
+    let store = provenant_fabric_store::Store::open(&root, &request).unwrap();
+    assert_eq!(
+        store
+            .observations(project, 0, 100, &request)
+            .unwrap()
+            .items
+            .len(),
+        1
+    );
+
+    assert_eq!(
+        FileJournal::index_pending_observations(&root, project).unwrap(),
+        0
+    );
+    assert!(
+        bad_marker.is_file(),
+        "the same corrupt bytes are not re-reported or cleared"
+    );
+    std::fs::write(&bad_checkpoint, valid_bytes).unwrap();
+    assert_eq!(
+        FileJournal::index_pending_observations(&root, project).unwrap(),
+        1
+    );
+    assert!(!bad_marker.exists());
+    assert_eq!(
+        FileJournal::index_pending_observations(&root, project).unwrap(),
+        0
+    );
+    assert_eq!(
+        store
+            .observations(project, 0, 100, &request)
+            .unwrap()
+            .items
+            .len(),
+        2
     );
 }
 
@@ -1317,29 +1844,6 @@ fn name_probes_agree_with_the_directory_listing() {
 }
 
 #[test]
-fn graphs_modified_since_skips_older_checkpoints_only() {
-    let (_temp, root, project) = checkpoint_scale_fixture(2, 1);
-    let old = root
-        .as_path()
-        .join("fabric/graphs")
-        .join(project.to_string())
-        .join("graph-graph-0001.json");
-    let set_modified = |seconds| {
-        std::fs::File::options()
-            .write(true)
-            .open(&old)
-            .unwrap()
-            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds))
-            .unwrap();
-    };
-    let since = |micros| FileJournal::graph_ids_modified_since(&root, project, micros).unwrap();
-    set_modified(1_000);
-    assert_eq!(since(0), ["graph-0000", "graph-0001", "graph-0002"]);
-    assert_eq!(since(1_000_000_000).len(), 3);
-    assert_eq!(since(1_000_000_001), ["graph-0000", "graph-0002"]);
-}
-
-#[test]
 #[ignore = "manual checkpoint read timing"]
 #[allow(
     clippy::print_stderr,
@@ -1492,6 +1996,43 @@ fn checkpoint_collection_keeps_pending_graphs_and_reserves_collected_names() {
         journal.bind(fixture.execution.clone()).unwrap_err().code(),
         "name_reserved"
     );
+}
+
+#[test]
+fn terminal_collection_indexes_pending_checkpoint_before_removing_its_source() {
+    let temp = crate::test_support::tempdir().unwrap();
+    std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let base = std::fs::canonicalize(temp.path()).unwrap();
+    let inputs = provenant_test_support::root_inputs(&base).unwrap();
+    let root = StateRoot::resolve(&inputs, &SystemPathResolver).unwrap();
+    let project = ProjectId::from_bytes([9; 16]);
+    let clock = SystemClock::new();
+    let cancel = CancelToken::new();
+    let budget = WaitBudget::cli(clock.mono_now(), 5).unwrap();
+    let fixture = stored_fixture();
+    let mut journal = FileJournal::open(&root, project, "g-test", budget, &cancel, &clock).unwrap();
+    journal.bind(fixture.execution).unwrap();
+    journal.save(&fixture.checkpoint).unwrap();
+    drop(journal);
+
+    assert_eq!(
+        collect_terminal(&root, project, i128::MAX, &cancel, &clock).unwrap(),
+        1
+    );
+    assert!(
+        FileJournal::read_checkpoint(&root, project, "g-test")
+            .unwrap()
+            .is_none()
+    );
+
+    let request = provenant_fabric_store::Request {
+        clock: &clock,
+        cancel: &cancel,
+    };
+    let store = provenant_fabric_store::Store::open(&root, &request).unwrap();
+    let observations = store.observations(project, 0, 100, &request).unwrap();
+    assert_eq!(observations.items.len(), 1);
+    assert_eq!(observations.items[0].detail["graph"], "g-test");
 }
 
 #[test]

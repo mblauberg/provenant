@@ -26,28 +26,6 @@ impl FileJournal {
         Ok(ids)
     }
 
-    /// The graphs whose checkpoint file changed at or after `micros`, so a repeated
-    /// pass over history reads only what is new.
-    pub fn graph_ids_modified_since(
-        root: &StateRoot,
-        project: ProjectId,
-        micros: i64,
-    ) -> Result<Vec<String>, JournalError> {
-        let mut ids = Self::graph_ids(root, project)?;
-        if ids.is_empty() {
-            return Ok(ids);
-        }
-        let directory = graph_directory(root, project)?;
-        let since = i128::from(micros) * 1_000;
-        // An entry that cannot be inspected is kept for the reader to report.
-        ids.retain(|id| {
-            directory
-                .metadata_at(OsStr::new(&format!("graph-{id}.json")), false)
-                .map_or(true, |metadata| metadata.modified_ns >= since)
-        });
-        Ok(ids)
-    }
-
     /// Names that have identified a graph generation, including collected
     /// checkpoints. Reservations are never released because retained attempt,
     /// chair and event stores continue to identify the graph by this name.

@@ -142,6 +142,9 @@ still veto the success. The stop never upgrades a declaration other than `done`.
 
 ### Tick-driven settlement
 
+Only one host tick runs at a time. A concurrent invocation reports `tick=busy`
+and exits without running scheduled tasks; the lock is released on process exit.
+
 `provenant tick` queues recovery for settling and unattended attempts in every
 registered project from one bounded process census per pass; a project with no
 nonterminal or retained attempt costs one read-only existence check and no

@@ -134,7 +134,7 @@ filter = 'package(=provenant-confinement) & test(=permissions::tests::escape::na
 slow-timeout = { period = "30s", terminate-after = 4 }
 
 # A branch writer launched from a linked, separate-Git-directory or bare-linked
-# checkout makes one real launch: Git subprocesses, two host process censuses,
+# checkout makes one real launch: Git subprocesses, one host process census,
 # provider preparation and the Git confinement handoff. That takes 9 to 14
 # seconds on a developer Mac and 22 to 30+ seconds on shared runners.
 [[profile.default.overrides]]

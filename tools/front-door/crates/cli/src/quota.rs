@@ -1988,7 +1988,8 @@ fn probe_account(
                 roots,
                 registry,
                 effects,
-            );
+            )
+            .map(|(report, _)| report);
         };
         let mut records = read_records(&dir)?;
         let current = records
@@ -2035,13 +2036,14 @@ fn probe_account(
         registry,
         effects,
     )
+    .map(|(report, _)| report)
 }
 pub(crate) fn execute(
     command: &Quota,
     roots: &Roots,
     registry: &[provenant_providers::Registration],
     effects: &dyn QuotaEffects,
-) -> Result<QuotaReport, EdgeError> {
+) -> Result<(QuotaReport, bool), EdgeError> {
     // Quota commands are host-wide and have no project.
     let policy = provenant_config::policy::read(roots.state.as_path(), "", &Default::default());
     let all = Filter { adapter: None };
@@ -2121,7 +2123,7 @@ pub(crate) fn execute(
             now,
             &freshness,
         );
-        return Ok(report);
+        return Ok((report, false));
     };
     let root = private(roots.state.as_path())?;
     let dir = child(&root, OsStr::new("quota"))?;
@@ -2177,6 +2179,7 @@ pub(crate) fn execute(
         clean_orphan_dirs(&dir)?;
         plan
     };
+    let mut probed = false;
     for account in plan.batches.iter().flatten() {
         let at = clock
             .wall_now()
@@ -2228,6 +2231,7 @@ pub(crate) fn execute(
                 Err(error) => return Err(error.into()),
             };
             write_intent(&dir, roots.state.as_path(), &intent, &mut records)?;
+            probed = true;
             current
         };
         // The durable claim owns this probe; never hold quota.lock across host I/O.
@@ -2457,7 +2461,7 @@ pub(crate) fn execute(
             ),
         ));
     }
-    Ok(shown)
+    Ok((shown, probed))
 }
 /// Chair sessions the SessionStart hook recorded in `[since, until)`, with the
 /// tokens read from their transcripts. Provider identity remains the identity
@@ -3322,12 +3326,10 @@ pub fn run(
                 .as_second();
             clear_report(roots.state.as_path(), account, model.as_deref(), now)
         })(),
-        _ => execute(&command, roots, registry, effects).and_then(|report| {
+        _ => execute(&command, roots, registry, effects).and_then(|(report, probed)| {
             let mut human = quota_human(&report);
             let mut data = serde_json::to_value(&report)?;
-            if let Quota::Tick { adapter, power, .. } = &command
-                && !matches!(power, Power::Low)
-            {
+            if let Some(changes) = model_discovery_for_tick(&command, probed, |adapter| {
                 let config = crate::config_reads::read_for(roots, "quota")?;
                 let enabled = config
                     .knobs
@@ -3353,12 +3355,13 @@ pub fn run(
                     std::time::Duration::from_secs(config.domains.quota.wall_budget_seconds)
                         .saturating_sub(started.elapsed())
                         .saturating_sub(std::time::Duration::from_secs(1));
-                let changes = crate::model_discovery::refresh(
+                Ok(crate::model_discovery::refresh(
                     roots,
                     &eligible,
                     report.generated_unix_seconds,
                     budget,
-                );
+                ))
+            })? {
                 for change in &changes {
                     human.push_str(&format!("{change}\n"));
                 }
@@ -3436,9 +3439,60 @@ pub fn run(
     outcome.map_or(3, |outcome| crate::exit_status(&outcome))
 }
 
+fn model_discovery_for_tick<T>(
+    command: &Quota,
+    probed: bool,
+    refresh: impl FnOnce(&Filter) -> Result<T, EdgeError>,
+) -> Result<Option<T>, EdgeError> {
+    match command {
+        Quota::Tick {
+            adapter,
+            trigger,
+            power,
+        } if !matches!(power, Power::Low) && (probed || !matches!(trigger, Trigger::Timer)) => {
+            refresh(adapter).map(Some)
+        }
+        _ => Ok(None),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn model_discovery_skips_idle_timer_ticks_and_keeps_explicit_refreshes() {
+        let calls = std::cell::Cell::new(0);
+        let timer = Quota::Tick {
+            adapter: Filter { adapter: None },
+            trigger: Trigger::Timer,
+            power: Power::Ac,
+        };
+        let idle = model_discovery_for_tick(&timer, false, |_| {
+            calls.set(calls.get() + 1);
+            Ok(())
+        });
+        assert!(matches!(idle, Ok(None)));
+        assert_eq!(calls.get(), 0, "idle timer must not spawn discovery");
+
+        let due = model_discovery_for_tick(&timer, true, |_| {
+            calls.set(calls.get() + 1);
+            Ok(())
+        });
+        assert!(matches!(due, Ok(Some(()))));
+
+        let manual = Quota::Tick {
+            adapter: Filter { adapter: None },
+            trigger: Trigger::Manual,
+            power: Power::Ac,
+        };
+        let explicit = model_discovery_for_tick(&manual, false, |_| {
+            calls.set(calls.get() + 1);
+            Ok(())
+        });
+        assert!(matches!(explicit, Ok(Some(()))));
+        assert_eq!(calls.get(), 2);
+    }
 
     // Spec: docs/specs/routing.md#monthly-allowance-ledger
     #[test]
@@ -6006,7 +6060,7 @@ mod tests {
                 trigger: Trigger::Manual,
                 power: Power::Ac,
             };
-            let failed = execute(
+            let (failed, _) = execute(
                 &tick,
                 &roots,
                 provenant_providers::REGISTRY,
@@ -6131,7 +6185,7 @@ mod tests {
             };
             let expiry = SystemClock::new().unix_seconds() + 60;
             let expiry = (failure.is_none() && !malformed).then_some(expiry);
-            let report = execute(
+            let (report, _) = execute(
                 &command,
                 &roots,
                 provenant_providers::REGISTRY,
@@ -6852,7 +6906,7 @@ mod tests {
         inputs.state_dir = Some(temp.path().join("state"));
         let roots = inputs.resolve(&provenant_os::fs::SystemPathResolver)?;
         let effects = Effects(std::cell::Cell::new(0));
-        let report = execute(
+        let (report, probed) = execute(
             &Quota::Tick {
                 adapter: Filter {
                     adapter: Some("fixture-provider".into()),
@@ -6864,6 +6918,7 @@ mod tests {
             &registry,
             &effects,
         )?;
+        assert!(probed);
         assert_eq!(effects.0.get(), 1);
         let row = report
             .accounts
@@ -6901,7 +6956,7 @@ mod tests {
                 .as_path()
                 .join("readiness/work/fixture-provider.json"),
         )?;
-        let report = execute(
+        let (report, probed) = execute(
             &Quota::Tick {
                 adapter: Filter {
                     adapter: Some("fixture-provider".into()),
@@ -6913,12 +6968,13 @@ mod tests {
             &registry,
             &effects,
         )?;
+        assert!(probed);
         assert_eq!(effects.0.get(), 2);
         assert_eq!(report.accounts[0].status, QuotaStatus::Available);
         assert!(
             recorded_readiness_file(roots.state.as_path(), "fixture-provider", "work")?.is_some()
         );
-        execute(
+        let (_, probed) = execute(
             &Quota::Tick {
                 adapter: Filter {
                     adapter: Some("fixture-provider".into()),
@@ -6931,6 +6987,7 @@ mod tests {
             &effects,
         )?;
         assert_eq!(effects.0.get(), 2);
+        assert!(!probed);
         Ok(())
     }
 

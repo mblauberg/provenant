@@ -117,13 +117,54 @@ pub(super) fn read(directory: &Directory, id: &str) -> Result<Vec<GraphEvent>, J
     parse(&bytes(directory, id)?)
 }
 
+pub(super) fn read_with_offsets(
+    directory: &Directory,
+    id: &str,
+) -> Result<Vec<(u64, GraphEvent)>, JournalError> {
+    let bytes = bytes(directory, id)?;
+    let mut offset = 0_u64;
+    let mut result = Vec::new();
+    for line in bytes.split_inclusive(|byte| *byte == b'\n') {
+        if !line.ends_with(b"\n") {
+            break;
+        }
+        let event = serde_json::from_slice(&line[..line.len() - 1])
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+        result.push((offset, event));
+        offset = offset.saturating_add(line.len() as u64);
+    }
+    Ok(result)
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct PublicationDigests<'a> {
+    publication_digest: &'a str,
+    previous_publication_digest: Option<&'a str>,
+    previous_checkpoint_digest: Option<&'a str>,
+}
+
+impl<'a> PublicationDigests<'a> {
+    pub(super) fn new(
+        publication_digest: &'a str,
+        previous_publication_digest: Option<&'a str>,
+        previous_checkpoint_digest: Option<&'a str>,
+    ) -> Self {
+        Self {
+            publication_digest,
+            previous_publication_digest,
+            previous_checkpoint_digest,
+        }
+    }
+}
+
 pub(super) fn append_changes(
     directory: &Directory,
     id: &str,
     previous: Option<&GraphCheckpoint>,
     current: &GraphCheckpoint,
     document: Option<&GraphDocument>,
-) -> Result<(), JournalError> {
+    publication: PublicationDigests<'_>,
+) -> Result<u64, JournalError> {
     let expanded = document.and_then(|document| {
         super::plans::expand(
             document,
@@ -410,8 +451,23 @@ pub(super) fn append_changes(
         events.push(effect);
     }
     let mut saved = event(GraphEventKind::Checkpoint, id, "save", current)?;
+    let publication_link_digest = CanonicalV1::record_digest(
+        "fabric-graph-publication-link",
+        1,
+        &(
+            saved.digest.as_str(),
+            publication.publication_digest,
+            publication.previous_publication_digest,
+            publication.previous_checkpoint_digest,
+        ),
+    )?
+    .to_string();
     saved.details = Some(serde_json::json!({"pause_cause": current.pause_cause(),
-        "cancelled":current.cancelled,"outcome":current.outcome()}));
+        "cancelled":current.cancelled,"outcome":current.outcome(),
+        "publication_digest":publication.publication_digest,
+        "previous_publication_digest":publication.previous_publication_digest,
+        "previous_checkpoint_digest":publication.previous_checkpoint_digest,
+        "publication_link_digest":publication_link_digest}));
     events.push(saved);
     append(directory, id, events)
 }
@@ -423,7 +479,7 @@ pub(super) fn append_patch(
     id: &str,
     record: &super::patch::PatchRecord,
 ) -> Result<(), JournalError> {
-    append(directory, id, vec![patch_event(record)?])
+    append(directory, id, vec![patch_event(record)?]).map(|_| ())
 }
 
 /// The journal line for an admitted patch: digests and identifiers only.
@@ -445,7 +501,7 @@ fn patch_event(record: &super::patch::PatchRecord) -> Result<GraphEvent, Journal
 }
 
 /// Append committed lines, repairing an unfinished tail first.
-fn append(directory: &Directory, id: &str, events: Vec<GraphEvent>) -> Result<(), JournalError> {
+fn append(directory: &Directory, id: &str, events: Vec<GraphEvent>) -> Result<u64, JournalError> {
     let torn = match directory.open_read(&name(id)) {
         Ok(mut file) => {
             let len = file.seek(SeekFrom::End(0))?;
@@ -479,14 +535,21 @@ fn append(directory: &Directory, id: &str, events: Vec<GraphEvent>) -> Result<()
             .map_err(JournalError::DurabilityUnconfirmed)?;
     }
     let mut file = directory.open_append(&name(id))?;
-    for event in events {
+    let mut offset = file.seek(SeekFrom::End(0))?;
+    let mut checkpoint_offset = offset;
+    let event_count = events.len();
+    for (index, event) in events.into_iter().enumerate() {
+        if index + 1 == event_count {
+            checkpoint_offset = offset;
+        }
         let line = CanonicalV1::bytes(&event)?;
         file.write_all(line.as_bytes())?;
         file.write_all(b"\n")?;
+        offset = offset.saturating_add(line.as_bytes().len() as u64 + 1);
     }
     file.sync()?;
     directory.sync()?;
-    Ok(())
+    Ok(checkpoint_offset)
 }
 
 #[cfg(test)]
@@ -502,7 +565,15 @@ mod tests {
             "nodes": [{"id":"private-node-id", "state":"pending", "worktree":null, "attempts":[]}]
         }))
         .unwrap();
-        append_changes(&directory, "g", None, &checkpoint, None).unwrap();
+        append_changes(
+            &directory,
+            "g",
+            None,
+            &checkpoint,
+            None,
+            PublicationDigests::new("current", None, None),
+        )
+        .unwrap();
         let first = read(&directory, "g").unwrap();
         assert_eq!(first.len(), 2);
         let mut file = directory.open_append(&name("g")).unwrap();
@@ -511,7 +582,15 @@ mod tests {
         assert_eq!(read(&directory, "g").unwrap(), first);
         let previous = checkpoint.clone();
         checkpoint.nodes[0].state = NodeState::Running;
-        append_changes(&directory, "g", Some(&previous), &checkpoint, None).unwrap();
+        append_changes(
+            &directory,
+            "g",
+            Some(&previous),
+            &checkpoint,
+            None,
+            PublicationDigests::new("next", Some("current"), None),
+        )
+        .unwrap();
         let records = read(&directory, "g").unwrap();
         assert_eq!(records.len(), 4);
         assert_eq!(records[0], first[0]);
@@ -529,13 +608,29 @@ mod tests {
             "nodes":[{"id":"build","state":"pending","worktree":null,"attempts":[]}]
         }))
         .unwrap();
-        append_changes(&directory, "g", None, &before, None).unwrap();
+        append_changes(
+            &directory,
+            "g",
+            None,
+            &before,
+            None,
+            PublicationDigests::new("current", None, None),
+        )
+        .unwrap();
         let mut after = before.clone();
         after.nodes[0].concurrency_warning = Some("cap occupied".into());
         after.nodes[0].state = NodeState::Failed;
         after.nodes[0].advance_code = Some("required_input_unavailable".into());
         after.nodes[0].advance_note = Some("private brief or secret text".into());
-        append_changes(&directory, "g", Some(&before), &after, None).unwrap();
+        append_changes(
+            &directory,
+            "g",
+            Some(&before),
+            &after,
+            None,
+            PublicationDigests::new("next", Some("current"), None),
+        )
+        .unwrap();
         let records = read(&directory, "g").unwrap();
         assert!(records.iter().any(|event| event.subject == "build"
             && event.kind == GraphEventKind::Warning
@@ -565,7 +660,15 @@ mod tests {
             }]}]
         }))
         .unwrap();
-        append_changes(&directory, "g", None, &checkpoint, None).unwrap();
+        append_changes(
+            &directory,
+            "g",
+            None,
+            &checkpoint,
+            None,
+            PublicationDigests::new("current", None, None),
+        )
+        .unwrap();
         assert!(
             read(&directory, "g")
                 .unwrap()
@@ -578,8 +681,24 @@ mod tests {
         attempt.state = AttemptState::Terminal;
         attempt.outcome = Some(GraphAttemptOutcome::AdapterUnavailable);
         attempt.settled = 1;
-        append_changes(&directory, "g", Some(&before), &checkpoint, None).unwrap();
-        append_changes(&directory, "g", Some(&checkpoint), &checkpoint, None).unwrap();
+        append_changes(
+            &directory,
+            "g",
+            Some(&before),
+            &checkpoint,
+            None,
+            PublicationDigests::new("next", Some("current"), None),
+        )
+        .unwrap();
+        append_changes(
+            &directory,
+            "g",
+            Some(&checkpoint),
+            &checkpoint,
+            None,
+            PublicationDigests::new("next", Some("next"), None),
+        )
+        .unwrap();
         let attempts = read(&directory, "g")
             .unwrap()
             .into_iter()
@@ -673,7 +792,15 @@ mod tests {
                 restart: None,
             }),
         });
-        append_changes(&directory, "g", Some(&before), &after, None).unwrap();
+        append_changes(
+            &directory,
+            "g",
+            Some(&before),
+            &after,
+            None,
+            PublicationDigests::new("next", Some("current"), None),
+        )
+        .unwrap();
         let records = read(&directory, "g").unwrap();
         assert!(
             records.iter().any(|record| {
@@ -722,7 +849,15 @@ mod tests {
             uses: Vec::new(),
             patch: Some(record),
         });
-        append_changes(&directory, "g", Some(&before), &after, None).unwrap();
+        append_changes(
+            &directory,
+            "g",
+            Some(&before),
+            &after,
+            None,
+            PublicationDigests::new("next", Some("current"), None),
+        )
+        .unwrap();
         let patches = read(&directory, "g")
             .unwrap()
             .into_iter()

@@ -103,8 +103,10 @@ probe's observation age to the snapshot.
 
 `quota tick` refreshes listings for installed adapters with a registered
 account and an enabled quota probe, concurrently within the tick's remaining
-budget. Low-power ticks run no discovery tool, and `quota.model_discovery`
-disables discovery globally.
+budget. A timer tick refreshes listings only when it probes a due quota account;
+other non-low-power triggers refresh listings even when no quota account is due.
+Low-power ticks run no discovery tool, and
+`quota.model_discovery` disables discovery globally.
 
 ## Provider model scope
 

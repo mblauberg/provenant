@@ -251,7 +251,7 @@
                 temp.path().to_string_lossy()
             ),
         )?;
-        let report = crate::quota::execute(
+        let (report, _) = crate::quota::execute(
             &crate::quota::Quota::Tick {
                 adapter: crate::quota::Filter {
                     adapter: Some("codex".into()),
