@@ -312,6 +312,10 @@ pub fn execute_commands(
     )
 }
 
+#[allow(
+    clippy::disallowed_methods,
+    reason = "gate command execution owns its wall-clock timeout, git boundary and stderr output"
+)]
 fn execute_commands_with_observer(
     project: &std::path::Path,
     state: &std::path::Path,
@@ -681,6 +685,7 @@ mod tests {
 
     struct GateCensusObserver {
         child_pid_file: std::sync::Mutex<Option<std::path::PathBuf>>,
+        censused_child_pid: std::sync::Mutex<Option<i64>>,
     }
 
     impl provenant_supervisor::census::ProcessObserver for GateCensusObserver {
@@ -697,7 +702,7 @@ mod tests {
             max_entries: usize,
         ) -> Result<provenant_supervisor::census::Census, provenant_supervisor::census::CensusError>
         {
-            use provenant_supervisor::census::{Census, ProcessObservation, ProcessObserver as _};
+            use provenant_supervisor::census::ProcessObservation;
             let pid_file = self
                 .child_pid_file
                 .lock()
@@ -724,6 +729,10 @@ mod tests {
                 }
                 None => None,
             };
+            *self
+                .censused_child_pid
+                .lock()
+                .map_err(|_| provenant_supervisor::census::CensusError::InvalidRecord)? = child_pid;
             let observation = child_pid.map_or(ProcessObservation::Absent, |pid| {
                 provenant_supervisor::census::SystemProcessObserver.observe(pid)
             });
@@ -751,29 +760,44 @@ mod tests {
 
     static GATE_CENSUS_OBSERVER: GateCensusObserver = GateCensusObserver {
         child_pid_file: std::sync::Mutex::new(None),
+        censused_child_pid: std::sync::Mutex::new(None),
     };
 
     fn gate_census_child(pid_file: Option<&std::path::Path>) {
         if let Ok(mut current) = GATE_CENSUS_OBSERVER.child_pid_file.lock() {
             *current = pid_file.map(std::path::Path::to_path_buf);
         }
+        if let Ok(mut censused) = GATE_CENSUS_OBSERVER.censused_child_pid.lock() {
+            *censused = None;
+        }
     }
 
     #[test]
-    fn gate_background_child_waits_for_trigger() {
-        let (Ok(trigger), Ok(marker), Ok(pid_file)) = (
-            std::env::var("PROVENANT_GATE_CHILD_TRIGGER"),
-            std::env::var("PROVENANT_GATE_CHILD_MARKER"),
+    fn gate_background_child_stays_alive_until_cleanup() {
+        let (Ok(pid_file), Ok(ready_addr)) = (
             std::env::var("PROVENANT_GATE_CHILD_PID_FILE"),
+            std::env::var("PROVENANT_GATE_CHILD_READY_ADDR"),
         ) else {
             return;
         };
         std::fs::write(&pid_file, std::process::id().to_string()).unwrap();
-        let trigger = std::path::Path::new(trigger);
-        while !trigger.exists() {
-            std::thread::park_timeout(Duration::from_millis(10));
-        }
-        std::fs::write(marker, b"alive").unwrap();
+        let mut stream = std::net::TcpStream::connect(ready_addr).unwrap();
+        use std::io::{Read, Write};
+        writeln!(stream, "{}", std::process::id()).unwrap();
+        let mut byte = [0];
+        let _ = stream.read(&mut byte);
+    }
+
+    fn await_gate_background_child(
+        listener: std::net::TcpListener,
+    ) -> std::sync::mpsc::Receiver<std::net::TcpStream> {
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            if let Ok((stream, _)) = listener.accept() {
+                let _ = ready_tx.send(stream);
+            }
+        });
+        ready_rx
     }
 
     fn open_info(number: u64, head: &str) -> PullRequestInfo {
@@ -1119,8 +1143,15 @@ mod tests {
         use std::process::Command;
         const MARKER: &str = "PROVENANT_GATE_HYGIENE_CHILD";
         if std::env::var_os(MARKER).is_none() {
+            let child_home = tempfile::tempdir().unwrap();
             let output = Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "pr::landing::gate::tests::command_scrubs_credentials_and_cleans_background_on_success", "--nocapture"])
+                .env("HOME", child_home.path())
+                .env(
+                    "PROVENANT_GIT",
+                    provenant_os::git::resolve_git_executable(None).unwrap(),
+                )
+                .env("PROVENANT_ADMISSION_SLOTS", "1")
                 .env(MARKER, "1").env("GH_TOKEN", "gate-test").env("GITHUB_TOKEN", "gate-test").env("GH_ENTERPRISE_TOKEN", "gate-test").output().unwrap();
             assert!(
                 String::from_utf8_lossy(&output.stdout).contains("running 1 test"),
@@ -1148,6 +1179,13 @@ mod tests {
         std::fs::write(repository.path().join("f"), "x").unwrap();
         git(&["add", "f"]);
         git(&["commit", "-qm", "fixture"]);
+        let provenance_config = repository.path().join(".provenant");
+        std::fs::create_dir_all(&provenance_config).unwrap();
+        std::fs::write(
+            provenance_config.join("config.toml"),
+            "[build]\nstrategy = \"slots\"\noffload = \"auto\"\n\n[admission.build]\nslots = 1\nwait_seconds = 30\n",
+        )
+        .unwrap();
         let mut cand = candidate(1);
         cand.commit = git(&["rev-parse", "HEAD"]);
         cand.tree = git(&["rev-parse", "HEAD^{tree}"]);
@@ -1187,63 +1225,63 @@ mod tests {
         );
         def.env_passthrough.clear();
         let dir = tempfile::tempdir().unwrap();
-        let wait_for_marker = |marker: &std::path::Path, timeout: Duration| {
-            provenant_test_support::wait_for(
-                "gate background marker",
-                timeout,
-                || marker.exists(),
-                |exists| *exists,
-            )
-            .is_ok()
-        };
-        let control_trigger = dir.path().join("control-trigger");
-        let control_marker = dir.path().join("control-marker");
-        let mut child = Command::new("sh")
-            .arg("-c")
-            .arg(format!(
-                "while [ ! -e '{}' ]; do sleep 0.01; done; echo alive > '{}'",
-                control_trigger.display(),
-                control_marker.display()
-            ))
-            .spawn()
-            .unwrap();
-        std::fs::write(&control_trigger, b"").unwrap();
-        assert!(
-            wait_for_marker(&control_marker, Duration::from_secs(2)),
-            "live child did not write its marker after the trigger"
-        );
-        assert!(child.wait().unwrap().success());
-
         for (suffix, expected_success) in [("0", true), ("1", false)] {
-            let trigger_path = dir.path().join(format!("trigger-{suffix}"));
-            let marker_path = dir.path().join(format!("background-{suffix}"));
             let child_pid_path = dir.path().join(format!("child-pid-{suffix}"));
+            let release_path = dir.path().join(format!("release-{suffix}"));
+            let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let ready_addr = listener.local_addr().unwrap();
             gate_census_child(Some(&child_pid_path));
-            let child_test = "pr::landing::gate::tests::gate_background_child_waits_for_trigger";
+            let ready = await_gate_background_child(listener);
+            let child_test =
+                "pr::landing::gate::tests::gate_background_child_stays_alive_until_cleanup";
             let command = format!(
-                "PROVENANT_GATE_CHILD_TRIGGER='{}' PROVENANT_GATE_CHILD_MARKER='{}' PROVENANT_GATE_CHILD_PID_FILE='{}' '{}' --exact '{}' --nocapture & while [ ! -s '{}' ]; do :; done; test -z \"$GH_TOKEN$GITHUB_TOKEN$GH_ENTERPRISE_TOKEN\"; exit {suffix}",
-                trigger_path.display(),
-                marker_path.display(),
+                "PROVENANT_GATE_CHILD_PID_FILE='{}' PROVENANT_GATE_CHILD_READY_ADDR='{}' '{}' --exact '{}' --nocapture & while [ ! -s '{}' ]; do :; done; while [ ! -e '{}' ]; do :; done; test -z \"$GH_TOKEN$GITHUB_TOKEN$GH_ENTERPRISE_TOKEN\"; exit {suffix}",
                 child_pid_path.display(),
+                ready_addr,
                 std::env::current_exe().unwrap().display(),
                 child_test,
-                child_pid_path.display()
+                child_pid_path.display(),
+                release_path.display(),
             );
             def.commands = vec![command];
-            let result = execute_commands_with_observer(
-                repository.path(),
-                repository.path(),
-                &cand,
-                &def,
-                &GATE_CENSUS_OBSERVER,
-            )
-            .unwrap();
+            let project = repository.path().to_path_buf();
+            let state = project.clone();
+            let candidate = cand.clone();
+            let definition = def.clone();
+            let execution = std::thread::spawn(move || {
+                execute_commands_with_observer(
+                    &project,
+                    &state,
+                    &candidate,
+                    &definition,
+                    &GATE_CENSUS_OBSERVER,
+                )
+            });
+            let child_stream = ready
+                .recv_timeout(Duration::from_secs(30))
+                .expect("background child did not signal readiness");
+            let mut child_pid_line = String::new();
+            use std::io::BufRead as _;
+            std::io::BufReader::new(child_stream.try_clone().unwrap())
+                .read_line(&mut child_pid_line)
+                .unwrap();
+            let child_pid = child_pid_line.trim().parse::<i64>().unwrap();
+            std::fs::write(&release_path, b"").unwrap();
+            let result = execution.join().unwrap().unwrap();
             assert_eq!(result.result == GateResult::Passed, expected_success);
-            std::fs::write(&trigger_path, b"").unwrap();
+            assert_eq!(
+                *GATE_CENSUS_OBSERVER.censused_child_pid.lock().unwrap(),
+                Some(child_pid),
+                "the complete controlled census must include the named child"
+            );
             assert!(
-                !wait_for_marker(&marker_path, Duration::from_secs(1)),
+                matches!(
+                    provenant_supervisor::census::SystemProcessObserver.observe(child_pid),
+                    provenant_supervisor::census::ProcessObservation::Absent
+                ),
                 "background process outlived command completion"
             );
+            drop(child_stream);
         }
     }
 

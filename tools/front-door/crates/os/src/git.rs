@@ -212,8 +212,6 @@ pub fn repository_path_with_cancel(
         OsStr::new("--no-optional-locks"),
         OsStr::new("-c"),
         OsStr::new("core.fsmonitor=false"),
-        OsStr::new("-c"),
-        OsStr::new("core.hooksPath=/dev/null"),
         OsStr::new("rev-parse"),
         OsStr::new("--path-format=absolute"),
         OsStr::new(flag),
@@ -378,6 +376,11 @@ mod tests {
                 options
                     .argv
                     .contains(&OsString::from("--path-format=absolute"))
+            );
+            assert!(
+                !options
+                    .argv
+                    .contains(&OsString::from("core.hooksPath=/dev/null"))
             );
             assert!(options.stop_on_output_limit);
             Ok(ExecOutcome {
