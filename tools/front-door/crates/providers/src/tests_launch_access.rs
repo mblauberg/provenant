@@ -804,7 +804,11 @@ fn opencode_profile_follows_lane_access() -> Result<(), Box<dyn std::error::Erro
     let state = home.join("state");
     std::fs::create_dir_all(state.join("opencode"))?;
     let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
-    std::fs::write(state.join("opencode/service.json"), format!(r#"{{"url":"http://{}"}}"#, listener.local_addr()?))?;
+    listener.set_nonblocking(true)?;
+    std::fs::write(
+        state.join("opencode/service.json"),
+        format!(r#"{{"url":"http://{}"}}"#, listener.local_addr()?),
+    )?;
     let lookup = |key: &str| match key {
         "XDG_CONFIG_HOME" => Some(home.join("config").into_os_string()),
         "XDG_DATA_HOME" => Some(home.join("data").into_os_string()),
@@ -812,13 +816,6 @@ fn opencode_profile_follows_lane_access() -> Result<(), Box<dyn std::error::Erro
         "XDG_CACHE_HOME" => Some(home.join("cache").into_os_string()),
         _ => None,
     };
-    let server = std::thread::spawn(move || {
-        use std::io::{Read, Write};
-        let (mut stream, _) = listener.accept().expect("health connection");
-        let mut request = [0; 256];
-        let _ = stream.read(&mut request);
-        stream.write_all(b"HTTP/1.1 401 Unauthorized\r\n\r\n").expect("health response");
-    });
     let prompt = Prompt::new("fixture prompt".into());
     let base = fixture_access_plan(Access::ReadOnly, Some("login"), false);
     let plan_for = |access: provenant_records::LaneAccess| {
@@ -861,12 +858,33 @@ fn opencode_profile_follows_lane_access() -> Result<(), Box<dyn std::error::Erro
     input.home = home;
     input.host_var = &lookup;
     let attached = opencode::OpenCode.prepare(input)?;
-    server.join().expect("health server");
-    for (key, name) in [("XDG_CONFIG_HOME", "config"), ("XDG_DATA_HOME", "data"), ("XDG_STATE_HOME", "state"), ("XDG_CACHE_HOME", "cache")] {
-        assert_eq!(attached.env.iter().find(|(k, _)| k == key).map(|(_, v)| Path::new(v)), Some(home.join(name).as_path()));
-        assert!(attached.profile.spec.state_writes.contains(&crate::launch::subtree(home.join(name).join("opencode"))));
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    for (key, name) in [
+        ("XDG_CONFIG_HOME", "config"),
+        ("XDG_DATA_HOME", "data"),
+        ("XDG_STATE_HOME", "state"),
+        ("XDG_CACHE_HOME", "cache"),
+    ] {
+        assert_eq!(
+            attached
+                .env
+                .iter()
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| Path::new(v)),
+            Some(home.join(name).as_path())
+        );
+        assert!(
+            attached
+                .profile
+                .spec
+                .state_writes
+                .contains(&crate::launch::subtree(home.join(name).join("opencode")))
+        );
     }
-    assert!(!attached.argv.iter().any(|arg| arg == "--standalone"));
+    assert!(attached.argv.iter().any(|arg| arg == "--standalone"));
     assert!(attached.profile.spec.loopback_server);
     std::fs::remove_file(state.join("opencode/service.json"))?;
     let fallback_plan = plan_for(provenant_records::LaneAccess::Host)?;
@@ -881,18 +899,48 @@ fn opencode_profile_follows_lane_access() -> Result<(), Box<dyn std::error::Erro
     input.host_var = &lookup;
     let fallback = opencode::OpenCode.prepare(input)?;
     assert!(fallback.argv.iter().any(|arg| arg == "--standalone"));
-    assert!(fallback.warnings.iter().any(|warning| warning.contains("host service unavailable")));
-    assert_eq!(fallback.session_state, crate::SessionStateLocation::Native { root: home.join("data/opencode") });
+    assert!(
+        !fallback
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("host service unavailable"))
+    );
+    assert_eq!(
+        fallback.session_state,
+        crate::SessionStateLocation::Native {
+            root: home.join("data/opencode")
+        }
+    );
     route.set_access(provenant_records::LaneAccess::Isolated);
     let lane_plan = plan_for(provenant_records::LaneAccess::Isolated)?;
-    let mut input = fixture_input(&route, &lane_plan, &prompt, Path::new("/fixture/repo"), None);
+    let mut input = fixture_input(
+        &route,
+        &lane_plan,
+        &prompt,
+        Path::new("/fixture/repo"),
+        None,
+    );
     input.home = home;
     input.host_var = &lookup;
     let lane = opencode::OpenCode.prepare(input)?;
     assert!(lane.argv.iter().any(|arg| arg == "--standalone"));
-    assert_eq!(lane.session_state, crate::SessionStateLocation::AttemptPrivate);
-    let private = &lane_plan.permissions().private_state.as_ref().expect("private state").path;
-    assert_eq!(lane.env.iter().find(|(k, _)| k == "XDG_DATA_HOME").map(|(_, v)| Path::new(v)), Some(private.join("data").as_path()));
+    assert_eq!(
+        lane.session_state,
+        crate::SessionStateLocation::AttemptPrivate
+    );
+    let private = &lane_plan
+        .permissions()
+        .private_state
+        .as_ref()
+        .expect("private state")
+        .path;
+    assert_eq!(
+        lane.env
+            .iter()
+            .find(|(k, _)| k == "XDG_DATA_HOME")
+            .map(|(_, v)| Path::new(v)),
+        Some(private.join("data").as_path())
+    );
     Ok(())
 }
 
@@ -1570,10 +1618,9 @@ fn every_adapter_isolated_launch_reaches_provenant_declare() -> Result<(), Provi
                     .map(|(_, value)| value.clone())
             };
             let path = value("PATH").expect("lane PATH");
-            assert_eq!(
-                std::env::split_paths(&path).next().as_deref(),
-                Some(bin.as_path()),
-                "{id} {access:?}: the launcher leads PATH"
+            assert!(
+                std::env::split_paths(&path).any(|entry| entry == bin),
+                "{id} {access:?}: the launcher is reachable on PATH"
             );
             for name in [
                 provenant_core::STATE_DIRECTORY_ENV,

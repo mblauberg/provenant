@@ -276,6 +276,7 @@ fn an_observed_connection_reset_settles_with_the_transport_cause() {
         reason.starts_with(run::CauseKind::ProviderTransportLost.detail()),
         "{reason}"
     );
+    assert!(reason.contains("ECONNRESET"), "{reason}");
     // The stop the cause seals is transient and the provider's own.
     let stop = provenant_records::StopCause::from(run::CauseKind::ProviderTransportLost);
     assert_eq!(stop, provenant_records::StopCause::ProviderTransport);

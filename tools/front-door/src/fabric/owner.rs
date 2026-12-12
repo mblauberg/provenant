@@ -340,9 +340,26 @@ fn selected_writer_project(
         None,
     )?;
     let directory = checked.source_root.ok_or(FacadeError::StateCorrupt)?;
-    let context = Context::open(factory.context.roots.clone(), &factory.home, &directory)
-        .map_err(|_| FacadeError::invalid(InvalidInputDetail::Field("worktree".into())))?;
+    let context = Context::open(factory.context.roots.clone(), &factory.home, &directory).map_err(
+        |error| {
+            FacadeError::io_failure(
+                "open writer worktree project",
+                Some(&directory),
+                Some(&error),
+            )
+        },
+    )?;
     Ok((directory, context.identity.project))
+}
+
+fn graph_resume_attempt_id(
+    key: &provenant_fabric_runtime::graph::AttemptKey,
+) -> Result<provenant_core::AttemptId, FacadeError> {
+    let digest = provenant_records::CanonicalV1::record_digest("graph-resume-attempt", 1, key)
+        .map_err(|_| FacadeError::field("key"))?;
+    let mut bytes = [0; 16];
+    bytes.copy_from_slice(&digest.as_bytes()[..16]);
+    Ok(provenant_core::AttemptId::from_bytes(bytes))
 }
 
 /// Formatter transaction held under a fresh lease on the retained writer
@@ -2309,6 +2326,114 @@ impl BoundGraphOwner<'_> {
                 &mut self.launch_warnings,
                 node.attempt.and_then(|spec| spec.carry_uncommitted),
             );
+        }
+        if replay.continuation == Some(provenant_records::Continuation::Resume) {
+            if host.is_some_and(|host| host != self.factory.context.identity.host) {
+                return Err(FacadeError::DispatchRefused {
+                    fact: None,
+                    disk: None,
+                    reason: "same-session graph retries are unavailable through a remote peer"
+                        .into(),
+                });
+            }
+            let previous_ref = key
+                .previous_attempt_ref
+                .as_deref()
+                .ok_or(FacadeError::StateCorrupt)?;
+            let (previous_host, previous_id) = previous_ref
+                .split_once('/')
+                .ok_or(FacadeError::StateCorrupt)?;
+            if previous_host != self.factory.context.identity.host.to_string() {
+                return Err(FacadeError::DispatchRefused {
+                    fact: None,
+                    disk: None,
+                    reason: "same-session graph retries are unavailable through a remote peer"
+                        .into(),
+                });
+            }
+            let previous_id = previous_id
+                .parse::<provenant_core::AttemptId>()
+                .map_err(|_| FacadeError::StateCorrupt)?;
+            let previous = store.record(previous_id, &call).map_err(run_error)?;
+            if previous.context.as_ref().is_none_or(|context| {
+                context.graph_id.as_deref() != Some(key.graph_id.as_str())
+                    || context.node_id.as_deref() != Some(key.node_id.as_str())
+            }) || !matches!(
+                previous.state,
+                provenant_records::run::AttemptState::Terminal { .. }
+            ) || !store
+                .custody_released(&previous, &call)
+                .map_err(run_error)?
+            {
+                return Err(FacadeError::Conflict);
+            }
+            if previous.session.as_deref().is_none_or(str::is_empty) {
+                return Err(FacadeError::DispatchRefused {
+                    fact: None,
+                    disk: None,
+                    reason: "the interrupted provider session is unavailable for continuation"
+                        .into(),
+                });
+            }
+
+            let mut context = node.context.clone();
+            if access == provenant_fabric_runtime::graph::AccessMode::WorktreeWrite {
+                context.writer_predecessor = Some(previous_id);
+            }
+            let resume = provenant_run::Resume {
+                prior: previous_id,
+                expected_generation: 0,
+                operation_id: operation_id.clone(),
+                attempt_id: graph_resume_attempt_id(key)?,
+                prompt: node.prompt.to_owned(),
+                created_at: call
+                    .clock
+                    .wall_now()
+                    .map_err(|_| FacadeError::io("graph resume clock"))?,
+                extend: Vec::new(),
+            };
+            let session = owner.session(cancel)?;
+            let mut host_launch = match &self.factory.host_launch {
+                Some(host) => host.clone(),
+                None => super::settlement::recovery_launch(
+                    self.factory.context.roots.state.as_path(),
+                    &self.factory.cwd,
+                )
+                .map_err(|_| FacadeError::io("resolve graph continuation launch context"))?,
+            };
+            if let Some(graph_id) = context.graph_id.as_deref() {
+                super::run_owner::restore_graph_lane_path(
+                    self.factory,
+                    graph_id,
+                    &mut host_launch,
+                )?;
+            }
+            host_launch.graph_directory = Some(self.factory.cwd.clone());
+            host_launch.cwd = self.factory.cwd.clone();
+            let (attempt, started) = owner.with_edge(|edge| {
+                provenant_cli::run::resume_graph_with_host_and_wait(
+                    &session,
+                    edge,
+                    resume,
+                    &context,
+                    &call,
+                    &host_launch,
+                    None,
+                )
+            })?;
+            let receipt = owner.receipt(&session, operation_id, &attempt, &started, &call)?;
+            owner.actor = None;
+            let target = receipt
+                .targets
+                .into_iter()
+                .next()
+                .ok_or(FacadeError::StateCorrupt)?;
+            let reference = Some(format!(
+                "{}/{}",
+                target.host.unwrap_or(self.factory.context.identity.host),
+                target.attempt
+            ));
+            return Ok(StartedAttempt::Submitted { target, reference });
         }
         let writer_project = if access == provenant_fabric_runtime::graph::AccessMode::WorktreeWrite
         {

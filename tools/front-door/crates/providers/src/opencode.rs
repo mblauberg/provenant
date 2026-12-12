@@ -190,55 +190,6 @@ pub fn host_xdg_homes(
     })
 }
 
-fn service_reachable(path: &std::path::Path) -> bool {
-    let Some(url) = std::fs::read(path)
-        .ok()
-        .and_then(|data| serde_json::from_slice::<serde_json::Value>(&data).ok())
-        .and_then(|v| v.get("url")?.as_str().map(str::to_owned))
-    else {
-        return false;
-    };
-    let Some(authority) = url
-        .strip_prefix("http://")
-        .and_then(|s| s.split('/').next())
-    else {
-        return false;
-    };
-    let Some((host, port)) = authority.rsplit_once(':') else {
-        return false;
-    };
-    let Ok(port) = port.parse::<u16>() else {
-        return false;
-    };
-    if host != "127.0.0.1" && host != "localhost" {
-        return false;
-    }
-    use std::io::{Read, Write};
-    let timeout = std::time::Duration::from_millis(250);
-    let Ok(mut stream) = std::net::TcpStream::connect_timeout(
-        &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
-        timeout,
-    ) else {
-        return false;
-    };
-    if stream.set_read_timeout(Some(timeout)).is_err()
-        || stream.set_write_timeout(Some(timeout)).is_err()
-        || stream
-            .write_all(b"GET /global/health HTTP/1.0\r\nHost: localhost\r\n\r\n")
-            .is_err()
-    {
-        return false;
-    }
-    let mut response = [0u8; 128];
-    stream.read(&mut response).is_ok_and(|n| {
-        let line = &response[..n];
-        line.starts_with(b"HTTP/1.1 200 ")
-            || line.starts_with(b"HTTP/1.0 200 ")
-            || line.starts_with(b"HTTP/1.1 401 ")
-            || line.starts_with(b"HTTP/1.0 401 ")
-    })
-}
-
 /// OpenCode uses the user's configuration and stored provider accounts.
 /// Native tools remain available while the outer profile grants their paths
 /// and bounds filesystem and network access. Search tools run ripgrep, which
@@ -274,7 +225,7 @@ fn prepare(
         "OPENCODE_PREPARE_NONE",
     )?;
     // OpenCode's profile follows lane access: host access uses the host XDG
-    // profile and service; isolated access uses a private per-attempt profile.
+    // profile; isolated access uses a private per-attempt profile.
     let host_access = !config_isolated;
     let mut argv: Vec<OsString> = [
         input.executable.as_os_str(),
@@ -294,11 +245,7 @@ fn prepare(
     .to_vec();
     let [config_home, data_home, state_home, cache_home] =
         host_xdg_homes(input.home, input.host_var);
-    let service_available =
-        host_access && service_reachable(&state_home.join("opencode/service.json"));
-    if !service_available {
-        argv.push("--standalone".into());
-    }
+    argv.push("--standalone".into());
     if session == Session::Resume {
         let continuation = input.continuation.ok_or_else(|| {
             input.boundary_error(
@@ -615,14 +562,7 @@ fn prepare(
         cwd: input.cwd.to_owned(),
         setup,
         omitted_discovery,
-        warnings: if host_access && !service_available {
-            vec![
-                "OpenCode host service unavailable; running standalone with the host profile"
-                    .into(),
-            ]
-        } else {
-            Vec::new()
-        },
+        warnings: Vec::new(),
         user_skills: staged_skills,
         tool_requirements: Default::default(),
         git_wrapper: Default::default(),
@@ -750,7 +690,7 @@ fn variant_unavailable(message: &str) -> bool {
 }
 
 /// Parse the error envelope, projecting identifiers and the requested route,
-/// never arbitrary provider messages or response bodies.
+/// including a bounded, redacted transport message when present.
 pub fn stdout_error_diagnostic(
     stdout: &[u8],
     model: Option<&str>,
@@ -818,9 +758,15 @@ pub fn stdout_error_diagnostic(
                 || ((message.contains("variant") || message.contains("effort"))
                     && (message.contains("not supported") || message.contains("not found")))
         });
+        let message = error.get("message").and_then(|v| v.as_str())
+            .filter(|message| provenant_core::retry::is_transport_drop(message))
+            .and_then(|message| provenant_redact::egress_shapes(message.as_bytes()).ok())
+            .and_then(|message| provenant_redact::publication_text(&message, []).ok())
+            .map(|message| format!("; message={}", provenant_core::bounded_line(&String::from_utf8_lossy(&message), 320)))
+            .unwrap_or_default();
         let guidance = if invalid_reference { "; choose a supported model and variant (check the route's effort)" } else { "" };
         Some(provenant_core::bounded_line(
-            &format!("opencode provider error: model={}, variant={}, type={kind}, status={status}, code={code}{guidance}", selector(model), selector(variant.or(Some("default")))),
+            &format!("opencode provider error: model={}, variant={}, type={kind}, status={status}, code={code}{message}{guidance}", selector(model), selector(variant.or(Some("default")))),
             640,
         ))
     })

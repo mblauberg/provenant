@@ -1694,6 +1694,12 @@ const BARE_STATEMENT: &[u8] = br#"{"type":"error","timestamp":1,"sessionID":"ses
 // Spec: docs/specs/run.md#what-follows-a-stop
 #[test]
 fn an_observed_connection_reset_is_a_transport_loss_not_unclassified() {
+    let diagnostic = stdout_error_diagnostic(OBSERVED_RESET, Some("opencode/model"), None).unwrap();
+    assert!(diagnostic.contains("ECONNRESET"), "{diagnostic}");
+    assert!(
+        diagnostic.contains("socket connection was closed"),
+        "{diagnostic}"
+    );
     let events = decode(OBSERVED_RESET).unwrap();
     assert!(events.contains(&E::Session("ses_a".into())), "{events:?}");
     assert!(
@@ -1708,6 +1714,19 @@ fn an_observed_connection_reset_is_a_transport_loss_not_unclassified() {
             .any(|event| matches!(event, E::Unclassified { .. } | E::StoreFailed { .. })),
         "{events:?}"
     );
+}
+
+// Spec: docs/specs/run.md#what-follows-a-stop
+#[test]
+fn short_transport_messages_retain_the_session_and_retry_cause() {
+    for message in ["fetch failed", "socket closed"] {
+        let frame = serde_json::json!({"type":"error", "sessionID":"ses_a", "error":{"type":"unknown", "message":message}}).to_string();
+        let events = decode(frame.as_bytes()).unwrap();
+        assert!(events.contains(&E::Session("ses_a".into())));
+        assert!(events.iter().any(
+            |event| matches!(event, E::TransportLost { message: actual } if actual == message)
+        ));
+    }
 }
 
 // Spec: docs/specs/run.md#what-follows-a-stop

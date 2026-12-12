@@ -725,6 +725,7 @@ fn graph_refusal_replays_before_preparation_and_rejects_changed_intent()
         fast_forward_only: false,
         stored_ref: None,
         launch_actor: &actor,
+        continuation: None,
     };
     let access = graph::AccessMode::WorktreeWrite;
     let scope = GraphRefusalScope::new(
@@ -964,4 +965,144 @@ fn unreadable_graph_journal_preserves_the_cause() {
         graph_journal_error(JournalError::NameReserved),
         FacadeError::Conflict
     );
+}
+
+#[test]
+fn a_stale_transport_resume_does_not_skip_the_owner_worktree_check()
+-> Result<(), Box<dyn std::error::Error>> {
+    use super::*;
+
+    struct Free;
+    impl WorkerObserver for Free {
+        fn observe_roots(
+            &self,
+            roots: &[PathBuf],
+        ) -> std::collections::BTreeMap<PathBuf, provenant_confinement::worktrees::Occupancy>
+        {
+            roots
+                .iter()
+                .cloned()
+                .map(|root| (root, provenant_confinement::worktrees::Occupancy::Available))
+                .collect()
+        }
+    }
+
+    let rig = crate::worktree_tests::repository()?;
+    let roots = crate::roots::child(&rig.home, &rig.project, rig.state.clone())?;
+    let factory = Factory {
+        context: Context::open(roots, &rig.home, &rig.project)?,
+        project_attribution: false,
+        clock: SystemClock,
+        backoff: ThreadPause,
+        executor: SystemExecutor::new(1)?,
+        home: rig.home.clone(),
+        cwd: rig.project.clone(),
+        assets: rig.project.clone(),
+        host_launch: None,
+        workers: &Free,
+    };
+    let cancel = CancelToken::new();
+    let budget = WaitBudget::cli(factory.clock.mono_now(), 30)?;
+    let mut graph_owner = BoundGraphOwner {
+        writer_launch_budget: None,
+        admission_timeout: None,
+        factory: &factory,
+        repo_facts: Default::default(),
+        launch_warnings: Vec::new(),
+        integration_base: None,
+        integration_branch: None,
+        network: None,
+        capability_overrides: Default::default(),
+        exclude: Vec::new(),
+        budget,
+        cancel: &cancel,
+        prices: None,
+        tick: false,
+    };
+    let key = graph::AttemptKey {
+        extra: Default::default(),
+        retry_generation: None,
+        previous_attempt_ref: Some(format!(
+            "{}/{}",
+            factory.context.identity.host,
+            provenant_core::AttemptId::from_bytes([41; 16])
+        )),
+        graph_id: "stale-resume-check".into(),
+        node_id: "writer".into(),
+        route_index: 0,
+        attempt: 3,
+    };
+    let node = graph::NodeInput {
+        writer_dirty_preflight: false,
+        review_launch: false,
+        require_skill_location: false,
+        settlement_retries: Some(1),
+        prior_attempts: &[],
+        family_peers: &[],
+        context: provenant_records::run::WorkContext {
+            graph_id: Some(key.graph_id.clone()),
+            node_id: Some(key.node_id.clone()),
+            attempt: Some(key.attempt),
+            ..Default::default()
+        },
+        read_roots: &[],
+        attachments: &[],
+        worktree: None,
+        fixture: None,
+        fixture_bytes: None,
+        capabilities: None,
+        capability_sources: None,
+        attempt: None,
+        distinct_from_attempts: &[],
+        require_distinct: false,
+        source_commit: None,
+        review_base: None,
+        title: "writer",
+        prompt: "continue work",
+        required_verdict: None,
+        deadline_seconds: None,
+        inputs_dir: None,
+    };
+    let route: graph::GraphRoute = serde_json::from_value(serde_json::json!({"alias":"senior"}))?;
+    let actor = graph_owner.actor();
+    let replay = graph::Replay {
+        delivery: None,
+        branch: None,
+        fast_forward_only: false,
+        stored_ref: None,
+        launch_actor: &actor,
+        continuation: None,
+    };
+    let refusal = GraphRefusalScope::new(
+        &graph_owner,
+        &key,
+        &node,
+        &route,
+        graph::AccessMode::WorktreeWrite,
+        Some("/missing-stale-resume-worktree"),
+        replay,
+    )?;
+    let mut run_owner = BinaryRunOwner {
+        factory: &factory,
+        allow_remote: false,
+        actor: None,
+        chair: None,
+    };
+    let error = graph_owner
+        .start_attempt(
+            &mut run_owner,
+            &key,
+            node,
+            &route,
+            graph::AccessMode::WorktreeWrite,
+            Some("/missing-stale-resume-worktree"),
+            replay,
+            Some(&refusal),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(error, FacadeError::WorktreeMissing { .. }),
+        "stale Resume must go through fresh owner validation: {error:?}"
+    );
+    Ok(())
 }

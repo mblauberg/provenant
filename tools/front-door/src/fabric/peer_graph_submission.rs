@@ -106,7 +106,7 @@ extend: Vec::new(),
             title: "lens", prompt: "review", required_verdict: None, deadline_seconds: None,
             inputs_dir: None,
         }, &alias, graph::AccessMode::ReadOnly, None, graph::Replay {
-            delivery: None, branch: None, fast_forward_only: false, stored_ref: None, launch_actor: &actor,
+            delivery: None, branch: None, fast_forward_only: false, stored_ref: None, launch_actor: &actor, continuation: None,
         }))?;
         let operation = graph_operation("graph-attempt-operation", &key)?;
         let operation = store.operation(&operation, &owner.call(&cancel))?.ok_or("lens operation missing")?;
@@ -654,7 +654,7 @@ fn graph_submission_pins_the_integration_base_across_replay()
         title: "later lens", prompt: "review", required_verdict: None, deadline_seconds: None,
         inputs_dir: None,
     }, &route, graph::AccessMode::ReadOnly, None, graph::Replay {
-        delivery: None, branch: None, fast_forward_only: false, stored_ref: None, launch_actor: &actor,
+        delivery: None, branch: None, fast_forward_only: false, stored_ref: None, launch_actor: &actor, continuation: None,
     })?;
     let operation = graph_operation("graph-attempt-operation", &key)?;
     let operation = store.operation(&operation, &owner.call(&cancel))?.ok_or("later lens operation missing")?;
@@ -683,7 +683,7 @@ fn graph_submission_pins_the_integration_base_across_replay()
         title: "second lens", prompt: "review", required_verdict: None, deadline_seconds: None,
         inputs_dir: None,
     }, &route, graph::AccessMode::ReadOnly, None, graph::Replay {
-        delivery: None, branch: None, fast_forward_only: false, stored_ref: None, launch_actor: &actor,
+        delivery: None, branch: None, fast_forward_only: false, stored_ref: None, launch_actor: &actor, continuation: None,
     })?;
     let operation = graph_operation("graph-attempt-operation", &second)?;
     let operation = store.operation(&operation, &owner.call(&cancel))?.ok_or("second lens operation missing")?;

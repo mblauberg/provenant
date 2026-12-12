@@ -208,6 +208,10 @@ pub struct Restart {
     pub cause: provenant_records::StopCause,
     #[serde(flatten)]
     pub step: provenant_records::NextStep,
+    /// Attempt ordinal authorized by this restart. A later retry of the same
+    /// node must not inherit an old continuation mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_attempt: Option<u64>,
     /// The routing ladder's choice, when a depleted stop was handed off by it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ladder: Option<LadderChoice>,
