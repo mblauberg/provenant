@@ -3469,23 +3469,7 @@ fn a_fresh_store_matches_its_schema_and_only_an_undeclared_version_is_refused() 
     )?);
     drop(store);
     let path = context.state_root.as_path().join("run.sqlite3");
-    // The previous base has a declared migration and is rewritten on open.
-    let older = crate::db::SCHEMA.version - 1;
-    let db = provenant_sqlite::open_connection(&path, false)?;
-    db.pragma_update(None, "user_version", older)?;
-    db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?;
-    drop(db);
-    let migrated = RunStore::open(&context, &call)?;
-    assert_eq!(
-        provenant_sqlite::stored_version(&migrated.db)?,
-        crate::db::SCHEMA.version
-    );
-    assert!(provenant_sqlite::schema_matches(
-        &migrated.db,
-        crate::db::SCHEMA
-    )?);
-    drop(migrated);
-    // A base without a declared path is refused without changing the file.
+    // Bases without a declared path are refused without changing the file.
     let newer = crate::db::SCHEMA.version + 1;
     let db = provenant_sqlite::open_connection(&path, false)?;
     db.pragma_update(None, "user_version", newer)?;
@@ -4270,7 +4254,7 @@ fn plain_lane_and_one_node_graph_store_the_same_attempt_row() -> TestResult {
     let database = run_database(&context)?;
     let shape = |id: AttemptId| {
         database.query_row(
-            "SELECT refused,terminal,revision,number,continues IS NULL,record IS NOT NULL,sealed \
+            "SELECT refused,terminal,revision,number,continues IS NULL,record IS NOT NULL \
              FROM attempts WHERE id=?1",
             [id.to_string()],
             |row| {
@@ -4281,7 +4265,6 @@ fn plain_lane_and_one_node_graph_store_the_same_attempt_row() -> TestResult {
                     row.get::<_, i64>(3)?,
                     row.get::<_, bool>(4)?,
                     row.get::<_, bool>(5)?,
-                    row.get::<_, i64>(6)?,
                 ))
             },
         )
@@ -4352,93 +4335,5 @@ fn run_store_keeps_no_run_or_operation_tables() -> TestResult {
         );
     }
     assert!(names.iter().any(|name| name == "attempts"));
-    Ok(())
-}
-
-#[test]
-fn base_15_settlement_fields_migrate_once_without_extra_fields() -> TestResult {
-    let temp = tempfile::tempdir()?;
-    let context = context(temp.path())?;
-    let clock = clock();
-    let cancel = CancelToken::new();
-    let call = call(&clock, &cancel);
-    let store = RunStore::open(&context, &call)?;
-    let input = input();
-    // The old row is an attempt record: its `state` is the internally tagged
-    // AttemptState object, not an OperationState string. A refusal’s old
-    // `terminal_cause` lived under that object, beside the other terminal
-    // fields; the settlement names were top-level on the attempt record.
-    store.create(&input, &call)?;
-    let mut record = store.record(input.attempt_id, &call)?;
-    record.state = AttemptState::Terminal {
-        extra: Default::default(),
-        cause: None,
-        terminal_note: None,
-        stop: None,
-        outcome: Outcome::Rejected,
-        exit_code: None,
-        finished_at: record.queued_at,
-        reason: Some("pre_launch_refusal".into()),
-    };
-    // A base-15 pre-launch refusal row recorded that no provider started; its
-    // migrated pre-launch basis is validated against that custody fact.
-    record.provider_launched = Some(false);
-    // A sealed refusal still publishes its (empty) result artifact.
-    record.result = Some(ArtifactRecord {
-        extra: Default::default(),
-        path: crate::artifacts::artifact_path(
-            input.attempt_id,
-            provenant_records::AttemptFile::Result.name(),
-        )?,
-        digest: CanonicalV1::file_digest(b""),
-        bytes: 0,
-        complete: true,
-        redacted: false,
-    });
-    let mut value = serde_json::to_value(record)?;
-    value["state"]["terminal_cause"] = serde_json::json!("handoff_refused");
-    value["state"].as_object_mut().unwrap().remove("cause");
-    value["partial_signals"] = serde_json::json!(["handoff_missing"]);
-    value["terminal_evidence"] = serde_json::json!({"kind":"pre_launch_refusal"});
-    value["settlement_reason"] = serde_json::json!("pre_launch_refusal");
-    for key in ["signals", "terminal_basis", "settlement_class"] {
-        value.as_object_mut().unwrap().remove(key);
-    }
-    store
-        .db
-        .execute_batch("DROP TRIGGER immutable_terminal_update")?;
-    store.db.execute(
-        "UPDATE attempts SET record=?1, terminal=1 WHERE id=?2",
-        rusqlite::params![serde_json::to_vec(&value)?, input.attempt_id.to_string()],
-    )?;
-    store.db.pragma_update(None, "user_version", 15)?;
-    drop(store);
-    let migrated = RunStore::open(&context, &call)?;
-    let record = migrated.record(input.attempt_id, &call)?;
-    assert_eq!(
-        record.state.cause(),
-        Some(provenant_records::run::CauseKind::LaunchHandoffRefused)
-    );
-    for key in ["partial_signals", "terminal_evidence", "settlement_reason"] {
-        assert!(!record.extra.contains_key(key));
-    }
-    if let AttemptState::Terminal { extra, .. } = &record.state {
-        assert!(!extra.contains_key("terminal_cause"));
-    } else {
-        panic!("expected terminal state");
-    }
-    let bytes: Vec<u8> = migrated.db.query_row(
-        "SELECT record FROM attempts WHERE id=?1",
-        [input.attempt_id.to_string()],
-        |row| row.get(0),
-    )?;
-    drop(migrated);
-    let reopened = RunStore::open(&context, &call)?;
-    let again: Vec<u8> = reopened.db.query_row(
-        "SELECT record FROM attempts WHERE id=?1",
-        [input.attempt_id.to_string()],
-        |row| row.get(0),
-    )?;
-    assert_eq!(bytes, again);
     Ok(())
 }

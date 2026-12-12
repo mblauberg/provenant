@@ -1948,7 +1948,7 @@ fn checkpoint_collection_keeps_pending_graphs_and_reserves_collected_names() {
         .join("fabric/graphs")
         .join(project.to_string())
         .join("g-test.events.jsonl");
-    std::fs::write(&events, b"event\n").unwrap();
+    assert!(events.exists(), "the saved graph has an event log");
     assert_eq!(
         collect_terminal(&root, project, 0, &cancel, &clock).unwrap(),
         0
@@ -2099,9 +2099,9 @@ fn checkpoint_collection_deletes_old_retired_archives() {
         .set_times(std::fs::FileTimes::new().set_modified(epoch))
         .unwrap();
 
-    let now_ns = i128::from(clock.wall_now().unwrap().as_micros()) * 1_000;
+    let cutoff_ns = (i128::from(clock.wall_now().unwrap().as_micros()) - 86_400_000_000) * 1_000;
     assert_eq!(
-        collect_terminal(&root, project, now_ns, &cancel, &clock).unwrap(),
+        collect_terminal(&root, project, cutoff_ns, &cancel, &clock).unwrap(),
         1
     );
     assert!(!old.exists(), "an old archive is deleted");

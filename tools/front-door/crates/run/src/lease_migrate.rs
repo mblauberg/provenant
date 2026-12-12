@@ -233,6 +233,28 @@ mod tests {
     use provenant_confinement::worktrees::{WorktreeOrigin, WorktreeOwner};
     use provenant_core::{HostId, WallTime};
 
+    #[test]
+    fn old_run_schema_is_refused_without_rewriting_it() {
+        let root = tempfile::tempdir().unwrap();
+        let canonical_root = std::fs::canonicalize(root.path()).unwrap();
+        let path = canonical_root.join("run.sqlite3");
+        std::fs::File::create(&path).unwrap();
+        let db = provenant_sqlite::open_connection(&path, false).unwrap();
+        db.execute_batch("CREATE TABLE evidence (value TEXT); INSERT INTO evidence VALUES ('kept'); PRAGMA user_version=17;").unwrap();
+        drop(db);
+
+        assert!(migrate_database(&canonical_root).is_err());
+        let db = provenant_sqlite::open_connection(&path, false).unwrap();
+        let version: i64 = db
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        let evidence: String = db
+            .query_row("SELECT value FROM evidence", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 17);
+        assert_eq!(evidence, "kept");
+    }
+
     fn owner(holder: Option<AttemptId>) -> WorktreeOwner {
         WorktreeOwner {
             attempt_id: holder,
@@ -280,53 +302,6 @@ mod tests {
             .join(state_dir_name(&worktree));
         std::fs::create_dir_all(&slot).expect("create slot");
         slot
-    }
-
-    #[test]
-    fn schema_16_resource_origins_are_migrated() {
-        let root = tempfile::tempdir().expect("tempdir");
-        let path = root.path().join("run.sqlite3");
-        let db = rusqlite::Connection::open(&path).expect("create database");
-        db.execute_batch(include_str!("fixtures/schema-16.sql"))
-            .expect("base schema");
-        let record = serde_json::json!({"skipped_routes": [
-            {"guard_resource": {"kind": "pacing_reserve", "origin": "configuration"}},
-            {"guard_resource": {"kind": "lane_ports", "origin": "shipped_default"}},
-            {"guard_resource": {"kind": "other", "origin": "configuration"}}
-        ]});
-        db.execute("INSERT INTO attempts (id,project,graph,node,attempt,digest,actor,operation,number,operation_record,revision,terminal,record) VALUES ('a','p','g','n',1,'d','actor','op',1,x'7b7d',1,1,?1)", [serde_json::to_vec(&record).unwrap()]).expect("insert legacy record");
-        drop(db);
-        migrate_database(root.path()).expect("migrate database");
-        let db = provenant_sqlite::open_connection(&path, true).expect("open migrated database");
-        assert_eq!(provenant_sqlite::stored_version(&db).unwrap(), 18);
-        for name in ["sealed", "repository", "head"] {
-            let exists: bool = db
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('attempts') WHERE name=?1)",
-                    [name],
-                    |row| row.get(0),
-                )
-                .unwrap();
-            assert!(!exists, "removed attempts column {name} remains");
-        }
-        let bytes: Vec<u8> = db
-            .query_row("SELECT record FROM attempts WHERE id='a'", [], |row| {
-                row.get(0)
-            })
-            .unwrap();
-        let migrated: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(
-            migrated["skipped_routes"][0]["guard_resource"]["origin"],
-            "host"
-        );
-        assert_eq!(
-            migrated["skipped_routes"][1]["guard_resource"]["origin"],
-            "default"
-        );
-        assert_eq!(
-            migrated["skipped_routes"][2]["guard_resource"]["origin"],
-            "configuration"
-        );
     }
 
     #[test]

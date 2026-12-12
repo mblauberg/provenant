@@ -1,38 +1,7 @@
 provenant_sqlite::Schema {
     sql: include_str!("schema.sql"),
     version: 18,
-    migrations: &[
-        provenant_sqlite::Migration {
-            from: 12,
-            to: 13,
-            sql: include_str!("migration_12_13.sql"),
-        },
-        provenant_sqlite::Migration {
-            from: 13,
-            to: 14,
-            sql: include_str!("migration_13_14.sql"),
-        },
-        provenant_sqlite::Migration {
-            from: 14,
-            to: 15,
-            sql: include_str!("migration_14_15.sql"),
-        },
-        provenant_sqlite::Migration {
-            from: 15,
-            to: 16,
-            sql: include_str!("migration_15_16.sql"),
-        },
-        provenant_sqlite::Migration {
-            from: 16,
-            to: 17,
-            sql: include_str!("migration_16_17.sql"),
-        },
-        provenant_sqlite::Migration {
-            from: 17,
-            to: 18,
-            sql: include_str!("migration_17_18.sql"),
-        },
-    ],
+    migrations: &[],
     steps: &[
         provenant_sqlite::Step {
             minor: 3,

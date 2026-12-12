@@ -115,7 +115,7 @@ fn delete_graph(
     let clock = provenant_os::clock::SystemClock::new();
     let budget = WaitBudget::cli(clock.mono_now(), timeout_seconds)?;
     let cancel = provenant_core::CancelToken::new();
-    Ok(provenant_fabric_runtime::graph::FileJournal::delete(
+    provenant_fabric_runtime::graph::FileJournal::delete(
         state,
         project,
         id,
@@ -123,5 +123,5 @@ fn delete_graph(
         &cancel,
         &clock,
         |_| Ok(()),
-    )?)
+    )
 }

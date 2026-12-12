@@ -1094,6 +1094,31 @@ fn terminal_record(
     Ok(record)
 }
 
+#[test]
+fn cancellation_never_projects_preparation_failure_as_fallback()
+-> Result<(), Box<dyn std::error::Error>> {
+    use provenant_records::run::PreparationFailure;
+    let fact = settle(&base(LaneRole::ModelWriter, Outcome::Succeeded, None));
+    let mut record = terminal_record(&fact, false)?;
+    if let AttemptState::Terminal { outcome, cause, .. } = &mut record.state {
+        *outcome = Outcome::Cancelled;
+        *cause = Some(CauseKind::LaunchHandoffRefused);
+    }
+    for failure in [
+        PreparationFailure::AuthRequired,
+        PreparationFailure::UsageLimited,
+        PreparationFailure::AdapterUnavailable,
+        PreparationFailure::GitSetup,
+    ] {
+        record.preparation_failure = Some(failure);
+        assert_eq!(
+            graph_outcome(&record),
+            Some(GraphAttemptOutcome::OtherFailure)
+        );
+    }
+    Ok(())
+}
+
 // Spec: docs/specs/run-settlement.md#settlement, test 6 (projections agree).
 #[test]
 fn every_projection_of_a_settled_row_agrees() -> Result<(), Box<dyn std::error::Error>> {

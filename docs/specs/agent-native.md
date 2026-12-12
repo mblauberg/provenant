@@ -439,6 +439,8 @@ Owned paths must be disjoint across the slices that can run in parallel. An over
 
 One cut-over per store per batch.
 
+The run SQLite store accepts its current base schema only. Earlier base versions require a fresh state root; they are not rewritten. Additive declarations remain available on the current base.
+
 **Store-owned transforms.**
 - Each store owner exposes `fn migrate(from: u64, to: u64, record) -> Result<record>`, which is pure and deterministic, plus a `migrate_store()` that runs it under that store's own lock.
   - Graph journal: `journal::migration`, which rehydrates, re-externalises and re-digests.

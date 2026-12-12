@@ -1496,14 +1496,16 @@ fn unpublish_is_noop_when_siblings_live() -> std::result::Result<(), Box<dyn std
 fn budget_stop_commit_preserves_sibling_edits_and_commits()
 -> std::result::Result<(), Box<dyn std::error::Error>> {
     // Each case has a fresh attempt so its sealed request remains immutable.
-    let sibling_unscoped = budget_stop_case(&[], true)?;
+    let sibling_unscoped =
+        budget_stop_case(&[], true).map_err(|e| format!("unscoped fixture: {e}"))?;
     let wt = &sibling_unscoped.fixture.writer.worktree;
     std::fs::write(wt.join("ours.txt"), "our edit\n")?;
     std::fs::write(wt.join("sibling.txt"), "sibling edit\n")?;
     let base = sibling_unscoped.launch.base;
     let result = sibling_unscoped
         .launch
-        .commit_budget_stop(&sibling_unscoped.attempt)?;
+        .commit_budget_stop(&sibling_unscoped.attempt)
+        .map_err(|e| format!("sibling_unscoped commit: {e}"))?;
     assert!(result.committed.is_none());
     assert!(result.note.contains("no owned paths"));
     assert!(matches!(
@@ -1526,12 +1528,14 @@ fn budget_stop_commit_preserves_sibling_edits_and_commits()
         "sibling edit\n"
     );
 
-    let outside_scope = budget_stop_case(&["declared.txt"], true)?;
+    let outside_scope =
+        budget_stop_case(&["declared.txt"], true).map_err(|e| format!("outside fixture: {e}"))?;
     let wt = &outside_scope.fixture.writer.worktree;
     std::fs::write(wt.join("outside.txt"), "outside declared paths\n")?;
     let result = outside_scope
         .launch
-        .commit_budget_stop(&outside_scope.attempt)?;
+        .commit_budget_stop(&outside_scope.attempt)
+        .map_err(|e| format!("outside_scope commit: {e}"))?;
     assert!(result.committed.is_none());
     assert!(
         result
@@ -1545,14 +1549,16 @@ fn budget_stop_commit_preserves_sibling_edits_and_commits()
         "outside declared paths\n"
     );
 
-    let sibling_scoped = budget_stop_case(&["ours.txt"], true)?;
+    let sibling_scoped =
+        budget_stop_case(&["ours.txt"], true).map_err(|e| format!("scoped fixture: {e}"))?;
     let wt = &sibling_scoped.fixture.writer.worktree;
     std::fs::write(wt.join("ours.txt"), "our edit\n")?;
     std::fs::write(wt.join("sibling.txt"), "sibling edit\n")?;
     let base = sibling_scoped.launch.base;
     let result = sibling_scoped
         .launch
-        .commit_budget_stop(&sibling_scoped.attempt)?;
+        .commit_budget_stop(&sibling_scoped.attempt)
+        .map_err(|e| format!("sibling_scoped commit: {e}"))?;
     let committed = result
         .committed
         .ok_or("expected path-scoped budget commit")?;
@@ -1598,10 +1604,13 @@ fn budget_stop_commit_preserves_sibling_edits_and_commits()
 
     // The caller's own live holder is excluded, so an unscoped lone lane can
     // still commit its files when there is no sibling holder.
-    let lone = budget_stop_case(&[], false)?;
+    let lone = budget_stop_case(&[], false).map_err(|e| format!("lone fixture: {e}"))?;
     let wt = &lone.fixture.writer.worktree;
     std::fs::write(wt.join("lone.txt"), "lone edit\n")?;
-    let result = lone.launch.commit_budget_stop(&lone.attempt)?;
+    let result = lone
+        .launch
+        .commit_budget_stop(&lone.attempt)
+        .map_err(|e| format!("lone commit: {e}"))?;
     let committed = result.committed.ok_or("expected commit for lone lane")?;
     assert_eq!(committed.paths, vec!["lone.txt".to_owned()]);
     assert!(

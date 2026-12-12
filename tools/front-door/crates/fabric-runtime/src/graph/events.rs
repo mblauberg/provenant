@@ -711,7 +711,7 @@ mod tests {
     }
 
     #[test]
-    fn terminal_collection_keeps_events() {
+    fn terminal_collection_removes_events() {
         use provenant_os::{clock::SystemClock, fs::SystemPathResolver};
         let temp = tempfile::tempdir().unwrap();
         let base = std::fs::canonicalize(temp.path()).unwrap();
@@ -746,9 +746,10 @@ mod tests {
             .removed,
             1
         );
-        assert_eq!(
-            FileJournal::read_events(&root, project, "g-test").unwrap(),
-            before
+        assert!(
+            FileJournal::read_events(&root, project, "g-test")
+                .unwrap()
+                .is_empty()
         );
         assert!(
             FileJournal::read_checkpoint(&root, project, "g-test")

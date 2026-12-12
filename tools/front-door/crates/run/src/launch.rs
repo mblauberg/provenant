@@ -3086,11 +3086,16 @@ impl RunStore {
                             || self.attempt_dir(id, false).is_ok_and(|attempt| {
                                 crate::store::cancel_requested(&attempt, Self::scope(&record))
                             });
+                        let cancellation_only = matches!(
+                            &error,
+                            HandOff::Local(message)
+                                if message == &format!("launch: {}", hand_off::CANCELLED_BEFORE_LAUNCH)
+                        );
                         let (outcome, reason, cause) = if cancelled {
                             (
                                 Outcome::Cancelled,
                                 format!("cancelled before launch; {reason}"),
-                                None,
+                                if cancellation_only { None } else { cause },
                             )
                         } else {
                             (Outcome::Rejected, reason.clone(), cause)

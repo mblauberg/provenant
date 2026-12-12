@@ -10,7 +10,7 @@ fn repository_review_floors_resolve_section_and_inline_tables()
     let config_dir = checkout.join(".provenant");
     std::fs::create_dir_all(&config_dir)?;
     let review = provenant_routing::RoutingConfig::default().review;
-    let document: GraphDocument = serde_json::from_value(json!({
+    let document: provenant_fabric_runtime::graph::GraphDocument = serde_json::from_value(json!({
         "schema_version": 2,
         "graph_id": "project-review-floor",
         "nodes": [{"id": "review", "use": "review-panel"}],

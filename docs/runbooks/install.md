@@ -140,9 +140,10 @@ warns on stderr and names every live attempt under the installed state
 root (or warns that it could not inspect them). While a store cut-over is still
 pending, install skips that enumeration because the old store may not support the
 new query. Cut-over ids include their target schema version. The run cut-over
-updates the SQLite schema and renames attempt artifacts from `handoff.*` to
+checks the SQLite schema and renames attempt artifacts from `handoff.*` to
 `declaration.*` before the new release is swapped in; old artifact names are not
-read after the cut-over. Drain first, or expect live attempts to settle under the
+read after the cut-over. A run database with an earlier base schema is refused;
+use a fresh state root for this release. Drain first, or expect live attempts to settle under the
 new release; drain too when a multi-host upgrade would leave peers on mixed
 versions for long.
 

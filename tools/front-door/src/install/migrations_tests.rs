@@ -948,7 +948,7 @@ leaf_source = "dispatch"
         write_receipt(
             path,
             [
-                "graph-store-cutover-v5",
+                "batch1-graph-store-cutover",
                 "run-store-cutover-v18",
                 "config-store-cutover-v1",
             ]

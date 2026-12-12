@@ -1458,7 +1458,8 @@ impl RunStore {
             call.cancel,
             call.clock,
         ) {
-            Ok(recovery) => Ok(Some(recovery)),
+            Ok(recovery) if recovery.scope() == scope => Ok(Some(recovery)),
+            Ok(_) => Err(RunError::Validation("writer recovery scope mismatch")),
             Err(error) => {
                 if let CustodyError::Filesystem(filesystem) = &error
                     && filesystem.is_not_found()
