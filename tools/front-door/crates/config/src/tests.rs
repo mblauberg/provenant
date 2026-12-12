@@ -2263,7 +2263,11 @@ fn the_config_resolver_is_the_only_production_config_reader() {
             .unwrap()
             .to_string_lossy()
             .replace('\\', "/");
-        if relative.contains("test") || allowed.contains(relative.as_str()) {
+        // Cargo build scripts parse build-time assets, not runtime settings.
+        if relative.ends_with("/build.rs")
+            || relative.contains("test")
+            || allowed.contains(relative.as_str())
+        {
             continue;
         }
         let Ok(text) = std::fs::read_to_string(&path) else {
