@@ -748,12 +748,6 @@ mod provisioning_tests {
         let clock = provenant_os::clock::SystemClock;
         let cancel = CancelToken::new();
         let budget = WaitBudget::cli(clock.mono_now(), 5)?;
-        let reader = WaitBudget::cli(clock.mono_now(), context.config.graph.launch_wait_seconds)?;
-        let writer_budget = writer_launch_budget(&context, &clock, reader);
-        assert!(
-            writer_budget.remaining(clock.mono_now()).as_micros() > 5_000_000,
-            "the writer budget must outlast the reader launch bound"
-        );
         let path = ".worktrees/waiting-writer";
         provision_writer(&context, path, "waiting-writer", &source, budget, &cancel)?;
         let slot = context
@@ -799,6 +793,12 @@ mod provisioning_tests {
         })?;
         journal.prepare_fixture_checkpoint(&mut checkpoint)?;
         journal.save(&checkpoint)?;
+        let reader = WaitBudget::cli(clock.mono_now(), context.config.graph.launch_wait_seconds)?;
+        let writer_budget = writer_launch_budget(&context, &clock, reader);
+        assert!(
+            writer_budget.remaining(clock.mono_now()).as_micros() > 5_000_000,
+            "the writer budget must outlast the reader launch bound"
+        );
         let error = recover_provisioning(
             &context,
             &mut journal,
