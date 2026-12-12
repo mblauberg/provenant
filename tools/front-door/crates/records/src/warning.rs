@@ -94,6 +94,8 @@ pub const RESULT_TOO_LARGE: WarningCode = WarningCode("RESULT_TOO_LARGE");
 /// A host in a `--host all` fan-out did not answer; the remaining hosts are
 /// reported as a partial result.
 pub const PEER_UNREACHABLE: WarningCode = WarningCode("PEER_UNREACHABLE");
+/// A peer's per-peer setting opts out of the traffic this command would send.
+pub const PEER_TRAFFIC_DISABLED: WarningCode = WarningCode("PEER_TRAFFIC_DISABLED");
 /// `--host all` was passed to a verb that cannot aggregate across hosts; the
 /// verb serves the local host and the fan-out is ignored. Aggregation lives on
 /// `status` (FU8 extends it to the other peer-servable verbs).

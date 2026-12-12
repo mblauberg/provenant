@@ -1525,14 +1525,7 @@ fn run(inv: provenant_cli::Invocation, process: &dyn Process) -> u8 {
     // verbs retain the explicit warning and local behavior.
     if let Some(common) = common
         && matches!(&common.target, provenant_cli::HostSelection::All)
-        && !matches!(
-            &invocation.command,
-            Command::Status(_)
-                | Command::Output(_)
-                | Command::Result { .. }
-                | Command::Events { .. }
-                | Command::Gc(_)
-        )
+        && !host_all_routed(&invocation.command)
     {
         provenant_records::warning::warn(
             provenant_records::warning::Warning::new(
@@ -1570,6 +1563,33 @@ mod multi_host_run_tests {
         )));
         assert!(!super::invalid_run_target(&HostSelection::Local));
     }
+
+    /// #4135: a verb whose own code routes every selected host must not also
+    /// carry the interim "serving the local host" warning.
+    #[test]
+    fn retire_routes_host_all_instead_of_warning() {
+        let retire = provenant_cli::Command::Retire(provenant_cli::RetireArgs {
+            common: Default::default(),
+            subject: "graph:g".into(),
+        });
+        assert!(super::host_all_routed(&retire));
+    }
+}
+
+/// Verbs whose own code routes `--host all`; every other verb keeps the
+/// explicit unsupported-host warning and its local behaviour.
+fn host_all_routed(command: &provenant_cli::Command) -> bool {
+    matches!(
+        command,
+        provenant_cli::Command::Status(_)
+            | provenant_cli::Command::Output(_)
+            | provenant_cli::Command::Result { .. }
+            | provenant_cli::Command::Events { .. }
+            | provenant_cli::Command::Gc(_)
+            | provenant_cli::Command::Retire(_)
+            // Upgrade consumes `--host` as its fleet selection.
+            | provenant_cli::Command::Upgrade(_)
+    )
 }
 
 fn invalid_run_target(target: &provenant_cli::HostSelection) -> bool {

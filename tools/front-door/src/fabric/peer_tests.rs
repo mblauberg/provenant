@@ -31,6 +31,38 @@ mod host_aggregate_tests {
         );
     }
 
+    /// #4135: retire folds through the one host aggregate, keeping one
+    /// section per host and marking a mixed fan-out partial.
+    #[test]
+    fn retire_aggregates_one_section_per_host_and_marks_partial() {
+        let local = provenant_records::CommandResult::new(
+            "retire",
+            Outcome::Ok,
+            json!({"kind": "graph", "id": "g", "archive": "/state/retired/g"}),
+        );
+        let result = aggregate_host_readings(
+            "retire",
+            vec![
+                (
+                    "local".into(),
+                    HostResult::Command {
+                        status: local.status,
+                        data: local.data,
+                        error: None,
+                        warnings: local.warnings,
+                        next: local.next,
+                    },
+                ),
+                ("studio".into(), HostResult::Unreachable),
+            ],
+        );
+        assert_eq!(result.data.hosts.len(), 2);
+        assert_eq!(result.data.hosts[0].host, "local");
+        assert_eq!(result.data.hosts[0].status, Outcome::Ok);
+        assert!(result.data.partial);
+        assert_eq!(result.warnings[0].code.as_ref(), PEER_UNREACHABLE.as_str());
+    }
+
     #[test]
     fn all_hosts_unreachable_is_unavailable_without_partial() {
         let result = aggregate_host_readings(
@@ -122,13 +154,17 @@ mod peer_settlement_projection_tests {
         .expect("peer subtree fixture")
     }
 
+    fn host() -> provenant_core::HostId {
+        provenant_core::HostId::from_bytes([2; 16])
+    }
+
     fn attempt(attempt: u32, id: char, state: &str, outcome: &str) -> serde_json::Value {
         serde_json::json!({
             "launched": true,
             "key": {"graph_id": "peer-graph", "node_id": "root", "route_index": 0, "attempt": attempt},
             "route": {},
             "state": state,
-            "attempt_ref": format!("studio/{}", id.to_string().repeat(32)),
+            "attempt_ref": format!("{}/{}", host(), id.to_string().repeat(32)),
             "outcome": outcome,
             "launch_actor": "chair",
         })
@@ -138,17 +174,19 @@ mod peer_settlement_projection_tests {
     /// the root's latest terminal attempt, not the first attempt it submitted.
     #[test]
     fn a_drained_subtree_settles_on_the_root_latest_terminal_attempt() {
+        // Attempts are oldest first, as the receiver's checkpoint projects
+        // them; the latest terminal attempt is the last one.
         let drained = subtree(
             "complete",
             serde_json::json!([
-                attempt(2, 'b', "terminal", "succeeded"),
                 attempt(1, 'a', "terminal", "usage_limited"),
+                attempt(2, 'b', "terminal", "succeeded"),
             ]),
         );
         let (target, reference) = peer_root_settled_attempt(&drained, "root").expect("settled");
-        assert_eq!(reference, format!("studio/{}", "b".repeat(32)));
+        assert_eq!(reference, format!("{}/{}", host(), "b".repeat(32)));
         assert_eq!(target.attempt.to_string(), "b".repeat(32));
-        assert_eq!(target.host, Some("studio".parse().expect("host")));
+        assert_eq!(target.host, Some(host()));
     }
 
     #[test]

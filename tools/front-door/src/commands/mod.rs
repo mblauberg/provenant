@@ -44,7 +44,7 @@ mod process_tree;
 mod quota;
 mod reconcile;
 mod result;
-mod retire;
+pub(crate) mod retire;
 mod retry;
 mod root;
 mod route;

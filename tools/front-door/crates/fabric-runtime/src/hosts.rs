@@ -543,6 +543,14 @@ pub enum PeerAction {
         extra: provenant_records::ExtraFields,
         input: HostReadInput,
     },
+    /// Retire a graph or fence a project on this host. `retire --host` sends
+    /// this to a peer; the peer applies the same subject it would apply locally.
+    Retire {
+        #[serde(flatten)]
+        extra: provenant_records::ExtraFields,
+        subject: String,
+        timeout_seconds: u64,
+    },
     /// Collect this host's lane caches and worktrees. `gc --host` sends this
     /// to a peer; the peer applies the same flags it would apply locally.
     Gc {
@@ -634,6 +642,11 @@ peer_feature_protocols! {
             extra: Default::default(), dry_run: true, apply: false,
             scheduled: false, pressure: true, free_floor: None, idle: None,
             finished_branch: None, full: false, detailed: false, timeout_seconds: 300,
+        }),
+    ],
+    RETIRE_PROTOCOL = 22 => [
+        (Retire, "retire", PeerAction::Retire {
+            extra: Default::default(), subject: "graph:g".into(), timeout_seconds: 5,
         }),
     ],
     HOST_READ_PROTOCOL = 18 => [
@@ -952,6 +965,12 @@ pub enum PeerResult {
     },
     /// The bounded per-class aggregates of a peer `gc` sweep.
     Gc {
+        data: Box<provenant_records::CommandResult<serde_json::Value>>,
+        #[serde(flatten)]
+        extra: provenant_records::ExtraFields,
+    },
+    /// One peer `retire`, retaining the command's own outcome and data.
+    Retire {
         data: Box<provenant_records::CommandResult<serde_json::Value>>,
         #[serde(flatten)]
         extra: provenant_records::ExtraFields,
@@ -1494,7 +1513,7 @@ pub fn encode_peer_response(
                 .map_err(|_| PeerError::Frame)?;
             **result = serde_json::from_value(value).map_err(|_| PeerError::Frame)?;
         }
-        PeerResult::Gc { data: result, .. } => {
+        PeerResult::Gc { data: result, .. } | PeerResult::Retire { data: result, .. } => {
             let mut value = serde_json::to_value(result.as_ref()).map_err(|_| PeerError::Frame)?;
             provenant_confinement::publication::CrossHostTransport::new(projector)
                 .json(&mut value)

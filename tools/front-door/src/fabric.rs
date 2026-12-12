@@ -778,13 +778,7 @@ impl Factory {
         if ctx.in_lane {
             return Ok(EventCoverage {
                 unknown_hosts: std::iter::once(ctx.identity.host)
-                    .chain(
-                        ctx.config
-                            .peers
-                            .values()
-                            .filter(|peer| peer.events)
-                            .map(|peer| peer.host),
-                    )
+                    .chain(ctx.config.event_peers().map(|(_, peer)| peer.host))
                     .collect::<std::collections::BTreeSet<_>>()
                     .into_iter()
                     .collect(),
@@ -814,13 +808,7 @@ impl Factory {
         let mut hosts = std::collections::BTreeSet::new();
         hosts.insert(ctx.identity.host);
         // A peer that opts out of events has no consumer to drive.
-        hosts.extend(
-            ctx.config
-                .peers
-                .values()
-                .filter(|peer| peer.events)
-                .map(|p| p.host),
-        );
+        hosts.extend(ctx.config.event_peers().map(|(_, peer)| peer.host));
         let mut coverage = EventCoverage::default();
         for host in hosts {
             if !allow_peers && host != ctx.identity.host {

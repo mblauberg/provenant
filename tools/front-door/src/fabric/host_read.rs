@@ -101,7 +101,7 @@ pub(crate) fn route(
             );
         }
     };
-    let hosts = match crate::fabric::peer::selected_hosts(
+    let mut hosts = match crate::fabric::peer::selected_hosts(
         context.identity.host,
         &context.config,
         &selection,
@@ -199,6 +199,36 @@ pub(crate) fn route(
         },
         input => input,
     };
+    if matches!(&input, HostReadInput::Events { .. }) {
+        // A peer that opts out of events is not driven by the others, even
+        // when a fan-out selects it.
+        hosts.retain(|target| {
+            let opted_out = target.host.is_some_and(|host| {
+                context
+                    .config
+                    .peers
+                    .values()
+                    .find(|peer| peer.host == host)
+                    .is_some_and(|peer| !peer.events)
+            });
+            if opted_out {
+                provenant_records::warning::warn(
+                    provenant_records::warning::Warning::new(
+                        provenant_records::warning::PEER_TRAFFIC_DISABLED,
+                        format!(
+                            "{} has events = false; skipping its event traffic",
+                            target.name
+                        ),
+                        provenant_records::warning::detected_source(
+                            provenant_records::warning::PEER_TRAFFIC_DISABLED,
+                        ),
+                    )
+                    .once_per_change(),
+                );
+            }
+            !opted_out
+        });
+    }
     if let HostReadInput::Events {
         from,
         follow,

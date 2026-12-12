@@ -769,10 +769,15 @@ and custody is released; settlement advances only the matching graph.
 ## Peer hosts
 
 Each host owns its records and liveness; an unreachable peer is unknown, not
-dead. A reachable peer relays its own census-observed writer presence with the
+dead. A peer entry may opt out of upgrade or event traffic (`upgrade = false`,
+`events = false`; both default on): the upgrade fleet skips an opted-out peer
+even when `--host` names it, and the event fan-out never drives it. `provenant
+hosts` reports each value with its setting source. A reachable peer relays its own census-observed writer presence with the
 attempt record, so the launching host reports the same running, unattended or
 settling row the owner sees; the age of relayed output events never proves
-liveness. When such a row needs recovery, its `next:` hint names the peer's own
+liveness. Once a peer-owned graph drains, the origin settles the root's latest
+terminal attempt from the projected subtree, not the first attempt its receipt
+named, so a receiver-side quota redraw that succeeded is not restarted. When such a row needs recovery, its `next:` hint names the peer's own
 graph target and the host that owns it, where `reconcile` can resolve it. An
 uncertain remote mutation is resolved by the owner's receipt, never resent. Remote attempts bind the origin identity, transferred Git objects are
 verified before use, and a protocol mismatch is refused before decoding;

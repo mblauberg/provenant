@@ -3098,7 +3098,7 @@ pub(super) fn run_upgrade(
                 "-oBatchMode=yes".into(),
                 format!("-oConnectTimeout={}", peer.connect_timeout_seconds).into(),
                 "--".into(),
-                peer.destination.clone(),
+                peer.destination.clone().into(),
                 command.into(),
             ];
             commands.push((name.to_owned(), argv, input));

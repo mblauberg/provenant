@@ -78,7 +78,8 @@ fn peer_read_only(action: &PeerAction) -> bool {
             input: provenant_fabric_runtime::hosts::HostReadInput::EventsAck { .. },
             ..
         }
-        | PeerAction::Gc { .. } => false,
+        | PeerAction::Gc { .. }
+        | PeerAction::Retire { .. } => false,
         PeerAction::HostRead { .. } => true,
         PeerAction::CancelSubmission { stop, .. } => !stop,
         PeerAction::Control {
@@ -1422,6 +1423,31 @@ pub fn peer(
                     .map_err(|reason| FacadeError::io(format!("serialize gc result: {reason}")))
                 },
                 |result| PeerResult::Gc {
+                    data: Box::new(result),
+                    extra: Default::default(),
+                },
+            ),
+            PeerAction::Retire {
+                subject,
+                timeout_seconds,
+                ..
+            } => peer_result(
+                {
+                    let command = provenant_cli::RetireArgs {
+                        common: provenant_cli::CommonArgs::default(),
+                        subject: subject.clone(),
+                    };
+                    let globals = provenant_cli::Globals {
+                        json: true,
+                        full: false,
+                        state_dir: Some(peer_factory.context.roots.state.as_path().to_owned()),
+                        project: Some(cwd.clone()),
+                    };
+                    let (result, _) =
+                        crate::commands::retire::retire_data(&command, &globals, *timeout_seconds);
+                    Ok::<_, FacadeError>(result)
+                },
+                |result| PeerResult::Retire {
                     data: Box::new(result),
                     extra: Default::default(),
                 },

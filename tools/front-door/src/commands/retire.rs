@@ -28,89 +28,240 @@ pub static DOMAIN: Domain = Domain {
 /// rather than copied into an archive that cannot hold them.
 const CHECKPOINT_LIMIT: u64 = 64 * 1024 * 1024;
 
+const RETIRE_REPAIR: &str = "resolve the reported condition, then rerun the command";
+
 fn run(inv: &Call) -> Result<Outcome, CommandError> {
     let globals = inv.globals;
     let command = inv.command.clone();
     let status = match command {
         Command::Retire(args) => {
-            let action = || -> Result<(String, serde_json::Value), Box<dyn std::error::Error>> {
-                let (kind, id) = args
-                    .subject
-                    .split_once(':')
-                    .ok_or("expected graph:ID or project:ID")?;
-                let resolved = crate::roots::resolve(
-                    globals,
-                    crate::roots::Workspace::Project,
-                    crate::roots::Product::Required,
-                )?;
-                let context = provenant_cli::fabric::Context::open(
-                    resolved.roots.clone(),
-                    &resolved.home,
-                    &resolved.project,
-                )?;
-                let project = context.identity.project;
-                let timeout_seconds = inv
-                    .common
-                    .as_ref()
-                    .map_or(5, |common| common.deadline.as_secs());
-                match kind {
-                    "graph" => {
-                        let archive = archive_graph(
-                            resolved.roots.state.as_path(),
-                            project,
-                            id,
-                            timeout_seconds,
-                        )?;
-                        Ok((
-                            format!("retired graph {id} -> {}\n", archive.display()),
-                            serde_json::json!({
-                                "kind": "graph",
-                                "id": id,
-                                "archive": archive,
-                            }),
-                        ))
-                    }
-                    "project" => {
-                        let target = match provenant_core::ProjectId::parse(id) {
-                            Ok(project) => project,
-                            Err(_) => provenant_config::project_id_for_path(Path::new(id))
-                                .ok_or_else(|| {
-                                    "project is neither a ProjectId nor a checkout path".to_owned()
-                                })?,
-                        };
-                        let fenced = provenant_config::fence_project(&resolved.roots, target)?;
-                        Ok((
-                            format!("retired project {target} (fenced={fenced})\n"),
-                            serde_json::json!({
-                                "kind": "project",
-                                "id": target.to_string(),
-                                "fenced": fenced,
-                            }),
-                        ))
-                    }
-                    _ => Err("expected graph:ID or project:ID".into()),
-                }
-            };
-            match action() {
-                Ok((human, data)) => crate::emit(
-                    &CommandResult::new("retire", Outcome::Ok, data),
-                    globals,
-                    &human,
-                    true,
-                ),
-                Err(error) => crate::fail(
-                    "retire",
-                    Outcome::Error,
-                    "RETIRE",
-                    &error.to_string(),
-                    "resolve the reported condition, then rerun the command",
-                    globals,
-                ),
+            let timeout_seconds = inv
+                .common
+                .as_ref()
+                .map_or(5, |common| common.deadline.as_secs());
+            let selection = inv
+                .common
+                .as_ref()
+                .map_or(provenant_cli::HostSelection::Local, |common| {
+                    common.target.clone()
+                });
+            if matches!(selection, provenant_cli::HostSelection::Local) {
+                let (result, human) = retire_data(&args, globals, timeout_seconds);
+                crate::emit(&result, globals, &human, true)
+            } else {
+                run_hosts(&args, selection, globals, timeout_seconds)
             }
         }
         _ => return crate::commands::mismatched(),
     };
     crate::commands::rendered(status)
+}
+
+/// One host's retire, as an envelope and its human view. The peer handler and
+/// the local single-host path share it, so both apply the same subject.
+pub(crate) fn retire_data(
+    args: &provenant_cli::RetireArgs,
+    globals: &provenant_cli::Globals,
+    timeout_seconds: u64,
+) -> (CommandResult<serde_json::Value>, String) {
+    match retire_subject(args, globals, timeout_seconds) {
+        Ok((human, data)) => (CommandResult::new("retire", Outcome::Ok, data), human),
+        Err(error) => {
+            let mut result = CommandResult::new("retire", Outcome::Error, serde_json::Value::Null);
+            result.error = Some(CommandError::new(
+                "RETIRE",
+                error.to_string(),
+                None,
+                RETIRE_REPAIR,
+            ));
+            (result, String::new())
+        }
+    }
+}
+
+fn retire_subject(
+    args: &provenant_cli::RetireArgs,
+    globals: &provenant_cli::Globals,
+    timeout_seconds: u64,
+) -> Result<(String, serde_json::Value), Box<dyn std::error::Error>> {
+    let (kind, id) = args
+        .subject
+        .split_once(':')
+        .ok_or("expected graph:ID or project:ID")?;
+    let resolved = crate::roots::resolve(
+        globals,
+        crate::roots::Workspace::Project,
+        crate::roots::Product::Required,
+    )?;
+    let context = provenant_cli::fabric::Context::open(
+        resolved.roots.clone(),
+        &resolved.home,
+        &resolved.project,
+    )?;
+    let project = context.identity.project;
+    match kind {
+        "graph" => {
+            let archive =
+                archive_graph(resolved.roots.state.as_path(), project, id, timeout_seconds)?;
+            Ok((
+                format!("retired graph {id} -> {}\n", archive.display()),
+                serde_json::json!({
+                    "kind": "graph",
+                    "id": id,
+                    "archive": archive,
+                }),
+            ))
+        }
+        "project" => {
+            let target = match provenant_core::ProjectId::parse(id) {
+                Ok(project) => project,
+                Err(_) => {
+                    provenant_config::project_id_for_path(Path::new(id)).ok_or_else(|| {
+                        "project is neither a ProjectId nor a checkout path".to_owned()
+                    })?
+                }
+            };
+            let fenced = provenant_config::fence_project(&resolved.roots, target)?;
+            Ok((
+                format!("retired project {target} (fenced={fenced})\n"),
+                serde_json::json!({
+                    "kind": "project",
+                    "id": target.to_string(),
+                    "fenced": fenced,
+                }),
+            ))
+        }
+        _ => Err("expected graph:ID or project:ID".into()),
+    }
+}
+
+/// `retire --host` fan-out: one retire per selected host through the peer
+/// seam, folded by the one host-aggregate envelope.
+fn run_hosts(
+    args: &provenant_cli::RetireArgs,
+    selection: provenant_cli::HostSelection,
+    globals: &provenant_cli::Globals,
+    timeout_seconds: u64,
+) -> u8 {
+    use crate::fabric::peer::{
+        HostResult, emit_host_aggregate, host_result_from_facade, host_result_from_peer,
+        selected_hosts,
+    };
+    use provenant_fabric_runtime::hosts::{PeerAction, PeerResult};
+    let resolved = match crate::roots::resolve(
+        globals,
+        crate::roots::Workspace::Project,
+        crate::roots::Product::Required,
+    ) {
+        Ok(resolved) => resolved,
+        Err(error) => {
+            return crate::fail(
+                "retire",
+                Outcome::Error,
+                "RETIRE",
+                &error.to_string(),
+                RETIRE_REPAIR,
+                globals,
+            );
+        }
+    };
+    let context = match provenant_cli::fabric::Context::open(
+        resolved.roots,
+        &resolved.home,
+        &resolved.project,
+    ) {
+        Ok(context) => context,
+        Err(error) => {
+            return crate::fail(
+                "retire",
+                Outcome::Error,
+                "RETIRE",
+                &error.to_string(),
+                RETIRE_REPAIR,
+                globals,
+            );
+        }
+    };
+    let hosts = match selected_hosts(context.identity.host, &context.config, &selection) {
+        Ok(hosts) => hosts,
+        Err(error) => {
+            return crate::fail(
+                "retire",
+                Outcome::Invalid,
+                "HOST",
+                &error,
+                "check the configured peer host name",
+                globals,
+            );
+        }
+    };
+    let clock = provenant_os::clock::SystemClock::new();
+    let budget = match WaitBudget::cli(clock.mono_now(), timeout_seconds) {
+        Ok(budget) => budget,
+        Err(error) => {
+            return crate::fail(
+                "retire",
+                Outcome::Invalid,
+                "TIMEOUT",
+                &error.to_string(),
+                "pass a shorter --timeout",
+                globals,
+            );
+        }
+    };
+    let executor = match provenant_os::exec::SystemExecutor::new(8) {
+        Ok(executor) => executor,
+        Err(error) => {
+            return crate::fail(
+                "retire",
+                Outcome::Error,
+                "RETIRE",
+                &error.to_string(),
+                RETIRE_REPAIR,
+                globals,
+            );
+        }
+    };
+    let cancel = provenant_core::CancelToken::new();
+    let mut readings = Vec::with_capacity(hosts.len());
+    for host in hosts {
+        let reading = if let Some(peer) = host.host {
+            match context.peer_with(
+                &executor,
+                &clock,
+                peer,
+                PeerAction::Retire {
+                    extra: Default::default(),
+                    subject: args.subject.clone(),
+                    timeout_seconds,
+                },
+                budget,
+                &cancel,
+            ) {
+                Ok(PeerResult::Retire { data, .. }) => HostResult::Command {
+                    status: data.status,
+                    data: data.data,
+                    error: data.error.map(|error| error.into_payload().message),
+                    warnings: data.warnings,
+                    next: data.next,
+                },
+                Ok(PeerResult::Error { data, .. }) => host_result_from_facade(data.error),
+                Ok(_) => HostResult::Failed("peer returned an unexpected retire result".into()),
+                Err(failure) => host_result_from_peer(Err(failure)),
+            }
+        } else {
+            let (result, _) = retire_data(args, globals, timeout_seconds);
+            HostResult::Command {
+                status: result.status,
+                data: result.data,
+                error: result.error.map(|error| error.into_payload().message),
+                warnings: result.warnings,
+                next: result.next,
+            }
+        };
+        readings.push((host.name, reading));
+    }
+    emit_host_aggregate("retire", readings, globals)
 }
 
 /// Copy a graph's exact stored bytes into a retired archive under the graph

@@ -6937,10 +6937,10 @@ mod receipt_tests {
         Ok(())
     }
 
-    /// #4189: a requested tier with no eligible member hands the launch to its
+    /// #4189: a requested tier that cannot serve hands the launch to its
     /// configured neighbour with a warning instead of refusing.
     #[test]
-    fn a_spent_tier_falls_back_to_its_neighbour_with_a_warning()
+    fn a_tier_without_a_route_falls_back_to_its_neighbour_with_a_warning()
     -> Result<(), Box<dyn std::error::Error>> {
         let catalogue = Catalogue::bundled()?;
         let model = catalogue
@@ -6951,10 +6951,12 @@ mod receipt_tests {
             .model
             .clone();
         let mut config = RoutingConfig::default();
+        // A tier name that is not also a bundled pool: pool and route names
+        // must stay disjoint.
+        config.depletion.tiers = vec!["junior".into(), "serving".into()];
         config.depletion.adjacent = vec![provenant_routing::TierStep::Higher];
-        config.pools.insert("junior".into(), Vec::new());
         config.routes.insert(
-            "senior".into(),
+            "serving".into(),
             NamedRoute {
                 model: model.clone(),
                 effort: None,
@@ -6989,7 +6991,7 @@ mod receipt_tests {
             .adjacent_tiers("junior")
             .map(str::to_owned)
             .collect();
-        assert_eq!(fallback.iter().cloned().collect::<Vec<_>>(), ["senior"]);
+        assert_eq!(fallback.iter().cloned().collect::<Vec<_>>(), ["serving"]);
         let (resolved, warnings) = provenant_records::warning::capture(|| {
             resolve_next_tier(&mut request, &mut fallback, |request| {
                 provenant_routing::resolve(request, &context)
@@ -7006,17 +7008,44 @@ mod receipt_tests {
         assert_eq!(admitted.candidates[0].model, model.model());
         assert_eq!(
             request.choice,
-            RouteChoice::NamedRoute(RouteName::parse("senior")?)
+            RouteChoice::NamedRoute(RouteName::parse("serving")?)
         );
         assert!(
             warnings
                 .iter()
                 .any(|warning| warning.code.as_ref() == "ROUTE_TIER_FALLBACK"
                     && warning.message.contains("junior")
-                    && warning.message.contains("senior")),
+                    && warning.message.contains("serving")),
             "{warnings:?}"
         );
         Ok(())
+    }
+
+    /// When every neighbour refuses too, the caller reports the tier that was
+    /// asked for, not the last one tried.
+    #[test]
+    fn a_failed_tier_fallback_restores_the_requested_choice() {
+        let mut request = RouteRequest {
+            intent: Default::default(),
+            choice: RouteChoice::NamedRoute(RouteName::parse("junior").unwrap()),
+            effort: None,
+            confidential: false,
+            fallback: Fallback::None,
+        };
+        let requested = request.choice.clone();
+        let mut fallback = std::collections::VecDeque::from(["senior".to_owned()]);
+        let resolved = resolve_next_tier(&mut request, &mut fallback, |_| {
+            Err(crate::route::DispatchError::Catalogue(
+                provenant_routing::RoutingError::NoEligiblePoolMember {
+                    exclusions: Vec::new(),
+                    cause: None,
+                    preparation_failure:
+                        provenant_records::run::PreparationFailure::AdapterUnavailable,
+                },
+            ))
+        });
+        assert!(resolved.is_none());
+        assert_eq!(request.choice, requested);
     }
 
     // Spec: docs/specs/routing.md#provider-model-discovery

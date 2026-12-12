@@ -820,6 +820,13 @@ fn default_connect_timeout_seconds() -> u64 {
 fn default_true() -> bool {
     true
 }
+impl FabricConfig {
+    /// Peers that accept event traffic, in configured order. A peer with no
+    /// event consumer opts out and is never driven by the others.
+    pub fn event_peers(&self) -> impl Iterator<Item = (&String, &Peer)> {
+        self.peers.iter().filter(|(_, peer)| peer.events)
+    }
+}
 fn deserialize_ssh_executable<'de, D>(
     deserializer: D,
 ) -> Result<Option<std::path::PathBuf>, D::Error>
@@ -1387,6 +1394,15 @@ mod tests {
             origins.get("domains.fabric.peers.worker.upgrade"),
             Some(provenant_config::Origin::User { .. })
         ));
+    }
+
+    /// #4244: event traffic follows the peer's own opt-out.
+    #[test]
+    fn an_event_opt_out_peer_is_not_in_the_event_fan_out() {
+        let mut config = config();
+        assert!(config.event_peers().any(|(name, _)| name == "worker"));
+        config.peers.get_mut("worker").unwrap().events = false;
+        assert!(!config.event_peers().any(|(name, _)| name == "worker"));
     }
 
     #[test]

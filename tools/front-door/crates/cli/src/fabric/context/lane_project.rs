@@ -187,6 +187,7 @@ impl Context {
             port_table,
             project_root,
             graph_prompt_limit_source,
+            config_origins: resolved.origins,
             in_lane: true,
             executor: SystemExecutor::new(1)?,
             home: home.to_path_buf(),
