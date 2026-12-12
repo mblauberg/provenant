@@ -189,7 +189,12 @@ fn render_explanation(value: &serde_json::Value) -> String {
 fn explain(key: &str, globals: &provenant_cli::Globals) -> Result<Outcome, CommandError> {
     let result = (|| -> Result<serde_json::Value, Box<dyn std::error::Error>> {
         let context = crate::roots::resolve(globals, Workspace::Project, Product::Required)?;
-        let explanation = provenant_config::explain(key, &context.roots, Some(&context.project))?;
+        let explanation = provenant_config::explain_with_domains(
+            key,
+            &context.roots,
+            Some(&context.project),
+            &provenant_cli::domains::SECTIONS,
+        )?;
         Ok(serde_json::to_value(explanation)?)
     })();
     let status = match result {
@@ -202,7 +207,16 @@ fn explain(key: &str, globals: &provenant_cli::Globals) -> Result<Outcome, Comma
                 true,
             )
         }
-        Err(error) => crate::fail("config explain", Outcome::Invalid, "CONFIG_UNKNOWN_KEY", &error.to_string(), provenant_records::command_result::NextStep::condition("run `provenant config schema --all` and use a declared key"), globals),
+        Err(error) => crate::fail(
+            "config explain",
+            Outcome::Invalid,
+            "CONFIG_UNKNOWN_KEY",
+            &error.to_string(),
+            provenant_records::command_result::NextStep::condition(
+                "run `provenant config schema --all` and use a declared key",
+            ),
+            globals,
+        ),
     };
     crate::commands::rendered(status)
 }

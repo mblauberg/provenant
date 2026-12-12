@@ -340,7 +340,7 @@ fn scope_allows_review_setting(layer: provenant_records::Layer, field: &str) -> 
     match layer {
         Layer::Template => true,
         Layer::Route => matches!(field, "adjudicator_route" | "lens_retry"),
-        Layer::Launch => field != "lens_retry",
+        Layer::Launch => true,
         _ => false,
     }
 }

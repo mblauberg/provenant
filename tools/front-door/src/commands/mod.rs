@@ -156,11 +156,25 @@ pub(crate) fn rendered(status: u8) -> Result<Outcome, CommandError> {
 /// A path reached a verb whose module does not own its command variant. The
 /// mapping test in `workspace_policy` makes this unreachable in a release.
 pub(crate) fn mismatched() -> Result<Outcome, CommandError> {
-    Err(CommandError::new("INTERNAL", "the command registry dispatched a command to the wrong domain", None, vec![provenant_records::command_result::NextStep::condition("report this internal dispatch error; rerun the command")]))
+    Err(CommandError::new(
+        "INTERNAL",
+        "the command registry dispatched a command to the wrong domain",
+        None,
+        vec![provenant_records::command_result::NextStep::condition(
+            "report this internal dispatch error; rerun the command",
+        )],
+    ))
 }
 
 /// A batch contract may parse before its execution slice lands. Keep that
 /// state explicit at the command boundary instead of dispatching as success.
 pub(crate) fn not_implemented(path: &str) -> Result<Outcome, CommandError> {
-    Err(CommandError::new("CONTRACT_NOT_IMPLEMENTED", format!("`{path}` is declared but its execution path has not landed"), None, vec![provenant_records::command_result::NextStep::condition("continue after the command implementation is available")]))
+    Err(CommandError::new(
+        "CONTRACT_NOT_IMPLEMENTED",
+        format!("`{path}` is declared but its execution path has not landed"),
+        None,
+        vec![provenant_records::command_result::NextStep::condition(
+            "continue after the command implementation is available",
+        )],
+    ))
 }

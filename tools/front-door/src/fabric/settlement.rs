@@ -536,7 +536,9 @@ pub(crate) fn settle_owned_worktree(
                     provenant_records::warning::GC_SCHEDULE_FAILED,
                 ),
             )
-            .next_step(provenant_records::command_result::NextStep::condition("the next gc sweep collects the worktree")),
+            .next_step(provenant_records::command_result::NextStep::condition(
+                "the next gc sweep collects the worktree",
+            )),
         );
     }
     Ok(())

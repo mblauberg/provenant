@@ -96,10 +96,17 @@ fn run(inv: &Call) -> Result<Outcome, CommandError> {
                         let mut result =
                             CommandResult::new(inv.leaf, Outcome::Refused, serde_json::Value::Null);
                         let projection = kind.map(|kind| kind.diagnostic());
-                        let mut error = CommandError::new(kind.map_or("ACCOUNT", |kind| kind.code()), message, None, vec![provenant_records::command_result::NextStep::condition(projection
-                                .as_ref()
-                                .and_then(|diagnostic| diagnostic.next.as_deref())
-                                .unwrap_or("run `provenant accounts sync` and retry"))]);
+                        let mut error = CommandError::new(
+                            kind.map_or("ACCOUNT", |kind| kind.code()),
+                            message,
+                            None,
+                            vec![provenant_records::command_result::NextStep::condition(
+                                projection
+                                    .as_ref()
+                                    .and_then(|diagnostic| diagnostic.next.as_deref())
+                                    .unwrap_or("run `provenant accounts sync` and retry"),
+                            )],
+                        );
                         error.set_diagnostic(projection.as_ref().map(Into::into));
                         result.error = Some(error);
                         provenant_cli::run::Reply {

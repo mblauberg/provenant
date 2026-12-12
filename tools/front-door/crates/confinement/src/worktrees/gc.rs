@@ -448,7 +448,9 @@ impl LocalRetirementScope {
                         format!("forge context unavailable ({cause}); no branch will be retired"),
                         provenant_records::warning::detected_source(FORGE_CONTEXT_UNRESOLVED),
                     )
-                    .next_step(provenant_records::command_result::NextStep::condition(repair))
+                    .next_step(provenant_records::command_result::NextStep::condition(
+                        repair,
+                    ))
                     .once_per_change(),
                 );
                 return Ok(Self {

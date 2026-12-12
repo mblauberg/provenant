@@ -34,7 +34,9 @@ fn branch_behind_base_warning(
             layer: provenant_records::Layer::Detected,
             origin: Some(format!("git base {base}")),
         })
-        .next_step(provenant_records::command_result::NextStep::condition("merge the base into the branch before landing".to_owned())),
+        .next_step(provenant_records::command_result::NextStep::condition(
+            "merge the base into the branch before landing".to_owned(),
+        )),
     );
     message
 }

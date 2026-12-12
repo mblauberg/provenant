@@ -1326,7 +1326,14 @@ pub fn run(
                 ),
             };
             let mut out = CommandResult::new(command, status, data);
-            out.error = Some(CommandError::new(code, error.to_string(), None, vec![provenant_records::command_result::NextStep::condition(repair)]));
+            out.error = Some(CommandError::new(
+                code,
+                error.to_string(),
+                None,
+                vec![provenant_records::command_result::NextStep::condition(
+                    repair,
+                )],
+            ));
             out
         }
     };

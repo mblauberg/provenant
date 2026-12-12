@@ -140,34 +140,73 @@ pub(crate) fn run(numbers: Vec<u64>, no_lane: bool, globals: &Globals) -> u8 {
     let project = match roots::selected_project(globals.project.as_deref(), true) {
         Ok(project) => project,
         Err(error) => {
-            return fail("pr sync", Outcome::Error, "PR_SYNC", &error.to_string(), provenant_records::command_result::NextStep::condition(crate::REPAIR_ROOT), globals);
+            return fail(
+                "pr sync",
+                Outcome::Error,
+                "PR_SYNC",
+                &error.to_string(),
+                provenant_records::command_result::NextStep::condition(crate::REPAIR_ROOT),
+                globals,
+            );
         }
     };
     let resolved =
         match roots::resolve(globals, roots::Workspace::Project, roots::Product::Optional) {
             Ok(resolved) => resolved,
             Err(error) => {
-                return fail("pr sync", Outcome::Error, "PR_SYNC", &error.to_string(), provenant_records::command_result::NextStep::condition(crate::REPAIR_ROOT), globals);
+                return fail(
+                    "pr sync",
+                    Outcome::Error,
+                    "PR_SYNC",
+                    &error.to_string(),
+                    provenant_records::command_result::NextStep::condition(crate::REPAIR_ROOT),
+                    globals,
+                );
             }
         };
     let request = Request::within(Duration::from_secs(60));
     let (project_id, layout_root) = match bound_project(&resolved, &project) {
         Ok(binding) => binding,
         Err(error) => {
-            return fail("pr sync", Outcome::Error, "PR_SYNC", &error.to_string(), provenant_records::command_result::NextStep::condition("register this project's binding, then rerun `provenant pr sync`"), globals);
+            return fail(
+                "pr sync",
+                Outcome::Error,
+                "PR_SYNC",
+                &error.to_string(),
+                provenant_records::command_result::NextStep::condition(
+                    "register this project's binding, then rerun `provenant pr sync`",
+                ),
+                globals,
+            );
         }
     };
     let repository =
         match super::status::wait_repository(resolved.roots.state.as_path(), &project, &request) {
             Ok(repository) => repository,
             Err(error) => {
-                return fail("pr sync", Outcome::Error, "PR_SYNC", &error.to_string(), provenant_records::command_result::NextStep::condition("wait for the repository state to settle, then rerun `provenant pr sync`"), globals);
+                return fail(
+                    "pr sync",
+                    Outcome::Error,
+                    "PR_SYNC",
+                    &error.to_string(),
+                    provenant_records::command_result::NextStep::condition(
+                        "wait for the repository state to settle, then rerun `provenant pr sync`",
+                    ),
+                    globals,
+                );
             }
         };
     let mut git = match super::git::Git::new(resolved.roots.state.as_path()) {
         Ok(git) => git,
         Err(error) => {
-            return fail("pr sync", Outcome::Error, "PR_SYNC", &error.to_string(), provenant_records::command_result::NextStep::condition(crate::REPAIR_IO), globals);
+            return fail(
+                "pr sync",
+                Outcome::Error,
+                "PR_SYNC",
+                &error.to_string(),
+                provenant_records::command_result::NextStep::condition(crate::REPAIR_IO),
+                globals,
+            );
         }
     };
     let mut results = Vec::new();
@@ -210,7 +249,14 @@ pub(crate) fn run(numbers: Vec<u64>, no_lane: bool, globals: &Globals) -> u8 {
     };
     let mut report = CommandResult::new("pr sync", outcome, serde_json::json!({"pulls": results}));
     if !errors.is_empty() {
-        report.error = Some(provenant_records::CommandError::new("PR_SYNC", errors.join("; "), None, vec![provenant_records::command_result::NextStep::condition("resolve the reported per-PR sync errors and rerun `provenant pr sync`")]));
+        report.error = Some(provenant_records::CommandError::new(
+            "PR_SYNC",
+            errors.join("; "),
+            None,
+            vec![provenant_records::command_result::NextStep::condition(
+                "resolve the reported per-PR sync errors and rerun `provenant pr sync`",
+            )],
+        ));
     }
     emit(&report, globals, &lines, true)
 }

@@ -777,7 +777,16 @@ pub(crate) fn run(args: Providers, globals: &Globals, workers: &'static dyn Work
         })
     })();
     match result {
-        Err(error) => crate::fail("check providers", Outcome::Invalid, "PROVIDER_CHECK", &error.to_string(), provenant_records::command_result::NextStep::condition("correct the reported provider configuration and rerun `provenant check providers`"), globals),
+        Err(error) => crate::fail(
+            "check providers",
+            Outcome::Invalid,
+            "PROVIDER_CHECK",
+            &error.to_string(),
+            provenant_records::command_result::NextStep::condition(
+                "correct the reported provider configuration and rerun `provenant check providers`",
+            ),
+            globals,
+        ),
         Ok(report) => {
             let exit = report.exit();
             let mut human = format!(

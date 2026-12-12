@@ -492,7 +492,16 @@ pub fn run(chair: Chair, globals: &Globals) -> u8 {
             );
             crate::emit(&result, globals, &human, dry_run)
         }
-        Err(error) => crate::fail("chair switch", Outcome::Refused, "CHAIR_SWITCH", &error.to_string(), provenant_records::command_result::NextStep::condition("resolve the reported switch condition, then rerun `provenant chair switch`"), globals),
+        Err(error) => crate::fail(
+            "chair switch",
+            Outcome::Refused,
+            "CHAIR_SWITCH",
+            &error.to_string(),
+            provenant_records::command_result::NextStep::condition(
+                "resolve the reported switch condition, then rerun `provenant chair switch`",
+            ),
+            globals,
+        ),
     }
 }
 #[derive(Deserialize, Serialize)]
@@ -692,20 +701,45 @@ fn summary_run(command: ChairSummary, globals: &Globals) -> u8 {
                     Outcome::Refused,
                     json!({"current_revision": current_revision}),
                 );
-                result.error = Some(provenant_records::CommandError::new("SUMMARY_STALE", error.to_string(), None, vec![provenant_records::command_result::NextStep::condition("reread with `provenant chair summary show` and reapply the intended change")]));
+                result.error = Some(provenant_records::CommandError::new(
+                    "SUMMARY_STALE",
+                    error.to_string(),
+                    None,
+                    vec![provenant_records::command_result::NextStep::condition(
+                        "reread with `provenant chair summary show` and reapply the intended change",
+                    )],
+                ));
                 crate::emit(&result, globals, "", false)
             } else if matches!(
                 error.downcast_ref::<SessionError>(),
                 Some(SessionError::MissingCheckpoint { .. })
             ) {
-                crate::fail(path, Outcome::Failed, "MISSING", &error.to_string(), provenant_records::command_result::NextStep::condition("run `provenant chair summary update` to create the checkpoint, then retry"), globals)
+                crate::fail(
+                    path,
+                    Outcome::Failed,
+                    "MISSING",
+                    &error.to_string(),
+                    provenant_records::command_result::NextStep::condition(
+                        "run `provenant chair summary update` to create the checkpoint, then retry",
+                    ),
+                    globals,
+                )
             } else if matches!(
                 error.downcast_ref::<SessionError>(),
                 Some(SessionError::DiscoveryIdentity)
             ) {
                 // The same code `workflow session` and the handoff use for a
                 // session owned by another identity.
-                crate::fail(path, Outcome::Refused, "IDENTITY", &error.to_string(), provenant_records::command_result::NextStep::condition("run the command as the identity that owns this session, then retry"), globals)
+                crate::fail(
+                    path,
+                    Outcome::Refused,
+                    "IDENTITY",
+                    &error.to_string(),
+                    provenant_records::command_result::NextStep::condition(
+                        "run the command as the identity that owns this session, then retry",
+                    ),
+                    globals,
+                )
             } else if matches!(
                 error.downcast_ref::<SessionError>(),
                 Some(
@@ -714,9 +748,27 @@ fn summary_run(command: ChairSummary, globals: &Globals) -> u8 {
                         | SessionError::Summary(_)
                 )
             ) {
-                crate::fail(path, Outcome::Invalid, "INVALID", &error.to_string(), provenant_records::command_result::NextStep::condition("narrow the summary input and rerun `provenant chair summary update`"), globals)
+                crate::fail(
+                    path,
+                    Outcome::Invalid,
+                    "INVALID",
+                    &error.to_string(),
+                    provenant_records::command_result::NextStep::condition(
+                        "narrow the summary input and rerun `provenant chair summary update`",
+                    ),
+                    globals,
+                )
             } else {
-                crate::fail(path, Outcome::Refused, "CHAIR_SUMMARY", &error.to_string(), provenant_records::command_result::NextStep::condition("correct the reported condition and rerun `provenant chair summary update`"), globals)
+                crate::fail(
+                    path,
+                    Outcome::Refused,
+                    "CHAIR_SUMMARY",
+                    &error.to_string(),
+                    provenant_records::command_result::NextStep::condition(
+                        "correct the reported condition and rerun `provenant chair summary update`",
+                    ),
+                    globals,
+                )
             }
         }
     }
@@ -886,7 +938,16 @@ fn log_run(command: ChairLog, globals: &Globals) -> u8 {
                     _ => "CHAIR_LOG",
                 }
             };
-            crate::fail(path, Outcome::Refused, code, &error.to_string(), provenant_records::command_result::NextStep::condition("correct the reported log condition, then rerun the chair log command"), globals)
+            crate::fail(
+                path,
+                Outcome::Refused,
+                code,
+                &error.to_string(),
+                provenant_records::command_result::NextStep::condition(
+                    "correct the reported log condition, then rerun the chair log command",
+                ),
+                globals,
+            )
         }
     }
 }

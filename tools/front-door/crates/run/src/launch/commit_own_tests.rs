@@ -65,7 +65,14 @@ impl Fixture {
     ) -> std::result::Result<OwnCommit, Box<CommandError>> {
         let env = test_env();
         let executor = SystemExecutor::new(4).map_err(|e| {
-            Box::new(CommandError::new("EXECUTOR", "executor unavailable", None, vec![provenant_records::command_result::NextStep::condition(e.to_string())]))
+            Box::new(CommandError::new(
+                "EXECUTOR",
+                "executor unavailable",
+                None,
+                vec![provenant_records::command_result::NextStep::condition(
+                    e.to_string(),
+                )],
+            ))
         })?;
         let cancel = CancelToken::new();
         commit_own_paths(OwnCommitRequest {

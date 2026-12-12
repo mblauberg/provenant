@@ -525,7 +525,16 @@ pub(crate) fn gc_worker(globals: &Globals, workers: &dyn WorkerObserver) -> u8 {
     })();
     match result {
         Ok(()) => 0,
-        Err(error) => crate::fail("internal tick-gc", Outcome::Error, "tick_gc", &error.to_string(), provenant_records::command_result::NextStep::condition("resolve the reported GC error and rerun `provenant tick`"), globals),
+        Err(error) => crate::fail(
+            "internal tick-gc",
+            Outcome::Error,
+            "tick_gc",
+            &error.to_string(),
+            provenant_records::command_result::NextStep::condition(
+                "resolve the reported GC error and rerun `provenant tick`",
+            ),
+            globals,
+        ),
     }
 }
 
@@ -1183,7 +1192,16 @@ pub(crate) fn run_selected(
                 Some(&summary),
             )
         }
-        Err(error) => crate::fail("tick", Outcome::Error, "tick", &error.to_string(), provenant_records::command_result::NextStep::condition("correct the reported tick error and rerun `provenant tick`"), globals),
+        Err(error) => crate::fail(
+            "tick",
+            Outcome::Error,
+            "tick",
+            &error.to_string(),
+            provenant_records::command_result::NextStep::condition(
+                "correct the reported tick error and rerun `provenant tick`",
+            ),
+            globals,
+        ),
     }
 }
 

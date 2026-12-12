@@ -543,8 +543,14 @@ fn peer_upgrade_pending_keeps_its_code_through_the_cli_projection() {
     let (outcome, kind) = super::facade_outcome(&error);
     assert_eq!(outcome, provenant_records::Outcome::Unavailable);
     assert_eq!(kind.code(), "PEER_UPGRADE_PENDING");
-    let projected =
-        provenant_records::CommandError::new(kind.code(), error.to_string(), None, vec![provenant_records::command_result::NextStep::condition("retry")]);
+    let projected = provenant_records::CommandError::new(
+        kind.code(),
+        error.to_string(),
+        None,
+        vec![provenant_records::command_result::NextStep::condition(
+            "retry",
+        )],
+    );
     assert!(matches!(
         projected.class,
         provenant_records::command_result::ErrorClass::Transient { .. }

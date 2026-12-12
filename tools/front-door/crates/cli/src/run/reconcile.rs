@@ -68,7 +68,14 @@ pub(super) fn reconcile_reply(outcome: Result<(Value, String), Fail>, fenced: bo
     let mut out = reply("reconcile", outcome);
     if fenced && out.result.status == Status::Ok {
         out.result.status = Status::Failed;
-        out.result.error = Some(CommandError::new("RECONCILE_INCOMPLETE", out.human.trim().to_owned(), None, vec![provenant_records::command_result::NextStep::condition("Inspect the reported custody or settlement reason, then rerun `provenant reconcile NAME`.")]));
+        out.result.error = Some(CommandError::new(
+            "RECONCILE_INCOMPLETE",
+            out.human.trim().to_owned(),
+            None,
+            vec![provenant_records::command_result::NextStep::condition(
+                "Inspect the reported custody or settlement reason, then rerun `provenant reconcile NAME`.",
+            )],
+        ));
     }
     out
 }

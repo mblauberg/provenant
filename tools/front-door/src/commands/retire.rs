@@ -98,7 +98,16 @@ fn run(inv: &Call) -> Result<Outcome, CommandError> {
                     &human,
                     true,
                 ),
-                Err(error) => crate::fail("retire", Outcome::Error, "RETIRE", &error.to_string(), provenant_records::command_result::NextStep::condition("resolve the reported condition, then rerun the command"), globals),
+                Err(error) => crate::fail(
+                    "retire",
+                    Outcome::Error,
+                    "RETIRE",
+                    &error.to_string(),
+                    provenant_records::command_result::NextStep::condition(
+                        "resolve the reported condition, then rerun the command",
+                    ),
+                    globals,
+                ),
             }
         }
         _ => return crate::commands::mismatched(),

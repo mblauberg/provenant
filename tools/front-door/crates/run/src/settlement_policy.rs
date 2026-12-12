@@ -136,7 +136,9 @@ fn resolve_key(
                 candidate.source,
             )
             .subject(name)
-            .next_step(provenant_records::command_result::NextStep::condition(format!("set {name} to one of {}", key.values().join(", ")))),
+            .next_step(provenant_records::command_result::NextStep::condition(
+                format!("set {name} to one of {}", key.values().join(", ")),
+            )),
         );
     }
     let resolved = SETTLEMENT_PRECEDENCE.merge_over_default(default, valid);

@@ -184,19 +184,28 @@ pub(crate) fn run(
             let code = error
                 .downcast_ref::<super::wait::Failure>()
                 .map_or("LAND_POLICY", |failure| failure.code);
-            crate::fail("land", if unavailable {
+            crate::fail(
+                "land",
+                if unavailable {
                     provenant_records::Outcome::Unavailable
                 } else {
                     provenant_records::Outcome::Refused
-                }, if unavailable {
+                },
+                if unavailable {
                     "LAND_PORT_UNAVAILABLE"
                 } else {
                     code
-                }, &error.to_string(), provenant_records::command_result::NextStep::condition(landing_repair(if unavailable {
-                    "LAND_PORT_UNAVAILABLE"
-                } else {
-                    code
-                })), globals)
+                },
+                &error.to_string(),
+                provenant_records::command_result::NextStep::condition(landing_repair(
+                    if unavailable {
+                        "LAND_PORT_UNAVAILABLE"
+                    } else {
+                        code
+                    },
+                )),
+                globals,
+            )
         }
     }
 }
@@ -325,7 +334,14 @@ fn batch_response(
     }
     let mut response = CommandResult::new("land", status, value);
     if let Some(error) = failure {
-        response.error = Some(CommandError::new(code, error.to_string(), cause, vec![provenant_records::command_result::NextStep::condition(&repair)]));
+        response.error = Some(CommandError::new(
+            code,
+            error.to_string(),
+            cause,
+            vec![provenant_records::command_result::NextStep::condition(
+                &repair,
+            )],
+        ));
     }
     response
 }

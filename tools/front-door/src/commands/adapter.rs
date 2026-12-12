@@ -104,7 +104,14 @@ fn run(inv: &Call) -> Result<Outcome, CommandError> {
                     &human,
                     true,
                 ),
-                Err(error) => crate::fail("adapter capabilities", Outcome::Error, "ADAPTER_CAPABILITIES", &error.to_string(), provenant_records::command_result::NextStep::condition(crate::REPAIR_ROOT), globals),
+                Err(error) => crate::fail(
+                    "adapter capabilities",
+                    Outcome::Error,
+                    "ADAPTER_CAPABILITIES",
+                    &error.to_string(),
+                    provenant_records::command_result::NextStep::condition(crate::REPAIR_ROOT),
+                    globals,
+                ),
             }
         }
         _ => return crate::commands::mismatched(),

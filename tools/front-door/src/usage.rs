@@ -49,7 +49,14 @@ fn inventory() -> Vec<(String, String)> {
 
 pub fn run(stats: &Stats, globals: &Globals) -> u8 {
     let Ok(resolved) = roots::resolve(globals, Workspace::Directory, Product::Optional) else {
-        return crate::fail("telemetry stats", Outcome::Error, "ROOT", "cannot resolve usage state root", provenant_records::command_result::NextStep::condition(crate::REPAIR_ROOT), globals);
+        return crate::fail(
+            "telemetry stats",
+            Outcome::Error,
+            "ROOT",
+            "cannot resolve usage state root",
+            provenant_records::command_result::NextStep::condition(crate::REPAIR_ROOT),
+            globals,
+        );
     };
     match usage::report(&resolved.roots, inventory(), stats.since, stats.until) {
         Ok(data) => {
@@ -71,7 +78,16 @@ pub fn run(stats: &Stats, globals: &Globals) -> u8 {
                 true,
             )
         }
-        Err(error) => crate::fail("telemetry stats", Outcome::Error, "USAGE", &error.to_string(), provenant_records::command_result::NextStep::condition("check the reported usage store error, then rerun `provenant telemetry stats`"), globals),
+        Err(error) => crate::fail(
+            "telemetry stats",
+            Outcome::Error,
+            "USAGE",
+            &error.to_string(),
+            provenant_records::command_result::NextStep::condition(
+                "check the reported usage store error, then rerun `provenant telemetry stats`",
+            ),
+            globals,
+        ),
     }
 }
 
@@ -204,7 +220,14 @@ pub fn ingest_after_chair_hook(globals: &Globals) -> bool {
 
 pub fn ingest(cmd: &provenant_cli::Ingest, globals: &Globals) -> u8 {
     let Ok(resolved) = roots::resolve(globals, Workspace::Directory, Product::Optional) else {
-        return crate::fail("telemetry ingest", Outcome::Error, "ROOT", "cannot resolve the state root", provenant_records::command_result::NextStep::condition(crate::REPAIR_ROOT), globals);
+        return crate::fail(
+            "telemetry ingest",
+            Outcome::Error,
+            "ROOT",
+            "cannot resolve the state root",
+            provenant_records::command_result::NextStep::condition(crate::REPAIR_ROOT),
+            globals,
+        );
     };
     match ingest_native(
         &resolved.roots,
@@ -236,7 +259,16 @@ pub fn ingest(cmd: &provenant_cli::Ingest, globals: &Globals) -> u8 {
                 false,
             )
         }
-        Err(message) => crate::fail("telemetry ingest", Outcome::Error, "INGEST", &message, provenant_records::command_result::NextStep::condition("check the reported transcript or store error, then rerun `provenant telemetry ingest`"), globals),
+        Err(message) => crate::fail(
+            "telemetry ingest",
+            Outcome::Error,
+            "INGEST",
+            &message,
+            provenant_records::command_result::NextStep::condition(
+                "check the reported transcript or store error, then rerun `provenant telemetry ingest`",
+            ),
+            globals,
+        ),
     }
 }
 
@@ -324,7 +356,16 @@ pub fn native(cmd: provenant_cli::Native, globals: &Globals) -> u8 {
             "recorded\n",
             false,
         ),
-        Err(error) => crate::fail(action, Outcome::Error, "NATIVE_ATTEMPT", &error, provenant_records::command_result::NextStep::condition("correct the reported native attempt condition, then retry the hook"), globals),
+        Err(error) => crate::fail(
+            action,
+            Outcome::Error,
+            "NATIVE_ATTEMPT",
+            &error,
+            provenant_records::command_result::NextStep::condition(
+                "correct the reported native attempt condition, then retry the hook",
+            ),
+            globals,
+        ),
     }
 }
 

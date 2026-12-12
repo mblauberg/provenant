@@ -57,7 +57,16 @@ pub(crate) fn route(
     workers: &'static dyn WorkerObserver,
 ) -> u8 {
     let Some((verb, common, input)) = read_request(command, globals) else {
-        return crate::fail("host read", Outcome::Invalid, "HOST_READ", "this command has no host-read action", provenant_records::command_result::NextStep::condition("select status, output, result or events"), globals);
+        return crate::fail(
+            "host read",
+            Outcome::Invalid,
+            "HOST_READ",
+            "this command has no host-read action",
+            provenant_records::command_result::NextStep::condition(
+                "select status, output, result or events",
+            ),
+            globals,
+        );
     };
 
     let resolved = match crate::roots::resolve(
@@ -67,7 +76,14 @@ pub(crate) fn route(
     ) {
         Ok(resolved) => resolved,
         Err(error) => {
-            return crate::fail(verb, Outcome::Error, "HOST_READ", &error.to_string(), provenant_records::command_result::NextStep::condition(crate::REPAIR_IO), globals);
+            return crate::fail(
+                verb,
+                Outcome::Error,
+                "HOST_READ",
+                &error.to_string(),
+                provenant_records::command_result::NextStep::condition(crate::REPAIR_IO),
+                globals,
+            );
         }
     };
     let context = match provenant_cli::fabric::Context::open_read_only(
@@ -77,7 +93,14 @@ pub(crate) fn route(
     ) {
         Ok(context) => context,
         Err(error) => {
-            return crate::fail(verb, Outcome::Error, "HOST_READ", &error.to_string(), provenant_records::command_result::NextStep::condition(crate::REPAIR_IO), globals);
+            return crate::fail(
+                verb,
+                Outcome::Error,
+                "HOST_READ",
+                &error.to_string(),
+                provenant_records::command_result::NextStep::condition(crate::REPAIR_IO),
+                globals,
+            );
         }
     };
     let hosts = match crate::fabric::peer::selected_hosts(
@@ -87,7 +110,16 @@ pub(crate) fn route(
     ) {
         Ok(hosts) => hosts,
         Err(error) => {
-            return crate::fail(verb, Outcome::Invalid, "HOST", &error, provenant_records::command_result::NextStep::condition("check the configured peer host name"), globals);
+            return crate::fail(
+                verb,
+                Outcome::Invalid,
+                "HOST",
+                &error,
+                provenant_records::command_result::NextStep::condition(
+                    "check the configured peer host name",
+                ),
+                globals,
+            );
         }
     };
     let clock = provenant_os::clock::SystemClock::new();
@@ -95,13 +127,27 @@ pub(crate) fn route(
     let budget = match provenant_core::WaitBudget::cli(clock.mono_now(), seconds) {
         Ok(budget) => budget,
         Err(error) => {
-            return crate::fail(verb, Outcome::Invalid, "TIMEOUT", &error.to_string(), provenant_records::command_result::NextStep::condition("pass a shorter --timeout"), globals);
+            return crate::fail(
+                verb,
+                Outcome::Invalid,
+                "TIMEOUT",
+                &error.to_string(),
+                provenant_records::command_result::NextStep::condition("pass a shorter --timeout"),
+                globals,
+            );
         }
     };
     let executor = match provenant_os::exec::SystemExecutor::new(8) {
         Ok(executor) => executor,
         Err(error) => {
-            return crate::fail(verb, Outcome::Error, "HOST_READ", &error.to_string(), provenant_records::command_result::NextStep::condition(crate::REPAIR_IO), globals);
+            return crate::fail(
+                verb,
+                Outcome::Error,
+                "HOST_READ",
+                &error.to_string(),
+                provenant_records::command_result::NextStep::condition(crate::REPAIR_IO),
+                globals,
+            );
         }
     };
     let cancel = provenant_core::CancelToken::new();
@@ -116,7 +162,14 @@ pub(crate) fn route(
         match provenant_cli::fabric::current_chair(&context) {
             Ok(chair) => Some(chair),
             Err(error) => {
-                return crate::fail(verb, Outcome::Error, "HOST_READ", &error.to_string(), provenant_records::command_result::NextStep::condition(crate::REPAIR_IO), globals);
+                return crate::fail(
+                    verb,
+                    Outcome::Error,
+                    "HOST_READ",
+                    &error.to_string(),
+                    provenant_records::command_result::NextStep::condition(crate::REPAIR_IO),
+                    globals,
+                );
             }
         }
     } else {
@@ -198,7 +251,16 @@ pub(crate) fn route(
         match write_aggregate_output(&mut readings, to) {
             Ok(()) => {}
             Err(error) => {
-                return crate::fail(verb, Outcome::Error, "OUTPUT_WRITE", &error.to_string(), provenant_records::command_result::NextStep::condition("check the output path and try again"), globals);
+                return crate::fail(
+                    verb,
+                    Outcome::Error,
+                    "OUTPUT_WRITE",
+                    &error.to_string(),
+                    provenant_records::command_result::NextStep::condition(
+                        "check the output path and try again",
+                    ),
+                    globals,
+                );
             }
         }
     }

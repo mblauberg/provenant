@@ -117,7 +117,14 @@ fn control(
             &resolved.home,
             &resolved.project,
         ),
-        Err(error) => fail(path, Outcome::Error, "ROOT", &error.to_string(), provenant_records::command_result::NextStep::condition(REPAIR_ROOT), globals),
+        Err(error) => fail(
+            path,
+            Outcome::Error,
+            "ROOT",
+            &error.to_string(),
+            provenant_records::command_result::NextStep::condition(REPAIR_ROOT),
+            globals,
+        ),
     }
 }
 /// Accounts by adapter, then the registered rows; none needs action.
@@ -202,7 +209,17 @@ fn fail_with_cause(
     next: provenant_records::command_result::NextStep,
     globals: &provenant_cli::Globals,
 ) -> u8 {
-    fail_with_cause_with_writers(command, status, code, message, cause, next, globals, &mut io::stdout().lock(), &mut io::stderr().lock())
+    fail_with_cause_with_writers(
+        command,
+        status,
+        code,
+        message,
+        cause,
+        next,
+        globals,
+        &mut io::stdout().lock(),
+        &mut io::stderr().lock(),
+    )
 }
 
 /// The testable seam for `fail_with_cause`: the same refusal, emitted to the
@@ -345,7 +362,14 @@ fn run_edge_emitting(
                 roots::RootError::Checkout | roots::RootError::State(_) => Outcome::Invalid,
                 _ => Outcome::Error,
             };
-            fail(leaf, status, "ROOT", &error.to_string(), provenant_records::command_result::NextStep::condition(REPAIR_ROOT), globals)
+            fail(
+                leaf,
+                status,
+                "ROOT",
+                &error.to_string(),
+                provenant_records::command_result::NextStep::condition(REPAIR_ROOT),
+                globals,
+            )
         }
     }
 }
@@ -509,7 +533,14 @@ fn sync_registered_account(
         }
         Err(message) => {
             reply.result.status = Outcome::Error;
-            reply.result.error = Some(CommandError::new("ACCOUNT_SYNC", format!("account registered, but syncing managed content failed: {message}"), None, vec![provenant_records::command_result::NextStep::condition("resolve the failure, then run `provenant accounts sync`")]));
+            reply.result.error = Some(CommandError::new(
+                "ACCOUNT_SYNC",
+                format!("account registered, but syncing managed content failed: {message}"),
+                None,
+                vec![provenant_records::command_result::NextStep::condition(
+                    "resolve the failure, then run `provenant accounts sync`",
+                )],
+            ));
         }
     }
 }
@@ -1182,15 +1213,29 @@ fn config_command(command: &str, action: ConfigAction, globals: &provenant_cli::
             if code == provenant_config::shared_settings::NEVER_SYNCED_CODE {
                 let projection = provenant_config::shared_settings::never_synced_diagnostic();
                 let mut result = CommandResult::new(command, status, ());
-                let mut error = CommandError::new(projection.code.clone(), error.to_string(), projection.detail.as_deref(), vec![provenant_records::command_result::NextStep::condition(projection
-                        .next
-                        .as_deref()
-                        .unwrap_or("run `provenant accounts sync`"))]);
+                let mut error = CommandError::new(
+                    projection.code.clone(),
+                    error.to_string(),
+                    projection.detail.as_deref(),
+                    vec![provenant_records::command_result::NextStep::condition(
+                        projection
+                            .next
+                            .as_deref()
+                            .unwrap_or("run `provenant accounts sync`"),
+                    )],
+                );
                 error.set_diagnostic(Some((&projection).into()));
                 result.error = Some(error);
                 return emit(&result, globals, "", false);
             }
-            fail(command, status, code, &error.to_string(), provenant_records::command_result::NextStep::condition(REPAIR_CONFIG), globals)
+            fail(
+                command,
+                status,
+                code,
+                &error.to_string(),
+                provenant_records::command_result::NextStep::condition(REPAIR_CONFIG),
+                globals,
+            )
         }
     }
 }
@@ -1309,11 +1354,29 @@ fn supervise(descriptors: &[u64], globals: &provenant_cli::Globals, process: &dy
         match process.supervise(&descriptors, hooks) {
             Ok(()) => match fabric::advance_settled_graphs(&holder, process.workers()) {
                 Ok(()) => 0,
-                Err(error) => fail("internal supervise", Outcome::Error, "GRAPH_ADVANCE", &error.to_string(), provenant_records::command_result::NextStep::condition("run `provenant tick` after the reported cause is resolved"), globals),
+                Err(error) => fail(
+                    "internal supervise",
+                    Outcome::Error,
+                    "GRAPH_ADVANCE",
+                    &error.to_string(),
+                    provenant_records::command_result::NextStep::condition(
+                        "run `provenant tick` after the reported cause is resolved",
+                    ),
+                    globals,
+                ),
             },
             Err(error) => {
                 let (status, code) = error.outcome();
-                fail("internal supervise", status, code, &error.to_string(), provenant_records::command_result::NextStep::condition("rerun the command; if it persists, report its `--json` refusal"), globals)
+                fail(
+                    "internal supervise",
+                    status,
+                    code,
+                    &error.to_string(),
+                    provenant_records::command_result::NextStep::condition(
+                        "rerun the command; if it persists, report its `--json` refusal",
+                    ),
+                    globals,
+                )
             }
         }
     })
@@ -1347,7 +1410,14 @@ fn run(inv: provenant_cli::Invocation, process: &dyn Process) -> u8 {
     let in_lane = std::env::var_os(provenant_core::consumer_env::LANE_DEPTH)
         .is_some_and(|depth| depth != "0");
     if in_lane && let Some(repair) = mutating_quota_repair {
-        return fail(&inv.leaf, Outcome::Refused, "QUOTA_UNAVAILABLE_IN_LANE", "mutating quota commands are unavailable inside a lane; run them from the chair's session", provenant_records::command_result::NextStep::condition(repair), globals);
+        return fail(
+            &inv.leaf,
+            Outcome::Refused,
+            "QUOTA_UNAVAILABLE_IN_LANE",
+            "mutating quota commands are unavailable inside a lane; run them from the chair's session",
+            provenant_records::command_result::NextStep::condition(repair),
+            globals,
+        );
     }
     let session_save = matches!(
         command,
@@ -1374,7 +1444,14 @@ fn run(inv: provenant_cli::Invocation, process: &dyn Process) -> u8 {
                 }
                 state_handoff::PlanError::Io(_) => (Outcome::Error, "STATE_COPY"),
             };
-            return fail(&inv.leaf, status, code, &error.to_string(), provenant_records::command_result::NextStep::condition(REPAIR_ROOT), globals);
+            return fail(
+                &inv.leaf,
+                status,
+                code,
+                &error.to_string(),
+                provenant_records::command_result::NextStep::condition(REPAIR_ROOT),
+                globals,
+            );
         }
     }
     if let Err(error) = roots::validate_globals(globals, session_save) {
@@ -1392,18 +1469,45 @@ fn run(inv: provenant_cli::Invocation, process: &dyn Process) -> u8 {
         if matches!(error, roots::RootError::Home) && inv.leaf == "install" {
             return install::home_error(&inv.leaf, &error.to_string(), globals);
         }
-        return fail(&inv.leaf, status, code, &error.to_string(), provenant_records::command_result::NextStep::condition(REPAIR_ROOT), globals);
+        return fail(
+            &inv.leaf,
+            status,
+            code,
+            &error.to_string(),
+            provenant_records::command_result::NextStep::condition(REPAIR_ROOT),
+            globals,
+        );
     }
     let Some(verb) = commands::find(&inv.leaf) else {
-        return fail(&inv.leaf, Outcome::Error, "INTERNAL", "the parsed command has no registry verb", provenant_records::command_result::NextStep::condition("report this internal dispatch error; rerun the command"), globals);
+        return fail(
+            &inv.leaf,
+            Outcome::Error,
+            "INTERNAL",
+            "the parsed command has no registry verb",
+            provenant_records::command_result::NextStep::condition(
+                "report this internal dispatch error; rerun the command",
+            ),
+            globals,
+        );
     };
-    let mut common = command.resolve_common(Duration::from_secs(verb_default_timeout(&inv.leaf)));
+    let mut common = command.resolve_common(Duration::from_secs(verb_default_timeout(
+        &inv.leaf, globals,
+    )));
     if inv.leaf == "run"
         && common
             .as_ref()
             .is_some_and(|common| invalid_run_target(&common.target))
     {
-        return fail("run", Outcome::Invalid, "INVALID_HOST_SELECTION", "run requires exactly one host", provenant_records::command_result::NextStep::condition("select one host with `--host NAME` or omit `--host`"), globals);
+        return fail(
+            "run",
+            Outcome::Invalid,
+            "INVALID_HOST_SELECTION",
+            "run requires exactly one host",
+            provenant_records::command_result::NextStep::condition(
+                "select one host with `--host NAME` or omit `--host`",
+            ),
+            globals,
+        );
     }
     if let Some(resolved_common) = common.as_mut()
         && let Ok(resolved) = roots::resolve(
@@ -1524,13 +1628,13 @@ mod session_warning_tests {
 
 /// Declared per-verb budget defaults from docs/specs/agent-native.md#34-consistent-verbs-and-flags.
 /// `wait` resolves its own default from `domains.wait.timeout_seconds` in its handler.
-fn verb_default_timeout(leaf: &str) -> u64 {
+fn verb_default_timeout(leaf: &str, globals: &provenant_cli::Globals) -> u64 {
     match leaf {
         "status" | "output" | "result" | "events" | "wait" => 30,
         "gc" => 300,
-        "ci" | "ci failures" | "ci patch" => 120,
         "run" => 1_800,
         "upgrade" => 1_200,
+        _ if leaf == "ci" || leaf.starts_with("ci ") => ci::timeout_default(globals),
         _ => 30,
     }
 }
@@ -1726,7 +1830,16 @@ pub fn dispatch(
                     true,
                 )
             }
-            Err(error) => fail("version", Outcome::Error, "IDENTITY", &error.to_string(), provenant_records::command_result::NextStep::condition("report this identity error; rerun `provenant --version`"), &globals),
+            Err(error) => fail(
+                "version",
+                Outcome::Error,
+                "IDENTITY",
+                &error.to_string(),
+                provenant_records::command_result::NextStep::condition(
+                    "report this identity error; rerun `provenant --version`",
+                ),
+                &globals,
+            ),
         },
     };
     if let Some(resolved) = usage_roots {

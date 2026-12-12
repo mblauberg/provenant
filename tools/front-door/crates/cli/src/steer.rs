@@ -277,7 +277,14 @@ pub fn deliver_steer(
 pub fn unsupported_control_error(
     receipt: &provenant_records::control::ControlReceipt,
 ) -> CommandError {
-    CommandError::new(provenant_records::control::CONTROL_UNSUPPORTED, receipt.refusal_message(), None, vec![provenant_records::command_result::NextStep::condition(provenant_records::control::CONTROL_UNSUPPORTED_REPAIR)])
+    CommandError::new(
+        provenant_records::control::CONTROL_UNSUPPORTED,
+        receipt.refusal_message(),
+        None,
+        vec![provenant_records::command_result::NextStep::condition(
+            provenant_records::control::CONTROL_UNSUPPORTED_REPAIR,
+        )],
+    )
 }
 
 /// The `HOST/ATTEMPT` reference of the resolved attempt while it is live.
@@ -465,7 +472,14 @@ pub fn run(
                 _ => "Inspect the reported error, resolve its cause, then retry the command.".into(),
             };
             let mut result = CommandResult::new(path, status, None);
-            result.error = Some(CommandError::new(code, error.to_string(), cause.as_deref(), vec![provenant_records::command_result::NextStep::condition(repair)]));
+            result.error = Some(CommandError::new(
+                code,
+                error.to_string(),
+                cause.as_deref(),
+                vec![provenant_records::command_result::NextStep::condition(
+                    repair,
+                )],
+            ));
             result
         }
     };

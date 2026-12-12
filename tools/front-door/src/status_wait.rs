@@ -1751,7 +1751,16 @@ fn emit_child_wait(
         summary_lines.join(", ")
     };
     if let Some(error) = write_error {
-        return crate::fail("wait", Outcome::Error, "IO", &error.to_string(), provenant_records::command_result::NextStep::condition("check the reported output path and its permissions, then rerun `provenant wait`"), globals);
+        return crate::fail(
+            "wait",
+            Outcome::Error,
+            "IO",
+            &error.to_string(),
+            provenant_records::command_result::NextStep::condition(
+                "check the reported output path and its permissions, then rerun `provenant wait`",
+            ),
+            globals,
+        );
     }
     let outcome = child_wait_outcome(children, mode, settled_order);
     let summary =
@@ -1779,9 +1788,27 @@ fn preflight_error(
     globals: &Globals,
 ) -> u8 {
     if cancel.is_cancelled() {
-        crate::fail("wait", Outcome::Cancelled, "CANCELLED", "wait cancelled; the work continues", provenant_records::command_result::NextStep::condition("run `provenant status` to see the work, then rerun `provenant wait` to resume observing"), globals)
+        crate::fail(
+            "wait",
+            Outcome::Cancelled,
+            "CANCELLED",
+            "wait cancelled; the work continues",
+            provenant_records::command_result::NextStep::condition(
+                "run `provenant status` to see the work, then rerun `provenant wait` to resume observing",
+            ),
+            globals,
+        )
     } else if Instant::now() >= deadline {
-        crate::fail("wait", Outcome::Timeout, "TIMEOUT", "wait timed out; the work continues", provenant_records::command_result::NextStep::condition("rerun `provenant wait` with a longer `--timeout`, or check `provenant status`; the work continues"), globals)
+        crate::fail(
+            "wait",
+            Outcome::Timeout,
+            "TIMEOUT",
+            "wait timed out; the work continues",
+            provenant_records::command_result::NextStep::condition(
+                "rerun `provenant wait` with a longer `--timeout`, or check `provenant status`; the work continues",
+            ),
+            globals,
+        )
     } else {
         crate::fabric::command_fail("wait", error, globals)
     }
@@ -1797,13 +1824,31 @@ pub(crate) fn run(
     let resolved = match crate::roots::resolve(globals, Workspace::Project, Product::Required) {
         Ok(resolved) => resolved,
         Err(error) => {
-            return crate::fail("wait", Outcome::Error, "ROOT", &error.to_string(), provenant_records::command_result::NextStep::condition("run from a project checkout or pass `--project PATH`"), globals);
+            return crate::fail(
+                "wait",
+                Outcome::Error,
+                "ROOT",
+                &error.to_string(),
+                provenant_records::command_result::NextStep::condition(
+                    "run from a project checkout or pass `--project PATH`",
+                ),
+                globals,
+            );
         }
     };
     let (settings, origin) = match provenant_cli::wait::Settings::resolve(&resolved.roots) {
         Ok(resolved) => resolved,
         Err(error) => {
-            return crate::fail("wait", Outcome::Error, "CONFIG", &error.to_string(), provenant_records::command_result::NextStep::condition("run `provenant check config --json` and correct the reported wait setting"), globals);
+            return crate::fail(
+                "wait",
+                Outcome::Error,
+                "CONFIG",
+                &error.to_string(),
+                provenant_records::command_result::NextStep::condition(
+                    "run `provenant check config --json` and correct the reported wait setting",
+                ),
+                globals,
+            );
         }
     };
     let edge = provenant_cli::run::Edge {
@@ -2041,9 +2086,36 @@ pub(crate) fn run(
                     )
                 }
                 Err(error) => match error.code() {
-                    "cancelled" => crate::fail("wait", Outcome::Cancelled, "CANCELLED", "wait cancelled; the work continues", provenant_records::command_result::NextStep::condition("run `provenant status` to see the children, then rerun `provenant wait`"), globals),
-                    "timeout" => crate::fail("wait", Outcome::Timeout, "TIMEOUT", "wait timed out; the work continues", provenant_records::command_result::NextStep::condition("rerun `provenant wait` with a longer `--timeout` or check `provenant status`"), globals),
-                    _ => crate::fail("wait", Outcome::Error, "CHILD_WAIT", &format!("cannot wait on this lane's children: {error}"), provenant_records::command_result::NextStep::condition("check the lane relay and rerun `provenant wait`"), globals),
+                    "cancelled" => crate::fail(
+                        "wait",
+                        Outcome::Cancelled,
+                        "CANCELLED",
+                        "wait cancelled; the work continues",
+                        provenant_records::command_result::NextStep::condition(
+                            "run `provenant status` to see the children, then rerun `provenant wait`",
+                        ),
+                        globals,
+                    ),
+                    "timeout" => crate::fail(
+                        "wait",
+                        Outcome::Timeout,
+                        "TIMEOUT",
+                        "wait timed out; the work continues",
+                        provenant_records::command_result::NextStep::condition(
+                            "rerun `provenant wait` with a longer `--timeout` or check `provenant status`",
+                        ),
+                        globals,
+                    ),
+                    _ => crate::fail(
+                        "wait",
+                        Outcome::Error,
+                        "CHILD_WAIT",
+                        &format!("cannot wait on this lane's children: {error}"),
+                        provenant_records::command_result::NextStep::condition(
+                            "check the lane relay and rerun `provenant wait`",
+                        ),
+                        globals,
+                    ),
                 },
             };
         }
@@ -2088,7 +2160,16 @@ pub(crate) fn run(
     let head_source_source = origin.describe(&head.source_key);
     let unpinned_source = origin.describe(&head.unpinned_key);
     if sources.len() + prs.len() > settings.max_targets as usize {
-        return crate::fail("wait", Outcome::Invalid, "TOO_MANY_TARGETS", &format!("wait takes at most {} targets", settings.max_targets), provenant_records::command_result::NextStep::condition("remove targets or raise `domains.wait.max_targets`, then rerun `provenant wait`"), globals);
+        return crate::fail(
+            "wait",
+            Outcome::Invalid,
+            "TOO_MANY_TARGETS",
+            &format!("wait takes at most {} targets", settings.max_targets),
+            provenant_records::command_result::NextStep::condition(
+                "remove targets or raise `domains.wait.max_targets`, then rerun `provenant wait`",
+            ),
+            globals,
+        );
     }
     if !prs.is_empty() {
         let request = forge_request(deadline, &stop.cancel, pr_read_timeout);
@@ -2737,7 +2818,16 @@ pub(crate) fn run(
     let done = match done {
         Ok(done) => done,
         Err(error) => {
-            return crate::fail("wait", Outcome::Error, "IO", &error.to_string(), provenant_records::command_result::NextStep::condition("check system thread resources, then rerun `provenant wait`; the work continues"), globals);
+            return crate::fail(
+                "wait",
+                Outcome::Error,
+                "IO",
+                &error.to_string(),
+                provenant_records::command_result::NextStep::condition(
+                    "check system thread resources, then rerun `provenant wait`; the work continues",
+                ),
+                globals,
+            );
         }
     };
     let mut final_session = None;
@@ -2752,7 +2842,16 @@ pub(crate) fn run(
             &mut transition,
         );
     if let Some(error) = write_error {
-        return crate::fail("wait", Outcome::Error, "IO", &error.to_string(), provenant_records::command_result::NextStep::condition("check the reported output path and its permissions, then rerun `provenant wait`"), globals);
+        return crate::fail(
+            "wait",
+            Outcome::Error,
+            "IO",
+            &error.to_string(),
+            provenant_records::command_result::NextStep::condition(
+                "check the reported output path and its permissions, then rerun `provenant wait`",
+            ),
+            globals,
+        );
     }
     let outcome = outcome(&latest, &settled, done, mode);
     let mut human = mode_heading(mode);

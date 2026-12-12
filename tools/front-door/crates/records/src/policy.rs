@@ -140,13 +140,20 @@ pub struct Rule {
 /// example `policy.CODE` or `policy.default`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Settings {
-    pub candidates: BTreeMap<String, Vec<Sourced<Strength>>>,
+    pub candidates: BTreeMap<String, Sourced<Strength>>,
 }
 
 impl Settings {
-    /// Add a candidate while preserving caller order within a layer.
+    /// Retain the highest layer seen for a key. Ties keep the last candidate,
+    /// matching the policy family precedence.
     pub fn insert(&mut self, key: impl Into<String>, value: Sourced<Strength>) {
-        self.candidates.entry(key.into()).or_default().push(value);
+        let key = key.into();
+        let replace = self.candidates.get(&key).is_none_or(|current| {
+            layer_rank(value.source.layer) >= layer_rank(current.source.layer)
+        });
+        if replace {
+            self.candidates.insert(key, value);
+        }
     }
 }
 
@@ -169,24 +176,17 @@ pub fn resolve_setting(
 
     let mut winner: Option<(usize, usize, String, Sourced<Strength>)> = None;
     for (key, specificity) in keys {
-        let Some(candidates) = settings.candidates.get(&key) else {
+        let Some(candidate) = settings.candidates.get(&key) else {
             continue;
         };
-        for candidate in candidates {
-            let layer_rank = CANONICAL_ORDER
-                .iter()
-                .position(|layer| *layer == candidate.source.layer)
-                .expect("candidate layer is canonical");
-            let should_replace =
-                winner
-                    .as_ref()
-                    .is_none_or(|(best_layer, best_specificity, _, _)| {
-                        layer_rank > *best_layer
-                            || (layer_rank == *best_layer && specificity >= *best_specificity)
-                    });
-            if should_replace {
-                winner = Some((layer_rank, specificity, key.clone(), candidate.clone()));
-            }
+        let rank = layer_rank(candidate.source.layer);
+        let should_replace = winner
+            .as_ref()
+            .is_none_or(|(best_layer, best_specificity, _, _)| {
+                rank > *best_layer || (rank == *best_layer && specificity >= *best_specificity)
+            });
+        if should_replace {
+            winner = Some((rank, specificity, key.clone(), candidate.clone()));
         }
     }
     if let Some((_, _, key, winner)) = winner {
@@ -368,6 +368,22 @@ impl Policy {
                         source,
                     },
                 );
+                // One state per key: the effective rows are a projection of
+                // the settings candidates, re-derived here for every row
+                // this key can select.
+                let affected: Vec<String> = self
+                    .rules
+                    .iter()
+                    .filter(|effective| {
+                        effective.rule.boundary == Boundary::None
+                            && (code == "default"
+                                || effective.rule.group.as_deref() == Some(code.as_str()))
+                    })
+                    .map(|effective| effective.rule.code.clone())
+                    .collect();
+                for affected_code in affected {
+                    self.sync_rule(&affected_code);
+                }
                 continue;
             }
             let Some(effective) = self.rules.iter_mut().find(|value| value.rule.code == *code)
@@ -380,7 +396,9 @@ impl Policy {
                     )
                     .subject(code.as_str())
                     .source(source)
-                    .next_step(crate::command_result::NextStep::condition("use a rule code from the compiled policy table")),
+                    .next_step(crate::command_result::NextStep::condition(
+                        "use a rule code from the compiled policy table",
+                    )),
                 );
                 continue;
             };
@@ -401,9 +419,6 @@ impl Policy {
                         "remove policy.{code}; only none-row checks are configurable"
                     ))),
                 );
-                continue;
-            }
-            if layer_rank(layer) < layer_rank(effective.source.layer) {
                 continue;
             }
             if !effective.rule.supports(*strength) {
@@ -435,12 +450,34 @@ impl Policy {
                 key,
                 Sourced {
                     value: *strength,
-                    source: source.clone(),
+                    source,
                 },
             );
-            effective.rule.strength = *strength;
-            effective.source = source;
+            let code = code.clone();
+            self.sync_rule(&code);
         }
+    }
+
+    /// Re-derive one row's effective strength and source from the settings
+    /// candidates — the single state every overlay writes. A `refuse`
+    /// candidate on a non-refusable row clamps to the compiled strength,
+    /// matching `check`.
+    fn sync_rule(&mut self, code: &str) {
+        let Some(index) = self.rules.iter().position(|rule| rule.rule.code == code) else {
+            return;
+        };
+        let (group, refusable, compiled) = {
+            let rule = &self.rules[index].rule;
+            (rule.group.clone(), rule.refusable, rule.strength)
+        };
+        let (_, resolved) = resolve_setting(code, group.as_deref(), &self.settings);
+        let (strength, source) = if resolved.value == Strength::Refuse && !refusable {
+            (compiled, layer_source(Layer::Default, code))
+        } else {
+            (resolved.value, resolved.source)
+        };
+        self.rules[index].rule.strength = strength;
+        self.rules[index].source = source;
     }
 
     /// Set `policy.default` at a layer. `--strict` uses `Refuse` and `--checks
@@ -450,15 +487,11 @@ impl Policy {
         self.overlay(&BTreeMap::from([("default".to_owned(), strength)]), layer);
     }
 
-    /// Translate a launch's `--strict` / `--checks` selection. `On` removes a
-    /// launch-layer default so the layered configuration applies again.
+    /// Translate a launch's `--strict` / `--checks` selection. `On` leaves
+    /// the already resolved configuration unchanged.
     pub fn apply_checks(&mut self, mode: ChecksMode) {
         match mode {
-            ChecksMode::On => {
-                if let Some(candidates) = self.settings.candidates.get_mut("policy.default") {
-                    candidates.retain(|candidate| candidate.source.layer != Layer::Launch);
-                }
-            }
+            ChecksMode::On => {}
             ChecksMode::Warn => self.set_default(Strength::Warn, Layer::Launch),
             ChecksMode::Strict => self.set_default(Strength::Refuse, Layer::Launch),
             ChecksMode::Off => self.set_default(Strength::Off, Layer::Launch),
@@ -669,6 +702,11 @@ mod tests {
             if rule.boundary == Boundary::None {
                 assert_ne!(rule.strength, Strength::Refuse, "{}", rule.code);
                 assert!(rule.knob.is_some(), "{}", rule.code);
+                assert!(
+                    rule.group.as_deref().is_some_and(|group| !group.is_empty()),
+                    "{}",
+                    rule.code
+                );
                 assert!(rule.supports(Strength::Warn), "{}", rule.code);
                 assert!(rule.supports(Strength::Off), "{}", rule.code);
                 assert_eq!(
@@ -851,6 +889,32 @@ mod tests {
             );
             assert_eq!(policy.rule(&rule.code).rule.strength, Strength::Refuse);
         }
+    }
+
+    #[test]
+    fn overlay_keeps_one_highest_layer_state_per_key() {
+        let mut policy = Policy::default();
+        policy.overlay(
+            &BTreeMap::from([("WRITE_SCOPE".into(), Strength::Off)]),
+            Layer::Host,
+        );
+        policy.overlay(
+            &BTreeMap::from([("WRITE_SCOPE".into(), Strength::Warn)]),
+            Layer::Project,
+        );
+        policy.overlay(
+            &BTreeMap::from([("WRITE_SCOPE".into(), Strength::Off)]),
+            Layer::Host,
+        );
+
+        let setting = policy
+            .settings
+            .candidates
+            .get("policy.WRITE_SCOPE")
+            .expect("one setting state");
+        assert_eq!(policy.settings.candidates.len(), 1);
+        assert_eq!(setting.value, Strength::Warn);
+        assert_eq!(setting.source.layer, Layer::Project);
     }
 
     fn sourced(value: Strength, layer: Layer) -> Sourced<Strength> {

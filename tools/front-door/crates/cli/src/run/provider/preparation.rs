@@ -4420,7 +4420,11 @@ pub(super) fn prepare_candidates_inner(
                             provenant_records::warning::ACCOUNT_READINESS_STALE,
                         ),
                     )
-                    .next_step(provenant_records::command_result::NextStep::condition(diagnostic.next.as_deref().unwrap_or("re-probe the account"))),
+                    .next_step(
+                        provenant_records::command_result::NextStep::condition(
+                            diagnostic.next.as_deref().unwrap_or("re-probe the account"),
+                        ),
+                    ),
                 );
             }
         }
@@ -5117,11 +5121,7 @@ pub(super) fn prepare_candidates_inner(
                         .map(PathBuf::from)
                 })
                 .flatten();
-        let mut brief = run::BriefPreamble::read(
-            Some(&state_root.join("config.toml")),
-            project_root,
-            launch_preamble.as_deref(),
-        );
+        let mut brief = run::BriefPreamble::read(state_root, project_root, launch_preamble.as_deref());
         let role = if writer.is_some() {
             run::BriefRole::Writer
         } else if matches!(&task.route, run::RequestedRoute::Review { .. }) {

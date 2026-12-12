@@ -160,7 +160,14 @@ fn run(inv: &Call) -> Result<Outcome, CommandError> {
                         false,
                     )
                 }
-                Err(error) => crate::fail("init", Outcome::Error, "INIT", &error.to_string(), provenant_records::command_result::NextStep::condition(crate::REPAIR_ROOT), globals),
+                Err(error) => crate::fail(
+                    "init",
+                    Outcome::Error,
+                    "INIT",
+                    &error.to_string(),
+                    provenant_records::command_result::NextStep::condition(crate::REPAIR_ROOT),
+                    globals,
+                ),
             }
         }
         _ => return crate::commands::mismatched(),

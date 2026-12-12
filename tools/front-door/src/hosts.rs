@@ -925,7 +925,14 @@ pub(crate) fn doctor(
                 true,
             )
         }
-        Err(error) => fail(name, error.outcome, error.code, &error.message, provenant_records::command_result::NextStep::condition(error.repair()), globals),
+        Err(error) => fail(
+            name,
+            error.outcome,
+            error.code,
+            &error.message,
+            provenant_records::command_result::NextStep::condition(error.repair()),
+            globals,
+        ),
     }
 }
 

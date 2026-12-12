@@ -672,8 +672,7 @@ pub(crate) fn apply_patch(
                 .iter()
                 .any(|dirty_path| paths_overlap(patch_path, dirty_path))
         });
-        guard_destructive("ci patch apply", &custody, overlaps, Some(holder.holder))
-            ?;
+        guard_destructive("ci patch apply", &custody, overlaps, Some(holder.holder))?;
         if !overlaps {
             warn(
                 Warning::new(
@@ -1078,7 +1077,7 @@ pub(crate) fn run(
         )?;
         let state = resolved.roots.state.as_path();
         let policy = ResolvedGeneratedPatch::read(state)?.permits(command.apply)?;
-        let request = provenant_config::ports::Request::within(READ_BUDGET.min(read_budget));
+        let request = provenant_config::ports::Request::within(read_budget);
         let (manifest, patch, identity) = fetch(state, &project, &command.target, &request)?;
         let worktree = command
             .worktree
@@ -1097,7 +1096,16 @@ pub(crate) fn run(
     let (manifest, patch, identity, worktree, state, setting) = match fetched {
         Ok(fetched) => fetched,
         Err(error) => {
-            return crate::fail(LEAF, Outcome::Error, "CI_PATCH_FETCH_FAILED", &error.to_string(), provenant_records::command_result::NextStep::condition("check the reported forge read error and rerun provenant ci patch"), globals);
+            return crate::fail(
+                LEAF,
+                Outcome::Error,
+                "CI_PATCH_FETCH_FAILED",
+                &error.to_string(),
+                provenant_records::command_result::NextStep::condition(
+                    "check the reported forge read error and rerun provenant ci patch",
+                ),
+                globals,
+            );
         }
     };
 
@@ -1108,7 +1116,16 @@ pub(crate) fn run(
     ) {
         Ok(common) => PathBuf::from(common),
         Err(error) => {
-            return crate::fail(LEAF, Outcome::Error, "CI_PATCH_HEAD_UNREADABLE", &error, provenant_records::command_result::NextStep::condition("run from a Git worktree or pass --worktree"), globals);
+            return crate::fail(
+                LEAF,
+                Outcome::Error,
+                "CI_PATCH_HEAD_UNREADABLE",
+                &error,
+                provenant_records::command_result::NextStep::condition(
+                    "run from a Git worktree or pass --worktree",
+                ),
+                globals,
+            );
         }
     };
     let subject = query_subject(manifest.head_sha, &command.target);

@@ -128,7 +128,8 @@ fn distinct_member_verdicts_run_one_adjudicator_and_supply_the_gate_verdict() {
         })
     };
     let document: GraphDocument = serde_json::from_value(serde_json::json!({
-        "schema_version": 1, "graph_id": "split-adjudication", "nodes": [
+        "schema_version": 1, "graph_id": "split-adjudication",
+        "review_policy": {"adjudicator_route": "senior"}, "nodes": [
             {"id":"panel", "kind":"composite", "access":"read_only",
              "composite":{"min_successful":2,"reduce_verdict":true,
                 "nodes":[lens("lens-changes"),lens("lens-approve")],
@@ -159,6 +160,16 @@ fn distinct_member_verdicts_run_one_adjudicator_and_supply_the_gate_verdict() {
             ..Default::default()
         };
         let run = advance(&document, &mut owner, &mut MemoryJournal::default()).unwrap();
+        let policy = run.checkpoint.review_policy();
+        assert_eq!(policy.adjudicator_route.value, "senior");
+        assert_eq!(
+            policy.adjudicator_route.source.layer,
+            provenant_records::Layer::Launch
+        );
+        assert_eq!(
+            policy.adjudicator_route.source.origin.as_deref(),
+            Some("launch#domains.review.adjudicator_route")
+        );
 
         let adjudicators: Vec<_> = run
             .checkpoint
@@ -184,6 +195,7 @@ fn distinct_member_verdicts_run_one_adjudicator_and_supply_the_gate_verdict() {
             3,
             "only the two lenses and one adjudicator run"
         );
+        assert_eq!(owner.calls[2].1.adapter.as_deref(), Some("senior"));
         assert!(
             owner
                 .prompts

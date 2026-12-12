@@ -17,7 +17,16 @@ fn run(inv: &Call) -> Result<Outcome, CommandError> {
     let globals = inv.globals;
     let command = inv.command.clone();
     let status = match command {
-        Command::Help { .. } => crate::fail("help", Outcome::Invalid, "INVALID", "help must be resolved by the parser", provenant_records::command_result::NextStep::condition("report this internal parser error; rerun `provenant help`"), globals),
+        Command::Help { .. } => crate::fail(
+            "help",
+            Outcome::Invalid,
+            "INVALID",
+            "help must be resolved by the parser",
+            provenant_records::command_result::NextStep::condition(
+                "report this internal parser error; rerun `provenant help`",
+            ),
+            globals,
+        ),
         _ => return crate::commands::mismatched(),
     };
     crate::commands::rendered(status)

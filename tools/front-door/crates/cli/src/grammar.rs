@@ -1550,7 +1550,9 @@ pub(crate) fn duration_seconds(value: &str) -> Result<u64, &'static str> {
                     provenant_records::warning::WAIT_BUDGET_CLAMPED,
                 ),
             )
-            .next_step(provenant_records::command_result::NextStep::condition("Request a smaller wait budget.")),
+            .next_step(provenant_records::command_result::NextStep::condition(
+                "Request a smaller wait budget.",
+            )),
         );
     }
     Ok(seconds.min(maximum))

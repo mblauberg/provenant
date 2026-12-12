@@ -1105,10 +1105,26 @@ pub fn run(args: Handoff, globals: &Globals, workers: &dyn WorkerObserver) -> u8
             data: Some((data, human)),
         }) => {
             let mut result = CommandResult::new(COMMAND, status, data);
-            result.error = Some(provenant_records::CommandError::new(code, message, None, vec![provenant_records::command_result::NextStep::condition("correct the reported handoff condition and rerun `provenant workflow session handoff`")]));
+            result.error = Some(provenant_records::CommandError::new(
+                code,
+                message,
+                None,
+                vec![provenant_records::command_result::NextStep::condition(
+                    "correct the reported handoff condition and rerun `provenant workflow session handoff`",
+                )],
+            ));
             crate::emit(&result, globals, &human, false)
         }
-        Err(refusal) => crate::fail(COMMAND, refusal.status, refusal.code(), &refusal.message, provenant_records::command_result::NextStep::condition("correct the reported handoff condition and rerun `provenant workflow session handoff`"), globals),
+        Err(refusal) => crate::fail(
+            COMMAND,
+            refusal.status,
+            refusal.code(),
+            &refusal.message,
+            provenant_records::command_result::NextStep::condition(
+                "correct the reported handoff condition and rerun `provenant workflow session handoff`",
+            ),
+            globals,
+        ),
     }
 }
 

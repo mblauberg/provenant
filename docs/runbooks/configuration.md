@@ -70,6 +70,11 @@ later bind of the same location.
   stack detection supplies a write-mode default and the carry receipt names
   whether the command came from `detected` or from a configured layer. The
   literal string `"none"` turns format carry off and says so in the warning.
+- `generated.entries` declares generated artefact commands, their working
+  directories, output globs and whether the outputs are tracked. It is an
+  ordinary layered port, so the same declaration is known to the config reader
+  and can be overridden by a higher layer. The repository's
+  `scripts/check-generated` reads the registry entries from `config/ports.json`.
 
 This repository keeps its ports at `config/ports.json` and links the optional
 `.provenant/ports.json` to it, so direct CI reads it without Provenant. Put

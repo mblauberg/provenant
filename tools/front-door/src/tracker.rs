@@ -200,7 +200,14 @@ pub fn run(command: Tracker, globals: &Globals) -> u8 {
         match roots::resolve(globals, roots::Workspace::Project, roots::Product::Optional) {
             Ok(resolved) => resolved,
             Err(error) => {
-                return crate::fail("tracker lint", Outcome::Invalid, "ROOT", &error.to_string(), provenant_records::command_result::NextStep::condition(crate::REPAIR_ROOT), globals);
+                return crate::fail(
+                    "tracker lint",
+                    Outcome::Invalid,
+                    "ROOT",
+                    &error.to_string(),
+                    provenant_records::command_result::NextStep::condition(crate::REPAIR_ROOT),
+                    globals,
+                );
             }
         };
     let root = project_root(&resolved.project);

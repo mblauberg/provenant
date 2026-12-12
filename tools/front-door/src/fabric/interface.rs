@@ -2930,7 +2930,7 @@ impl Factory {
                 }
                 let spec = node.attempt.clone().unwrap_or_default();
                 let profile = config
-                    .dispatch_profile(&spec.lane_knobs())
+                    .dispatch_profile_with_template(&spec.lane_knobs(), spec.template_pr_policy)
                     .map_err(|error| FacadeError::DispatchRefused {
                         fact: None,
                         disk: None,

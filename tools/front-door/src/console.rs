@@ -190,11 +190,18 @@ pub fn run(command: Console, globals: &Globals) -> u8 {
                 _ => (Outcome::Error, "CATALOGUE"),
             };
             let mut result = CommandResult::new(leaf, status, None);
-            result.error = Some(CommandError::new(code, error.to_string(), None, vec![provenant_records::command_result::NextStep::condition(if code == "CATALOGUE_INPUT" {
-                    "pass a valid cursor or generation, then rerun the console command"
-                } else {
-                    "check the reported console catalogue error, then rerun the console command"
-                })]));
+            result.error = Some(CommandError::new(
+                code,
+                error.to_string(),
+                None,
+                vec![provenant_records::command_result::NextStep::condition(
+                    if code == "CATALOGUE_INPUT" {
+                        "pass a valid cursor or generation, then rerun the console command"
+                    } else {
+                        "check the reported console catalogue error, then rerun the console command"
+                    },
+                )],
+            ));
             result
         }
     };
@@ -325,7 +332,9 @@ fn open(globals: &Globals) -> u8 {
             ));
             if let Some(error) = result.error.as_mut() {
                 error.code = "console_window_not_ready".into();
-                error.next = vec![provenant_records::command_result::NextStep::condition(REPAIR)];
+                error.next = vec![provenant_records::command_result::NextStep::condition(
+                    REPAIR,
+                )];
             }
             result
         }
@@ -351,7 +360,14 @@ fn open(globals: &Globals) -> u8 {
 
 fn unavailable(message: String) -> CommandResult<Option<serde_json::Value>> {
     let mut result = CommandResult::new("console open", Outcome::Error, None);
-    result.error = Some(CommandError::new("CONSOLE_APP_UNAVAILABLE", message, None, vec![provenant_records::command_result::NextStep::condition("run `provenant install` to provide the console app, then rerun `provenant console open`")]));
+    result.error = Some(CommandError::new(
+        "CONSOLE_APP_UNAVAILABLE",
+        message,
+        None,
+        vec![provenant_records::command_result::NextStep::condition(
+            "run `provenant install` to provide the console app, then rerun `provenant console open`",
+        )],
+    ));
     result
 }
 
@@ -576,7 +592,14 @@ fn render(
         }
         Err(error) => {
             let mut failure = CommandResult::new(&result.command, Outcome::Error, ());
-            failure.error = Some(CommandError::new("IO", error.to_string(), None, vec![provenant_records::command_result::NextStep::condition(crate::REPAIR_IO)]));
+            failure.error = Some(CommandError::new(
+                "IO",
+                error.to_string(),
+                None,
+                vec![provenant_records::command_result::NextStep::condition(
+                    crate::REPAIR_IO,
+                )],
+            ));
             if json {
                 let _ = provenant_cli::render(&failure, RenderMode::Json, stdout);
             } else {

@@ -392,11 +392,16 @@ pub fn guard_destructive(
         let holder = holder
             .map(|attempt| attempt.to_string())
             .unwrap_or_default();
-        Err(crate::command_result::CommandError::new("DESTROYS_LIVE_WORK", format!("{op} on {subject} would destroy work held by a live lane"), Some(&holder), vec![crate::command_result::NextStep::condition(if holder.is_empty() {
-                "identify and wait for the holder".to_owned()
+        Err(crate::command_result::CommandError::new(
+            "DESTROYS_LIVE_WORK",
+            format!("{op} on {subject} would destroy work held by a live lane"),
+            Some(&holder),
+            vec![if holder.is_empty() {
+                crate::command_result::NextStep::condition("identify and wait for the holder")
             } else {
-                format!("provenant wait {holder}")
-            })])
+                crate::command_result::NextStep::from_args(&["provenant", "wait", &holder], "")
+            }],
+        )
         .with_class(crate::command_result::ErrorClass::Boundary(
             crate::policy::Boundary::OtherWork,
         )))

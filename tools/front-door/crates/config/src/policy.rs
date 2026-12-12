@@ -95,27 +95,36 @@ pub(crate) fn sources(state: &Path, project: &str, checkout: Option<&Path>) -> V
             }
         }
     };
-    let host = crate::loader::open_at_state(state)
-        .ok()
-        .flatten()
-        .and_then(|file| crate::loader::bounded_text(file, &state.join("config.toml")).ok())
-        .filter(|text| {
-            text.parse::<toml_edit::DocumentMut>().ok().and_then(|doc| {
-                doc.get("schema_version")
-                    .and_then(toml_edit::Item::as_integer)
-            }) == Some(crate::CONFIG_SCHEMA_VERSION as i64)
-        });
-    if let Some(text) = host {
+    let configs = crate::read_config_layers(state, checkout);
+    for layer in configs
+        .layers()
+        .iter()
+        .filter(|layer| layer.source.layer == Layer::Host)
+    {
+        if layer
+            .get_path("schema_version")
+            .and_then(toml_edit::Item::as_integer)
+            != Some(crate::CONFIG_SCHEMA_VERSION as i64)
+        {
+            continue;
+        }
         add(
-            crate::inspection::section_values(&text, "knobs")
+            layer
+                .values_under("knobs")
                 .into_iter()
-                .filter_map(|(key, value)| Some((key.strip_prefix("policy.")?.to_owned(), value)))
+                .filter_map(|(key, value)| {
+                    Some((key.strip_prefix("knobs.policy.")?.to_owned(), value))
+                })
                 .collect(),
             Layer::Host,
             "config.toml#knobs.policy",
         );
         add(
-            crate::inspection::section_values(&text, "policy"),
+            layer
+                .values_under("policy")
+                .into_iter()
+                .filter_map(|(key, value)| Some((key.strip_prefix("policy.")?.to_owned(), value)))
+                .collect(),
             Layer::Host,
             "config.toml#policy",
         );
@@ -166,7 +175,9 @@ pub fn read(state: &Path, project: &str, dispatch: &BTreeMap<String, Strength>) 
                 provenant_records::warning::detected_source(CONFIG_UNAVAILABLE),
             )
             .subject("policy settings")
-            .next_step(provenant_records::command_result::NextStep::condition("correct the host policy configuration"))
+            .next_step(provenant_records::command_result::NextStep::condition(
+                "correct the host policy configuration",
+            ))
             .once_per_change(),
         );
     })

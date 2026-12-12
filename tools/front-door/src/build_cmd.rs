@@ -204,7 +204,14 @@ pub fn run(command: Build, globals: &Globals) -> u8 {
         ) {
             Ok(resolved) => resolved,
             Err(error) => {
-                return fail("build status", Outcome::Invalid, "ROOT", &error.to_string(), provenant_records::command_result::NextStep::condition(crate::REPAIR_ROOT), globals);
+                return fail(
+                    "build status",
+                    Outcome::Invalid,
+                    "ROOT",
+                    &error.to_string(),
+                    provenant_records::command_result::NextStep::condition(crate::REPAIR_ROOT),
+                    globals,
+                );
             }
         };
         let rows =
@@ -238,7 +245,14 @@ pub fn run(command: Build, globals: &Globals) -> u8 {
     ) {
         Ok(value) => value,
         Err(error) => {
-            return fail("build", Outcome::Invalid, "ROOT", &error.to_string(), provenant_records::command_result::NextStep::condition(crate::REPAIR_ROOT), globals);
+            return fail(
+                "build",
+                Outcome::Invalid,
+                "ROOT",
+                &error.to_string(),
+                provenant_records::command_result::NextStep::condition(crate::REPAIR_ROOT),
+                globals,
+            );
         }
     };
     let state = resolved.roots.state.as_path();
@@ -252,7 +266,16 @@ pub fn run(command: Build, globals: &Globals) -> u8 {
             ) {
                 Ok(table) => table,
                 Err(error) => {
-                    return fail("build report", Outcome::Error, "CONFIG", &error.to_string(), provenant_records::command_result::NextStep::condition(crate::REPAIR_CONFIG), globals);
+                    return fail(
+                        "build report",
+                        Outcome::Error,
+                        "CONFIG",
+                        &error.to_string(),
+                        provenant_records::command_result::NextStep::condition(
+                            crate::REPAIR_CONFIG,
+                        ),
+                        globals,
+                    );
                 }
             };
             let limit = provenant_config::ResolvedAdmissionClass::resolve(

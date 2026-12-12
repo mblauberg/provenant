@@ -2306,6 +2306,14 @@ fn status_step_why_names_the_state_behind_every_projected_command() {
 }
 
 #[test]
+fn graph_status_preserves_failure_reason_as_a_condition() {
+    let row = json!({"kind":"node", "state":"failed", "reason":"inspect the launch receipt", "next":"inspect the launch receipt"});
+    let step = graph_status_next(&[row]).expect("failure offers guidance");
+    assert!(step.argv.is_empty());
+    assert_eq!(step.why, "inspect the launch receipt");
+}
+
+#[test]
 fn subtree_stop_preserves_detached_children_and_unrelated_nodes()
 -> Result<(), Box<dyn std::error::Error>> {
     if super::super::peer_tests::host_test(

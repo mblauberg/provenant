@@ -240,8 +240,8 @@ beside the type it owns, is:
   the layer, not a source of the value.
 - Knobs use `KNOB_PRECEDENCE`: default, profile, host. A launch flag is recorded
   separately in the sealed profile and is not a configuration layer.
-- Config overlays use `OVERLAY_PRECEDENCE`: default, host, project. Host-project
-  state reports as the host layer to owners.
+- Config overlays use `OVERLAY_PRECEDENCE`: default, host, host-project, project.
+  Host-project remains a distinct source in the resolved value.
 - `harness_compatibility` and `adapter_capabilities` are overlay tables keyed by
   adapter: each effective entry reports the layer and origin that supplied it, and a
   later layer replaces the whole entry.
@@ -257,6 +257,14 @@ beside the type it owns, is:
 Every production resolver builds its candidates and merges them with its own
 const; the const is the single declaration of order, and a candidate from a
 layer the family does not list is ignored and warned with its source.
+
+Layered `config.toml` files are opened and parsed by the config resolver in
+`crates/config/src/config_layers.rs`. It retains host, host-project and project
+origins for family readers. `config explain KEY` uses those candidate sources,
+including project candidates, rather than inferring precedence from key names.
+Setting readers must select values from the resolver's layers instead of
+opening and parsing a config file themselves. Migration transforms and the
+comment-preserving config editor may parse documents to rewrite them.
 
 The run store's base-13-to-14 migration (`crates/run/src/migration_13_14.sql`)
 is the one rewrite for these renames. On a writable open it rewrites each stored

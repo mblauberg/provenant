@@ -263,7 +263,9 @@ pub fn warn_ignored<T>(ignored: &[Sourced<T>], setting: &str) {
                 crate::warning::detected_source(SETTING_LAYER_IGNORED),
             )
             .source(candidate.source.clone())
-            .next_step(crate::command_result::NextStep::condition(format!("set {setting} from a layer this family declares"))),
+            .next_step(crate::command_result::NextStep::condition(format!(
+                "set {setting} from a layer this family declares"
+            ))),
         );
     }
 }

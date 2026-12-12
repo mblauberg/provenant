@@ -1,12 +1,9 @@
 //! Opt-in launch classification from the repository's project configuration.
 use crate::ConfigError;
-use provenant_os::fs::Directory;
 use provenant_records::warning::{CONFIG_KEY_IGNORED, Warning, warn};
 use serde::{Deserialize, Serialize};
 use std::{
     borrow::Cow,
-    ffi::OsStr,
-    io::Read,
     path::{Component, Path, PathBuf},
 };
 
@@ -41,12 +38,9 @@ struct ProjectPrDomains {}
 
 fn decode_project_config(
     source: &str,
-    text: &str,
+    document: &toml_edit::DocumentMut,
 ) -> Result<(ProjectConfig, Vec<provenant_records::InputWarning>), ConfigError> {
-    let config: ProjectConfig =
-        toml_edit::de::from_str(text).map_err(|_| ConfigError::InvalidRepositoryPolicy)?;
-    let document: toml_edit::DocumentMut = text
-        .parse()
+    let config: ProjectConfig = toml_edit::de::from_document(document.clone())
         .map_err(|_| ConfigError::InvalidRepositoryPolicy)?;
     let accepted =
         serde_json::to_value(&config).map_err(|_| ConfigError::InvalidRepositoryPolicy)?;
@@ -123,7 +117,9 @@ fn warn_project_config(warnings: &[provenant_records::InputWarning]) {
                 provenant_records::warning::detected_source(CONFIG_KEY_IGNORED),
             )
             .subject(format!("{}: {}", warning.source, warning.key))
-            .next_step(provenant_records::command_result::NextStep::condition("remove the unknown key from the project configuration"))
+            .next_step(provenant_records::command_result::NextStep::condition(
+                "remove the unknown key from the project configuration",
+            ))
             .once_per_change(),
         );
     }
@@ -134,13 +130,13 @@ fn warn_project_config(warnings: &[provenant_records::InputWarning]) {
 pub fn read_land<T: serde::de::DeserializeOwned + Serialize>(
     checkout: &Path,
 ) -> Result<Option<T>, ConfigError> {
-    let Some(text) = read_declaration(checkout)? else {
+    let Some(layer) = read_declaration(checkout)? else {
         return Ok(None);
     };
     let source = checkout.join(REPOSITORY_CONFIG).display().to_string();
-    let (_, mut warnings) = decode_project_config(&source, &text)?;
-    let config: serde_json::Value =
-        toml_edit::de::from_str(&text).map_err(|_| ConfigError::InvalidRepositoryPolicy)?;
+    let (_, mut warnings) = decode_project_config(&source, layer.document())?;
+    let config: serde_json::Value = toml_edit::de::from_document(layer.document().clone())
+        .map_err(|_| ConfigError::InvalidRepositoryPolicy)?;
     let land = config
         .pointer(&crate::repository_files::section_pointer(
             crate::repository_files::LAND_SECTION,
@@ -177,39 +173,28 @@ fn decode_land<T: serde::de::DeserializeOwned + Serialize>(
     Ok((land, warnings))
 }
 
-/// Read the bounded, no-follow repository configuration declaration.
-pub fn read_declaration(checkout: &Path) -> Result<Option<String>, ConfigError> {
-    let root = Directory::open_anchor(checkout)?;
-    let directory =
-        match root.open_verified_directory(OsStr::new(crate::repository_files::DIRECTORY)) {
-            Ok(directory) => directory,
-            Err(error) if error.is_not_found() => return Ok(None),
-            Err(error) => return Err(error.into()),
-        };
-    let file = match directory.open_read(OsStr::new("config.toml")) {
-        Ok(file) => file,
-        Err(error) if error.is_not_found() => return Ok(None),
-        Err(error) => return Err(error.into()),
-    };
-    let mut text = String::new();
-    file.take(64 * 1024 + 1)
-        .read_to_string(&mut text)
+/// Read the strict, bounded project configuration through the shared resolver.
+pub fn read_declaration(checkout: &Path) -> Result<Option<crate::ConfigLayer>, ConfigError> {
+    let layer = crate::read_project_config_layer(checkout)
         .map_err(|_| ConfigError::InvalidRepositoryPolicy)?;
-    if text.len() > 64 * 1024 {
+    if layer
+        .as_ref()
+        .is_some_and(|layer| layer.byte_len() > 64 * 1024)
+    {
         return Err(ConfigError::InvalidRepositoryPolicy);
     }
-    Ok(Some(text))
+    Ok(layer)
 }
 
 impl RepositoryPolicy {
     /// Only absence means no policy. An unreadable or malformed declaration
     /// cannot silently remove the repository's confidentiality boundary.
     pub fn read(checkout: &Path) -> Result<Option<Self>, ConfigError> {
-        let Some(text) = read_declaration(checkout)? else {
+        let Some(layer) = read_declaration(checkout)? else {
             return Ok(None);
         };
         let source = checkout.join(REPOSITORY_CONFIG).display().to_string();
-        let (config, warnings) = decode_project_config(&source, &text)?;
+        let (config, warnings) = decode_project_config(&source, layer.document())?;
         warn_project_config(&warnings);
         if config.launch_policy.protected_paths.iter().any(|path| {
             let path = path_with_separators(path);
@@ -446,9 +431,8 @@ mod tests {
             provenant_records::landing::Strategy::Queue
         );
         let source = root.path().join(REPOSITORY_CONFIG).display().to_string();
-        let document: serde_json::Value = toml_edit::de::from_str(&std::fs::read_to_string(
-            root.path().join(REPOSITORY_CONFIG),
-        )?)?;
+        let layer = read_declaration(root.path())?.ok_or("missing project config")?;
+        let document: serde_json::Value = toml_edit::de::from_document(layer.document().clone())?;
         let land = document
             .pointer(&crate::repository_files::section_pointer(
                 crate::repository_files::LAND_SECTION,
@@ -499,7 +483,8 @@ mod tests {
         std::fs::write(root.path().join(REPOSITORY_CONFIG), &text)?;
         assert!(RepositoryPolicy::read(root.path())?.is_some());
         let source = root.path().join(REPOSITORY_CONFIG).display().to_string();
-        let (_, warnings) = decode_project_config(&source, &text)?;
+        let layer = read_declaration(root.path())?.ok_or("missing project config")?;
+        let (_, warnings) = decode_project_config(&source, layer.document())?;
         let actual: std::collections::BTreeSet<_> = warnings
             .into_iter()
             .map(|warning| (warning.source, warning.key))

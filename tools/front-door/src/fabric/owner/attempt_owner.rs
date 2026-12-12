@@ -521,7 +521,9 @@ impl provenant_fabric_runtime::graph::AttemptOwner for BoundGraphOwner<'_> {
                     layer: provenant_records::Layer::Detected,
                     origin: Some(format!("git remote tip {tip}")),
                 })
-                .next_step(provenant_records::command_result::NextStep::condition(format!("use --base {tip}")));
+                .next_step(provenant_records::command_result::NextStep::condition(
+                    format!("use --base {tip}"),
+                ));
                 warn(warning.clone());
                 self.launch_warnings.push(warning);
             }

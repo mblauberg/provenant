@@ -972,10 +972,19 @@ pub fn events(
                 .downcast_ref::<CoordinationError>()
                 .map(FacadeError::from)
                 .or_else(|| error.downcast_ref::<FacadeError>().cloned());
-            crate::fail("fabric events read", typed
+            crate::fail(
+                "fabric events read",
+                typed
                     .as_ref()
                     .map(provenant_cli::fabric::coordination_outcome)
-                    .unwrap_or(provenant_records::Outcome::Error), typed.as_ref().map_or("events_read", FacadeError::code), &error.to_string(), provenant_records::command_result::NextStep::condition("resolve the reported coordination error and retry the events read"), globals)
+                    .unwrap_or(provenant_records::Outcome::Error),
+                typed.as_ref().map_or("events_read", FacadeError::code),
+                &error.to_string(),
+                provenant_records::command_result::NextStep::condition(
+                    "resolve the reported coordination error and retry the events read",
+                ),
+                globals,
+            )
         }
     }
 }

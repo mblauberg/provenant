@@ -13,6 +13,7 @@ pub use admission::{
 mod account_sync;
 pub mod adapter_capabilities;
 mod cache_budget;
+mod config_layers;
 mod domains;
 mod edit;
 mod gc;
@@ -44,7 +45,7 @@ pub use hooks_config::{
     Settings as HookSettings, hook_budget,
 };
 mod inspection;
-pub use inspection::{ExplanationCandidate, SettingExplanation, explain};
+pub use inspection::{ExplanationCandidate, SettingExplanation, explain, explain_with_domains};
 mod knobs;
 mod lane_history;
 mod loader;
@@ -108,13 +109,16 @@ mod tests;
 #[cfg(test)]
 mod tolerance_tests;
 
+pub use config_layers::{
+    ConfigLayer, ConfigLayerIssue, ConfigLayers, read_config_layers, read_project_config_layer,
+};
 pub use domains::{
     DomainConfig, DomainSection, DomainSections, FieldMetadata, NoDomains, SectionError,
     read_domain, read_domain_with_keys,
 };
 pub use edit::{EditOptions, Edited, edit_config, revision_of, show};
 pub use history::{FieldChange, HistoryEntry, HistoryLimits, history};
-pub use knobs::{KNOB_PRECEDENCE, KnobEdit, READ_SOURCE_LIVE, knob_source, read_source_value};
+pub use knobs::{KNOB_PRECEDENCE, KnobEdit, READ_SOURCE_LIVE, knob_source};
 pub use lane_history::{
     CONFLICT_MARKERS, DEFAULT_BRANCH_REWRITE, DefaultBranchRewrite, HistoryEffect, HistoryValue,
     LaneHistory, REBASE, Rebase, Setting, UNROOTED_TIP,
@@ -316,6 +320,9 @@ pub struct ResolvedConfig<D = NoDomains> {
     pub providers: BTreeMap<String, ProviderSettings>,
     /// Effective knobs with the layer that set each; not part of `origins`.
     pub knobs: BTreeMap<String, provenant_records::Sourced<serde_json::Value>>,
+    /// The resolver's candidate history, retained for `config explain`.
+    #[serde(skip)]
+    pub(crate) knob_resolutions: BTreeMap<String, provenant_records::Merge<serde_json::Value>>,
     pub origins: BTreeMap<String, Origin>,
     /// Per-change warning memory. Skipped from the serialised config because
     /// `warnings` above is already the key for ignored-setting findings; the
