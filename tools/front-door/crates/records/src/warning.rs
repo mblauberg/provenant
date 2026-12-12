@@ -108,6 +108,9 @@ pub const GIT_OPERATION_RETAINED: WarningCode = WarningCode("GIT_OPERATION_RETAI
 /// A live provider emitted no output past its configured stall threshold.
 /// Reporting is read-only; an opt-in policy may act after this warning.
 pub const PROVIDER_STALLED: WarningCode = WarningCode("PROVIDER_STALLED");
+/// One provider capture frame carried tool activity the decoder could not
+/// represent (oversized or malformed). It was skipped and the rest replayed.
+pub const PROVIDER_CAPTURE_SKIPPED: WarningCode = WarningCode("PROVIDER_CAPTURE_SKIPPED");
 /// A lane declared done but its provider stayed alive and quiet past
 /// `lanes.done_exit_grace_seconds`, so the host stopped it and settled the
 /// attempt from its declaration.
@@ -541,10 +544,9 @@ impl Warning {
         self
     }
 
-    /// Add one command or condition that addresses this warning.
-    pub fn repair(mut self, repair: impl Into<String>) -> Self {
-        let repair: String = repair.into();
-        self.next.push(NextStep::from_text(&repair));
+    /// Add one typed command or condition that addresses this warning.
+    pub fn next_step(mut self, step: NextStep) -> Self {
+        self.next.push(step);
         self
     }
 

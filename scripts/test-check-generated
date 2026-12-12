@@ -68,7 +68,7 @@ def failed_generator_does_not_stop_others() -> None:
             "raise SystemExit('failed after writing')\n",
         )
         registry = {
-            "generated": [
+            "generated": {"entries": [
                 {
                     "name": "failing",
                     "generate": ["python3", "-c", "import sys; sys.exit('boom')"],
@@ -86,7 +86,7 @@ def failed_generator_does_not_stop_others() -> None:
                     "outputs": ["docs/reference/**"],
                     "tracked": False,
                 },
-            ]
+            ]}
         }
         (root / "config").mkdir()
         (root / "config" / "ports.json").write_text(json.dumps(registry))

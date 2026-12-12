@@ -1461,7 +1461,9 @@ fn refusal_reports_the_innermost_error_from_a_verify_envelope() {
             "SMOKE_FAILED",
             "review gate returned VERDICT: FAIL",
             None,
-            "fix the review gate",
+            vec![provenant_records::command_result::NextStep::condition(
+                "fix the review gate",
+            )],
         )),
     );
     let outer = envelope(
@@ -1472,7 +1474,9 @@ fn refusal_reports_the_innermost_error_from_a_verify_envelope() {
             "UPGRADE_VERIFY",
             format!("graph child failed: {child}"),
             None,
-            "resolve the child failure",
+            vec![provenant_records::command_result::NextStep::condition(
+                "resolve the child failure",
+            )],
         )),
     );
     let report = format!("Command failed (Exit(1)): {outer}\n");
@@ -1523,7 +1527,9 @@ fn verify_failure_names_the_smoke_graph_root_cause_and_next_command() {
             "upstream_blocked",
             "blocked by task--read (Blocked)",
             None,
-            "unblock the reported node",
+            vec![provenant_records::command_result::NextStep::condition(
+                "unblock the reported node",
+            )],
         )),
     );
     let report = format!("Command failed (Exit(1)): {child}\n");
@@ -1570,7 +1576,9 @@ fn verify_failure_names_the_smoke_graph_root_cause_and_next_command() {
             "confinement_refused",
             summary.clone(),
             None,
-            "resolve the reported smoke cause",
+            vec![provenant_records::command_result::NextStep::condition(
+                "resolve the reported smoke cause",
+            )],
         )),
     );
     let parent = vec![fixture_smoke_host(false, &child_refusal)];
@@ -1606,7 +1614,9 @@ fn refusal_bounds_each_reason_and_omits_success_detail() {
             "SMOKE_FAILED",
             long,
             None,
-            "fix the smoke failure",
+            vec![provenant_records::command_result::NextStep::condition(
+                "fix the smoke failure",
+            )],
         )),
     );
     let hosts = vec![

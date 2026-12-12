@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Run the tracked generated-artefact generators and capture their drift.
 
-The registry lives in ``config/ports.json`` under ``generated``. Each tracked
-entry declares an argv, a working directory and the output globs it owns. Every
+The registry lives in ``config/ports.json`` under ``generated.entries`` (the
+declared generated port). Each tracked entry declares an argv, a working
+directory and the output globs it owns. Every
 generator runs, even after one fails. Afterwards successful generators' outputs
 are staged in a *single scratch* index (GIT_INDEX_FILE) seeded from HEAD and
 diffed against HEAD once. Failed generators' outputs are removed from that
@@ -135,7 +136,9 @@ def main(argv: list[str] | None = None) -> int:
     generators: list[dict] = []
     failed = False
     # Render-only generators keep their own CI job and never contribute.
-    for entry in document.get("generated", []):
+    generated = document.get("generated", {})
+    entries = generated.get("entries", []) if isinstance(generated, dict) else []
+    for entry in entries:
         if not entry.get("tracked", False):
             continue
         tracked.append(entry)

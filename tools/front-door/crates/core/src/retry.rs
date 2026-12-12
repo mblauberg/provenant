@@ -65,6 +65,8 @@ const TRANSPORT_DROP_MARKERS: &[&str] = &[
     "enetunreach",
     "ehostunreach",
     "socket hang up",
+    "socket closed",
+    "fetch failed",
     "socket connection was closed",
 ];
 

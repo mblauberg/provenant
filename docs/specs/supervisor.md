@@ -372,11 +372,10 @@ independently: an exception for an enclosing runtime, package or authentication
 root cannot open a nested declared store, and a lane cannot hard-link a file in a
 credential root, the shared Git control directory or another lane's worktree.
 
-OpenCode under host access attaches to the host service when available and
-resumes by recorded session ID in the host store; an unavailable prior session
-warns and starts fresh, and without a service it warns and runs standalone.
-Attached tools run in the host service process, outside the lane's confinement;
-standalone tools stay under the lane profile. The client needs loopback access.
+OpenCode lanes always run a standalone server under the lane profile. Host access
+uses the host store and resumes by recorded session ID; an unavailable prior
+session warns and starts fresh. The private server needs loopback access and its
+tools remain under the lane's confinement.
 
 ### Host inventory problems stay local
 

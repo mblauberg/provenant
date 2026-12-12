@@ -209,7 +209,7 @@ pub fn run(command: Build, globals: &Globals) -> u8 {
                     Outcome::Invalid,
                     "ROOT",
                     &error.to_string(),
-                    crate::REPAIR_ROOT,
+                    provenant_records::command_result::NextStep::condition(crate::REPAIR_ROOT),
                     globals,
                 );
             }
@@ -250,7 +250,7 @@ pub fn run(command: Build, globals: &Globals) -> u8 {
                 Outcome::Invalid,
                 "ROOT",
                 &error.to_string(),
-                crate::REPAIR_ROOT,
+                provenant_records::command_result::NextStep::condition(crate::REPAIR_ROOT),
                 globals,
             );
         }
@@ -271,7 +271,9 @@ pub fn run(command: Build, globals: &Globals) -> u8 {
                         Outcome::Error,
                         "CONFIG",
                         &error.to_string(),
-                        crate::REPAIR_CONFIG,
+                        provenant_records::command_result::NextStep::condition(
+                            crate::REPAIR_CONFIG,
+                        ),
                         globals,
                     );
                 }

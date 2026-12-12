@@ -1677,7 +1677,9 @@ fn emit_child_wait(
             Outcome::Error,
             "IO",
             &error.to_string(),
-            "check the reported output path and its permissions, then rerun `provenant wait`",
+            provenant_records::command_result::NextStep::condition(
+                "check the reported output path and its permissions, then rerun `provenant wait`",
+            ),
             globals,
         );
     }
@@ -1712,7 +1714,9 @@ fn preflight_error(
             Outcome::Cancelled,
             "CANCELLED",
             "wait cancelled; the work continues",
-            "run `provenant status` to see the work, then rerun `provenant wait` to resume observing",
+            provenant_records::command_result::NextStep::condition(
+                "run `provenant status` to see the work, then rerun `provenant wait` to resume observing",
+            ),
             globals,
         )
     } else if Instant::now() >= deadline {
@@ -1721,7 +1725,9 @@ fn preflight_error(
             Outcome::Timeout,
             "TIMEOUT",
             "wait timed out; the work continues",
-            "rerun `provenant wait` with a longer `--timeout`, or check `provenant status`; the work continues",
+            provenant_records::command_result::NextStep::condition(
+                "rerun `provenant wait` with a longer `--timeout`, or check `provenant status`; the work continues",
+            ),
             globals,
         )
     } else {
@@ -1744,7 +1750,9 @@ pub(crate) fn run(
                 Outcome::Error,
                 "ROOT",
                 &error.to_string(),
-                "run from a project checkout or pass `--project PATH`",
+                provenant_records::command_result::NextStep::condition(
+                    "run from a project checkout or pass `--project PATH`",
+                ),
                 globals,
             );
         }
@@ -1757,7 +1765,9 @@ pub(crate) fn run(
                 Outcome::Error,
                 "CONFIG",
                 &error.to_string(),
-                "run `provenant check config --json` and correct the reported wait setting",
+                provenant_records::command_result::NextStep::condition(
+                    "run `provenant check config --json` and correct the reported wait setting",
+                ),
                 globals,
             );
         }
@@ -2002,7 +2012,9 @@ pub(crate) fn run(
                         Outcome::Cancelled,
                         "CANCELLED",
                         "wait cancelled; the work continues",
-                        "run `provenant status` to see the children, then rerun `provenant wait`",
+                        provenant_records::command_result::NextStep::condition(
+                            "run `provenant status` to see the children, then rerun `provenant wait`",
+                        ),
                         globals,
                     ),
                     "timeout" => crate::fail(
@@ -2010,7 +2022,9 @@ pub(crate) fn run(
                         Outcome::Timeout,
                         "TIMEOUT",
                         "wait timed out; the work continues",
-                        "rerun `provenant wait` with a longer `--timeout` or check `provenant status`",
+                        provenant_records::command_result::NextStep::condition(
+                            "rerun `provenant wait` with a longer `--timeout` or check `provenant status`",
+                        ),
                         globals,
                     ),
                     _ => crate::fail(
@@ -2018,7 +2032,9 @@ pub(crate) fn run(
                         Outcome::Error,
                         "CHILD_WAIT",
                         &format!("cannot wait on this lane's children: {error}"),
-                        "check the lane relay and rerun `provenant wait`",
+                        provenant_records::command_result::NextStep::condition(
+                            "check the lane relay and rerun `provenant wait`",
+                        ),
                         globals,
                     ),
                 },
@@ -2071,7 +2087,9 @@ pub(crate) fn run(
             Outcome::Invalid,
             "TOO_MANY_TARGETS",
             &format!("wait takes at most {} targets", settings.max_targets),
-            "remove targets or raise `domains.wait.max_targets`, then rerun `provenant wait`",
+            provenant_records::command_result::NextStep::condition(
+                "remove targets or raise `domains.wait.max_targets`, then rerun `provenant wait`",
+            ),
             globals,
         );
     }
@@ -2609,7 +2627,9 @@ pub(crate) fn run(
                 Outcome::Error,
                 "IO",
                 &error.to_string(),
-                "check system thread resources, then rerun `provenant wait`; the work continues",
+                provenant_records::command_result::NextStep::condition(
+                    "check system thread resources, then rerun `provenant wait`; the work continues",
+                ),
                 globals,
             );
         }
@@ -2631,7 +2651,9 @@ pub(crate) fn run(
             Outcome::Error,
             "IO",
             &error.to_string(),
-            "check the reported output path and its permissions, then rerun `provenant wait`",
+            provenant_records::command_result::NextStep::condition(
+                "check the reported output path and its permissions, then rerun `provenant wait`",
+            ),
             globals,
         );
     }

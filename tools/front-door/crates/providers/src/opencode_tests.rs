@@ -698,59 +698,6 @@ fn every_lane_launch_archives_its_session() -> Result<(), ProviderError> {
     Ok(())
 }
 
-/// A lane's shell runs its own `provenant declare`: the pinned launcher leads
-/// PATH and the environment names the lane's store and attempt, in either
-/// access mode.
-#[test]
-fn every_lane_launch_pins_the_provenant_launcher() -> Result<(), ProviderError> {
-    let route = crate::tests::route("opencode", "fixture-model");
-    let prompt = crate::Prompt::new("fixture".into());
-    for access in [Access::ReadOnly, Access::WorktreeWrite] {
-        let plan = crate::tests::fixture_access_plan(access, Some("login"), true);
-        let input = crate::tests::fixture_input(
-            &route,
-            &plan,
-            &prompt,
-            std::path::Path::new("/fixture/repo"),
-            None,
-        );
-        let spec = prepare(
-            &input,
-            access,
-            Session::Fresh,
-            OpenCode.stream(None, &provenant_records::policy::Policy::default())?,
-        )?;
-        let bin = plan.permissions().scratch.path.join("bin");
-        assert!(
-            spec.setup.iter().any(|step| matches!(
-                step,
-                SetupStep::WriteExecutable { path, .. } if path == &bin.join("provenant")
-            )),
-            "{access:?}"
-        );
-        let value = |name: &str| {
-            spec.env
-                .iter()
-                .rev()
-                .find(|(key, _)| key == name)
-                .map(|(_, value)| value.clone())
-        };
-        let path = value("PATH").expect("lane PATH");
-        assert_eq!(
-            std::env::split_paths(&path).next().as_deref(),
-            Some(bin.as_path()),
-            "{access:?}"
-        );
-        for name in [
-            provenant_core::STATE_DIRECTORY_ENV,
-            provenant_core::consumer_env::PARENT_ATTEMPT_ID,
-        ] {
-            assert!(value(name).is_some(), "{access:?} {name}");
-        }
-    }
-    Ok(())
-}
-
 #[cfg(unix)]
 #[test]
 fn cached_search_library_grants_follow_content_and_exclude_lane_paths()
@@ -1107,13 +1054,20 @@ fn read_only_search_runs_in_native_profile() -> Result<(), Box<dyn std::error::E
     let route = crate::tests::route("opencode", "fixture-model");
     let prompt = crate::Prompt::new("fixture".into());
     let mut input = crate::tests::fixture_input(&route, &plan, &prompt, &root, None);
-    input.host_var = &|name| std::env::var_os(name);
-    let spec = prepare(
+    input.host_var = &|name| {
+        if name == provenant_core::consumer_env::SANDBOX {
+            Some("on".into())
+        } else {
+            std::env::var_os(name)
+        }
+    };
+    let mut spec = prepare(
         &input,
         Access::ReadOnly,
         Session::Fresh,
         OpenCode.stream(None, &provenant_records::policy::Policy::default())?,
     )?;
+    crate::launch::prepare_tool_requirements(&input, &mut spec)?;
     let requirement = spec
         .prepared_tools()
         .iter()
@@ -1503,31 +1457,23 @@ fn homebrew_discovery_fixture(access: Access) {
         )
         .unwrap();
         let launcher = project_parent.join("scratch/bin/provenant");
-        let mut launchers = 0;
         for step in &spec.setup {
             match step {
                 SetupStep::CreateDir(path) => fs::create_dir_all(path).unwrap(),
                 SetupStep::Symlink { link, target } => {
                     std::os::unix::fs::symlink(target, link).unwrap();
                 }
-                // The lane's own `provenant` launcher is the one executable
-                // the builder writes.
-                SetupStep::WriteExecutable { path, .. } if path == &launcher => launchers += 1,
+                // The shared finaliser, not the provider builder, owns the
+                // lane launcher; its reachability is pinned for every adapter
+                // in tests_launch_access.
+                SetupStep::WriteExecutable { .. } => {}
                 _ => panic!("unexpected setup step: {step:?}"),
             }
         }
-        assert_eq!(launchers, 1, "{access:?}");
         // OpenCode's provider builder leaves Git wrapper setup to the
         // shared finaliser; it does not create the removed private prefix.
         assert!(!project_parent.join("scratch/bin/git").exists());
-        // Only the launcher's directory precedes the tool search path.
-        let path = &spec.env.iter().find(|(key, _)| key == "PATH").unwrap().1;
-        let mut entries = std::env::split_paths(path);
-        assert_eq!(entries.next(), Some(project_parent.join("scratch/bin")));
-        assert_eq!(
-            std::env::join_paths(entries).unwrap(),
-            crate::launch::tool_search_path(&home, true, input.policy).unwrap()
-        );
+        assert!(!launcher.exists());
         assert!(spec.profile.spec.runtime_reads.contains(&subtree(&package)));
         let directories = required_anchors(plan.permissions(), &spec.profile, None)
             .into_iter()
@@ -1747,6 +1693,12 @@ const BARE_STATEMENT: &[u8] = br#"{"type":"error","timestamp":1,"sessionID":"ses
 // Spec: docs/specs/run.md#what-follows-a-stop
 #[test]
 fn an_observed_connection_reset_is_a_transport_loss_not_unclassified() {
+    let diagnostic = stdout_error_diagnostic(OBSERVED_RESET, Some("opencode/model"), None).unwrap();
+    assert!(diagnostic.contains("ECONNRESET"), "{diagnostic}");
+    assert!(
+        diagnostic.contains("socket connection was closed"),
+        "{diagnostic}"
+    );
     let events = decode(OBSERVED_RESET).unwrap();
     assert!(events.contains(&E::Session("ses_a".into())), "{events:?}");
     assert!(
@@ -1761,6 +1713,19 @@ fn an_observed_connection_reset_is_a_transport_loss_not_unclassified() {
             .any(|event| matches!(event, E::Unclassified { .. } | E::StoreFailed { .. })),
         "{events:?}"
     );
+}
+
+// Spec: docs/specs/run.md#what-follows-a-stop
+#[test]
+fn short_transport_messages_retain_the_session_and_retry_cause() {
+    for message in ["fetch failed", "socket closed"] {
+        let frame = serde_json::json!({"type":"error", "sessionID":"ses_a", "error":{"type":"unknown", "message":message}}).to_string();
+        let events = decode(frame.as_bytes()).unwrap();
+        assert!(events.contains(&E::Session("ses_a".into())));
+        assert!(events.iter().any(
+            |event| matches!(event, E::TransportLost { message: actual } if actual == message)
+        ));
+    }
 }
 
 // Spec: docs/specs/run.md#what-follows-a-stop

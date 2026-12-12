@@ -129,10 +129,8 @@ fn project_review_policy(
         if layer.path == state.join("config.toml") {
             continue;
         }
-        let Ok(document) = layer.text.parse::<toml_edit::DocumentMut>() else {
-            continue;
-        };
-        let Some(review_table) = document
+        let Some(review_table) = layer
+            .document
             .get("domains")
             .and_then(toml_edit::Item::as_table)
             .and_then(|domains| domains.get("review"))
@@ -1478,9 +1476,11 @@ fn warn_mirror(
             projection.source.clone(),
         )
         .setting(setting_ref(projection))
-        .repair(format!(
-            "rerun this read after a writer commits to {}",
-            snapshot.project_id
+        .next_step(provenant_records::command_result::NextStep::condition(
+            format!(
+                "rerun this read after a writer commits to {}",
+                snapshot.project_id
+            ),
         )),
     );
 }

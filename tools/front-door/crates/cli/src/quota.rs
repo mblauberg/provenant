@@ -3424,7 +3424,14 @@ pub fn run(
                 _ => "Inspect the reported error, resolve its cause, then retry the command.",
             };
             let mut result = CommandResult::new(name, status, None);
-            result.error = Some(CommandError::new("QUOTA", error.to_string(), None, repair));
+            result.error = Some(CommandError::new(
+                "QUOTA",
+                error.to_string(),
+                None,
+                vec![provenant_records::command_result::NextStep::condition(
+                    repair,
+                )],
+            ));
             (result, String::new())
         }
     };

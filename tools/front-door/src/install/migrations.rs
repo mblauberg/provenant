@@ -92,13 +92,13 @@ fn host_project_clash(source: &Path, target: &Path) -> Warning {
         ),
      provenant_records::warning::detected_source(MIGRATION_STEP_FAILED))
     .subject(source.display().to_string())
-    .repair(format!(
+    .next_step(provenant_records::command_result::NextStep::condition(format!(
         "compare {} with {}, copy the values you need into {}, then remove {} and rerun `provenant install`",
         source.display(),
         target.display(),
         target.display(),
         source.display()
-    ))
+    )))
 }
 
 /// Move one directory entry to `target`, never replacing an existing entry.
@@ -283,7 +283,7 @@ impl Migration for AttemptScratchMove {
                         ),
                      provenant_records::warning::detected_source(MIGRATION_STEP_FAILED))
                     .subject(source.display().to_string())
-                    .repair("inspect the entry, move any objects you need, then rerun `provenant install`"),
+                    .next_step(provenant_records::command_result::NextStep::condition("inspect the entry, move any objects you need, then rerun `provenant install`")),
                 );
                 continue;
             }
@@ -305,11 +305,11 @@ impl Migration for AttemptScratchMove {
                         ),
                      provenant_records::warning::detected_source(MIGRATION_STEP_FAILED))
                     .subject(source.display().to_string())
-                    .repair(format!(
+                    .next_step(provenant_records::command_result::NextStep::condition(format!(
                         "compare {} with {}, keep the objects you need, remove the stale path, then rerun `provenant install`",
                         source.display(),
                         target.display()
-                    )),
+                    ))),
                 );
             }
         }
@@ -365,9 +365,11 @@ fn rewrite_json_or_warn(
                 provenant_records::warning::detected_source(MIGRATION_STEP_FAILED),
             )
             .subject(path.display().to_string())
-            .repair(format!(
-                "repair {}, then rerun `provenant install`; the step is idempotent",
-                path.display()
+            .next_step(provenant_records::command_result::NextStep::condition(
+                format!(
+                    "repair {}, then rerun `provenant install`; the step is idempotent",
+                    path.display()
+                ),
             )),
         ),
     }
@@ -434,7 +436,7 @@ impl Migration for PortSourceSpellings {
                                 format!("port receipt {} is busy; its source spellings were not migrated", path.display()),
                              provenant_records::warning::detected_source(MIGRATION_STEP_FAILED))
                             .subject(path.display().to_string())
-                            .repair("stop the publisher, then rerun `provenant install`; the step is idempotent"),
+                            .next_step(provenant_records::command_result::NextStep::condition("stop the publisher, then rerun `provenant install`; the step is idempotent")),
                         );
                         continue;
                     }
@@ -694,9 +696,9 @@ impl Migration for ProjectGrantKeys {
                             provenant_records::warning::detected_source(MIGRATION_STEP_FAILED),
                         )
                         .subject(path.display().to_string())
-                        .repair(format!(
+                        .next_step(provenant_records::command_result::NextStep::condition(format!(
                             "keep the value to use under domains.lanes.projects.{name}.grants, remove its capabilities key, then rerun `provenant install`; the step is idempotent"
-                        )),
+                        ))),
                     );
                 }
             }
@@ -707,9 +709,11 @@ impl Migration for ProjectGrantKeys {
                     provenant_records::warning::detected_source(MIGRATION_STEP_FAILED),
                 )
                 .subject(path.display().to_string())
-                .repair(format!(
-                    "repair {}, then rerun `provenant install`; the step is idempotent",
-                    path.display()
+                .next_step(provenant_records::command_result::NextStep::condition(
+                    format!(
+                        "repair {}, then rerun `provenant install`; the step is idempotent",
+                        path.display()
+                    ),
                 )),
             ),
         }
@@ -774,7 +778,9 @@ impl Migration for UsageLedgerV4 {
                     provenant_records::warning::detected_source(MIGRATION_STEP_FAILED),
                 )
                 .subject(unmapped.segment.clone())
-                .repair("inspect the .v3-unmapped sidecar; no value was guessed"),
+                .next_step(provenant_records::command_result::NextStep::condition(
+                    "inspect the .v3-unmapped sidecar; no value was guessed",
+                )),
             );
         }
         Ok(report)
@@ -784,19 +790,11 @@ impl Migration for UsageLedgerV4 {
 /// The bounded wait comes from `domains.install.quiesce_seconds`; an absent or
 /// malformed value keeps the 300 second default.
 fn quiesce_seconds(state_root: &Path) -> u64 {
-    let Ok(text) = std::fs::read_to_string(state_root.join("config.toml")) else {
-        return DEFAULT_QUIESCE_SECONDS;
-    };
-    let Ok(document) = text.parse::<toml_edit::DocumentMut>() else {
-        return DEFAULT_QUIESCE_SECONDS;
-    };
-    document
-        .get("domains")
-        .and_then(|item| item.get("install"))
-        .and_then(|item| item.get("quiesce_seconds"))
-        .and_then(toml_edit::Item::as_integer)
-        .filter(|seconds| *seconds >= 0)
-        .map(|seconds| seconds as u64)
+    provenant_config::read_config_layers(state_root, None)
+        .candidates("domains.install.quiesce_seconds")
+        .into_iter()
+        .rev()
+        .find_map(|setting| setting.value.as_u64())
         .unwrap_or(DEFAULT_QUIESCE_SECONDS)
 }
 
@@ -1064,10 +1062,12 @@ impl Migration for ConfigKnobRewrite {
                         provenant_records::warning::detected_source(MIGRATION_STEP_FAILED),
                     )
                     .subject(path.display().to_string())
-                    .repair(format!(
-                        "repair {}, then rerun `provenant install`; the step is idempotent",
-                        path.display()
-                    )),
+                    .next_step(
+                        provenant_records::command_result::NextStep::condition(format!(
+                            "repair {}, then rerun `provenant install`; the step is idempotent",
+                            path.display()
+                        )),
+                    ),
                 ),
             }
         }
@@ -1223,7 +1223,9 @@ pub(super) fn record(state_root: &Path, applied: &[String]) {
                 provenant_records::warning::detected_source(MIGRATION_STEP_FAILED),
             )
             .subject(state_root.display().to_string())
-            .repair("rerun `provenant install`; the steps are idempotent"),
+            .next_step(provenant_records::command_result::NextStep::condition(
+                "rerun `provenant install`; the steps are idempotent",
+            )),
         );
     }
 }
@@ -1243,7 +1245,9 @@ fn run_steps(state_root: &Path, steps: &[&dyn Migration]) -> Vec<String> {
                     provenant_records::warning::detected_source(MIGRATION_STEP_FAILED),
                 )
                 .subject(state_root.display().to_string())
-                .repair("repair or remove the install receipt, then rerun `provenant install`"),
+                .next_step(provenant_records::command_result::NextStep::condition(
+                    "repair or remove the install receipt, then rerun `provenant install`",
+                )),
             );
             Vec::new()
         }
@@ -1275,7 +1279,7 @@ fn run_steps(state_root: &Path, steps: &[&dyn Migration]) -> Vec<String> {
                             ),
                          provenant_records::warning::detected_source(MIGRATION_STEP_FAILED))
                         .subject(state_root.display().to_string())
-                        .repair("rerun `provenant install`; the step is idempotent"),
+                        .next_step(provenant_records::command_result::NextStep::condition("rerun `provenant install`; the step is idempotent")),
                     );
                 }
             }
@@ -1291,7 +1295,11 @@ fn run_steps(state_root: &Path, steps: &[&dyn Migration]) -> Vec<String> {
                         provenant_records::warning::detected_source(MIGRATION_STEP_FAILED),
                     )
                     .subject(state_root.display().to_string())
-                    .repair("rerun `provenant install`; the step is idempotent"),
+                    .next_step(
+                        provenant_records::command_result::NextStep::condition(
+                            "rerun `provenant install`; the step is idempotent",
+                        ),
+                    ),
                 );
             }
         }

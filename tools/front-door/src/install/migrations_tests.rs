@@ -35,8 +35,13 @@ mod tests {
         assert_eq!(report.changed.len(), 2);
         for path in [&host, &scoped] {
             let text = std::fs::read_to_string(path).unwrap();
+            let layers = provenant_config::read_config_layers(path.parent().unwrap(), None);
             assert_eq!(
-                provenant_config::read_source_value(&text).as_deref(),
+                layers
+                    .layers()
+                    .first()
+                    .and_then(|layer| layer.get_path("knobs.lanes.read_source"))
+                    .and_then(toml_edit::Item::as_str),
                 Some("live")
             );
             assert!(text.contains(if path == &host {
@@ -572,7 +577,9 @@ grants = ["postgres"]
                         provenant_records::warning::detected_source(MIGRATION_STEP_FAILED),
                     )
                     .subject("fixture")
-                    .repair("retry"),
+                    .next_step(
+                        provenant_records::command_result::NextStep::condition("retry"),
+                    ),
                 );
             }
             Ok(report)

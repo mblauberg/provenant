@@ -47,7 +47,8 @@ Writer lanes run the checks and generators their change needs. The advisory
 `[knobs] lanes.builds` policy is `targeted` by default; `allowed` permits wider
 builds and `off` leaves builds and tests to the chair and CI. The project's
 `verify.lane` port supplies commands, scopes and their source in the preamble
-and launch receipt. Git hooks remain part of commit and push.
+and launch receipt. Instructions in the brief override this generated guidance.
+Git hooks remain part of commit and push.
 
 ## Publication order
 
@@ -230,7 +231,7 @@ withholds host token variables, `injected` passes only the selected token, `ambi
 preserves the host environment and pins `GH_CONFIG_DIR` to the host's gh directory (as gh
 resolves it) in the lane environment and `gh` shim, because an adapter may re-point the
 lane's `XDG_CONFIG_HOME`. The receipt's `detail` names the directory and the setting that
-chose it. A lane's pull requests follow `lanes.pr` (default `allowed`; the deliver template sets `never`): the provider's `gh` tool refuses PR writes
+chose it. A lane's pull requests follow `lanes.pr` (default `allowed`; the deliver template declares `pr_policy = "never"` for its writers): the provider's `gh` tool refuses PR writes
 and mutating forge calls under `never`, forces drafts under `draft`, and only
 forwards unchanged under `allowed`. The value and its source appear in the
 preamble and launch receipt. `provenant pr open` needs a settled attempt and is

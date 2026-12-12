@@ -25,6 +25,9 @@ use provenant_records::warning::{Warning, WarningCode, warn};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+mod writer_authority;
+use writer_authority::*;
+
 /// A lane's read-class progress request to its host. Waking advances one
 /// custody subject under the caller's remaining deadline; it never grants
 /// resume, retry or landing authority, so it travels the read path.
@@ -140,46 +143,6 @@ fn journal_error<E>(_: E) -> ServiceError {
     ServiceError::Facade(FacadeError::io("access graph journal"))
 }
 
-fn same_path_at_checkout(candidate: &str, expected: &str, cwd: &std::path::Path) -> bool {
-    let candidate = std::path::Path::new(candidate);
-    let candidate = if candidate.is_absolute() {
-        candidate.to_path_buf()
-    } else {
-        cwd.join(candidate)
-    };
-    let expected = std::path::Path::new(expected);
-    candidate == expected
-        || candidate
-            .canonicalize()
-            .ok()
-            .zip(expected.canonicalize().ok())
-            .is_some_and(|(candidate, expected)| candidate == expected)
-}
-
-fn verify_live_sealed_worktree(
-    context: &Context,
-    sealed: &provenant_records::custody::Subject,
-) -> Result<String, ServiceError> {
-    let identity = sealed.worktree_identity().ok_or_else(|| {
-        refused(
-            "writer_parent_required",
-            "sealed parent worktree identity is invalid",
-        )
-    })?;
-    let current = crate::fabric::inspect_checkout_subject(
-        &context.roots,
-        std::path::Path::new(&identity.path),
-    )
-    .map_err(|error| refused("writer_parent_required", error.to_string()))?;
-    if !crate::run::nested_authority::same_worktree_incarnation(Some(sealed), current.as_ref()) {
-        return Err(refused(
-            "writer_parent_required",
-            "parent worktree incarnation changed after launch",
-        ));
-    }
-    Ok(identity.path)
-}
-
 /// A row the scheduler settled as skipped takes no writer effect: no binding,
 /// no provisioning, no owner stamping. The checkpoint state is authoritative,
 /// so effect sites never re-read a plan's `when` predicate.
@@ -217,8 +180,8 @@ fn bind_shared_writers(
         .collect::<Vec<_>>();
     for node in writers {
         let sealed = sealed.ok_or_else(|| {
-            refused(
-                "writer_parent_required",
+            writer_refused(
+                WriterCheck::NoParentAuthority,
                 "an existing writer checkout needs its owning lane's authority",
             )
         })?;
@@ -228,8 +191,8 @@ fn bind_shared_writers(
             .as_deref()
             .is_some_and(|candidate| same_path_at_checkout(candidate, &path, &context.cwd))
         {
-            return Err(refused(
-                "writer_parent_required",
+            return Err(writer_refused(
+                WriterCheck::NotOwnerWorktree,
                 "a nested writer may share only its owning lane's worktree; provision a new checkout for independent work",
             ));
         }
@@ -238,20 +201,20 @@ fn bind_shared_writers(
             &context.cwd,
             std::path::Path::new(&path),
         )
-        .map_err(|error| refused("writer_parent_required", error.to_string()))?;
+        .map_err(|error| writer_refused(WriterCheck::WriterResolve, error.to_string()))?;
         let writer = provenant_run::prepare_writer(
             &request,
             context.roots.state.as_path(),
             context.identity.project,
         )
-        .map_err(|error| refused("writer_parent_required", error.to_string()))?;
+        .map_err(|error| writer_refused(WriterCheck::WriterResolve, error.to_string()))?;
         // Revalidate the authority after preparation, which can run Git probes.
         verify_live_sealed_worktree(context, sealed)?;
         writer
             .worktree
             .repo()
             .revalidate_identity()
-            .map_err(|error| refused("writer_parent_required", error.to_string()))?;
+            .map_err(|error| writer_refused(WriterCheck::WriterResolve, error.to_string()))?;
         let identity = writer.worktree.identity();
         let progress = checkpoint
             .nodes
@@ -520,8 +483,8 @@ fn serve_authorised(
         && matches!(arguments["op"].as_str(), Some("add" | "edit"))
         && contains_provision_flag(&arguments)
     {
-        return Err(refused(
-            "writer_parent_required",
+        return Err(writer_refused(
+            WriterCheck::ProvisionFlag,
             "worktree provisioning is derived by the host; omit provision_worktree",
         ));
     }
@@ -805,11 +768,24 @@ fn serve_authorised(
                             .is_some_and(|nodes| nodes.iter().any(needs_parent_source))
                     })
             }
+            fn shares_existing_checkout(node: &Value) -> bool {
+                (node["access"] == "worktree_write"
+                    && node.get("worktree").and_then(Value::as_str).is_some())
+                    || ["/composite/nodes", "/loop/body"].iter().any(|pointer| {
+                        node.pointer(pointer)
+                            .and_then(Value::as_array)
+                            .is_some_and(|nodes| nodes.iter().any(shares_existing_checkout))
+                    })
+            }
             let needs_parent = request.needs_worktree_provisioning()
                 || request
                     .launch
                     .as_ref()
                     .is_some_and(|launch| needs_parent_source(&launch.node));
+            let shares = request
+                .launch
+                .as_ref()
+                .is_some_and(|launch| shares_existing_checkout(&launch.node));
             // An explicit checkout can launch independently of a read-only
             // parent's writer registration. Only new child checkouts need a
             // parent source. Explicit checkouts retain their own launch bindings.
@@ -821,23 +797,35 @@ fn serve_authorised(
                     &context.config.graph.limits,
                 )
                 .map_err(|error| refused("invalid_graph", error))?;
-                if nested && let Some(parent_path) = parent_path.as_deref() {
-                    let sealed = sealed_parent_worktree.ok_or_else(|| {
-                        refused(
-                            "writer_parent_required",
-                            "host handoff has no parent worktree authority",
-                        )
-                    })?;
-                    let path = verify_live_sealed_worktree(context, sealed)?;
-                    if !same_path_at_checkout(parent_path, &path, &context.cwd) {
-                        return Err(refused(
-                            "writer_parent_required",
-                            "parent worktree differs from host handoff",
-                        ));
+                // A read-only parent holds no sealed writer worktree. A child
+                // that provisions its own checkout may still use that parent as
+                // its source; sharing the parent's existing checkout needs the
+                // owning lane's sealed authority.
+                let authority_path = if nested && let Some(parent_path) = parent_path.as_deref() {
+                    match sealed_parent_worktree {
+                        Some(sealed) => {
+                            let path = verify_live_sealed_worktree(context, sealed)?;
+                            if !same_path_at_checkout(parent_path, &path, &context.cwd) {
+                                return Err(writer_refused(
+                                    WriterCheck::ParentPathDiffers,
+                                    "parent worktree differs from host handoff",
+                                ));
+                            }
+                            Some(path)
+                        }
+                        None if shares => {
+                            return Err(writer_refused(
+                                WriterCheck::NoParentAuthority,
+                                "an existing writer checkout needs its owning lane's authority",
+                            ));
+                        }
+                        None => None,
                     }
-                }
+                } else {
+                    parent_path.clone()
+                };
                 if let (None, Some(branch), Some(source)) = (
-                    &parent_path,
+                    &authority_path,
                     &document.integration_branch,
                     &checkpoint
                         .bases
@@ -846,10 +834,10 @@ fn serve_authorised(
                 ) {
                     Some((branch.clone(), source.clone()))
                 } else {
-                    let path = parent_path
+                    let path = authority_path
                         .clone()
                         .unwrap_or_else(|| context.cwd.to_string_lossy().into_owned());
-                    let writer_cwd = parent_path
+                    let writer_cwd = authority_path
                         .as_deref()
                         .map(std::path::Path::new)
                         .unwrap_or(&context.cwd);
@@ -858,12 +846,14 @@ fn serve_authorised(
                         writer_cwd,
                         std::path::Path::new(&path),
                     )
-                    .map_err(|error| refused("writer_parent_required", error.to_string()))?;
+                    .map_err(|error| {
+                        writer_refused(WriterCheck::WriterResolve, error.to_string())
+                    })?;
                     let launch = provenant_run::prepare_writer(&writer, state.as_path(), project)
                         .map_err(|error| {
-                        refused("writer_parent_required", error.to_string())
+                        writer_refused(WriterCheck::WriterResolve, error.to_string())
                     })?;
-                    let branch = if parent_path.is_none() {
+                    let branch = if authority_path.is_none() {
                         document.integration_branch.clone()
                     } else {
                         None
@@ -875,7 +865,7 @@ fn serve_authorised(
                             .trim_start_matches("refs/heads/")
                             .to_owned()
                     });
-                    let source = if parent_path.is_none() {
+                    let source = if authority_path.is_none() {
                         checkpoint
                             .bases
                             .and_then(|bases| bases.integration)
@@ -1692,16 +1682,25 @@ pub fn launch_resolvers_at_roots(
 /// The host review configuration with the checkout's own floors layered over
 /// it, from `[domains.routing.review.floors]` in `.provenant/config.toml`.
 fn with_repository_floors(
+    state: &std::path::Path,
     review: &provenant_routing::ReviewConfig,
     checkout: &std::path::Path,
 ) -> Result<provenant_routing::ReviewConfig, String> {
-    let Some(text) = provenant_config::read_declaration(checkout).map_err(|e| e.to_string())?
+    let configs = provenant_config::read_config_layers(state, Some(checkout));
+    if let Some(issue) = configs
+        .issues()
+        .iter()
+        .find(|issue| issue.layer == provenant_records::Layer::Project)
+    {
+        return Err(format!("{}: {}", issue.path.display(), issue.reason));
+    }
+    let Some(layer) = configs
+        .layers()
+        .iter()
+        .find(|layer| layer.source.layer == provenant_records::Layer::Project)
     else {
         return Ok(review.clone());
     };
-    let config: toml_edit::DocumentMut = text
-        .parse::<toml_edit::DocumentMut>()
-        .map_err(|e| e.to_string())?;
     #[derive(serde::Deserialize, Default)]
     #[serde(default)]
     struct ProjectConfig {
@@ -1722,7 +1721,8 @@ fn with_repository_floors(
     struct ProjectReview {
         floors: Option<std::collections::BTreeMap<String, provenant_routing::ReviewFloor>>,
     }
-    let project: ProjectConfig = toml_edit::de::from_document(config).map_err(|e| e.to_string())?;
+    let project: ProjectConfig =
+        toml_edit::de::from_document(layer.document().clone()).map_err(|e| e.to_string())?;
     let floors = project.domains.routing.review.floors;
     match floors {
         Some(floors) => review.with_project_floors(floors),
@@ -1738,7 +1738,7 @@ fn launch_resolvers_at_roots_with_selection(
     pinned_diff: ReviewDiffSelection,
 ) -> Result<std::collections::BTreeMap<String, Vec<String>>, String> {
     let exclude = document.exclude.clone();
-    let review = &with_repository_floors(review, cwd)?;
+    let review = &with_repository_floors(roots.state.as_path(), review, cwd)?;
     // Review panel tiers lower with the same effective catalogue the host
     // uses at submit, so a discovered model is never treated as uncatalogued.
     let catalogue = crate::route::effective_catalogue(roots).ok();

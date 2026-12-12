@@ -129,7 +129,9 @@ impl SettingExplanation {
                     layer: candidate.layer,
                     origin: candidate.origin.clone(),
                 })
-                .repair(format!("set {key} from a layer this family declares")),
+                .next_step(provenant_records::command_result::NextStep::condition(
+                    format!("set {key} from a layer this family declares"),
+                )),
             );
         }
         Self {
@@ -157,92 +159,10 @@ fn candidate(
     }
 }
 
-/// Authority settings are honoured only from the host layer. Values at any
-/// other layer are reported as ignored, never silently dropped.
-fn authority(key: &str) -> bool {
-    key.starts_with("domains.pr.land.")
-        || key == "domains.pr.land"
-        || key == "admin_publication"
-        || key.ends_with(".admin_publication")
-        || key.contains("ruleset")
-}
-
 const AUTHORITY_LAYERS: &[Layer] = &[Layer::Default, Layer::Host];
 
-fn json_value(item: &toml_edit::Item) -> Option<serde_json::Value> {
-    match item.as_value()? {
-        toml_edit::Value::Boolean(value) => Some(serde_json::Value::Bool(*value.value())),
-        toml_edit::Value::Integer(value) => Some(serde_json::Value::from(*value.value())),
-        toml_edit::Value::Float(value) => {
-            serde_json::Number::from_f64(*value.value()).map(serde_json::Value::Number)
-        }
-        toml_edit::Value::String(value) => Some(serde_json::Value::from(value.value().as_str())),
-        toml_edit::Value::Array(items) => items
-            .iter()
-            .map(|item| json_value(&toml_edit::Item::Value(item.clone())))
-            .collect::<Option<Vec<_>>>()
-            .map(serde_json::Value::Array),
-        toml_edit::Value::InlineTable(table) => table
-            .iter()
-            .map(|(key, value)| {
-                Some((
-                    key.to_owned(),
-                    json_value(&toml_edit::Item::Value(value.clone()))?,
-                ))
-            })
-            .collect::<Option<serde_json::Map<_, _>>>()
-            .map(serde_json::Value::Object),
-        _ => None,
-    }
-}
-
-/// Flatten dotted keys and nested tables the same way the knob editor does, so
-/// `knobs.lanes.pr = true` and `[knobs.lanes] pr = true` explain identically.
-fn flatten(
-    table: &dyn toml_edit::TableLike,
-    prefix: &str,
-    out: &mut Vec<(String, serde_json::Value)>,
-) {
-    for (key, item) in table.iter() {
-        let name = if prefix.is_empty() {
-            key.to_owned()
-        } else {
-            format!("{prefix}.{key}")
-        };
-        match item.as_table_like() {
-            Some(nested) => flatten(nested, &name, out),
-            None => {
-                if let Some(value) = json_value(item) {
-                    out.push((name, value));
-                }
-            }
-        }
-    }
-}
-
 pub(crate) fn section_values(text: &str, section: &str) -> Vec<(String, serde_json::Value)> {
-    let mut out = Vec::new();
-    let Ok(document) = text.parse::<toml_edit::DocumentMut>() else {
-        return out;
-    };
-    if let Some(table) = document
-        .get(section)
-        .and_then(toml_edit::Item::as_table_like)
-    {
-        flatten(table, "", &mut out);
-    }
-    out
-}
-
-fn host_text(roots: &Roots) -> Result<Option<String>, ConfigError> {
-    let path = roots.state.as_path().join("config.toml");
-    match crate::loader::open(roots)? {
-        Some(mut file) => Ok(Some(crate::loader::bounded_text(
-            &mut file,
-            path.as_path(),
-        )?)),
-        None => Ok(None),
-    }
+    crate::config_layers::section_values(text, section)
 }
 
 /// Read an optional project file through the no-follow boundary. An unreadable
@@ -262,17 +182,51 @@ pub(crate) fn project_text(project: Option<&Path>, name: &str) -> Option<String>
 struct ExplainRegistry {
     #[serde(default)]
     knobs: BTreeMap<String, ExplainSpec>,
-    #[serde(default)]
-    presets: BTreeMap<String, ExplainPreset>,
+    #[serde(flatten)]
+    families: BTreeMap<String, serde_json::Value>,
 }
 #[derive(serde::Deserialize)]
 struct ExplainSpec {
-    default: serde_json::Value,
-}
-#[derive(serde::Deserialize)]
-struct ExplainPreset {
     #[serde(default)]
-    knobs: BTreeMap<String, serde_json::Value>,
+    host_only: bool,
+}
+
+fn path_pattern_matches(pattern: &str, actual: &str) -> bool {
+    let pattern = pattern.split('.').collect::<Vec<_>>();
+    let actual = actual.split('.').collect::<Vec<_>>();
+    pattern.len() == actual.len()
+        && pattern.iter().zip(actual).all(|(pattern, actual)| {
+            (pattern.starts_with('{') && pattern.ends_with('}')) || *pattern == actual
+        })
+}
+
+fn host_only(registry: &ExplainRegistry, key: &str) -> bool {
+    if registry.knobs.get(key).is_some_and(|spec| spec.host_only) {
+        return true;
+    }
+    registry.families.values().any(|family| {
+        let Some(path) = family.get("path").and_then(serde_json::Value::as_str) else {
+            return false;
+        };
+        let Some(suffix) = key
+            .strip_prefix(path)
+            .and_then(|tail| tail.strip_prefix('.'))
+        else {
+            return false;
+        };
+        family
+            .get("settings")
+            .and_then(serde_json::Value::as_object)
+            .is_some_and(|settings| {
+                settings.iter().any(|(pattern, metadata)| {
+                    metadata
+                        .get("host_only")
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(false)
+                        && path_pattern_matches(pattern, suffix)
+                })
+            })
+    })
 }
 
 fn registry() -> Result<&'static ExplainRegistry, ConfigError> {
@@ -314,17 +268,76 @@ pub fn explain(
     roots: &Roots,
     project: Option<&Path>,
 ) -> Result<SettingExplanation, ConfigError> {
+    explain_with_domains(key, roots, project, &crate::domains::NO_DOMAINS)
+}
+
+/// Explain a setting using the same closed domain registrations as its runtime
+/// consumer. Domain settings combine their declared knob candidates with the
+/// typed Host config and the project overlay layers.
+pub fn explain_with_domains<T: serde::de::DeserializeOwned + Serialize>(
+    key: &str,
+    roots: &Roots,
+    project: Option<&Path>,
+    sections: &crate::DomainSections<T>,
+) -> Result<SettingExplanation, ConfigError> {
     let registry = registry()?;
-    let resolved = crate::loader::config_show(roots, &crate::domains::NO_DOMAINS)?;
-    let host = host_text(roots)?;
-    let allowed: &[Layer] = if authority(key) {
+    let resolved = crate::loader::config_show(roots, sections)?;
+    let allowed: &[Layer] = if host_only(registry, key) {
         AUTHORITY_LAYERS
-    } else if key.starts_with("policy.") {
+    } else if key.starts_with("policy.") || domain_setting(registry, key).is_some() {
         &CANONICAL_ORDER
-    } else {
+    } else if registry.knobs.contains_key(key) {
         crate::knobs::KNOB_PRECEDENCE.0
+    } else if key.starts_with("verify.") || key.starts_with("build.") || key.starts_with("git.") {
+        provenant_records::PORT_PRECEDENCE.0
+    } else {
+        &CANONICAL_ORDER
     };
     let mut candidates = Vec::new();
+
+    if domain_setting(registry, key).is_some() {
+        let mut sourced = Vec::new();
+        let layers = crate::read_config_layers(roots.state.as_path(), project);
+        for layer in layers.layers() {
+            if let Some(value) = layer
+                .get_path(key)
+                .and_then(crate::config_layers::item_json_value)
+            {
+                sourced.push(ExplanationCandidate {
+                    key: key.to_owned(),
+                    value,
+                    layer: layer.source.layer,
+                    origin: Some(format!("{}#{key}", layer.path.display())),
+                    specificity: 3,
+                });
+            }
+        }
+        if let Some(resolution) = resolved.knob_resolutions.get(key) {
+            let mut knob_candidates = resolution.shadowed.clone();
+            knob_candidates.extend(resolution.winner.clone());
+            for source in knob_candidates {
+                let origin = source.source.origin.clone().or_else(|| {
+                    Some(match source.source.layer {
+                        Layer::Default => format!("config/harness-knobs.json#knobs.{key}"),
+                        Layer::Profile => {
+                            format!("preset:{}#knobs.{key}", resolved.profile.as_str())
+                        }
+                        _ => format!("{}#knobs.{key}", source.source.layer.as_str()),
+                    })
+                });
+                sourced.push(ExplanationCandidate {
+                    key: key.to_owned(),
+                    value: source.value,
+                    layer: source.source.layer,
+                    origin,
+                    specificity: 3,
+                });
+            }
+        }
+        if !sourced.is_empty() {
+            return Ok(SettingExplanation::resolve(key, sourced, allowed));
+        }
+    }
 
     if let Some(code) = key.strip_prefix("policy.") {
         let rule = provenant_records::policy::table()
@@ -379,41 +392,38 @@ pub fn explain(
                 }
             }
         }
-    } else if let Some(spec) = registry.knobs.get(key) {
-        candidates.push(candidate(
-            key,
-            spec.default.clone(),
-            Layer::Default,
-            &format!("config/harness-knobs.json#knobs.{key}"),
-            3,
-        ));
-        let profile = resolved.profile.as_str();
-        if let Some(value) = registry
-            .presets
-            .get(profile)
-            .and_then(|preset| preset.knobs.get(key))
-        {
-            candidates.push(candidate(
-                key,
-                value.clone(),
-                Layer::Profile,
-                &format!("preset:{profile}#knobs.{key}"),
-                3,
-            ));
-        }
-        if let Some(text) = &host {
-            for (name, value) in section_values(text, "knobs") {
-                if name == *key {
-                    candidates.push(candidate(
-                        key,
-                        value,
-                        Layer::Host,
-                        &format!("config.toml#knobs.{key}"),
-                        3,
-                    ));
-                }
+    } else if registry.knobs.contains_key(key) {
+        let resolution =
+            resolved
+                .knob_resolutions
+                .get(key)
+                .ok_or_else(|| ConfigError::UnknownKnob {
+                    name: key.to_owned(),
+                    close: Vec::new(),
+                })?;
+        let convert = |source: &provenant_records::Sourced<serde_json::Value>| {
+            let origin = source.source.origin.clone().or_else(|| {
+                Some(match source.source.layer {
+                    Layer::Default => format!("config/harness-knobs.json#knobs.{key}"),
+                    Layer::Profile => format!("preset:{}#knobs.{key}", resolved.profile.as_str()),
+                    _ => format!("{}#knobs.{key}", source.source.layer.as_str()),
+                })
+            });
+            ExplanationCandidate {
+                key: key.to_owned(),
+                value: source.value.clone(),
+                layer: source.source.layer,
+                origin,
+                specificity: 3,
             }
-        }
+        };
+        let explanation = SettingExplanation {
+            key: key.to_owned(),
+            winner: resolution.winner.as_ref().map(&convert),
+            shadowed: resolution.shadowed.iter().map(&convert).collect(),
+            ignored: resolution.ignored.iter().map(&convert).collect(),
+        };
+        return Ok(explanation);
     } else {
         // Port leaves already carry the exact candidate history of the table.
         if let Ok(table) =
@@ -466,11 +476,26 @@ pub fn explain(
     Ok(SettingExplanation::resolve(key, candidates, allowed))
 }
 
+fn domain_setting<'a>(registry: &'a ExplainRegistry, key: &str) -> Option<&'a serde_json::Value> {
+    registry.families.values().find_map(|family| {
+        let path = family.get("path")?.as_str()?;
+        let suffix = key.strip_prefix(path)?.strip_prefix('.')?;
+        family
+            .get("settings")?
+            .as_object()?
+            .iter()
+            .find_map(|(pattern, metadata)| {
+                path_pattern_matches(pattern, suffix).then_some(metadata)
+            })
+    })
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod explanation_tests {
     use super::*;
     use provenant_records::warning;
+    use serde::{Deserialize, Serialize};
 
     fn roots(dir: &Path) -> Roots {
         crate::tests::state_roots(dir)
@@ -479,6 +504,33 @@ mod explanation_tests {
     fn write_config(dir: &Path, text: &str) {
         std::fs::write(dir.join("state/config.toml"), text).unwrap();
     }
+
+    #[allow(dead_code)]
+    #[derive(Default, Serialize, Deserialize)]
+    #[serde(default, deny_unknown_fields)]
+    struct ReviewSettings {
+        later_rounds: String,
+    }
+
+    impl crate::DomainConfig for ReviewSettings {}
+
+    fn review_defaults(_: crate::Profile) -> &'static str {
+        "later_rounds = 'delta'\n"
+    }
+
+    const REVIEW_SECTION: crate::DomainSection =
+        crate::DomainSection::new::<ReviewSettings>("review", review_defaults);
+    const REVIEW_ENTRIES: &[crate::DomainSection] = &[REVIEW_SECTION];
+
+    #[allow(dead_code)]
+    #[derive(Default, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct TestDomains {
+        review: ReviewSettings,
+    }
+
+    const TEST_SECTIONS: crate::DomainSections<TestDomains> =
+        crate::DomainSections::new(REVIEW_ENTRIES);
 
     #[test]
     fn config_explain_lists_winner_and_losing_candidates() {
@@ -508,6 +560,31 @@ mod explanation_tests {
                 .as_deref()
                 .is_some_and(|origin| origin.contains("harness-knobs.json"))
         );
+    }
+
+    #[test]
+    fn knob_explanation_projects_the_runtime_resolver_winner() {
+        let temp = tempfile::tempdir().unwrap();
+        let roots = roots(temp.path());
+        for (config, layer) in [
+            ("schema_version = 1\nprofile = 'balanced'\n", Layer::Default),
+            ("schema_version = 1\nprofile = 'economy'\n", Layer::Profile),
+            (
+                "schema_version = 1\nprofile = 'economy'\n[knobs]\nlanes.max_concurrency = 6\n",
+                Layer::Host,
+            ),
+        ] {
+            write_config(temp.path(), config);
+            let runtime = crate::config_show(&roots, &crate::domains::NO_DOMAINS).unwrap();
+            let explanation = explain("lanes.max_concurrency", &roots, None).unwrap();
+            let winner = explanation.winner.expect("declared knob resolves");
+            assert_eq!(winner.value, runtime.knobs["lanes.max_concurrency"].value);
+            assert_eq!(
+                winner.layer,
+                runtime.knobs["lanes.max_concurrency"].source.layer
+            );
+            assert_eq!(winner.layer, layer);
+        }
     }
 
     #[test]
@@ -577,6 +654,58 @@ mod explanation_tests {
     }
 
     #[test]
+    fn config_explain_value_matches_runtime_at_every_port_layer() {
+        use crate::{PortTable, ports::PORTS_SCHEMA_VERSION};
+
+        let temp = tempfile::tempdir().unwrap();
+        let roots = roots(temp.path());
+        std::fs::create_dir_all(roots.state.as_path()).unwrap();
+        let project = temp.path().join("project");
+        let git = project.join(".git");
+        std::fs::create_dir_all(&git).unwrap();
+        std::fs::write(git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::create_dir_all(project.join(".provenant")).unwrap();
+        let project = std::fs::canonicalize(project).unwrap();
+        let git = std::fs::canonicalize(git).unwrap();
+        let location =
+            crate::ProjectLocation::from_verified_primary_checkout(git, &project).unwrap();
+        crate::bind_project(&roots, location).unwrap();
+        let host_project = crate::host_project_dir(roots.state.as_path(), &project).unwrap();
+        std::fs::create_dir_all(&host_project).unwrap();
+
+        let host_file = roots.state.as_path().join(crate::PORTS_CONFIG);
+        let bound_file = host_project.join(crate::PORTS_CONFIG);
+        let project_file = project.join(crate::PORTS_CONFIG);
+        let write = |path: &Path, value: &str| {
+            std::fs::write(
+                path,
+                serde_json::to_vec(&serde_json::json!({
+                    "schema_version": PORTS_SCHEMA_VERSION,
+                    "verify": { "remote": value }
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        };
+        let assert_matches_runtime = |layer: Layer| {
+            let runtime = PortTable::read_for(Some(&project), roots.state.as_path()).unwrap();
+            let explanation = explain("verify.remote", &roots, Some(&project)).unwrap();
+            let winner = explanation.winner.expect("port setting resolves");
+            assert_eq!(winner.value, serde_json::json!(runtime.verify.remote));
+            assert_eq!(winner.layer, runtime.provenance()["verify.remote"]);
+            assert_eq!(winner.layer, layer);
+        };
+
+        assert_matches_runtime(Layer::Default);
+        write(&host_file, "host");
+        assert_matches_runtime(Layer::Host);
+        write(&bound_file, "host-project");
+        assert_matches_runtime(Layer::HostProject);
+        write(&project_file, "project");
+        assert_matches_runtime(Layer::Project);
+    }
+
+    #[test]
     fn higher_layer_beats_a_more_specific_key() {
         let temp = tempfile::tempdir().unwrap();
         let roots = roots(temp.path());
@@ -607,7 +736,16 @@ mod explanation_tests {
 
     #[test]
     fn authority_setting_ignores_non_host_layers() {
-        assert!(authority("domains.pr.land.enabled"));
+        let declarations = registry().expect("setting registry");
+        assert!(host_only(declarations, "domains.pr.land.enabled"));
+        assert!(host_only(
+            declarations,
+            "domains.pr.land.projects.example.admin_publication"
+        ));
+        assert!(!host_only(
+            declarations,
+            "domains.pr.land.projects.example.batch_size"
+        ));
         let candidates = vec![
             candidate(
                 "domains.pr.land.enabled",
@@ -696,6 +834,63 @@ mod explanation_tests {
         assert_eq!(
             winner.origin.as_deref(),
             Some("config.toml#knobs.redaction")
+        );
+    }
+
+    #[test]
+    fn review_domain_explanation_matches_knob_and_project_precedence() {
+        let temp = tempfile::tempdir().unwrap();
+        let roots = roots(temp.path());
+        std::fs::create_dir_all(roots.state.as_path()).unwrap();
+        let project = temp.path().join("project");
+        let git = project.join(".git");
+        std::fs::create_dir_all(&git).unwrap();
+        std::fs::write(git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::create_dir_all(project.join(".provenant")).unwrap();
+        let project = std::fs::canonicalize(project).unwrap();
+        let git = std::fs::canonicalize(git).unwrap();
+        let location =
+            crate::ProjectLocation::from_verified_primary_checkout(git, &project).unwrap();
+        crate::bind_project(&roots, location).unwrap();
+        let host_project = crate::host_project_dir(roots.state.as_path(), &project).unwrap();
+        std::fs::create_dir_all(&host_project).unwrap();
+        write_config(
+            temp.path(),
+            "schema_version=1\nprofile='balanced'\n[domains.review]\nlater_rounds='delta'\n[knobs]\n'domains.review.later_rounds'='full'\n",
+        );
+
+        let key = "domains.review.later_rounds";
+        let host = explain_with_domains(key, &roots, Some(&project), &TEST_SECTIONS).unwrap();
+        let host_winner = host.winner.unwrap();
+        assert_eq!(
+            (host_winner.layer, host_winner.value),
+            (Layer::Host, serde_json::json!("full"))
+        );
+
+        std::fs::write(
+            host_project.join("config.toml"),
+            "schema_version=1\n[domains.review]\nlater_rounds='delta'\n",
+        )
+        .unwrap();
+        let host_project_explanation =
+            explain_with_domains(key, &roots, Some(&project), &TEST_SECTIONS).unwrap();
+        let host_project_winner = host_project_explanation.winner.unwrap();
+        assert_eq!(
+            (host_project_winner.layer, host_project_winner.value),
+            (Layer::HostProject, serde_json::json!("delta"))
+        );
+
+        std::fs::write(
+            project.join(".provenant/config.toml"),
+            "schema_version=1\n[domains.review]\nlater_rounds='full'\n",
+        )
+        .unwrap();
+        let project_explanation =
+            explain_with_domains(key, &roots, Some(&project), &TEST_SECTIONS).unwrap();
+        let project_winner = project_explanation.winner.unwrap();
+        assert_eq!(
+            (project_winner.layer, project_winner.value),
+            (Layer::Project, serde_json::json!("full"))
         );
     }
 

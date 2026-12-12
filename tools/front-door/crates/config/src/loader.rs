@@ -1,9 +1,9 @@
 use crate::{
     ConfigCheck, ConfigError, ConfigInspection, DomainSections, Finding, Location, Origin, Profile,
-    ResolvedConfig, SectionError, domains::NO_DOMAINS,
+    ResolvedConfig, SectionError, domains::NO_DOMAINS, read_project_config_layer,
 };
 use provenant_core::Roots;
-use provenant_records::{InputWarning, Limits};
+use provenant_records::{InputWarning, Limits, provenance::Layer};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -139,7 +139,9 @@ fn config_warning(path: &Path, finding: &Finding) -> provenant_records::Warning 
         provenant_records::warning::detected_source(code),
     )
     .subject(format!("{}:{}", path.display(), finding.line))
-    .repair("run `provenant check config --json` and correct the reported setting")
+    .next_step(provenant_records::command_result::NextStep::condition(
+        "run `provenant check config --json` and correct the reported setting",
+    ))
     .once_per_change()
 }
 
@@ -150,6 +152,7 @@ pub(crate) fn warn_config(path: &Path, finding: &Finding) {
 pub(crate) fn warn_unknown_input_once(
     _state: &Path,
     _bytes: &[u8],
+    layer: Layer,
     warning: &InputWarning,
 ) -> bool {
     use provenant_records::warning::{CONFIG_KEY_IGNORED, Warning};
@@ -157,13 +160,22 @@ pub(crate) fn warn_unknown_input_once(
         Warning::new(
             CONFIG_KEY_IGNORED,
             format!(
-                "{}: {}: unknown configuration key; ignored",
-                warning.source, warning.key
+                "{}: {}: unknown {} configuration key; ignored",
+                warning.source,
+                warning.key,
+                layer.as_str()
             ),
             provenant_records::warning::detected_source(CONFIG_KEY_IGNORED),
         )
         .subject(format!("{}: {}", warning.source, warning.key))
-        .repair("remove the unknown key from the host configuration")
+        .next_step(provenant_records::command_result::NextStep::condition(
+            format!(
+                "remove the unknown key {} from the {} layer ({})",
+                warning.key,
+                layer.as_str(),
+                warning.source
+            ),
+        ))
         .once_per_change(),
     );
     true
@@ -402,12 +414,16 @@ pub fn inspect_config<T: DeserializeOwned + Serialize>(
         Path::new("config.toml"),
         text.as_ref().map(String::as_bytes),
     );
-    let repository_path = roots.checkout().join(".provenant/config.toml");
-    let repository_text = std::fs::read_to_string(&repository_path).ok();
+    let repository_layer = read_project_config_layer(roots.checkout());
+    let repository_bytes = match &repository_layer {
+        Ok(Some(layer)) => Some(layer.bytes()),
+        Ok(None) => None,
+        Err(issue) => issue.bytes.as_deref(),
+    };
     evidence.observe(
         b"repository-config",
         Path::new(".provenant/config.toml"),
-        repository_text.as_deref().map(str::as_bytes),
+        repository_bytes,
     );
     let input_digest = evidence.finish();
     let inspection = match inspect(text.as_deref(), sections) {
@@ -434,12 +450,13 @@ pub fn inspect_config<T: DeserializeOwned + Serialize>(
         Err(error) => return Err(error),
     };
     let mut findings = inspection.snapshot.warnings;
-    if repository_text
-        .as_deref()
-        .and_then(crate::read_source_value)
-        .as_deref()
-        == Some("checkout")
-    {
+    let repository_read_source = match &repository_layer {
+        Ok(Some(layer)) => layer
+            .get_path("knobs.lanes.read_source")
+            .and_then(toml_edit::Item::as_str),
+        _ => None,
+    };
+    if repository_read_source == Some("checkout") {
         let relative =
             provenant_core::RelativePath::parse(".provenant/config.toml").map_err(|source| {
                 ConfigError::PathEncoding {
@@ -458,7 +475,7 @@ pub fn inspect_config<T: DeserializeOwned + Serialize>(
             line: 1,
             message: format!(
                 "lanes.read_source=checkout is now live (source: {}); using auto",
-                repository_path.display()
+                roots.checkout().join(".provenant/config.toml").display()
             ),
         });
     }
@@ -712,12 +729,12 @@ fn inspect<T: DeserializeOwned + Serialize>(
         }
         _ => false,
     };
-    let (knobs, knob_problems) = crate::knobs::resolve(
+    let knob_resolution = crate::knobs::resolve(
         profile,
         knobs_item.as_ref().and_then(Item::as_table_like),
         malformed_knobs,
     )?;
-    for problem in knob_problems {
+    for problem in knob_resolution.problems {
         let key = format!("knobs.{}", problem.name);
         let location = site(
             &user_sites,
@@ -739,6 +756,8 @@ fn inspect<T: DeserializeOwned + Serialize>(
             rejected: String::new(),
         });
     }
+    let knobs = knob_resolution.values;
+    let knob_resolutions = knob_resolution.resolutions;
     let compiled = Origin::Compiled { profile };
     let header = format!(
         "schema_version={}\nprofile='{}'",
@@ -1073,6 +1092,7 @@ fn inspect<T: DeserializeOwned + Serialize>(
             worktrees,
             providers,
             knobs,
+            knob_resolutions,
             origins,
             warnings: issues
                 .iter()
@@ -2814,7 +2834,12 @@ mod warning_tests {
             key: "verify.future_option".into(),
         };
         let ((), warnings) = provenant_records::warning::capture(|| {
-            warn_unknown_input_once(roots.state.as_path(), b"same source bytes", &port_warning);
+            warn_unknown_input_once(
+                roots.state.as_path(),
+                b"same source bytes",
+                Layer::Project,
+                &port_warning,
+            );
         });
         assert_eq!(warnings.len(), 1);
         assert_eq!(warnings[0].code.as_ref(), CONFIG_KEY_IGNORED.0);

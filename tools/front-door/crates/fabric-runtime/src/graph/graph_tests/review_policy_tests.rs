@@ -70,33 +70,9 @@ fn admission_resolves_template_launch_and_route_review_policy_sources() {
 }
 
 #[test]
-fn launch_cannot_override_route_only_lens_retry() {
-    let mut document = graph(vec![node("review", route("junior"))]);
-    document.schema_version = 2;
-    document.review_policy = Some(ReviewPolicyOverride {
-        lens_retry: Some(2),
-        ..Default::default()
-    });
-    let refused = candidate::admit_candidate_with_review_policy(
-        &document,
-        None,
-        &[],
-        &plans::generous(),
-        &Default::default(),
-        None,
-        &ReviewPolicy::default(),
-    );
-    assert!(refused.is_err(), "scope enforcement is part of admission");
-}
-
-#[test]
 fn unavailable_review_lens_retries_on_next_route_and_replays_without_an_extra_attempt() {
     let head = "1".repeat(40);
-    let mut first = route("junior");
-    first.review_policy = Some(ReviewPolicyOverride {
-        lens_retry: Some(1),
-        ..Default::default()
-    });
+    let first = route("junior");
     let second = route("senior");
     let mut lens = node("lens", first.clone());
     lens.role = Some("lens.correctness".into());
@@ -107,6 +83,10 @@ fn unavailable_review_lens_retries_on_next_route_and_replays_without_an_extra_at
     lens.routes = Some(vec![first, second]);
     let mut document = graph(vec![lens]);
     document.schema_version = 2;
+    document.review_policy = Some(ReviewPolicyOverride {
+        lens_retry: Some(1),
+        ..Default::default()
+    });
     document.subject = Some(provenant_records::subject::PinnedSubject {
         extra: Default::default(),
         base: None,
@@ -134,6 +114,13 @@ fn unavailable_review_lens_retries_on_next_route_and_replays_without_an_extra_at
     };
     let mut journal = MemoryJournal::default();
     let first_run = advance(&document, &mut owner, &mut journal).unwrap();
+    let policy = first_run.checkpoint.review_policy();
+    assert_eq!(policy.lens_retry.value, 1);
+    assert_eq!(policy.lens_retry.source.layer, Layer::Launch);
+    assert_eq!(
+        policy.lens_retry.source.origin.as_deref(),
+        Some("launch#domains.review.lens_retry")
+    );
     let progress = &first_run.checkpoint.nodes[0];
     assert_eq!(progress.state, NodeState::Succeeded);
     assert_eq!(progress.previous_attempts.len(), 1);

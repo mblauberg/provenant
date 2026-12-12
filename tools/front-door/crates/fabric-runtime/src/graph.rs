@@ -2758,6 +2758,7 @@ fn observe_attempt<R: AttemptOwner, J: GraphJournal>(
             fast_forward_only: node.round.is_some() || node.continues.is_some(),
             stored_ref: stored_ref.as_deref(),
             launch_actor,
+            continuation: restart_continuation(checkpoint, &node.id, key.attempt),
         },
     ) {
         Ok(observation) => observation,
@@ -2813,6 +2814,22 @@ fn observe_attempt<R: AttemptOwner, J: GraphJournal>(
         }
     };
     Ok(Some(observation))
+}
+
+/// Continuation belongs to one exact restart successor, never every later
+/// launch of the same node.
+fn restart_continuation(
+    checkpoint: &GraphCheckpoint,
+    node: &str,
+    attempt: u32,
+) -> Option<provenant_records::Continuation> {
+    checkpoint
+        .expansions
+        .iter()
+        .rev()
+        .filter_map(|expansion| expansion.patch.as_ref()?.restart.as_ref())
+        .find(|restart| restart.node == node && restart.next_attempt == Some(attempt))
+        .and_then(|restart| restart.step.continuation())
 }
 
 /// Fold an observed attempt into the checkpoint: usage, fallback evidence,
@@ -3262,7 +3279,7 @@ fn advance_inner<R: AttemptOwner, J: GraphJournal>(
             if candidate.source != *document
                 || candidate.checkpoint != stored
                 || candidate.extensions != extensions
-                || candidate.review_policy != resolved_review_policy
+                || candidate.requested_review_policy != resolved_review_policy
             {
                 return Err(GraphError::Invalid(
                     "admitted candidate does not match the execution state".into(),
@@ -3318,7 +3335,7 @@ fn advance_inner<R: AttemptOwner, J: GraphJournal>(
             checkpoint
         }
         None => {
-            let review_policy = resolved_review_policy;
+            let review_policy = admitted.review_policy.clone();
             review_policy
                 .validate()
                 .map_err(|error| GraphError::Invalid(error.into()))?;

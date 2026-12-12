@@ -819,8 +819,8 @@ fn delivery_review_waits_on_the_single_ci_outcome_boundary() {
         writer
             .attempt
             .as_ref()
-            .and_then(|attempt| attempt.pr.as_deref()),
-        Some("never")
+            .and_then(|attempt| attempt.template_pr_policy),
+        Some(provenant_config::PrPolicy::Never)
     );
     let expanded = expanded_delivery(&doc, &limits());
     let ci = expanded
@@ -2422,6 +2422,50 @@ fn template_precedence_ranks_each_declared_layer_once() {
         super::template::TEMPLATE_PRECEDENCE.0,
         &[Layer::Default, Layer::Host, Layer::Project, Layer::Launch]
     );
+}
+
+#[test]
+fn template_metadata_selects_launch_mode_and_defaults_writer_pr_policy() {
+    let mut library = TemplateLibrary::new();
+    library
+        .insert_toml(
+            Layer::Default,
+            "writer",
+            r#"
+brief = "Make the requested change"
+tier = "junior"
+access = "worktree_write"
+"#,
+        )
+        .unwrap();
+    library
+        .insert_toml(
+            Layer::Project,
+            "pipeline",
+            r#"
+mode = "handle"
+pr_policy = "never"
+nodes = [
+  { id = "default-policy", use = "writer" },
+  { id = "explicit-policy", use = "writer", attempt = { pr = "draft" } },
+]
+"#,
+        )
+        .unwrap();
+
+    let metadata = library.resolve("pipeline").unwrap();
+    assert_eq!(
+        metadata.mode,
+        Some(provenant_records::lane_contract::LaunchMode::Handle)
+    );
+    let lowered = Compiler::new(&library)
+        .lower(&json!({"id":"root", "use":"pipeline"}))
+        .unwrap();
+    assert_eq!(
+        lowered["composite"]["nodes"][0]["attempt"]["template_pr_policy"],
+        "never"
+    );
+    assert_eq!(lowered["composite"]["nodes"][1]["attempt"]["pr"], "draft");
 }
 
 #[test]

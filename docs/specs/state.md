@@ -258,6 +258,14 @@ Every production resolver builds its candidates and merges them with its own
 const; the const is the single declaration of order, and a candidate from a
 layer the family does not list is ignored and warned with its source.
 
+Layered `config.toml` files are opened and parsed by the config resolver in
+`crates/config/src/config_layers.rs`. It retains host, host-project and project
+origins for family readers. `config explain KEY` uses those candidate sources,
+including project candidates, rather than inferring precedence from key names.
+Setting readers must select values from the resolver's layers instead of
+opening and parsing a config file themselves. Migration transforms and the
+comment-preserving config editor may parse documents to rewrite them.
+
 The run SQLite store accepts its current base schema and additive declarations.
 An earlier or unknown base is refused without rewriting its rows; use a fresh
 state root. Decoders do not accept retired spellings.

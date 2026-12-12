@@ -62,7 +62,9 @@ pub(crate) fn route(
             Outcome::Invalid,
             "HOST_READ",
             "this command has no host-read action",
-            "select status, output, result or events",
+            provenant_records::command_result::NextStep::condition(
+                "select status, output, result or events",
+            ),
             globals,
         );
     };
@@ -79,7 +81,7 @@ pub(crate) fn route(
                 Outcome::Error,
                 "HOST_READ",
                 &error.to_string(),
-                crate::REPAIR_IO,
+                provenant_records::command_result::NextStep::condition(crate::REPAIR_IO),
                 globals,
             );
         }
@@ -96,7 +98,7 @@ pub(crate) fn route(
                 Outcome::Error,
                 "HOST_READ",
                 &error.to_string(),
-                crate::REPAIR_IO,
+                provenant_records::command_result::NextStep::condition(crate::REPAIR_IO),
                 globals,
             );
         }
@@ -113,7 +115,9 @@ pub(crate) fn route(
                 Outcome::Invalid,
                 "HOST",
                 &error,
-                "check the configured peer host name",
+                provenant_records::command_result::NextStep::condition(
+                    "check the configured peer host name",
+                ),
                 globals,
             );
         }
@@ -128,7 +132,7 @@ pub(crate) fn route(
                 Outcome::Invalid,
                 "TIMEOUT",
                 &error.to_string(),
-                "pass a shorter --timeout",
+                provenant_records::command_result::NextStep::condition("pass a shorter --timeout"),
                 globals,
             );
         }
@@ -141,7 +145,7 @@ pub(crate) fn route(
                 Outcome::Error,
                 "HOST_READ",
                 &error.to_string(),
-                crate::REPAIR_IO,
+                provenant_records::command_result::NextStep::condition(crate::REPAIR_IO),
                 globals,
             );
         }
@@ -163,7 +167,7 @@ pub(crate) fn route(
                     Outcome::Error,
                     "HOST_READ",
                     &error.to_string(),
-                    crate::REPAIR_IO,
+                    provenant_records::command_result::NextStep::condition(crate::REPAIR_IO),
                     globals,
                 );
             }
@@ -252,7 +256,9 @@ pub(crate) fn route(
                     Outcome::Error,
                     "OUTPUT_WRITE",
                     &error.to_string(),
-                    "check the output path and try again",
+                    provenant_records::command_result::NextStep::condition(
+                        "check the output path and try again",
+                    ),
                     globals,
                 );
             }

@@ -12,6 +12,7 @@ use super::*;
 use provenant_core::{close_matches, valid_name};
 use provenant_records::Precedence;
 use provenant_records::Sourced;
+use provenant_records::lane_contract::LaunchMode;
 use provenant_records::warning::{NAME_CASE_FOLDED, Warning, warn};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -185,6 +186,15 @@ fn check_authored_fields(
     instance: bool,
 ) -> Result<(), String> {
     check_extensions(node).map_err(|error| format!("node {stage}: {error}"))?;
+    if node
+        .get("attempt")
+        .and_then(Value::as_object)
+        .is_some_and(|attempt| attempt.contains_key("template_pr_policy"))
+    {
+        return Err(format!(
+            "node {stage}: attempt.template_pr_policy is template metadata"
+        ));
+    }
     for field in node.keys() {
         // This control selects findings collection for review-panel instances.
         if field != "extensions"
@@ -898,6 +908,12 @@ struct ReviewCoverageFloor {
 pub struct Template {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub composite_behaviour: Option<CompositeBehaviour>,
+    /// Caller behaviour when this template starts a graph run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<provenant_records::lane_contract::LaunchMode>,
+    /// Default pull-request policy for writer nodes expanded from this template.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr_policy: Option<provenant_config::PrPolicy>,
     /// Review output protocol, enforced independently of the brief.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review: Option<ReviewBehaviour>,
@@ -958,6 +974,27 @@ impl Template {
 
     pub fn is_composite(&self) -> bool {
         !self.nodes.is_empty()
+    }
+
+    /// The launch mode this template declares: its `mode` metadata
+    /// when set, otherwise the shape default (a composite returns a handle,
+    /// a leaf runs inline). A user template marked `handle` therefore
+    /// returns a handle with no code change.
+    pub fn launch_mode(&self) -> LaunchMode {
+        self.mode.unwrap_or(if self.is_composite() {
+            LaunchMode::Handle
+        } else {
+            LaunchMode::Inline
+        })
+    }
+
+    /// Whether this template is an implementation template, read from its
+    /// declared metadata rather than its name: it declares the boolean
+    /// `plan` parameter the implementation boundary binds.
+    pub fn is_implementation_template(&self) -> bool {
+        self.parameters
+            .get("plan")
+            .is_some_and(|parameter| parameter.kind == ParameterKind::Boolean)
     }
 
     /// Type one binding that arrived as text, as `--set NAME=VALUE` does. A
@@ -1237,6 +1274,8 @@ impl Template {
     fn flavour(mut base: Self, own: &Self) -> Self {
         base.extra.extend(own.extra.clone());
         base.composite_behaviour = own.composite_behaviour.or(base.composite_behaviour);
+        base.mode = own.mode.or(base.mode);
+        base.pr_policy = own.pr_policy.or(base.pr_policy);
         base.review = own.review.or(base.review);
         if let Some(own_policy) = &own.review_policy {
             let policy = base
@@ -1589,8 +1628,31 @@ pub struct Compiler<'a> {
 
 static NO_RESOLVERS: BTreeMap<String, Vec<String>> = BTreeMap::new();
 
-fn implementation_template(name: &str) -> bool {
-    name == "implement" || name.starts_with("implement.")
+fn apply_pr_policy_default(node: &mut Value, policy: provenant_config::PrPolicy) {
+    let Some(fields) = node.as_object_mut() else {
+        return;
+    };
+    if fields.get("access").and_then(Value::as_str) == Some("worktree_write") {
+        let attempt = fields
+            .entry("attempt")
+            .or_insert_with(|| Value::Object(Map::new()));
+        if let Some(attempt) = attempt.as_object_mut() {
+            attempt
+                .entry("template_pr_policy")
+                .or_insert_with(|| Value::String(policy.as_str().to_owned()));
+        }
+    }
+    for (container, members) in [("composite", "nodes"), ("loop", "body")] {
+        if let Some(children) = fields
+            .get_mut(container)
+            .and_then(|value| value.get_mut(members))
+            .and_then(Value::as_array_mut)
+        {
+            for child in children {
+                apply_pr_policy_default(child, policy);
+            }
+        }
+    }
 }
 
 /// One batch item: its key and its per-item configuration overrides.
@@ -1783,7 +1845,7 @@ impl<'a> Compiler<'a> {
             if let Some(item) = bindings.get(ITEM) {
                 parameters.entry(ITEM).or_insert_with(|| item.clone());
             }
-            if (implementation_template(&name) || name == "deliver" || name == "batch")
+            if template.is_implementation_template()
                 && with.get("plan").is_none()
                 && let Some(default) = self
                     .resolvers
@@ -2541,6 +2603,11 @@ impl<'a> Compiler<'a> {
             for member in &template.nodes {
                 children.push(self.lower_in(member, parameters, stack)?);
             }
+            if let Some(policy) = template.pr_policy {
+                for child in &mut children {
+                    apply_pr_policy_default(child, policy);
+                }
+            }
             if template.composite_behaviour == Some(CompositeBehaviour::ReviewPanel)
                 && overrides.get("repair_panel") == Some(&Value::Bool(true))
             {
@@ -2783,7 +2850,14 @@ impl<'a> Compiler<'a> {
         if let Some(review) = template.review {
             review.apply(&mut leaf);
         }
-        if implementation_template(name) && parameters.get("plan") == Some(&Value::Bool(true)) {
+        if let Some(policy) = template.pr_policy {
+            let mut node = Value::Object(leaf);
+            apply_pr_policy_default(&mut node, policy);
+            leaf = node.as_object().cloned().unwrap_or_default();
+        }
+        if template.is_implementation_template()
+            && parameters.get("plan") == Some(&Value::Bool(true))
+        {
             return self.plan_implementation(leaf, stack);
         }
         self.finish(leaf, stack)

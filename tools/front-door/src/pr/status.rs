@@ -1607,7 +1607,9 @@ pub(super) fn run(numbers: Vec<u64>, globals: &Globals) -> u8 {
             Outcome::Error,
             "PR",
             &error.to_string(),
-            "check the reported forge read error and credentials, then rerun `provenant pr status`",
+            provenant_records::command_result::NextStep::condition(
+                "check the reported forge read error and credentials, then rerun `provenant pr status`",
+            ),
             globals,
         ),
     }

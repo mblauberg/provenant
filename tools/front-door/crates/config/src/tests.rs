@@ -1732,6 +1732,33 @@ fn dispatch_profiles_preserve_fractional_policy_in_canonical_snapshots() {
 }
 
 #[test]
+fn template_pr_policy_keeps_template_source_but_host_and_launch_override_it() {
+    let template_default = load::<&[u8]>(&roots(), None)
+        .unwrap()
+        .dispatch_profile_with_template(&[], Some(PrPolicy::Never))
+        .unwrap();
+    assert_eq!(template_default.knobs[PR_KNOB], serde_json::json!("never"));
+    assert_eq!(knob_source(&template_default, PR_KNOB), Layer::Template);
+
+    let host = load(
+        &roots(),
+        Some(b"schema_version=1\n[knobs]\n'lanes.pr'='draft'".as_slice()),
+    )
+    .unwrap();
+    let host_template = host
+        .dispatch_profile_with_template(&[], Some(PrPolicy::Never))
+        .unwrap();
+    assert_eq!(host_template.knobs[PR_KNOB], serde_json::json!("draft"));
+    assert_eq!(knob_source(&host_template, PR_KNOB), Layer::Host);
+
+    let launch = host
+        .dispatch_profile_with_template(&["lanes.pr=allowed".into()], Some(PrPolicy::Never))
+        .unwrap();
+    assert_eq!(launch.knobs[PR_KNOB], serde_json::json!("allowed"));
+    assert_eq!(knob_source(&launch, PR_KNOB), Layer::Launch);
+}
+
+#[test]
 fn writer_publishing_knob_defaults_on_and_can_be_disabled_per_dispatch() {
     let config = load::<&[u8]>(&roots(), None).unwrap();
     let profile = config.dispatch_profile(&[]).unwrap();
@@ -2177,4 +2204,81 @@ fn config_show_includes_redaction_value_and_source() {
     let shown = config_show(&fixture.roots, &domains::NO_DOMAINS).unwrap();
     assert_eq!(shown.knobs["redaction"].value, "secrets");
     assert_eq!(shown.knobs["redaction"].source.layer, Layer::Host);
+}
+
+/// The layered config resolver is the only production reader that parses a
+/// `config.toml` document. Setting readers select values from
+/// `crate::config_layers` (or the domain/knob resolvers built on it);
+/// `config explain` projects those same candidates. The allowlist names the
+/// remaining legitimate parses: the resolver itself, in-code schema default
+/// documents, the install editor and migrations (which rewrite documents),
+/// Cargo manifests, and the standalone tracker-lint file (not a layered
+/// config). Spec: docs/specs/state.md#every-setting-reports-its-layer
+#[test]
+fn the_config_resolver_is_the_only_production_config_reader() {
+    use std::collections::BTreeSet;
+    let front_door = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .unwrap()
+        .to_path_buf();
+    let allowed: BTreeSet<&str> = [
+        "crates/config/src/config_layers.rs",
+        "crates/config/src/schema.rs",
+        "crates/config/src/harness.rs",
+        "crates/config/src/detect.rs",
+        "src/build_cmd.rs",
+        "src/tracker.rs",
+        "src/install/migrations.rs",
+    ]
+    .into_iter()
+    .collect();
+    fn collect(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                collect(&path, out);
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                out.push(path);
+            }
+        }
+    }
+    let mut files = Vec::new();
+    collect(&front_door.join("src"), &mut files);
+    collect(&front_door.join("crates"), &mut files);
+    let mut offenders = Vec::new();
+    for path in files {
+        let relative = path
+            .strip_prefix(&front_door)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        // Cargo build scripts parse build-time assets, not runtime settings.
+        if relative.ends_with("/build.rs")
+            || relative.contains("test")
+            || allowed.contains(relative.as_str())
+        {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        // Production code precedes the inline test module in these files.
+        let production = text.split("#[cfg(test)]").next().unwrap_or(&text);
+        for (index, line) in production.lines().enumerate() {
+            let parses_document = line.contains("DocumentMut") && line.contains("parse");
+            let reads_config = line.contains("read_to_string") && line.contains("config.toml");
+            if parses_document || reads_config {
+                offenders.push(format!("{relative}:{}: {}", index + 1, line.trim()));
+            }
+        }
+    }
+    assert!(
+        offenders.is_empty(),
+        "raw config parses outside the resolver:\n{}",
+        offenders.join("\n")
+    );
 }

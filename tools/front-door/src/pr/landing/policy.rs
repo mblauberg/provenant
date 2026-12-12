@@ -119,7 +119,7 @@ fn resolve_admin_publication(
              provenant_records::warning::detected_source(warning::SETTING_LAYER_IGNORED))
             .subject("domains.pr.land.admin_publication")
             .source(ignored.source)
-            .repair("set admin_publication in the owner's host config [domains.pr.land]")
+            .next_step(provenant_records::command_result::NextStep::condition("set admin_publication in the owner's host config [domains.pr.land]"))
             .once_per_change(),
         );
     }
