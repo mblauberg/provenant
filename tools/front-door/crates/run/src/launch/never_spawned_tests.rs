@@ -85,9 +85,21 @@ fn a_never_spawned_launch_is_a_local_refusal_with_its_cause()
         else {
             return Err(format!("{expected}: attempt did not settle: {:?}", record.state).into());
         };
-        assert_eq!(*outcome, Outcome::Rejected);
+        // A cancellation inside custody is a cancellation, not a refusal;
+        // every other never-spawned launch keeps its typed refusal cause.
+        assert_eq!(
+            *outcome,
+            if cancel_inside {
+                Outcome::Cancelled
+            } else {
+                Outcome::Rejected
+            }
+        );
         assert!(terminal.contains(expected), "{terminal}");
-        assert_eq!(*cause, Some(CauseKind::LaunchHandoffRefused));
+        assert_eq!(
+            *cause,
+            (!cancel_inside).then_some(CauseKind::LaunchHandoffRefused)
+        );
         assert_eq!(record.provider_launched, Some(false));
         // The reservation is withdrawn, not fenced; the exit stays as evidence.
         let attempt = store.attempt_dir(id, false)?;

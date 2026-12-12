@@ -68,7 +68,9 @@ fn failure(code: &str, message: impl Into<String>, cause: Option<String>) -> Com
         code,
         message,
         cause.as_deref(),
-        "rerun from a registered lane worktree",
+        vec![provenant_records::command_result::NextStep::condition(
+            "rerun from a registered lane worktree",
+        )],
     )
     .with_setting(provenant_records::command_result::SettingRef {
         key: WORKTREE_SHARING_KEY.to_owned(),
@@ -87,7 +89,9 @@ fn share(inv: &Call, mode: &str) -> Result<Outcome, CommandError> {
             "INVALID_INPUT",
             format!("unknown sharing mode {mode:?}; expected allow, warn or refuse"),
             None,
-            "provenant lane share allow|warn|refuse",
+            vec![provenant_records::command_result::NextStep::condition(
+                "choose allow, warn or refuse for `provenant lane share`",
+            )],
         )
     })?;
     if !provenant_cli::fabric::in_lane() {

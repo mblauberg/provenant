@@ -445,18 +445,16 @@ pub enum GraphRouteSelector<'a> {
 }
 
 impl GraphRoute {
-    /// Whether an attempt launched on `self`, as the plan now expands it, may carry
-    /// `launched`. The sealed effective review policy is a host annotation added
-    /// when a replanned preview is resolved; a plan route that does not carry one
-    /// matches the launched route without it.
+    /// Whether `launched` names the route in `self`. The effective review
+    /// policy is a host annotation and does not identify a route; resolution may
+    /// add or remove it as a graph moves between candidate and persisted forms.
     #[must_use]
     pub fn launched_as(&self, launched: &Self) -> bool {
-        self == launched
-            || (self.effective_review_policy.is_none()
-                && Self {
-                    effective_review_policy: None,
-                    ..launched.clone()
-                } == *self)
+        let without_policy = |route: &Self| Self {
+            effective_review_policy: None,
+            ..route.clone()
+        };
+        without_policy(self) == without_policy(launched)
     }
 
     pub fn selector(&self) -> GraphRouteSelector<'_> {
@@ -683,6 +681,11 @@ pub struct AttemptSpec {
     /// Omitted inherits the run's and the host's `lanes.pr` setting.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pr: Option<String>,
+    /// Default pulled from the enclosing template's policy metadata.
+    /// Kept apart from `pr` so host and explicit launch settings retain their
+    /// documented precedence and source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template_pr_policy: Option<provenant_config::PrPolicy>,
     /// Read source pinned by `--isolated`, carried as `lanes.read_source` so
     /// the sealed profile records it at the launch layer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -792,6 +795,7 @@ impl AttemptSpec {
             build_heavy: self.build_heavy,
             ci_scope: self.ci_scope.clone(),
             pr: self.pr.clone(),
+            template_pr_policy: self.template_pr_policy,
             read_source: self.read_source.clone(),
             destination: self.destination.clone(),
             worktree_sharing: self.worktree_sharing.clone(),
@@ -916,6 +920,7 @@ impl AttemptSpec {
             && self.policy_overrides.is_empty()
             && self.ci_scope.is_none()
             && self.pr.is_none()
+            && self.template_pr_policy.is_none()
             && self.read_source.is_none()
             && self.destination.is_none()
             && self.worktree_sharing.is_none()
@@ -3200,6 +3205,9 @@ pub struct Replay<'a> {
     pub stored_ref: Option<&'a str>,
     /// Actor to submit under when no reference was saved.
     pub launch_actor: &'a str,
+    /// Continuation selected by the persisted stop decision for this attempt.
+    /// `None` is the first attempt; a different route is always fresh.
+    pub continuation: Option<provenant_records::Continuation>,
 }
 
 /// User-facing content for a graph node's submitted task.

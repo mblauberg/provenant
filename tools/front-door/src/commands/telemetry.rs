@@ -131,7 +131,9 @@ fn run(inv: &Call) -> Result<Outcome, CommandError> {
                                 "EXPERIMENT_REPORT",
                                 message,
                                 None,
-                                "use a non-empty experiment id without ':' and rerun `provenant telemetry experiments show`",
+                                vec![provenant_records::command_result::NextStep::condition(
+                                    "use a non-empty experiment id without ':' and rerun `provenant telemetry experiments show`",
+                                )],
                             ));
                         }
                     }

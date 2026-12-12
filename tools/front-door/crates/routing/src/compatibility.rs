@@ -282,18 +282,8 @@ impl CompatibilityTable {
         let (layers, mut warnings) = read_layers(state, project, "harness_compatibility");
         let mut table = Self::bundled();
         for layer in layers {
-            let document: toml_edit::DocumentMut = match layer.text.parse() {
-                Ok(document) => document,
-                Err(error) => {
-                    warnings.push(OverlayWarning::new(
-                        layer.source,
-                        "harness_compatibility",
-                        format!("invalid TOML: {error}"),
-                    ));
-                    continue;
-                }
-            };
-            let rows: Vec<&toml_edit::Table> = document
+            let rows: Vec<&toml_edit::Table> = layer
+                .document
                 .as_table()
                 .get("harness_compatibility")
                 .and_then(toml_edit::Item::as_array_of_tables)

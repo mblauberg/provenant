@@ -142,7 +142,9 @@ fn resolve_setting<T: HistoryValue>(
                         provenant_records::warning::detected_source(CONFIG_MALFORMED),
                     )
                     .subject(name.to_owned())
-                    .repair(format!("set {name} to a declared value"))
+                    .next_step(provenant_records::command_result::NextStep::condition(
+                        format!("set {name} to a declared value"),
+                    ))
                     .once_per_change(),
                 );
                 Setting {

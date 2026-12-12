@@ -178,7 +178,14 @@ fn launch_timings_has_one_owner() {
 fn command_errors_keep_the_wire_shape_and_fit_in_a_small_result() -> Result<(), Box<dyn Error>> {
     use provenant_records::CommandError;
     assert!(std::mem::size_of::<CommandError>() <= 2 * std::mem::size_of::<usize>());
-    let error = CommandError::new("EXAMPLE", "example message", Some("cause"), "retry");
+    let error = CommandError::new(
+        "EXAMPLE",
+        "example message",
+        Some("cause"),
+        vec![provenant_records::command_result::NextStep::condition(
+            "retry",
+        )],
+    );
     let encoded = serde_json::to_value(&error)?;
     assert_eq!(encoded["code"], "EXAMPLE");
     assert_eq!(encoded["message"], "example message");

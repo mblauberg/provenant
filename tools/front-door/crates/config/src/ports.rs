@@ -21,9 +21,13 @@ use std::{
 pub const PORTS_CONFIG: &str = ".provenant/ports.json";
 pub const PORTS_SCHEMA_VERSION: u16 = 3;
 
+mod declaration_warnings;
 mod evidence;
 mod forge;
 mod request;
+pub use declaration_warnings::port_declaration_warnings;
+#[cfg(test)]
+pub(crate) use declaration_warnings::port_leaf_paths;
 pub use evidence::{
     PortCommandPublication, PortCommandReceiptCollectionLock, PortCommandReceiptEntry,
     PortCommandReceiptInventory, PortCommandReceiptProof, PortEvidenceError, PortReceiptIssue,
@@ -286,6 +290,48 @@ impl From<&CiObservationPort> for Port {
             backend: port.backend.clone(),
         }
     }
+}
+
+/// One generated-artefact generator the repository declares for
+/// `scripts/check-generated`: the argv that regenerates its outputs, the
+/// directory it runs in, the output globs it owns, and whether drift in
+/// those outputs is tracked as a patch.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GeneratedGenerator {
+    pub name: String,
+    pub generate: Vec<String>,
+    #[serde(default = "default_generated_cwd")]
+    pub cwd: PathBuf,
+    #[serde(default)]
+    pub outputs: Vec<String>,
+    #[serde(default)]
+    pub tracked: bool,
+}
+
+fn default_generated_cwd() -> PathBuf {
+    PathBuf::from(".")
+}
+
+impl GeneratedGenerator {
+    pub fn is_valid(&self) -> bool {
+        !self.name.is_empty()
+            && self
+                .generate
+                .first()
+                .is_some_and(|program| !program.is_empty())
+            && relative(&self.cwd, true)
+    }
+}
+
+/// The declared registry of generated-artefact generators. The schema owns
+/// this port so `config/ports.json` validates through the same table as
+/// every other port; `scripts/check-generated` reads `entries`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct GeneratedPort {
+    pub source: Layer,
+    pub backend: PortBackend,
+    #[serde(default)]
+    pub entries: Vec<GeneratedGenerator>,
 }
 
 /// The one declaration of the Git context every forge operation shares.
@@ -1289,6 +1335,20 @@ impl PortEntry for CiObservationPort {
         self.backend.valid()
     }
 }
+impl PortEntry for GeneratedPort {
+    fn source(&self) -> Layer {
+        self.source
+    }
+    fn set_source(&mut self, source: Layer) {
+        self.source = source;
+    }
+    fn backend_kind(&self) -> PortBackendKind {
+        self.backend.kind()
+    }
+    fn valid(&self) -> bool {
+        self.backend.valid() && self.entries.iter().all(GeneratedGenerator::is_valid)
+    }
+}
 impl PortEntry for GitPort {
     fn source(&self) -> Layer {
         self.source
@@ -1523,6 +1583,7 @@ declare_ports! {
     release: Port,
     admission: Port,
     build: BuildPort,
+    generated: GeneratedPort,
 }
 
 /// One choice `provenant init` made for a project's port table, with the exact
@@ -1696,8 +1757,8 @@ fn warn_malformed_port_file(path: &Path, error: &io::Error) {
             provenant_records::warning::detected_source(CONFIG_MALFORMED),
         )
         .subject(file)
-        .repair(format!(
-            "correct the declaration in {path:?}, then rerun the command"
+        .next_step(provenant_records::command_result::NextStep::condition(
+            format!("correct the declaration in {path:?}, then rerun the command"),
         ))
         .once_per_change(),
     );
@@ -1846,7 +1907,7 @@ fn apply_layer(
     walk: &mut LeafWalk,
     path: &Path,
     source: Layer,
-    on_unknown: &mut impl FnMut(&[u8], &provenant_records::InputWarning),
+    on_unknown: &mut impl FnMut(&[u8], Layer, &provenant_records::InputWarning),
     on_malformed: &mut impl FnMut(&Path, &io::Error),
 ) -> io::Result<()> {
     let file = match fs::File::open(path) {
@@ -1940,9 +2001,9 @@ fn apply_layer(
                     ),
                  provenant_records::warning::detected_source(CONFIG_MALFORMED))
                 .subject(file.clone())
-                .repair(format!(
+                .next_step(provenant_records::command_result::NextStep::condition(format!(
                     "set \"schema_version\": {PORTS_SCHEMA_VERSION} in {file}"
-                ))
+                )))
                 .once_per_change(),
             );
             object.insert(
@@ -1981,7 +2042,7 @@ fn apply_layer(
         layer_error(path, &key, error)
     })?;
     for warning in &warnings {
-        on_unknown(&bytes, warning);
+        on_unknown(&bytes, source, warning);
     }
     *table = serde_json::to_value(decoded).map_err(io::Error::other)?;
     Ok(())
@@ -1990,134 +2051,6 @@ fn apply_layer(
 /// Name the layer a port declaration came from.
 pub fn port_source_layer(source: Layer) -> &'static str {
     source.as_str()
-}
-
-/// Every dotted leaf of a port table, derived from the compiled declaration so
-/// a new port key is covered without editing this list. Synthetic `source`
-/// labels and `schema_version` are not configuration leaves.
-fn port_leaf_paths(value: &serde_json::Value, prefix: &str, out: &mut Vec<String>) {
-    match value {
-        serde_json::Value::Object(map) => {
-            for (key, child) in map {
-                if key == "schema_version" || (key == "source" && !prefix.contains('.')) {
-                    continue;
-                }
-                let path = if prefix.is_empty() {
-                    key.clone()
-                } else {
-                    format!("{prefix}.{key}")
-                };
-                port_leaf_paths(child, &path, out);
-            }
-        }
-        _ => {
-            if !prefix.is_empty() {
-                out.push(prefix.to_owned());
-            }
-        }
-    }
-}
-
-/// Read at most `MAX_PORTS_BYTES` from a path, mirroring the port layer
-/// reader's bound. Missing, unreadable and oversized files are treated as
-/// absent so an advisory warning never has to read an unbounded file.
-fn read_bounded(path: &Path) -> Option<Vec<u8>> {
-    use std::io::Read;
-    let file = fs::File::open(path).ok()?;
-    let mut bytes = Vec::new();
-    file.take(MAX_PORTS_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .ok()?;
-    (bytes.len() as u64 <= MAX_PORTS_BYTES).then_some(bytes)
-}
-
-/// Whether a dotted port-leaf path is present in a parsed TOML document. Both
-/// implicit tables and inline tables are followed, and numeric segments are
-/// valid keys: `verify.tiers` is keyed `"0".."3"`.
-fn toml_has_path(table: &toml_edit::Table, dotted: &str) -> bool {
-    let parts: Vec<&str> = dotted.split('.').collect();
-    let Some((first, rest)) = parts.split_first() else {
-        return false;
-    };
-    table
-        .get(first)
-        .is_some_and(|item| toml_item_has_path(item, rest))
-}
-
-/// Continue a `toml_has_path` walk from a `toml_edit::Item`. `as_table_like`
-/// covers ordinary tables, implicit dotted-key tables and inline tables; a
-/// value at the final segment is itself a present leaf.
-fn toml_item_has_path(item: &toml_edit::Item, rest: &[&str]) -> bool {
-    let Some((part, tail)) = rest.split_first() else {
-        return item.is_value() || item.as_table_like().is_some();
-    };
-    item.as_table_like()
-        .and_then(|table| table.get(part))
-        .is_some_and(|child| toml_item_has_path(child, tail))
-}
-
-/// Advisory warnings for port declarations an operator placed where no port
-/// reader will ever see them. A port table in `config.toml`, or a host-project
-/// layer filed under the obsolete 64-digit target-seed key rather than the
-/// ProjectId binding directory, is silently ignored today. Both cases warn and
-/// name the file and the key; neither refuses the command that asked for the check.
-pub fn port_declaration_warnings(project: Option<&Path>, host_state: &Path) -> Vec<String> {
-    let mut warnings = Vec::new();
-    let Some(project) = project else {
-        return warnings;
-    };
-
-    let config_path = project.join(".provenant").join("config.toml");
-    if let Some(bytes) = read_bounded(&config_path)
-        && let Ok(text) = std::str::from_utf8(&bytes)
-        && let Ok(document) = toml_edit::Document::parse(text)
-    {
-        let table = serde_json::to_value(PortTable::builtin()).unwrap_or_default();
-        let mut leaves = Vec::new();
-        port_leaf_paths(&table, "", &mut leaves);
-        for leaf in leaves {
-            if toml_has_path(document.as_table(), &leaf) {
-                warnings.push(format!(
-                    "{}: {leaf}: port declarations are read from {PORTS_CONFIG} (or a host ports layer), not from .provenant/config.toml; the key is ignored",
-                    config_path.display(),
-                ));
-            }
-        }
-    }
-
-    // The host-project ports layer is read from the ProjectId binding
-    // directory reported by `config path` (host_project_dir), not from the
-    // obsolete 64-digit target-seed key used by older releases. A ports.json
-    // filed under that key is never read. Resolve the correct directory through
-    // the single binding helper rather than recomputing the layout here, and
-    // name it in the warning so an operator can move the file.
-    if let Some(dir) = crate::host_project_dir(host_state, project)
-        && let Some(key) = project_key_for(project)
-    {
-        let misplaced = host_state.join("projects").join(&key).join("ports.json");
-        if misplaced.is_file() {
-            let keys = read_bounded(&misplaced)
-                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-                .map(|value| {
-                    let mut leaves = Vec::new();
-                    port_leaf_paths(&value, "", &mut leaves);
-                    leaves
-                })
-                .unwrap_or_default();
-            let declared = if keys.is_empty() {
-                "port declarations".to_owned()
-            } else {
-                keys.join(", ")
-            };
-            warnings.push(format!(
-                "{}: {declared} (target-seed key {key}): host-project ports layers use the binding directory {}; move this file to {} (config path prints it)",
-                misplaced.display(),
-                dir.display(),
-                dir.join("ports.json").display(),
-            ));
-        }
-    }
-    warnings
 }
 
 /// Infer an unset `verify.base` from the symbolic target of
@@ -2264,8 +2197,8 @@ impl PortTable {
         let table = Self::read_layers(
             Some(project),
             None,
-            |bytes, warning| {
-                let _ = crate::loader::warn_unknown_input_once(project, bytes, warning);
+            |bytes, source, warning| {
+                let _ = crate::loader::warn_unknown_input_once(project, bytes, source, warning);
             },
             warn_malformed_port_file,
         )?;
@@ -2275,15 +2208,15 @@ impl PortTable {
 
     /// Inspect well-typed declarations without hiding semantically invalid ports.
     pub fn read_for_inspection(project: Option<&Path>, host_state: &Path) -> io::Result<Self> {
-        Self::read_for_inspection_with(project, host_state, |bytes, warning| {
-            let _ = crate::loader::warn_unknown_input_once(host_state, bytes, warning);
+        Self::read_for_inspection_with(project, host_state, |bytes, source, warning| {
+            let _ = crate::loader::warn_unknown_input_once(host_state, bytes, source, warning);
         })
     }
 
     fn read_for_inspection_with(
         project: Option<&Path>,
         host_state: &Path,
-        mut on_unknown: impl FnMut(&[u8], &provenant_records::InputWarning),
+        mut on_unknown: impl FnMut(&[u8], Layer, &provenant_records::InputWarning),
     ) -> io::Result<Self> {
         Self::read_layers(
             project,
@@ -2296,7 +2229,7 @@ impl PortTable {
     fn read_layers(
         project: Option<&Path>,
         host_state: Option<&Path>,
-        mut on_unknown: impl FnMut(&[u8], &provenant_records::InputWarning),
+        mut on_unknown: impl FnMut(&[u8], Layer, &provenant_records::InputWarning),
         mut on_malformed: impl FnMut(&Path, &io::Error),
     ) -> io::Result<Self> {
         let mut document = serde_json::to_value(Self::builtin()).map_err(io::Error::other)?;
@@ -2385,15 +2318,17 @@ impl PortTable {
                 &mut candidate_walk,
                 &path,
                 Layer::Project,
-                &mut |bytes, warning| warnings.push((bytes.to_vec(), warning.clone())),
+                &mut |bytes, source, warning| {
+                    warnings.push((bytes.to_vec(), source, warning.clone()))
+                },
                 &mut on_malformed,
             );
             match applied {
                 Ok(()) => {
                     document = candidate;
                     walk = candidate_walk;
-                    for (bytes, warning) in warnings {
-                        on_unknown(&bytes, &warning);
+                    for (bytes, source, warning) in warnings {
+                        on_unknown(&bytes, source, &warning);
                     }
                 }
                 // Project overlays are optional. A malformed one must not stop

@@ -2317,13 +2317,25 @@ fn medium_finding_is_posted_at_the_default_ceiling_and_repaired_when_the_ceiling
     assert!(run.checkpoint.successful());
     assert_eq!(owner.calls.len(), 1);
     // Lowering the ceiling to medium makes the same finding blocking, so a writer runs.
-    let mut lowered = ReviewPolicy::default();
-    lowered.accept_below.value = AcceptBelow::Medium;
+    let mut lowered_document = document.clone();
+    lowered_document.review_policy = Some(ReviewPolicyOverride {
+        accept_below: Some(AcceptBelow::Medium),
+        ..Default::default()
+    });
     let mut owner = repair_reviews(&[&medium, "fixed", clean]);
-    owner.resolved_review_policy = Some(lowered);
     let mut journal = MemoryJournal::default();
-    let run = advance(&document, &mut owner, &mut journal).unwrap();
+    let run = advance(&lowered_document, &mut owner, &mut journal).unwrap();
     assert!(run.checkpoint.successful());
+    let policy = run.checkpoint.review_policy();
+    assert_eq!(policy.accept_below.value, AcceptBelow::Medium);
+    assert_eq!(
+        policy.accept_below.source.layer,
+        provenant_records::Layer::Launch
+    );
+    assert_eq!(
+        policy.accept_below.source.origin.as_deref(),
+        Some("launch#domains.review.accept_below")
+    );
     let nodes: Vec<_> = owner
         .calls
         .iter()
@@ -2334,7 +2346,7 @@ fn medium_finding_is_posted_at_the_default_ceiling_and_repaired_when_the_ceiling
         vec!["initial", "repair--r1--fix", "repair--r1--check"]
     );
     assert_eq!(
-        advance(&document, &mut FakeOwner::default(), &mut journal)
+        advance(&lowered_document, &mut FakeOwner::default(), &mut journal)
             .unwrap()
             .checkpoint,
         run.checkpoint
@@ -2560,7 +2572,7 @@ fn raised_repair_cycle_budget_runs_every_round_and_refuses_extension() {
 }
 
 #[test]
-fn round_one_rereview_uses_verified_delta_or_widens_before_lens_selection() {
+fn later_rounds_policy_controls_scope_before_lens_selection() {
     let mut document = review_repair_document();
     document.context =
         Some(serde_json::from_value(serde_json::json!({"risk_tier":"substantial"})).unwrap());
@@ -2583,7 +2595,16 @@ fn round_one_rereview_uses_verified_delta_or_widens_before_lens_selection() {
     document.nodes[1].loop_body.as_mut().unwrap().body[1] = check;
     let finding = repair_finding(false);
     let pass = "```findings\n{\"schema_version\":1,\"risk_tier\":\"substantial\",\"findings\":[]}\n```\nVERDICT: PASS";
-    for (attributable, expected_calls) in [(true, 3), (false, 4)] {
+    for (mode, attributable, expected_calls) in [
+        (ReviewRounds::Delta, true, 3),
+        (ReviewRounds::Delta, false, 4),
+        (ReviewRounds::Full, true, 4),
+    ] {
+        let mut launch_document = document.clone();
+        launch_document.review_policy = Some(ReviewPolicyOverride {
+            later_rounds: Some(mode),
+            ..Default::default()
+        });
         let mut owner = repair_reviews(&[&finding, "fixed", pass, pass]);
         owner.resolve_reviews = true;
         owner.last_commit = Some(original_head.clone());
@@ -2592,24 +2613,49 @@ fn round_one_rereview_uses_verified_delta_or_widens_before_lens_selection() {
             *commit = Some(repaired_head.clone());
         }
         let mut journal = MemoryJournal::default();
-        let run = advance(&document, &mut owner, &mut journal).unwrap();
+        let run = advance(&launch_document, &mut owner, &mut journal).unwrap();
         assert!(run.checkpoint.successful());
         assert_eq!(
             owner.calls.len(),
             expected_calls,
-            "attributable={attributable}"
+            "mode={mode:?}, attributable={attributable}"
         );
         assert_eq!(owner.repair_growth_calls, 1);
-        // Each lens seals its own scope; every check asks the same question.
-        assert!(!owner.review_delta_checks.is_empty());
-        assert!(
-            owner
-                .review_delta_checks
-                .iter()
-                .all(|check| check == &(original_head.clone(), repaired_head.clone()))
-        );
+        if mode == ReviewRounds::Delta {
+            // Each lens seals its own scope; every check asks the same question.
+            assert!(!owner.review_delta_checks.is_empty());
+            assert!(
+                owner
+                    .review_delta_checks
+                    .iter()
+                    .all(|check| check == &(original_head.clone(), repaired_head.clone()))
+            );
+        } else {
+            assert!(owner.review_delta_checks.is_empty());
+        }
         assert_eq!(owner.repair_panel_calls, 0);
         assert!(owner.calls[2].0.node_id.ends_with("check--correctness"));
+        let policy = run.checkpoint.review_policy();
+        assert_eq!(policy.later_rounds.value, mode);
+        assert_eq!(
+            policy.later_rounds.source.layer,
+            provenant_records::Layer::Launch
+        );
+        assert_eq!(
+            policy.later_rounds.source.origin.as_deref(),
+            Some("launch#domains.review.later_rounds")
+        );
+        let repair = run
+            .checkpoint
+            .nodes
+            .iter()
+            .find(|node| node.id == "repair")
+            .unwrap();
+        let finding_ledger = repair.finding_ledger.as_ref().expect("review ledger");
+        assert_eq!(
+            finding_ledger.last_reviewed_head.as_deref(),
+            Some(original_head.as_str())
+        );
         let correctness = run
             .checkpoint
             .nodes
@@ -2618,24 +2664,25 @@ fn round_one_rereview_uses_verified_delta_or_widens_before_lens_selection() {
             .unwrap();
         assert_eq!(
             correctness.review_round_scope,
-            Some(if attributable {
+            Some(if mode == ReviewRounds::Full || !attributable {
+                ReviewRoundScope::Full {
+                    head: repaired_head.clone(),
+                }
+            } else {
                 ReviewRoundScope::Delta {
                     base: original_head.clone(),
                     head: repaired_head.clone(),
                 }
-            } else {
-                ReviewRoundScope::Full {
-                    head: repaired_head.clone(),
-                }
             })
         );
+        let expected_review_base = if mode == ReviewRounds::Delta && attributable {
+            original_head.as_str()
+        } else {
+            original_base.as_str()
+        };
         assert_eq!(
             owner.observed_review_bases[2].as_deref(),
-            Some(if attributable {
-                original_head.as_str()
-            } else {
-                original_base.as_str()
-            })
+            Some(expected_review_base)
         );
         let security = run
             .checkpoint
@@ -2643,7 +2690,7 @@ fn round_one_rereview_uses_verified_delta_or_widens_before_lens_selection() {
             .iter()
             .find(|node| node.id == "repair--r1--check--security")
             .unwrap();
-        if attributable {
+        if mode == ReviewRounds::Delta && attributable {
             assert_eq!(security.state, NodeState::Skipped);
             assert!(security.attempts.is_empty());
         } else {
@@ -2654,10 +2701,11 @@ fn round_one_rereview_uses_verified_delta_or_widens_before_lens_selection() {
             resolve_reviews: true,
             last_commit: Some(repaired_head.clone()),
             review_delta_is_ancestor: attributable,
+            resolved_review_policy: Some(run.checkpoint.review_policy()),
             ..FakeOwner::default()
         };
         assert_eq!(
-            advance(&document, &mut replay_owner, &mut journal)
+            advance(&launch_document, &mut replay_owner, &mut journal)
                 .unwrap()
                 .checkpoint,
             run.checkpoint

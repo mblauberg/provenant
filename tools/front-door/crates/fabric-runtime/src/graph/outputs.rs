@@ -241,13 +241,13 @@ pub(super) fn make_outputs_with_upstream(
         }
         if kept_concerns.len() < concerns.len() {
             warnings.push(bounded(&format!(
-                "handoff spec concerns retained {} of {}; full entries: {} and the attempt handoff.json",
+                "handoff spec concerns retained {} of {}; full entries: {} and the attempt declaration.json",
                 kept_concerns.len(), concerns.len(), path.as_deref().unwrap_or("the attempt result artifact")
             ), WARNING_BYTES));
         }
         if kept_remaining.len() < remaining.len() {
             warnings.push(bounded(&format!(
-                "handoff remaining items cut to {} of {}; full entries in the attempt result and handoff.json",
+                "handoff remaining items cut to {} of {}; full entries in the attempt result and declaration.json",
                 kept_remaining.len(), remaining.len()
             ), WARNING_BYTES));
         }

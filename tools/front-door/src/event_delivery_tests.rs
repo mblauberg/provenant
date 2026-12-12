@@ -391,45 +391,20 @@ mod tests {
 
     // Spec: docs/specs/lane-contracts.md#observation-events
     #[test]
-    fn journal_subscriptions_register_projects_for_host_discovery() -> Result<()> {
-        if crate::fabric::peer_tests::host_test(
-            "event_delivery::tests::journal_subscriptions_register_projects_for_host_discovery",
-        )? {
-            return Ok(());
-        }
-        let rig = crate::worktree_tests::support::TestRig::new()?;
-        let journal = Journal::open(&rig.state, &rig.project)?;
-        journal.register_pr("owner/repo", 7, None)?;
-        let bindings = provenant_config::registered_projects(&journal.roots)?;
-        assert_eq!(bindings.len(), 1);
-        assert_eq!(bindings[0].project_id(), journal.project);
-        let resumed = Journal::open(&rig.state, &rig.project)?;
-        assert_eq!(resumed.project, journal.project);
-        assert_eq!(
-            provenant_config::registered_projects(&resumed.roots)?.len(),
-            bindings.len()
-        );
-        Ok(())
-    }
-
-    // Spec: docs/specs/lane-contracts.md#observation-events
-    #[test]
-    fn host_projection_deduplicates_reconnects_and_preserves_subscription_after_gap() {
+    fn host_projection_deduplicates_retries_and_stops_at_closed() {
         let (_temp, roots, project) = fixture();
         let subscription = Subscription {
             repository: "owner/repo".into(),
             number: 7,
             head: None,
         };
-        let mut journal = Journal::for_project(roots.clone(), project).unwrap();
-        journal.register_pr("owner/repo", 7, None).unwrap();
-        let cancel = CancelToken::new();
-        assert!(
-            journal
-                .next_pr("owner/repo", 7, Duration::ZERO, &cancel)
-                .unwrap()
-                .is_none()
-        );
+        let dir = directory(&roots, project).unwrap();
+        save(
+            &dir,
+            &format!("pr-{}.json", key(&subscription).unwrap()),
+            &subscription,
+        )
+        .unwrap();
         let mut progress = PollProgress::default();
         let pending = json!({"repository":"owner/repo","number":7,"head":"abc","checks":[{"bucket":"pending"}],"status":{"state":"OPEN"}});
         project_poll(
@@ -449,42 +424,29 @@ mod tests {
             pending.clone(),
         )
         .unwrap();
-        assert_eq!(
-            journal
-                .next_pr("owner/repo", 7, Duration::ZERO, &cancel)
-                .unwrap(),
-            Some(pending)
-        );
-        let cursor = journal.cursor;
-        assert!(
-            journal
-                .next_pr("owner/repo", 7, Duration::ZERO, &cancel)
-                .unwrap()
-                .is_none()
-        );
-        drop(journal);
+        let clock = SystemClock::new();
+        let cancel = CancelToken::new();
+        let request = Request {
+            clock: &clock,
+            cancel: &cancel,
+        };
+        let store = Store::open(&roots.state, &request).unwrap();
+        let page = store.observations(project, 0, 10, &request).unwrap();
+        assert_eq!(page.items.len(), 1, "a retry appends once by source identity");
+        assert_eq!(page.items[0].detail, pending);
         let complete = json!({"repository":"owner/repo","number":7,"head":"abc","checks":[{"bucket":"pass"}],"status":{"state":"CLOSED"}});
         project_poll(
             &roots,
             project,
             &subscription,
             &mut progress,
-            complete.clone(),
+            complete,
         )
         .unwrap();
         assert!(
             progress.closed,
             "closed outcomes stop active polling without deleting subscriptions"
         );
-        let mut resumed = Journal::for_project(roots.clone(), project).unwrap();
-        resumed.cursor = cursor;
-        assert_eq!(
-            resumed
-                .next_pr("owner/repo", 7, Duration::ZERO, &cancel)
-                .unwrap(),
-            Some(complete)
-        );
-        let dir = directory(&roots, project).unwrap();
         let kept: Subscription =
             read(&dir, &format!("pr-{}.json", key(&subscription).unwrap())).unwrap();
         assert_eq!(
@@ -493,26 +455,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn webhook_pr_events_wake_waiters_with_identifier_only_markers() -> Result<()> {
-        let (_temp, roots, project) = fixture();
-        let mut journal = Journal::for_project(roots.clone(), project).unwrap();
-        let payload = json!({"check_run":{"id":42,"head_sha":"abc",
-            "status":"completed","conclusion":"success",
-            "pull_requests":[{"number":7},{"number":9}]}});
-        let (kind, detail) = normalise_webhook("owner/repo", payload).unwrap();
-        append(&roots, project, "webhook:check-run:42".into(), kind, detail)?;
-
-        let marker = journal
-            .next_pr("owner/repo", 9, Duration::ZERO, &CancelToken::new())?
-            .expect("webhook association wakes the matching PR waiter");
-        assert_eq!(marker, json!({"repository":"owner/repo","number":9}));
-        assert!(marker.get("status").is_none());
-        assert!(marker.get("head").is_none());
-        Ok(())
-    }
-
-    // Spec: docs/specs/lane-contracts.md#observation-events
     #[test]
     fn large_check_matrices_preserve_failure_and_the_pinned_head_in_a_bounded_projection() {
         let subscription = Subscription {
@@ -557,9 +499,8 @@ mod tests {
         );
     }
 
-    // Spec: docs/specs/cli.md#integration-batch-membership — an unsuccessful wait names the failed check.
     #[test]
-    fn host_poller_failure_event_names_the_failed_check_in_an_incomplete_wait() {
+    fn host_poller_projection_bounds_failure_details() {
         let subscription = Subscription {
             repository: "owner/repo".into(),
             number: 7,
@@ -585,26 +526,8 @@ mod tests {
         assert!(
             serde_json::to_vec(&detail).unwrap().len() < provenant_fabric_store::MAX_BODY_BYTES
         );
-        // A default (incomplete) wait settles from the event directly, with no
-        // fresh observer read, so the failure must still be named downstream.
-        let mut subject = None;
-        let mut seen = false;
-        let reading = crate::status_wait::reading_pr_event(
-            &mut subject,
-            &mut seen,
-            &crate::status_wait::PrSample {
-                number: 7,
-                repository: &Ok("owner/repo".into()),
-                policy: provenant_records::subject::SubjectPolicy::Pinned,
-                policy_source: &crate::status_wait::test_policy_source(),
-                now: provenant_core::WallTime::UNIX_EPOCH,
-            },
-            false,
-            detail,
-        );
-        assert_eq!(reading.settle, crate::status_wait::Settle::Unsuccessful);
         let recovered: crate::pr::status::Line =
-            serde_json::from_value(reading.data.clone()).unwrap();
+            serde_json::from_value(detail["status"].clone()).unwrap();
         let lines = recovered.failure_lines();
         assert_eq!(lines.len(), MAX_FAILURE_DETAILS);
         assert!(lines[0].contains("check-0"), "{lines:?}");
@@ -612,10 +535,9 @@ mod tests {
     }
 
     #[test]
-    fn pr_status_journal_round_trip_settles_for_empty_and_large_matrices() {
+    fn pr_status_projection_round_trip_settles_for_empty_and_large_matrices() {
         for count in [0, 512] {
             let (_temp, roots, project) = fixture();
-            let mut journal = Journal::for_project(roots.clone(), project).unwrap();
             let subscription = Subscription {
                 repository: "owner/repo".into(),
                 number: 7,
@@ -652,74 +574,29 @@ mod tests {
                 detail,
             )
             .unwrap();
-            let recovered = journal
-                .next_pr("owner/repo", 7, Duration::ZERO, &CancelToken::new())
-                .unwrap()
-                .unwrap();
+            let clock = SystemClock::new();
+            let cancel = CancelToken::new();
+            let request = Request {
+                clock: &clock,
+                cancel: &cancel,
+            };
+            let store = Store::open(&roots.state, &request).unwrap();
+            let page = store.observations(project, 0, 10, &request).unwrap();
+            assert_eq!(page.items.len(), 1);
+            let recovered = &page.items[0].detail;
             let round_trip: crate::pr::status::Line =
                 serde_json::from_value(recovered["status"].clone()).unwrap();
             assert_eq!(serde_json::to_value(round_trip).unwrap(), projected);
-            let mut subject = None;
-            let mut seen = false;
-            let reading = crate::status_wait::reading_pr_event(
-                &mut subject,
-                &mut seen,
-                &crate::status_wait::PrSample {
-                    number: 7,
-                    repository: &Ok("owner/repo".into()),
-                    policy: provenant_records::subject::SubjectPolicy::Pinned,
-                    policy_source: &crate::status_wait::test_policy_source(),
-                    now: provenant_core::WallTime::UNIX_EPOCH,
-                },
-                false,
-                recovered,
-            );
+            let line: crate::pr::status::Line =
+                serde_json::from_value(recovered["status"].clone()).unwrap();
             assert_eq!(
-                reading.settle,
-                if count == 0 {
-                    crate::status_wait::Settle::Succeeded
-                } else {
-                    crate::status_wait::Settle::Unsuccessful
-                }
+                line.wait_verdict(false),
+                if count == 0 { Some(true) } else { Some(false) },
+                "an empty projected matrix settles green and failures settle red"
             );
-            assert!(
-                reading
-                    .line
-                    .contains(if count == 0 { "ready" } else { "failing" })
-            );
-            assert!(!reading.line.contains("warning"));
         }
     }
 
-    // Spec: docs/specs/lane-contracts.md#observation-events
-    #[test]
-    fn journal_drains_full_pages_before_waiting_for_another_hint() {
-        let (_temp, roots, project) = fixture();
-        let mut journal = Journal::for_project(roots.clone(), project).unwrap();
-        for number in 1..=REPLAY_PAGE + 2 {
-            append(
-                &roots,
-                project,
-                format!("page-{number}"),
-                ObservationKind::CheckRun,
-                json!({"repository":"owner/repo","number":number,"status":{}}),
-            )
-            .unwrap();
-        }
-        assert!(
-            journal
-                .next_pr(
-                    "owner/repo",
-                    REPLAY_PAGE + 2,
-                    Duration::ZERO,
-                    &CancelToken::new()
-                )
-                .unwrap()
-                .is_some()
-        );
-    }
-
-    // Spec: docs/specs/lane-contracts.md#observation-events
     #[test]
     fn unavailable_webhook_capabilities_warn_and_poll_without_refusal() {
         for requested in ["auto", "webhook", "poll"] {
@@ -750,57 +627,6 @@ mod tests {
         }
     }
 
-    // Spec: docs/specs/lane-contracts.md#observation-events
-    #[test]
-    fn unchanged_host_reads_keep_waiters_local_until_a_real_source_gap() {
-        let (_temp, roots, project) = fixture();
-        let journal = Journal::for_project(roots.clone(), project).unwrap();
-        let subscription = Subscription {
-            repository: "owner/repo".into(),
-            number: 7,
-            head: None,
-        };
-        let dir = directory(&roots, project).unwrap();
-        let name = format!("progress-pr-{}.json", key(&subscription).unwrap());
-        let mut progress = PollProgress {
-            last_success_micros: 100,
-            ..Default::default()
-        };
-        save(&dir, &name, &progress).unwrap();
-        assert!(
-            journal
-                .source_current_at("owner/repo", 7, None, 101)
-                .unwrap()
-        );
-        let tick = i64::from(crate::tick_agent::INTERVAL) * 1_000_000;
-        assert!(
-            journal
-                .source_current_at("owner/repo", 7, None, 100 + tick)
-                .unwrap()
-        );
-        assert!(
-            !journal
-                .source_current_at("owner/repo", 7, None, 100 + 3 * tick)
-                .unwrap()
-        );
-        progress.failures = 1;
-        save(&dir, &name, &progress).unwrap();
-        assert!(
-            !journal
-                .source_current_at("owner/repo", 7, None, 101)
-                .unwrap()
-        );
-        progress.failures = 0;
-        progress.closed = true;
-        save(&dir, &name, &progress).unwrap();
-        assert!(
-            !journal
-                .source_current_at("owner/repo", 7, None, 101)
-                .unwrap()
-        );
-    }
-
-    // Spec: docs/specs/lane-contracts.md#observation-events
     #[test]
     fn forwarder_disconnect_switches_to_polling_and_preserves_the_config_source() {
         let (_temp, roots, project) = fixture();
@@ -857,14 +683,6 @@ mod tests {
         // arrived after the page lies beyond the cursor.
         assert_eq!(lifecycle_cursor(10, 500, Some(501), true), 501);
         assert_eq!(lifecycle_cursor(500, 500, None, true), 500);
-    }
-
-    #[test]
-    fn a_clock_that_stepped_back_re_indexes_every_graph() {
-        let hour = 3_600_000_000;
-        let since = index_graphs_since(hour, 2 * hour);
-        assert!(0 < since && since < hour, "a later pass overlaps the last");
-        assert_eq!(index_graphs_since(2 * hour, hour), 0);
     }
 
     #[test]

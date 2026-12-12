@@ -214,7 +214,9 @@ pub(super) fn warn(number: Option<u64>, error: &dyn std::fmt::Display) {
             ),
         )
         .subject(label.clone())
-        .repair(format!("retry `provenant pr contributions {label} --bind`")),
+        .next_step(provenant_records::command_result::NextStep::condition(
+            format!("retry `provenant pr contributions {label} --bind`"),
+        )),
     );
 }
 
@@ -445,7 +447,9 @@ pub(super) fn run(number: u64, bind_requested: bool, globals: &Globals) -> u8 {
             Outcome::Error,
             super::code_of(error.as_ref(), "PR_CONTRIBUTIONS"),
             &error.to_string(),
-            "check the reported forge read error and credentials, then rerun `provenant pr contributions`",
+            provenant_records::command_result::NextStep::condition(
+                "check the reported forge read error and credentials, then rerun `provenant pr contributions`",
+            ),
             globals,
         ),
     }

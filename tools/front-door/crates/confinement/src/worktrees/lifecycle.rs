@@ -34,7 +34,9 @@ fn branch_behind_base_warning(
             layer: provenant_records::Layer::Detected,
             origin: Some(format!("git base {base}")),
         })
-        .repair("merge the base into the branch before landing".to_owned()),
+        .next_step(provenant_records::command_result::NextStep::condition(
+            "merge the base into the branch before landing",
+        )),
     );
     message
 }
@@ -1036,18 +1038,20 @@ fn create_with_default(
             branch.as_str()
         ));
     }
-    // The mutation and registration checks are complete. The advisory census
-    // does not hold repository-wide custody.
+    // The mutation and registration checks are complete. The configured setup
+    // command ran after this path appeared, and an unrelated process could
+    // enter at any time, so path absence before creation cannot prove current
+    // non-occupancy. Keep that observation explicitly unknown rather than
+    // spending launch time on a host-wide census. Process occupancy remains
+    // advisory; writer custody is decided by the slot and retained fences.
     warnings.extend(setup::run(context, &target, branch.as_str(), cancel));
     // Setup may leave build output or local edits; report those honestly
     // without turning an advisory setup failure into a creation refusal.
     let dirty = verify_probed_worktree(context, &target, cancel)
         .and_then(|tree| worktree_dirty_at(context, tree.repo(), cancel))
         .unwrap_or(WorktreeCondition::Unknown);
-    let worker = context.workers.observe_roots(std::slice::from_ref(&target));
-    let writer = worker.get(&target).cloned().unwrap_or_else(|| {
-        Occupancy::census_unknown(target.clone(), context.workers.incomplete_census_detail())
-    });
+    let writer =
+        Occupancy::census_unknown(target.clone(), "new worktree occupancy was not observed");
     Ok(WorktreeInfo {
         warnings,
         path: target.clone(),

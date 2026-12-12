@@ -708,7 +708,9 @@ pub fn command(globals: &Globals, subject: Subject, release: bool) -> u8 {
             Outcome::Error,
             "CUSTODY",
             &error.to_string(),
-            "resolve the reported custody condition, then rerun the command",
+            provenant_records::command_result::NextStep::condition(
+                "resolve the reported custody condition, then rerun the command",
+            ),
             globals,
         ),
     }
@@ -728,7 +730,9 @@ pub fn status(args: &Status, globals: &Globals) -> u8 {
                         Outcome::Error,
                         "CUSTODY",
                         &error.to_string(),
-                        "resolve the reported custody condition, then rerun `provenant status`",
+                        provenant_records::command_result::NextStep::condition(
+                            "resolve the reported custody condition, then rerun `provenant status`",
+                        ),
                         globals,
                     );
                 }
@@ -778,7 +782,9 @@ pub fn status(args: &Status, globals: &Globals) -> u8 {
             Outcome::Error,
             "CUSTODY",
             &error.to_string(),
-            "resolve the reported custody condition, then rerun `provenant status`",
+            provenant_records::command_result::NextStep::condition(
+                "resolve the reported custody condition, then rerun `provenant status`",
+            ),
             globals,
         ),
     }
@@ -797,7 +803,9 @@ fn status_custody_stream(args: &Status, globals: &Globals) -> u8 {
             Outcome::Error,
             "CUSTODY",
             &error.to_string(),
-            "resolve the reported custody condition, then rerun `provenant status`",
+            provenant_records::command_result::NextStep::condition(
+                "resolve the reported custody condition, then rerun `provenant status`",
+            ),
             globals,
         ),
     }

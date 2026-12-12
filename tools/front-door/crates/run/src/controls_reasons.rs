@@ -54,7 +54,7 @@ pub fn unreadable_record_warning(source: &UnreadableSource, released: bool) -> W
         detected_source(code),
     )
     .subject(source.to_string())
-    .repair("inspect the preserved copy under quarantine/, then rerun reconcile")
+    .next_step(provenant_records::command_result::NextStep::condition("inspect the preserved copy under quarantine/, then rerun reconcile"))
 }
 
 pub(super) fn attributed_orphan_warning(message: String, attempt: impl ToString) -> Warning {

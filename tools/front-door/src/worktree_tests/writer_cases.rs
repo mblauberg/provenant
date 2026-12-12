@@ -381,7 +381,10 @@ pub(super) fn writer_terminal_retains_sequencer_state() -> Result {
     };
     let holder = holder_context(&rig, &roots, &context);
     let started = start_writer(&store, record.attempt_id, &provider, &holder, &call)?;
-    assert!(matches!(started.as_slice(), [provenant_run::Started::Launched(id)] if *id == attempt));
+    assert!(
+        matches!(started.as_slice(), [provenant_run::Started::Launched(id)] if *id == attempt),
+        "{started:?}"
+    );
     // Spec: docs/specs/run-settlement.md#settlement — an unfinished operation in the
     // lane's own Git is retained and named; settlement publishes the committed
     // tip instead of refusing the attempt.
@@ -480,7 +483,19 @@ pub(super) fn writer_terminal_retains_sequencer_state() -> Result {
     )?;
     fs::write(release, b"release")?;
     let terminal = await_terminal(&store, attempt, &call)?;
-    assert_terminal_outcome(&terminal, provenant_run::Outcome::Succeeded)?;
+    // The private rewind removes source-base from the shared working tree,
+    // while the host index still records it. Settlement reports that dirty
+    // state even when the rewound tip itself is published.
+    assert_terminal_outcome(&terminal, provenant_run::Outcome::Uncommitted)?;
+    assert!(
+        matches!(
+            &terminal.state,
+            provenant_run::AttemptState::Terminal { reason: Some(reason), .. }
+                if reason.contains("source-base")
+        ),
+        "{:?}",
+        terminal.state
+    );
     assert_eq!(
         git(&rig, &["-C", path_text, "rev-parse", "HEAD"])?,
         previous

@@ -126,18 +126,8 @@ pub fn effective(state: &Path, project: Option<&Path>) -> (CapabilityOverlay, Ve
     let (layers, mut warnings) = read_layers(state, project, "adapter_capabilities");
     let mut overlay = CapabilityOverlay::default();
     for layer in layers {
-        let document: toml_edit::DocumentMut = match layer.text.parse() {
-            Ok(document) => document,
-            Err(error) => {
-                warnings.push(OverlayWarning::new(
-                    layer.source,
-                    "adapter_capabilities",
-                    format!("invalid TOML: {error}"),
-                ));
-                continue;
-            }
-        };
-        let rows: Vec<&toml_edit::Table> = document
+        let rows: Vec<&toml_edit::Table> = layer
+            .document
             .as_table()
             .get("adapter_capabilities")
             .and_then(toml_edit::Item::as_array_of_tables)

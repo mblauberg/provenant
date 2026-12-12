@@ -22,7 +22,9 @@ fn run(inv: &Call) -> Result<Outcome, CommandError> {
             Outcome::Invalid,
             "INVALID",
             "help must be resolved by the parser",
-            "report this internal parser error; rerun `provenant help`",
+            provenant_records::command_result::NextStep::condition(
+                "report this internal parser error; rerun `provenant help`",
+            ),
             globals,
         ),
         _ => return crate::commands::mismatched(),

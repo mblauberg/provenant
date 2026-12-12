@@ -105,7 +105,7 @@ impl ResolvedGeneratedPatch {
         })
     }
 
-    fn permits(self, apply: bool) -> Result<Self, PatchError> {
+    fn permits(self, apply: bool) -> Result<Self, CommandError> {
         let (code, message) = match (self.mode, apply) {
             (GeneratedPatchMode::Off, _) => (
                 "CI_PATCH_DISABLED",
@@ -117,7 +117,7 @@ impl ResolvedGeneratedPatch {
             ),
             _ => return Ok(self),
         };
-        Err(PatchError::configured(
+        Err(patch_configured(
             code,
             message.to_owned(),
             ErrorSubject {
@@ -152,119 +152,42 @@ pub(crate) struct PatchReport {
     pub paths: Vec<String>,
 }
 
-/// The one typed failure shape for this command. `code` is stable for the
-/// catalogue; `next` is never empty so the error contract holds.
-#[derive(Debug)]
-pub(crate) struct PatchError {
-    pub code: String,
-    pub message: Box<str>,
-    pub cause: Option<Box<str>>,
-    pub class: ErrorClass,
-    pub setting: Option<Box<SettingRef>>,
-    pub subject: Option<Box<ErrorSubject>>,
-    pub next: Vec<NextStep>,
-}
-
-impl std::fmt::Display for PatchError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}: {}", self.code, self.message)
-    }
-}
-
-impl std::error::Error for PatchError {}
-
-impl PatchError {
-    fn new(
-        code: impl Into<String>,
-        message: impl Into<String>,
-        cause: Option<String>,
-        class: ErrorClass,
-        next: Vec<NextStep>,
-    ) -> Self {
-        Self {
-            code: code.into(),
-            message: message.into().into_boxed_str(),
-            cause: cause.map(String::into_boxed_str),
-            class,
-            setting: None,
-            subject: None,
-            next,
-        }
-    }
-
-    fn operation(
-        code: impl Into<String>,
-        message: impl Into<String>,
-        cause: Option<String>,
-    ) -> Self {
-        Self::new(
-            code,
-            message,
-            cause,
-            ErrorClass::Operation,
-            vec![NextStep::new(
-                Vec::new(),
-                "correct the reported condition and rerun the command",
-            )],
-        )
-    }
-
-    fn configured(code: &str, message: String, subject: ErrorSubject, setting: SettingRef) -> Self {
-        Self {
-            code: code.to_owned(),
-            message: message.into_boxed_str(),
-            cause: None,
-            class: ErrorClass::Configured,
-            setting: Some(Box::new(setting)),
-            subject: Some(Box::new(subject)),
-            next: vec![NextStep::new(
-                Vec::new(),
-                "check out the manifest head or rerun ci patch without --apply",
-            )],
-        }
-    }
-
-    fn from_command(error: CommandError) -> Self {
-        let error = error.into_payload();
-        Self {
-            code: error.code,
-            message: error.message.into_boxed_str(),
-            cause: error.cause.map(String::into_boxed_str),
-            class: error.class,
-            setting: error.setting.map(Box::new),
-            subject: error.subject.map(Box::new),
-            next: error.next,
-        }
-    }
-
-    /// The public transport error, carrying the same typed facts the renderer
-    /// uses for every other command.
-    pub(crate) fn into_command_error(self) -> CommandError {
-        let Self {
-            code,
-            message,
-            cause,
-            class,
-            setting,
-            subject,
-            next,
-        } = self;
-        let mut error = CommandError::new(
-            code,
-            message.into_string(),
-            cause.as_deref(),
+/// ci patch failures are the one typed error contract: a `CommandError`
+/// with a stable code, one-sentence message, typed class, subject/setting
+/// where configured, and a non-empty typed `next`. There is no second
+/// patch error type.
+fn patch_operation(
+    code: impl Into<String>,
+    message: impl Into<String>,
+    cause: Option<String>,
+) -> CommandError {
+    CommandError::new(
+        code,
+        message,
+        cause.as_deref(),
+        vec![NextStep::condition(
             "correct the reported condition and rerun the command",
-        )
-        .with_class(class);
-        error.next = next;
-        if let Some(setting) = setting {
-            error = error.with_setting(*setting);
-        }
-        if let Some(subject) = subject {
-            error = error.with_subject(*subject);
-        }
-        error
-    }
+        )],
+    )
+}
+
+fn patch_configured(
+    code: &str,
+    message: String,
+    subject: ErrorSubject,
+    setting: SettingRef,
+) -> CommandError {
+    CommandError::new(
+        code,
+        message,
+        None,
+        vec![NextStep::condition(
+            "check out the manifest head or rerun ci patch without --apply",
+        )],
+    )
+    .with_class(ErrorClass::Configured)
+    .with_subject(subject)
+    .with_setting(setting)
 }
 
 /// Verify the artefact against the run it came from and the worktree it would
@@ -276,13 +199,13 @@ pub(crate) fn verify(
     worktree_head: GitOid,
     subject: &ErrorSubject,
     setting: &SettingRef,
-) -> Result<(), PatchError> {
+) -> Result<(), CommandError> {
     if let Some(failed) = manifest
         .generators
         .iter()
         .find(|generator| generator.status == GeneratorStatus::Failed)
     {
-        return Err(PatchError::operation(
+        return Err(patch_operation(
             "CI_PATCH_GENERATOR_FAILED",
             format!(
                 "generated patch is unavailable because generator {} failed",
@@ -292,7 +215,7 @@ pub(crate) fn verify(
         ));
     }
     if manifest.repo != expected.repo {
-        return Err(PatchError::operation(
+        return Err(patch_operation(
             "CI_PATCH_REPO_MISMATCH",
             format!(
                 "manifest names repo {} but the run belongs to {}",
@@ -302,7 +225,7 @@ pub(crate) fn verify(
         ));
     }
     if manifest.workflow != expected.workflow {
-        return Err(PatchError::operation(
+        return Err(patch_operation(
             "CI_PATCH_WORKFLOW_MISMATCH",
             format!(
                 "manifest names workflow {} but the run used {}",
@@ -312,7 +235,7 @@ pub(crate) fn verify(
         ));
     }
     if manifest.run_attempt != expected.run_attempt {
-        return Err(PatchError::operation(
+        return Err(patch_operation(
             "CI_PATCH_RUN_MISMATCH",
             format!(
                 "manifest is from run attempt {} but the run is at attempt {}",
@@ -322,7 +245,7 @@ pub(crate) fn verify(
         ));
     }
     if manifest.head_sha != worktree_head {
-        return Err(PatchError::configured(
+        return Err(patch_configured(
             "CI_PATCH_HEAD_MISMATCH",
             format!(
                 "manifest head {} does not match worktree HEAD {}",
@@ -335,7 +258,7 @@ pub(crate) fn verify(
     let hash = Sha256::digest(patch);
     let digest = provenant_core::hex(&hash);
     if digest != manifest.patch_sha256 {
-        return Err(PatchError::operation(
+        return Err(patch_operation(
             "CI_PATCH_DIGEST_MISMATCH",
             format!(
                 "patch digest {digest} does not match manifest digest {}",
@@ -685,16 +608,16 @@ pub(crate) struct ApplyRequest<'a> {
 pub(crate) fn apply_patch(
     runtime: &dyn PatchRuntime,
     mut request: ApplyRequest<'_>,
-) -> Result<PatchReport, PatchError> {
+) -> Result<PatchReport, CommandError> {
     let head_text = runtime.head(request.worktree).map_err(|error| {
-        PatchError::operation(
+        patch_operation(
             "CI_PATCH_HEAD_UNREADABLE",
             "cannot read worktree HEAD",
             Some(error),
         )
     })?;
     let head = GitOid::parse(&head_text).map_err(|error| {
-        PatchError::operation(
+        patch_operation(
             "CI_PATCH_HEAD_UNREADABLE",
             "worktree HEAD is not a Git object id",
             Some(error.to_string()),
@@ -711,7 +634,7 @@ pub(crate) fn apply_patch(
     )?;
 
     let paths = patch_paths(request.patch).map_err(|error| {
-        PatchError::operation(
+        patch_operation(
             "CI_PATCH_PATHS_INVALID",
             "cannot safely identify every path changed by the patch",
             Some(error),
@@ -749,8 +672,7 @@ pub(crate) fn apply_patch(
                 .iter()
                 .any(|dirty_path| paths_overlap(patch_path, dirty_path))
         });
-        guard_destructive("ci patch apply", &custody, overlaps, Some(holder.holder))
-            .map_err(PatchError::from_command)?;
+        guard_destructive("ci patch apply", &custody, overlaps, Some(holder.holder))?;
         if !overlaps {
             warn(
                 Warning::new(
@@ -770,7 +692,7 @@ pub(crate) fn apply_patch(
     runtime
         .apply_check(request.worktree, request.patch)
         .map_err(|error| {
-            PatchError::operation(
+            patch_operation(
                 "CI_PATCH_APPLY_CHECK_FAILED",
                 "patch does not apply cleanly; no files were changed",
                 Some(error),
@@ -779,7 +701,7 @@ pub(crate) fn apply_patch(
     runtime
         .apply(request.worktree, request.patch)
         .map_err(|error| {
-            PatchError::operation("CI_PATCH_APPLY_FAILED", "cannot apply patch", Some(error))
+            patch_operation("CI_PATCH_APPLY_FAILED", "cannot apply patch", Some(error))
         })?;
 
     let committed = request.commit && commit_is_safe;
@@ -793,7 +715,7 @@ pub(crate) fn apply_patch(
                 COMMIT_MESSAGE,
             )
             .map_err(|error| {
-                PatchError::operation(
+                patch_operation(
                     "CI_PATCH_COMMIT_FAILED",
                     "patch applied but the path-limited commit failed",
                     Some(error),
@@ -1123,10 +1045,10 @@ fn query_subject(head: GitOid, target: &provenant_cli::ci::PatchTarget) -> Error
     }
 }
 
-fn emit_error(error: PatchError, globals: &Globals) -> u8 {
+fn emit_error(error: CommandError, globals: &Globals) -> u8 {
     let mut result = CommandResult::new(LEAF, Outcome::Error, ());
     result.next = error.next.clone();
-    result.error = Some(error.into_command_error());
+    result.error = Some(error);
     crate::emit(&result, globals, "", false)
 }
 
@@ -1155,7 +1077,7 @@ pub(crate) fn run(
         )?;
         let state = resolved.roots.state.as_path();
         let policy = ResolvedGeneratedPatch::read(state)?.permits(command.apply)?;
-        let request = provenant_config::ports::Request::within(READ_BUDGET.min(read_budget));
+        let request = provenant_config::ports::Request::within(read_budget);
         let (manifest, patch, identity) = fetch(state, &project, &command.target, &request)?;
         let worktree = command
             .worktree
@@ -1179,7 +1101,9 @@ pub(crate) fn run(
                 Outcome::Error,
                 "CI_PATCH_FETCH_FAILED",
                 &error.to_string(),
-                "check the reported forge read error and rerun provenant ci patch",
+                provenant_records::command_result::NextStep::condition(
+                    "check the reported forge read error and rerun provenant ci patch",
+                ),
                 globals,
             );
         }
@@ -1197,7 +1121,9 @@ pub(crate) fn run(
                 Outcome::Error,
                 "CI_PATCH_HEAD_UNREADABLE",
                 &error,
-                "run from a Git worktree or pass --worktree",
+                provenant_records::command_result::NextStep::condition(
+                    "run from a Git worktree or pass --worktree",
+                ),
                 globals,
             );
         }
@@ -1209,7 +1135,7 @@ pub(crate) fn run(
             Ok(head) => head,
             Err(error) => {
                 return emit_error(
-                    PatchError::operation(
+                    patch_operation(
                         "CI_PATCH_HEAD_UNREADABLE",
                         "cannot read worktree HEAD",
                         Some(error),
@@ -1222,7 +1148,7 @@ pub(crate) fn run(
             Ok(head) => head,
             Err(error) => {
                 return emit_error(
-                    PatchError::operation(
+                    patch_operation(
                         "CI_PATCH_HEAD_UNREADABLE",
                         "worktree HEAD is not a Git object id",
                         Some(error.to_string()),
@@ -1238,7 +1164,7 @@ pub(crate) fn run(
             Ok(paths) => paths,
             Err(error) => {
                 return emit_error(
-                    PatchError::operation(
+                    patch_operation(
                         "CI_PATCH_PATHS_INVALID",
                         "cannot safely identify every path changed by the patch",
                         Some(error),
@@ -1549,15 +1475,14 @@ mod tests {
     }
 
     #[test]
-    fn patch_error_stays_small_and_preserves_cause() {
-        assert!(std::mem::size_of::<PatchError>() < 128);
-        let error = PatchError::operation("CI_PATCH_FAILED", "failed", Some("detail".into()))
-            .into_command_error();
+    fn patch_failure_stays_small_and_preserves_cause() {
+        assert!(std::mem::size_of::<CommandError>() < 128);
+        let error = patch_operation("CI_PATCH_FAILED", "failed", Some("detail".into()));
         assert_eq!(error.cause.as_deref(), Some("detail"));
     }
 
     #[test]
-    fn patch_error_transport_preserves_configured_failure() {
+    fn patch_failure_transport_preserves_configured_failure() {
         let (manifest, patch, identity, subject) = fixture(HEAD);
         let setting = setting_ref();
         let error = verify(
@@ -1568,8 +1493,7 @@ mod tests {
             &subject,
             &setting,
         )
-        .unwrap_err()
-        .into_command_error();
+        .unwrap_err();
         assert_eq!(error.code, "CI_PATCH_HEAD_MISMATCH");
         assert_eq!(error.class, ErrorClass::Configured);
         assert!(error.message.contains(HEAD));

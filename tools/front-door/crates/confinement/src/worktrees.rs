@@ -65,9 +65,9 @@ pub use owner::{
 };
 pub use refs::{RefLedger, RefObservation, RefRecord};
 pub use removal::{
-    Artefact, ArtefactClass, ArtefactOutcome, ArtefactState, RefDeletion, branch_checked_out,
-    created_branch, delete_ref_leased, delete_ref_leased_when, guard_destructive_branch,
-    has_commit, landing_in_repo, ref_tip,
+    Artefact, ArtefactClass, ArtefactOutcome, ArtefactState, BranchCustody, RefDeletion,
+    branch_checked_out, created_branch, delete_ref_leased, delete_ref_leased_when,
+    guard_destructive_branch, has_commit, landing_in_repo, lock_branch_custody, ref_tip,
 };
 pub use stranded::{EditStats, edit_stats};
 

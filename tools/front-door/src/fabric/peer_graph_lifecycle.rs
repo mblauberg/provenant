@@ -722,6 +722,7 @@ fn accepted_attempt_observes_stable_host_after_alias_is_renamed()
                 fast_forward_only: false,
                 stored_ref: None,
                 launch_actor: &actor,
+                continuation: None,
             },
         )
     })?;
@@ -754,6 +755,7 @@ fn accepted_attempt_observes_stable_host_after_alias_is_renamed()
             fast_forward_only: false,
             stored_ref: Some(&reference),
             launch_actor: &actor,
+            continuation: None,
         },
     )?;
     let replayed = match replayed {
@@ -774,7 +776,8 @@ fn accepted_attempt_observes_stable_host_after_alias_is_renamed()
                 branch: None,
                 fast_forward_only: false,
                 stored_ref: None,
-                launch_actor: &actor
+                launch_actor: &actor,
+                continuation: None,
             }
         ),
         Err(FacadeError::UnknownHost)

@@ -713,6 +713,11 @@ pub fn wait_pause(duration: std::time::Duration) {
 /// completion in short slices that recheck both bounds, and retries a full
 /// backlog on a fresh socket. The stream is returned non-blocking. A
 /// cancelled call fails `Interrupted`; an expired one fails `TimedOut`.
+/// Maximum `sun_path` storage, derived from the platform's `sockaddr_un` layout.
+pub const fn unix_socket_path_capacity() -> usize {
+    std::mem::size_of::<libc::sockaddr_un>() - std::mem::offset_of!(libc::sockaddr_un, sun_path)
+}
+
 pub fn connect_unix_within(
     path: &Path,
     deadline: std::time::Instant,
@@ -723,7 +728,8 @@ pub fn connect_unix_within(
     let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
     address.sun_family = libc::AF_UNIX as libc::sa_family_t;
     let bytes = path.as_os_str().as_bytes();
-    if bytes.is_empty() || bytes.len() >= address.sun_path.len() || bytes.contains(&0) {
+    let sun_path_capacity = unix_socket_path_capacity();
+    if bytes.is_empty() || bytes.len() >= sun_path_capacity || bytes.contains(&0) {
         return Err(io::ErrorKind::InvalidInput.into());
     }
     for (slot, byte) in address.sun_path.iter_mut().zip(bytes) {

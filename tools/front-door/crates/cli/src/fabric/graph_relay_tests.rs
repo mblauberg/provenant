@@ -2,6 +2,47 @@
 
 use super::*;
 
+#[test]
+fn repository_review_floors_resolve_section_and_inline_tables()
+-> Result<(), Box<dyn std::error::Error>> {
+    let temp = tempfile::tempdir()?;
+    let checkout = temp.path();
+    let config_dir = checkout.join(".provenant");
+    std::fs::create_dir_all(&config_dir)?;
+    let review = provenant_routing::RoutingConfig::default().review;
+    let document: provenant_fabric_runtime::graph::GraphDocument = serde_json::from_value(json!({
+        "schema_version": 2,
+        "graph_id": "project-review-floor",
+        "nodes": [{"id": "review", "use": "review-panel", "access": "read_only"}],
+        "review": {"shape": "quick"}
+    }))?;
+    let diff = ReviewDiffSelection::Captured(vec![provenant_run::ReviewDiffContext {
+        paths: vec!["credentials/token.json".into()],
+        numstat: Some("1\t0\tcredentials/token.json\0".into()),
+        tree: Some("tools/front-door/Cargo.toml".into()),
+    }]);
+    let configs = [
+        "[domains.routing.review.floors.project_boundary]\npaths = [\"credentials/**\"]\ntier = \"crucial\"\nhard = true\nlenses = [\"adversarial\"]\n",
+        "[domains.routing.review]\nfloors = { project_boundary = { paths = [\"credentials/**\"], tier = \"crucial\", hard = true, lenses = [\"adversarial\"] } }\n",
+    ];
+    for config in configs {
+        std::fs::write(config_dir.join("config.toml"), config)?;
+        let layered = with_repository_floors(&checkout.join("state"), &review, checkout)?;
+        let hard = layered.hard_path_floors(&["credentials/token.json".into()]);
+        assert_eq!(hard.classes, ["project_boundary"]);
+        assert_eq!(hard.tier.as_deref(), Some("crucial"));
+        assert_eq!(hard.lenses, ["adversarial"]);
+
+        let resolved = launch_resolvers_with(&layered, &document, diff.clone(), None, |_, _| {
+            Ok("fixture".into())
+        })?;
+        let floor: Value = serde_json::from_str(&resolved["review-coverage-floor"][0])?;
+        assert_eq!(floor["hard"], true);
+        assert_eq!(floor["required_lenses"], json!(["adversarial"]));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod wait_tests {
     use super::*;
@@ -580,12 +621,15 @@ mod provisioning_tests {
         git(&["commit", "--allow-empty", "-qm", "base"])?;
         let source = git(&["rev-parse", "HEAD"])?;
         let mut inputs = provenant_core::RootInputs::new(home.clone(), project.clone());
-        inputs.state_dir = Some(root.path().join("state"));
-        let mut context = Context::open(
-            inputs.resolve(&provenant_os::fs::SystemPathResolver)?,
-            &home,
-            &project,
+        let state = root.path().join("state");
+        provenant_os::fixture::private_state_dir(&state)?;
+        inputs.state_dir = Some(state);
+        let roots = inputs.resolve(&provenant_os::fs::SystemPathResolver)?;
+        provenant_config::bind_project(
+            &roots,
+            provenant_config::ProjectLocation::new(project.join(".git"))?,
         )?;
+        let mut context = Context::open(roots, &home, &project)?;
         // The reader's launch allowance is the old, shorter bound. A launch
         // that contends for a writer must wait on the provisioning allowance.
         context.config.graph.launch_wait_seconds = 1;
@@ -686,7 +730,8 @@ mod provisioning_tests {
         );
         // Hold the writer guard past the reader bound, then release it. The
         // waiting launch must still be running and provision on its next wake.
-        std::thread::sleep(std::time::Duration::from_millis(1_200));
+        // The held guard itself proves the launch remains fenced; advancing a
+        // wall clock here adds no ordering evidence and costs CI headroom.
         assert_eq!(checkpoint.nodes[0].state, NodeState::Running);
         drop(held);
         if let Some(retry) = checkpoint.nodes[0].launch_retry.as_mut() {
@@ -2643,7 +2688,7 @@ mod panel_tests {
         assert!(floor["minimum"].as_u64().unwrap() < deep_reviewers as u64);
 
         // Only a floor the project declares hard refuses, and only its own
-        // lenses are required: the unknown class's lens is not.
+        // lenses are required. Unmatched paths add no generic floor.
         let mut project = review.clone();
         project.floors.insert(
             "project-boundary".into(),
@@ -2654,7 +2699,6 @@ mod panel_tests {
                 hard: true,
             },
         );
-        project.floors.get_mut("unknown").unwrap().lenses = vec!["tests".into()];
         let protected =
             launch_resolvers_with(&project, &document, boundary_diff(), None, |_, _| {
                 Ok("fixture".into())

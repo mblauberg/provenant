@@ -1,10 +1,10 @@
-//! `retire` — archive a graph or fence a project out of scheduling.
+//! `retire` — delete a graph's durable files or fence a project out of scheduling.
 //!
-//! A graph is copied under the graph lock into
-//! `<state>/fabric/graphs/<project>/retired/<id>-<ts>/` before its live record
-//! is cleared, so an interrupted clear still leaves a recoverable copy. A
-//! project keeps its registration and settings and gains a disposition fence;
-//! `provenant adopt project:ID` removes that fence.
+//! A graph's checkpoint, prompt blobs, event log and markers are deleted under
+//! its graph lock, so an interrupted delete leaves the reserved name and the
+//! unreferenced-artifact pass can finish it. A project keeps its registration
+//! and settings and gains a disposition fence; `provenant adopt project:ID`
+//! removes that fence.
 
 use crate::commands::{Call, Domain, Verb};
 use provenant_cli::Command;
@@ -12,8 +12,7 @@ use provenant_core::Clock;
 use provenant_core::WaitBudget;
 use provenant_core::consumer_env::Stability;
 use provenant_records::{CommandError, CommandResult, Outcome};
-use std::ffi::{OsStr, OsString};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 pub static DOMAIN: Domain = Domain {
     name: "retire",
@@ -23,10 +22,6 @@ pub static DOMAIN: Domain = Domain {
         run,
     }],
 };
-
-/// Upper bound on a single archived checkpoint. Larger records are left alone
-/// rather than copied into an archive that cannot hold them.
-const CHECKPOINT_LIMIT: u64 = 64 * 1024 * 1024;
 
 fn run(inv: &Call) -> Result<Outcome, CommandError> {
     let globals = inv.globals;
@@ -55,18 +50,14 @@ fn run(inv: &Call) -> Result<Outcome, CommandError> {
                     .map_or(5, |common| common.deadline.as_secs());
                 match kind {
                     "graph" => {
-                        let archive = archive_graph(
-                            resolved.roots.state.as_path(),
-                            project,
-                            id,
-                            timeout_seconds,
-                        )?;
+                        let removed =
+                            delete_graph(&resolved.roots.state, project, id, timeout_seconds)?;
                         Ok((
-                            format!("retired graph {id} -> {}\n", archive.display()),
+                            format!("retired graph {id}\n"),
                             serde_json::json!({
                                 "kind": "graph",
                                 "id": id,
-                                "archive": archive,
+                                "removed": removed,
                             }),
                         ))
                     }
@@ -103,7 +94,9 @@ fn run(inv: &Call) -> Result<Outcome, CommandError> {
                     Outcome::Error,
                     "RETIRE",
                     &error.to_string(),
-                    "resolve the reported condition, then rerun the command",
+                    provenant_records::command_result::NextStep::condition(
+                        "resolve the reported condition, then rerun the command",
+                    ),
                     globals,
                 ),
             }
@@ -113,112 +106,24 @@ fn run(inv: &Call) -> Result<Outcome, CommandError> {
     crate::commands::rendered(status)
 }
 
-/// Copy a graph's exact stored bytes into a retired archive under the graph
-/// lock, then clear the live record and its sidecars. Returns the archive
-/// directory so the caller can name it in its report.
-fn archive_graph(
-    state: &Path,
+/// Delete a graph's durable files under the graph lock. The graph name stays
+/// reserved so its identity is never reused.
+fn delete_graph(
+    state: &provenant_core::StateRoot,
     project: provenant_core::ProjectId,
     id: &str,
     timeout_seconds: u64,
-) -> Result<PathBuf, Box<dyn std::error::Error>> {
-    use provenant_os::fs::{Directory, LockMode, PublishMode};
-    if id.is_empty() || id.contains('/') || id.contains('\\') || id.as_bytes().contains(&0) {
-        return Err("invalid graph id".into());
-    }
-    let root = Directory::open_anchor(state)?;
-    let fabric = root.open_verified_directory(OsStr::new("fabric"))?;
-    let graphs = fabric.open_verified_directory(OsStr::new("graphs"))?;
-    let project_name = OsString::from(project.to_string());
-    let directory = graphs.open_verified_directory(&project_name)?;
-
+) -> Result<bool, Box<dyn std::error::Error>> {
     let clock = provenant_os::clock::SystemClock::new();
     let budget = WaitBudget::cli(clock.mono_now(), timeout_seconds)?;
     let cancel = provenant_core::CancelToken::new();
-    let lock_name = OsString::from(format!("graph-{id}.lock"));
-    let _lock = directory.lock(&lock_name, LockMode::Exclusive, budget, &cancel, &clock)?;
-
-    let checkpoint = OsString::from(format!("graph-{id}.json"));
-    let bytes = directory.read_bounded(&checkpoint, CHECKPOINT_LIMIT)?;
-    let stamp = clock.try_unix_millis()?;
-    let archive_name = format!("{id}-{stamp}");
-    match directory.mkdir(OsStr::new("retired"), 0o700) {
-        Ok(()) => {}
-        Err(error) if error.is_exists() => {}
-        Err(error) => return Err(error.into()),
-    }
-    let retired = directory.open_verified_directory(OsStr::new("retired"))?;
-    match retired.mkdir(OsStr::new(&archive_name), 0o700) {
-        Ok(()) => {}
-        Err(error) if error.is_exists() => {}
-        Err(error) => return Err(error.into()),
-    }
-    let archive = retired.open_verified_directory(OsStr::new(&archive_name))?;
-    archive
-        .atomic_write(&checkpoint, ".graph-retired.", &bytes, PublishMode::Replace)?
-        .require_durable()?;
-    archive.sync()?;
-    retired.sync()?;
-
-    // The copy is durable before the live record and its sidecars are removed.
-    match directory.unlink(&checkpoint) {
-        Ok(()) => {}
-        Err(error) if error.is_not_found() => {}
-        Err(error) => return Err(error.into()),
-    }
-    let unreadable = OsString::from(format!("graph-{id}.unreadable"));
-    let _ = directory.unlink(&unreadable);
-    let advance = OsString::from(format!("graph-{id}.advance-error"));
-    let _ = directory.unlink(&advance);
-    directory.sync()?;
-    Ok(archive.current_path()?)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::os::unix::fs::PermissionsExt;
-
-    #[test]
-    fn retire_archives_before_clear() {
-        let temp = tempfile::tempdir().unwrap();
-        std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-        let state = temp.path().join("state");
-        let project = provenant_core::ProjectId::from_bytes([7; 16]);
-        let graph_dir = state.join("fabric/graphs").join(project.to_string());
-        std::fs::create_dir_all(&graph_dir).unwrap();
-        let fabric_dir = state.join("fabric");
-        let graphs_dir = fabric_dir.join("graphs");
-        for dir in [
-            state.as_path(),
-            fabric_dir.as_path(),
-            graphs_dir.as_path(),
-            graph_dir.as_path(),
-        ] {
-            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-        }
-        let record = graph_dir.join("graph-g1.json");
-        std::fs::write(&record, b"{\"checkpoint\":1}").unwrap();
-        std::fs::write(graph_dir.join("graph-g1.unreadable"), b"quarantined").unwrap();
-
-        let archive = archive_graph(&state, project, "g1", 5).unwrap();
-        let name = archive.to_string_lossy().into_owned();
-        assert!(
-            name.contains("retired"),
-            "archive lives under retired/: {name}"
-        );
-        assert_eq!(
-            std::fs::read(archive.join("graph-g1.json")).unwrap(),
-            b"{\"checkpoint\":1}",
-            "the exact stored bytes are copied before the live record is cleared"
-        );
-        assert!(!record.exists(), "the live checkpoint is cleared");
-        assert!(
-            !graph_dir.join("graph-g1.unreadable").exists(),
-            "the quarantine marker is cleared with the record"
-        );
-
-        // Retiring again finds no live record to archive.
-        assert!(archive_graph(&state, project, "g1", 5).is_err());
-    }
+    provenant_fabric_runtime::graph::FileJournal::delete(
+        state,
+        project,
+        id,
+        budget,
+        &cancel,
+        &clock,
+        |_| Ok(()),
+    )
 }

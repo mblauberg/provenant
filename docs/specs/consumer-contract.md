@@ -100,10 +100,19 @@ network or the package store and a lockfile is a repository-neutral signal.
 Either way a writer worktree has its dependencies exactly one way. The skipped
 launch receipt names `build_prepare_ran` when the port wins.
 
+Each project can also declare `cache_env.{name}` as an absolute path to an
+existing cache directory. The host resolves each path against the usual
+credential, protected-data and host-index checks, then gives the accepted
+directory a scoped read, write and execution grant to every lane. The launch
+receipt records accepted paths; an omitted path produces the standard warning
+and is not exported into the lane environment. The transport guard treats each
+cache directory as a lane root.
+
 - Why: a repository must be able to read every grant and installer that applies to
   it from its own declarations, and two installers in one worktree can race or
   disagree on flags.
 - Owner: `crates/cli/src/run/provider/confinement.rs`, `crates/cli/src/run/provider/preparation.rs`,
+  `crates/cli/src/run/provider/project_paths.rs`, `crates/config/src/lanes_config.rs`,
   `crates/confinement/src/transport.rs`, `crates/run/src/build/prepare.rs`
 
 ## Commands
@@ -178,7 +187,8 @@ port commands, and `caller` ones are read only from the caller.
 | `PROVENANT_CARGO_SOURCE_WRITES_SOURCE` | lane | internal | Where the Cargo source-write setting came from. | lanes with a Cargo home |
 | `PROVENANT_ADMISSION_CLASS` | lane | internal | The admission class name (e.g. `build`). | only for admitted commands |
 | `PROVENANT_ADMISSION_SLOT` | lane | internal | Marks a process that holds an admission class slot. | only for admitted commands |
-| `PROVENANT_ADMISSION_SLOT_STATE` | lane | internal | The host admission state directory. | only for admitted commands |
+| `PROVENANT_ADMISSION_SLOT_STATE` | lane | internal | The host admission state directory used by explicit lane slot commands. | every lane |
+| `PROVENANT_ADMISSION_CONFIG` | lane | internal | The resolved host `build` admission settings, including the shared slot count. | every lane |
 | `PROVENANT_ADMISSION_SLOTS` | lane | internal | The host admission class slot count. | only for admitted commands |
 | `PROVENANT_ADMISSION_WAIT_DIR` | lane | internal | The lane scratch directory for admission wait signal. | only for admitted commands |
 | `PROVENANT_ADMISSION_DISK_LIMITS` | lane | internal | Encoded admission disk limits. | only for admitted commands |

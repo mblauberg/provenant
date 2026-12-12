@@ -28,11 +28,13 @@ pub fn run(globals: &Globals) -> u8 {
                 "DISK",
                 error.to_string(),
                 None,
-                if outcome == Outcome::Invalid {
-                    crate::REPAIR_ROOT
-                } else {
-                    crate::REPAIR_IO
-                },
+                vec![provenant_records::command_result::NextStep::condition(
+                    if outcome == Outcome::Invalid {
+                        crate::REPAIR_ROOT
+                    } else {
+                        crate::REPAIR_IO
+                    },
+                )],
             ));
             result
         }
@@ -50,7 +52,9 @@ pub fn run(globals: &Globals) -> u8 {
                     "ENCODE",
                     error.to_string(),
                     None,
-                    "rerun `provenant disk report --json`, or report the encoding failure if it persists",
+                    vec![provenant_records::command_result::NextStep::condition(
+                        "rerun `provenant disk report --json`, or report the encoding failure if it persists",
+                    )],
                 ));
                 String::new()
             }
@@ -152,7 +156,9 @@ fn render(
                 "IO",
                 error.to_string(),
                 None,
-                crate::REPAIR_IO,
+                vec![provenant_records::command_result::NextStep::condition(
+                    crate::REPAIR_IO,
+                )],
             ));
             if json {
                 let _ = provenant_cli::render(&failure, RenderMode::Json, stdout);
@@ -180,7 +186,7 @@ fn capped_warning(omitted: usize) -> Warning {
         RESULT_TOO_LARGE,
         format!("[RESULT_TOO_LARGE] disk report exceeds 1 MiB (source: COMMAND_RESULT_MAX_BYTES); showing a bounded view with {omitted} bytes omitted"),
      provenant_records::warning::detected_source(RESULT_TOO_LARGE))
-    .repair("preview reclaim candidates with `provenant gc --dry-run`")
+    .next_step(provenant_records::command_result::NextStep::condition("preview reclaim candidates with `provenant gc --dry-run`"))
 }
 
 /// Raise the cap notice through the one typed warning seam, then take it back

@@ -332,6 +332,7 @@ pub(super) fn prepare_command(
                 executable: &runtime,
                 git: &git,
                 state: roots.state.as_path(),
+                project: &cwd,
                 home: &home,
                 depth: paths.lane_depth,
                 attempt: paths.attempt_id,
@@ -397,6 +398,7 @@ pub(super) fn prepare_command(
         },
     )?;
     scratch_cargo_output(&mut spec.env, &scratch);
+    super::cache_environment::apply(&mut spec.env, &project_paths);
     let process_tree_read = configure_process_tree(&mut spec, paths)?;
     let settings = config.domains.fabric.lanes.build_settings();
     spec.configure_cargo_sources(settings.cargo_source_writes, plan.permissions().network);

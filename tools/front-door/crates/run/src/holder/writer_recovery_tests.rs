@@ -1363,8 +1363,8 @@ fn stopped_writer_preserves_work_and_arbitrates_steer_continuation()
         (true, false, false, true, false, Marker::None),
         (true, true, false, true, false, ExplicitCancel),
         (true, true, false, true, false, Marker::Deadline),
-        // Unchanged and unshared: the worktree is still at the base, so the late
-        // edit is uncommitted work (a writer that already committed is not).
+        // Unchanged and unshared: the worktree is still at the base, so the
+        // late edit is uncommitted work.
         (false, false, false, false, false, Marker::LateDirty),
         (true, false, false, true, false, DeliveredSteer),
         (true, false, false, true, false, DeliveredSteerUnavailable),

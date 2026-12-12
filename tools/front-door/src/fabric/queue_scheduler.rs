@@ -1178,7 +1178,7 @@ mod tests {
 
         let rig = crate::worktree_tests::support::TestRig::new()?;
         let roots = crate::roots::child(&rig.home, &rig.project, rig.state.clone())?;
-        let factory = Factory {
+        let mut factory = Factory {
             context: Context::open(roots.clone(), &rig.home, &rig.project)?,
             project_attribution: false,
             clock: SystemClock::new(),
@@ -1246,6 +1246,7 @@ mod tests {
             }
         ));
         let schedule = registry.claim_queue("queue-3972", now, budget, &cancel, &factory.clock)?;
+        assert_eq!(schedule.launch.len(), 1, "one item is claimed");
         let item = &schedule.launch[0].1;
         let prepared = super::super::interface::launch_input(&item_request("queue-3972", item)?)?;
         let digest = super::super::interface::submission_digest(&prepared, None, None)?;
@@ -1297,6 +1298,20 @@ mod tests {
             launch_item(&factory, &registry, "queue-3972", &item, budget, &cancel)?,
             QueueLaunchDisposition::Observed
         ));
+        // A reader wake uses the real queue selection after the same interruption.
+        // Repeated selection must reuse the graph rather than start a second one.
+        for _ in 0..2 {
+            assert_eq!(
+                super::super::wake_queue::select(
+                    &factory,
+                    "queue-3972",
+                    &identity.item,
+                    budget,
+                    &cancel,
+                )?,
+                Some(item.graph_id.clone())
+            );
+        }
         let mut journal = FileJournal::open(
             &roots.state,
             project,
@@ -1306,6 +1321,11 @@ mod tests {
             &factory.clock,
         )?;
         let mut checkpoint = journal.load(&item.graph_id)?.unwrap();
+        assert_eq!(
+            checkpoint, first.checkpoint,
+            "recovery must not advance or replace the graph"
+        );
+        assert_eq!(writer.starts, 1, "recovery must not start another writer");
         checkpoint.set_pause(
             provenant_records::pause::PauseCause::StructuralLimit,
             "waiting for chair",
@@ -1314,6 +1334,22 @@ mod tests {
         drop(journal);
         // Crash after the pause checkpoint, before the registry releases its slot.
         drop(registry);
+        // A host reader reopening the parked graph must not mutate its checkpoint.
+        let outcome = super::super::unified::graph_wait::wake_in_host(
+            &mut factory,
+            budget,
+            &cancel,
+            super::super::progress::WakeSubjectRef::Graph {
+                project,
+                id: item.graph_id.clone(),
+            },
+            super::super::progress::WakeReason::Status,
+        );
+        assert_eq!(outcome, super::super::progress::WakeOutcome::Idle);
+        assert_eq!(
+            FileJournal::read_checkpoint(&roots.state, project, &item.graph_id)?,
+            Some(checkpoint)
+        );
         let registry = QueueRegistry::open(roots.state.as_path())?;
         let resolved = crate::roots::Resolved {
             assets: rig.project.clone(),

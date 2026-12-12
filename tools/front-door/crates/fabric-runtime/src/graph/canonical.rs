@@ -197,8 +197,9 @@ mod tests {
         let layer = provenant_config::OverlayLayer {
             source: provenant_config::Layer::Host,
             path: "state/config.toml".into(),
-            text: "[[catalogue.models]]\nmodel = 'opencode/opencode/overlay-only-model'\nevidence_ref = 'owner fact'\n"
-                .to_owned(),
+            document: "[[catalogue.models]]\nmodel = 'opencode/opencode/overlay-only-model'\nevidence_ref = 'owner fact'\n"
+                .parse::<toml_edit::DocumentMut>()
+                .expect("valid fixture"),
         };
         let effective = catalogue().with_overlays(&[layer], Vec::new());
         assert!(effective.overlay_warnings().is_empty());

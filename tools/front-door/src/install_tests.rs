@@ -54,7 +54,11 @@ fn roots_with_receipt(
         harnesses: Vec::new(),
         harness_targets: Vec::new(),
         entries: Vec::new(),
-        migrations: Vec::new(),
+        migrations: vec![
+            provenant_fabric_runtime::graph::GRAPH_STORE_CUTOVER_ID.to_owned(),
+            provenant_run::RUN_STORE_CUTOVER_ID.to_owned(),
+            provenant_config::CONFIG_STORE_CUTOVER_ID.to_owned(),
+        ],
     };
     std::fs::write(
         install.join("receipt.json"),
@@ -173,6 +177,39 @@ fn preflight_warns_and_names_live_attempts_after_delivery_record_format_change()
     assert!(warning.contains("live attempts:"), "{warning}");
     assert!(warning.contains(&attempt.to_string()), "{warning}");
     assert!(warning.contains("drain them"), "{warning}");
+    Ok(())
+}
+
+#[test]
+fn preflight_does_not_name_attempts_while_a_store_cutover_is_pending()
+-> Result<(), Box<dyn std::error::Error>> {
+    use super::*;
+    use provenant_core::{AttemptId, ProjectId};
+    use provenant_os::clock::SystemClock;
+
+    let tmp = tempfile::tempdir()?;
+    let roots = roots_with_receipt(tmp.path(), Some(provenant_records::LIVE_RECORD_FORMAT - 1))?;
+    create_live_attempt(
+        &roots,
+        ProjectId::from_bytes([1; 16]),
+        AttemptId::from_bytes([4; 16]),
+    )?;
+    let receipt = roots.state.as_path().join("install/receipt.json");
+    let mut value: serde_json::Value = serde_json::from_slice(&std::fs::read(&receipt)?)?;
+    value["migrations"] = serde_json::json!([
+        provenant_fabric_runtime::graph::GRAPH_STORE_CUTOVER_ID,
+        provenant_config::CONFIG_STORE_CUTOVER_ID
+    ]);
+    std::fs::write(receipt, serde_json::to_vec(&value)?)?;
+
+    let clock = SystemClock::new();
+    let cancel = CancelToken::new();
+    let context = InstallContext {
+        clock: &clock,
+        budget: WaitBudget::cli(clock.mono_now(), 30)?,
+        cancel: &cancel,
+    };
+    assert!(warn_live_record_change(&roots, &context).is_none());
     Ok(())
 }
 
@@ -1424,7 +1461,9 @@ fn refusal_reports_the_innermost_error_from_a_verify_envelope() {
             "SMOKE_FAILED",
             "review gate returned VERDICT: FAIL",
             None,
-            "fix the review gate",
+            vec![provenant_records::command_result::NextStep::condition(
+                "fix the review gate",
+            )],
         )),
     );
     let outer = envelope(
@@ -1435,7 +1474,9 @@ fn refusal_reports_the_innermost_error_from_a_verify_envelope() {
             "UPGRADE_VERIFY",
             format!("graph child failed: {child}"),
             None,
-            "resolve the child failure",
+            vec![provenant_records::command_result::NextStep::condition(
+                "resolve the child failure",
+            )],
         )),
     );
     let report = format!("Command failed (Exit(1)): {outer}\n");
@@ -1486,7 +1527,9 @@ fn verify_failure_names_the_smoke_graph_root_cause_and_next_command() {
             "upstream_blocked",
             "blocked by task--read (Blocked)",
             None,
-            "unblock the reported node",
+            vec![provenant_records::command_result::NextStep::condition(
+                "unblock the reported node",
+            )],
         )),
     );
     let report = format!("Command failed (Exit(1)): {child}\n");
@@ -1533,7 +1576,9 @@ fn verify_failure_names_the_smoke_graph_root_cause_and_next_command() {
             "confinement_refused",
             summary.clone(),
             None,
-            "resolve the reported smoke cause",
+            vec![provenant_records::command_result::NextStep::condition(
+                "resolve the reported smoke cause",
+            )],
         )),
     );
     let parent = vec![fixture_smoke_host(false, &child_refusal)];
@@ -1569,7 +1614,9 @@ fn refusal_bounds_each_reason_and_omits_success_detail() {
             "SMOKE_FAILED",
             long,
             None,
-            "fix the smoke failure",
+            vec![provenant_records::command_result::NextStep::condition(
+                "fix the smoke failure",
+            )],
         )),
     );
     let hosts = vec![

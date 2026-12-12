@@ -4128,42 +4128,6 @@ impl WriterLaunch {
         )?;
         Ok(plan.report(&checkout, self.worktree.path(), &commits))
     }
-
-    /// A diagnostic naming the edits a writer left uncommitted, or `None` when
-    /// it committed or its tree is clean. Call it after `terminal` succeeds.
-    pub(crate) fn uncommitted(
-        &self,
-        review_exempt: &provenant_confinement::review_exempt::ReviewExempt,
-        state: &Path,
-        custody: &provenant_supervisor::custody::Recovery,
-        cancel: &CancelToken,
-    ) -> Result<Option<UncommittedWork>> {
-        let base = custody
-            .writer_base(
-                self.worktree.repo().root_dir(),
-                self.worktree.repo().private_dir(),
-                self.branch.as_str(),
-            )
-            .map_err(error(
-                "read writer custody base",
-                Some(self.worktree.path()),
-            ))?;
-        let utility = runtime(state)?;
-        let executor =
-            SystemExecutor::new(1).map_err(error("initialise writer system executor", None))?;
-        let git = provenant_confinement::Git::new(
-            &executor,
-            self.worktree.repo(),
-            &utility,
-            budget()?,
-            cancel,
-        );
-        let paths = git.uncommitted_since(base, review_exempt).map_err(error(
-            "read writer uncommitted changes",
-            Some(self.worktree.path()),
-        ))?;
-        Ok(uncommitted_reason(&paths))
-    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -4202,6 +4166,8 @@ fn uncommitted_reason(paths: &[Vec<u8>]) -> Option<UncommittedWork> {
 }
 #[path = "writer_private_view.rs"]
 mod private_view;
+#[path = "writer_shared_worktree.rs"]
+mod shared_worktree;
 pub(crate) use private_view::{PrivateViewFinding, private_view_finding};
 #[path = "writer_terminal.rs"]
 mod terminal;

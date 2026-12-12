@@ -125,6 +125,9 @@ fn shared_worktree_writer_fixture(prompt: &str) -> Result<Option<String>> {
             "--",
             own_file,
         ])?;
+        if prompt.contains("SHARED_WORKTREE_DIRTY_AFTER_COMMIT") {
+            fs::write(own_file, "first lane late uncommitted edit\n")?;
+        }
         fs::write(barrier.join("first-committed"), b"committed")?;
         await_fixture_marker(&barrier.join("second-committed"))?;
     } else {
@@ -2538,6 +2541,14 @@ fn writer_fixture_diagnostics(rig: &TestRig) -> String {
 /// paths from private Git views. One history publishes; the divergent sibling
 /// is merged by the host and published, so neither replaces the other.
 fn shared_worktree_writers_commit_disjoint_paths() -> Result {
+    shared_worktree_writers_case(false)
+}
+
+fn shared_worktree_writers_keep_sibling_edits_uncommitted() -> Result {
+    shared_worktree_writers_case(true)
+}
+
+fn shared_worktree_writers_case(dirty_after_commit: bool) -> Result {
     if !graph_fixture_available()? {
         return Ok(());
     }
@@ -2590,6 +2601,13 @@ fn shared_worktree_writers_commit_disjoint_paths() -> Result {
 
     let document = rig.root.join("shared-worktree-writers.json");
     let barrier_text = barrier.to_str().ok_or("barrier path")?;
+    let first_prompt = if dirty_after_commit {
+        format!(
+            "fixture shared worktree writer first\nSHARED_WORKTREE_BARRIER: {barrier_text}\nSHARED_WORKTREE_DIRTY_AFTER_COMMIT"
+        )
+    } else {
+        format!("fixture shared worktree writer first\nSHARED_WORKTREE_BARRIER: {barrier_text}")
+    };
     fs::write(
         &document,
         serde_json::to_vec(&json!({
@@ -2598,7 +2616,7 @@ fn shared_worktree_writers_commit_disjoint_paths() -> Result {
             "nodes": [
                 {
                     "id": "first",
-                    "prompt": format!("fixture shared worktree writer first\nSHARED_WORKTREE_BARRIER: {barrier_text}"),
+                    "prompt": first_prompt,
                     "access": "worktree_write",
                     "worktree": worktree,
                     "write_scope": ["first-owned.txt"],
@@ -2647,16 +2665,45 @@ fn shared_worktree_writers_commit_disjoint_paths() -> Result {
     // a compare-and-swap of the host branch; the second diverges and the host
     // merges it, so both lanes' histories land without either replacing the
     // other.
-    let succeeded = nodes
-        .iter()
-        .filter(|node| node["state"] == "succeeded")
-        .count();
-    assert_eq!(
-        succeeded,
-        2,
-        "{checkpoint}; {}",
-        writer_fixture_diagnostics(&rig)
-    );
+    if dirty_after_commit {
+        let second = nodes
+            .iter()
+            .find(|node| node["id"] == "second")
+            .ok_or("second shared-worktree writer")?;
+        assert_eq!(second["state"], "failed", "{checkpoint}");
+        assert_eq!(second["attempts"][0]["stop"], "uncommitted", "{checkpoint}");
+        let attempt_ref = second["attempts"][0]["attempt_ref"]
+            .as_str()
+            .ok_or("second attempt reference")?;
+        let attempt = attempt_ref.rsplit('/').next().ok_or("second attempt id")?;
+        let terminal: Value = serde_json::from_slice(&fs::read(
+            rig.state
+                .join("attempts")
+                .join(attempt)
+                .join("terminal-pending.json"),
+        )?)?;
+        assert!(
+            terminal["state"]["reason"]
+                .as_str()
+                .is_some_and(|reason| reason.contains("first-owned.txt")),
+            "sibling's post-commit edit was not retained as uncommitted: {terminal}"
+        );
+        assert_eq!(
+            fs::read_to_string(worktree.join("first-owned.txt"))?,
+            "first lane late uncommitted edit\n"
+        );
+    } else {
+        let succeeded = nodes
+            .iter()
+            .filter(|node| node["state"] == "succeeded")
+            .count();
+        assert_eq!(
+            succeeded,
+            2,
+            "{checkpoint}; {}",
+            writer_fixture_diagnostics(&rig)
+        );
+    }
     for entry in fs::read_dir(rig.state.join("attempts"))?.flatten() {
         let Ok(bytes) = fs::read(entry.path().join("terminal-pending.json")) else {
             continue;
@@ -6960,6 +7007,10 @@ fn main() -> ExitCode {
             (
                 "shared_worktree_writers_commit_disjoint_paths",
                 shared_worktree_writers_commit_disjoint_paths,
+            ),
+            (
+                "shared_worktree_writers_keep_sibling_edits_uncommitted",
+                shared_worktree_writers_keep_sibling_edits_uncommitted,
             ),
             (
                 "simultaneous_first_launches_pass_cutover_guard",

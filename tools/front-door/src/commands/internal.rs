@@ -91,7 +91,9 @@ fn run(inv: &Call) -> Result<Outcome, CommandError> {
                     Outcome::Error,
                     "SETTLEMENT",
                     &error,
-                    "rerun `provenant reconcile` to finish settlement",
+                    provenant_records::command_result::NextStep::condition(
+                        "rerun `provenant reconcile` to finish settlement",
+                    ),
                     globals,
                 ),
             }
@@ -108,7 +110,9 @@ fn run(inv: &Call) -> Result<Outcome, CommandError> {
                     Outcome::Error,
                     "LANE_CLEANUP",
                     &error.to_string(),
-                    "rerun lane cleanup after the writer releases custody",
+                    provenant_records::command_result::NextStep::condition(
+                        "rerun lane cleanup after the writer releases custody",
+                    ),
                     globals,
                 ),
             }
@@ -150,7 +154,9 @@ fn run(inv: &Call) -> Result<Outcome, CommandError> {
                         Outcome::Error,
                         "PROVIDER_UPDATE",
                         &error,
-                        "rerun `provenant tick` after the reported cause is resolved",
+                        provenant_records::command_result::NextStep::condition(
+                            "rerun `provenant tick` after the reported cause is resolved",
+                        ),
                         globals,
                     ),
                 },
@@ -159,7 +165,7 @@ fn run(inv: &Call) -> Result<Outcome, CommandError> {
                     Outcome::Error,
                     "ROOT",
                     &error.to_string(),
-                    crate::REPAIR_ROOT,
+                    provenant_records::command_result::NextStep::condition(crate::REPAIR_ROOT),
                     globals,
                 ),
             }

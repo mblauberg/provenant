@@ -418,11 +418,9 @@ pub fn validate_steps(schema: Schema) -> Result<(), VersionError> {
     }
     let db = Connection::open_in_memory()?;
     db.execute_batch(schema.sql)?;
-    // A writable open runs migrations before steps. Validating them against
-    // empty rows exercises the same order and SQL.
-    for migration in schema.migrations {
-        db.execute_batch(migration.sql)?;
-    }
+    // Owner step declarations extend the current base. One-shot migrations
+    // transform an older base and cannot be run against this current schema;
+    // their owners validate them with a legacy-schema fixture instead.
     // Validate every declaration, even if a table/index already exists in the
     // base. Existence may skip work at open, never declaration validation.
     for step in schema.steps {

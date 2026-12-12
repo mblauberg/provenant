@@ -370,7 +370,7 @@ fn retained_custody_repeats_the_stop_at_once_on_cancellation() {
 #[cfg(all(feature = "fixture", target_os = "macos"))]
 #[test]
 #[allow(clippy::disallowed_methods)]
-fn guardian_missing_attempt_finishes_unresolved_group_cleanup() {
+fn guardian_missing_attempt_finishes_unresolved_nested_process_cleanup() {
     use crate::census::{CensusError, ProcessObservation, ProcessObserver};
     use provenant_core::{AttemptId, WaitBudget};
     use provenant_os::clock::SystemClock;
@@ -397,7 +397,7 @@ fn guardian_missing_attempt_finishes_unresolved_group_cleanup() {
             crate::fixture::RecordedBootObserver.census(limit)
         }
     }
-    struct Missing(Arc<AtomicBool>, PathBuf);
+    struct Missing(Arc<AtomicBool>, Vec<PathBuf>);
     impl ExitPublisher for Missing {
         fn publish(&self, directory: &Directory, bytes: &[u8]) -> Result<Publication> {
             let exit: serde_json::Value = serde_json::from_slice(bytes).unwrap();
@@ -405,15 +405,18 @@ fn guardian_missing_attempt_finishes_unresolved_group_cleanup() {
                 exit["unresolved_cleanup"], true,
                 "initial cleanup must be unresolved"
             );
-            let pid: i64 = std::fs::read_to_string(&self.1)
-                .unwrap()
-                .trim()
-                .parse()
-                .unwrap();
-            assert!(
-                matches!(crate::fixture::RecordedBootObserver.observe(pid), ProcessObservation::Present(fact) if !fact.zombie),
-                "group member must still be live at publication"
-            );
+            for path in &self.1 {
+                let pid: i64 = std::fs::read_to_string(path)
+                    .unwrap()
+                    .trim()
+                    .parse()
+                    .unwrap();
+                assert!(
+                    matches!(crate::fixture::RecordedBootObserver.observe(pid), ProcessObservation::Present(fact) if !fact.zombie),
+                    "nested process must still be live at publication: {}",
+                    path.display()
+                );
+            }
             self.0.store(true, Ordering::SeqCst);
             // The fixture models removal, not an error against a live copy.
             let path = directory.current_path()?;
@@ -432,6 +435,7 @@ fn guardian_missing_attempt_finishes_unresolved_group_cleanup() {
     }
     const CHILD_ARGS: &str = "PROVENANT_TEST_SUPERVISE_FDS";
     const CHILD_PID: &str = "PROVENANT_TEST_PROVIDER_PID_PATH";
+    const CHILD_PTY_PID: &str = "PROVENANT_TEST_PROVIDER_PTY_PID_PATH";
     // The guarded subprocess runs only this test in a fresh session. Its
     // inherited descriptor marker selects supervise instead of spawning again.
     if let Some(args) = std::env::var_os(CHILD_ARGS) {
@@ -443,7 +447,12 @@ fn guardian_missing_attempt_finishes_unresolved_group_cleanup() {
             .collect();
         let gate = Arc::new(AtomicBool::new(false));
         let observer = GatedObserver(gate.clone());
-        let publisher = Missing(gate, std::env::var_os(CHILD_PID).unwrap().into());
+        let publisher = Missing(
+            gate,
+            [CHILD_PID, CHILD_PTY_PID]
+                .map(|name| PathBuf::from(std::env::var_os(name).unwrap()))
+                .into(),
+        );
         supervise(
             &args,
             GuardianHooks {
@@ -460,7 +469,8 @@ fn guardian_missing_attempt_finishes_unresolved_group_cleanup() {
     let attempt_path = root.path().join("attempt");
     std::fs::create_dir(&writer_path).unwrap();
     std::fs::create_dir(&attempt_path).unwrap();
-    let child_path = root.path().join("child.pid");
+    let server_path = root.path().join("server.pid");
+    let pty_path = root.path().join("pty.pid");
     let clock = SystemClock::new();
     let scope = Scope {
         attempt: AttemptId::from_bytes([32; 16]),
@@ -515,14 +525,10 @@ fn guardian_missing_attempt_finishes_unresolved_group_cleanup() {
         argv: vec![
             b"/bin/sh".to_vec(),
             b"-c".to_vec(),
-            b"mkfifo \"$2\" || exit 1; /bin/cat \"$2\" >/dev/null 2>&1 & echo $! > \"$1\"".to_vec(),
+            b"sh -c 'sleep 60 & echo $! > \"$1\"; wait' server \"$2\" & echo $! > \"$1\"; while [ ! -s \"$2\" ]; do :; done".to_vec(),
             b"fixture".to_vec(),
-            child_path.as_os_str().as_bytes().to_vec(),
-            root.path()
-                .join("child.fifo")
-                .as_os_str()
-                .as_bytes()
-                .to_vec(),
+            server_path.as_os_str().as_bytes().to_vec(),
+            pty_path.as_os_str().as_bytes().to_vec(),
         ],
         environment: Vec::new(),
         lane_ports: None,
@@ -549,11 +555,12 @@ fn guardian_missing_attempt_finishes_unresolved_group_cleanup() {
         .join(",");
     let mut environment: Vec<_> = std::env::vars_os().collect();
     environment.push((CHILD_ARGS.into(), args.into()));
-    environment.push((CHILD_PID.into(), child_path.as_os_str().to_owned()));
+    environment.push((CHILD_PID.into(), server_path.as_os_str().to_owned()));
+    environment.push((CHILD_PTY_PID.into(), pty_path.as_os_str().to_owned()));
     let mut command = std::process::Command::new(std::env::current_exe().unwrap());
     command.args([
         "--exact",
-        "guardian::tests::guardian_missing_attempt_finishes_unresolved_group_cleanup",
+        "guardian::tests::guardian_missing_attempt_finishes_unresolved_nested_process_cleanup",
         "--nocapture",
     ]);
     command.envs(environment.iter().cloned());
@@ -590,18 +597,21 @@ fn guardian_missing_attempt_finishes_unresolved_group_cleanup() {
     .unwrap();
     assert!(status.success(), "supervise fixture failed: {status}");
     assert!(!attempt_path.join("process-exit.json").exists());
-    let child_pid: i64 = std::fs::read_to_string(&child_path)
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap();
-    assert!(
-        matches!(
-            crate::fixture::RecordedBootObserver.observe(child_pid),
-            ProcessObservation::Absent
-        ),
-        "group child survived cleanup"
-    );
+    for path in [&server_path, &pty_path] {
+        let pid: i64 = std::fs::read_to_string(path)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(
+            matches!(
+                crate::fixture::RecordedBootObserver.observe(pid),
+                ProcessObservation::Absent
+            ),
+            "nested process survived cleanup: {}",
+            path.display()
+        );
+    }
     let evidence =
         crate::custody::attempt_evidence(&Directory::open_anchor(&writer_path).unwrap(), scope)
             .unwrap();

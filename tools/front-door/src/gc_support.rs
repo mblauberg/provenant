@@ -246,11 +246,11 @@ fn host_git_with_tail(
         None
     };
 
+    // Keep Git hooks enabled: some host operations push or update refs, and
+    // the selected PROVENANT_GIT wrapper enforces that hooks remain in force.
     let argv: Vec<OsString> = std::iter::once(git.as_os_str().to_owned())
             .chain(
                 [
-                    "-c",
-                    "core.hooksPath=/dev/null",
                     "-c",
                     "core.fsmonitor=false",
                     "-c",

@@ -872,6 +872,10 @@ fn stop_reports_pending_acknowledgement_without_the_graph_lock() -> Result {
     checkpoint.nodes[0].state = provenant_fabric_runtime::graph::NodeState::Running;
     checkpoint.nodes[0].attempts[0].state = provenant_fabric_runtime::graph::AttemptState::Running;
     checkpoint.nodes[0].attempts[0].outcome = None;
+    // This fixture has no configured remote peer. The graph lock itself is
+    // enough to leave the durable request pending; don't invent a remote
+    // owner whose cancellation cannot be delivered by this fixture.
+    checkpoint.nodes[0].attempts[0].attempt_ref = None;
     let execution: GraphDocument =
         serde_json::from_value(fixture["execution"]["document"].clone())?;
     let mut journal = FileJournal::open(
@@ -3227,21 +3231,37 @@ fn writer_base_knob_resolves_the_sole_remote_and_launch_base_wins() -> Result {
 }
 
 #[test]
-fn writer_base_value_reads_both_toml_shapes() {
-    assert_eq!(
-        super::super::source_policy::writer_base_value("[knobs]\n'lanes.writer_base'='checkout'\n"),
-        Some("checkout".to_owned())
-    );
-    assert_eq!(
-        super::super::source_policy::writer_base_value(
-            "[knobs.lanes]\nwriter_base='refs/heads/topic'\n"
+fn writer_base_value_reads_both_toml_shapes() -> Result {
+    let temp = tempfile::tempdir()?;
+    let state = temp.path().join("state");
+    std::fs::create_dir(&state)?;
+    let config = state.join("config.toml");
+    for (text, expected) in [
+        (
+            "schema_version=1\n[knobs]\n'lanes.writer_base'='checkout'\n",
+            "checkout",
         ),
-        Some("refs/heads/topic".to_owned())
-    );
-    assert_eq!(
-        super::super::source_policy::writer_base_value("[knobs]\nlanes.read_source='auto'\n"),
-        None
-    );
+        (
+            "schema_version=1\n[knobs.lanes]\nwriter_base='refs/heads/topic'\n",
+            "refs/heads/topic",
+        ),
+    ] {
+        std::fs::write(&config, text)?;
+        let layers = provenant_config::read_config_layers(&state, None);
+        let layer = layers.layers().first().ok_or("host config layer")?;
+        assert_eq!(
+            super::super::source_policy::writer_base_value(layer).as_deref(),
+            Some(expected)
+        );
+    }
+    std::fs::write(
+        &config,
+        "schema_version=1\n[knobs]\nlanes.read_source='auto'\n",
+    )?;
+    let layers = provenant_config::read_config_layers(&state, None);
+    let layer = layers.layers().first().ok_or("host config layer")?;
+    assert_eq!(super::super::source_policy::writer_base_value(layer), None);
+    Ok(())
 }
 
 /// An explicit `default_branch` pins the fetched default, not the current
@@ -5037,18 +5057,38 @@ fn graph_stats_counts_each_attempt_once_without_composite_totals() -> Result {
         );
     }
     assert_eq!(
-        FileJournal::collect_terminal(
-            &factory.context.roots.state,
-            factory.context.identity.project,
-            i128::MAX,
-            &provenant_core::SweepControl {
-                cancel: cancel.clone(),
-                ..Default::default()
-            },
-            &factory.clock
-        )?
+        {
+            struct UnresolvedAttemptReference;
+            impl provenant_fabric_runtime::graph::GraphAttemptReferenceProof
+                for UnresolvedAttemptReference
+            {
+                fn validate_unresolved(&self) -> std::result::Result<(), String> {
+                    Ok(())
+                }
+
+                fn has_live_or_unresolved_attempt(
+                    &self,
+                    _graph: &str,
+                ) -> std::result::Result<bool, String> {
+                    // The fixture's `host/attempt` detail is deliberately
+                    // absent, so collection must retain the graph as unproven.
+                    Ok(true)
+                }
+            }
+            FileJournal::collect_terminal(
+                &factory.context.roots.state,
+                factory.context.identity.project,
+                i128::MAX,
+                &UnresolvedAttemptReference,
+                &provenant_core::SweepControl {
+                    cancel: cancel.clone(),
+                    ..Default::default()
+                },
+                &factory.clock,
+            )?
+        }
         .removed,
-        1
+        0
     );
     let retained = factory.graph_document(
         json!({"op":"status","id":id,"stats":true,"by":"tier"}),

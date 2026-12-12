@@ -207,6 +207,7 @@ fn peer_bound_writer_refuses_a_caller_path_but_carries_branch_intent()
             fast_forward_only: false,
             stored_ref: None,
             launch_actor: actor,
+            continuation: None,
         }
     }
     // A caller path is sender-local and never crosses to the peer.

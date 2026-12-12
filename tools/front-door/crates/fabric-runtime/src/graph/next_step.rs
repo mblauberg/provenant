@@ -638,13 +638,6 @@ fn decide(
             node.id
         ));
     }
-    // A graph restart starts a fresh session; `resume` is refused at validation.
-    let step = match step {
-        NextStep::SameRoute { .. } => NextStep::SameRoute {
-            continuation: Continuation::Fresh,
-        },
-        step => step,
-    };
     let detail = fallback.then(|| {
         format!(
             "continuing on the same route (no different route available): continuation {} of {}, {}",
@@ -659,6 +652,10 @@ fn decide(
             node: node.id.clone(),
             cause,
             step,
+            next_attempt: progress
+                .attempts
+                .last()
+                .and_then(|attempt| attempt.key.attempt.checked_add(1)),
             ladder,
             progress: Some(patch::StopProgress::of(progress)),
         }),
@@ -871,8 +868,8 @@ pub(super) fn pending(checkpoint: &GraphCheckpoint) -> bool {
         .any(|progress| declared(progress) && stop_cause(progress, checkpoint).is_some())
 }
 
-/// `on_stop` names steps the runtime can take: a graph restart is always a
-/// fresh session, so `resume` is refused.
+/// A graph can resume only for the built-in provider transport retry. An
+/// `on_stop` override cannot request session resumption.
 pub(super) fn validate_on_stop(node: &GraphNode) -> Result<(), String> {
     match node.on_stop.iter().find(|(_, step)| {
         matches!(
@@ -883,7 +880,7 @@ pub(super) fn validate_on_stop(node: &GraphNode) -> Result<(), String> {
         )
     }) {
         Some((cause, _)) => Err(format!(
-            "node {}: on_stop.{cause}: a graph restart is fresh; resume is not supported",
+            "node {}: on_stop.{cause}: session resume is reserved for provider transport retries",
             node.id
         )),
         None => Ok(()),

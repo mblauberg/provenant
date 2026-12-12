@@ -591,6 +591,13 @@ fn writer_admission_obeys_live_lapsed_and_owner_sharing_rules() {
     assert!(guard_destructive("checkout", &tree, false, None).is_ok());
     let error = guard_destructive("checkout", &tree, true, Some(holder)).unwrap_err();
     assert_eq!(error.code, "DESTROYS_LIVE_WORK");
+    assert_eq!(
+        error.next[0].argv,
+        ["provenant", "wait", &holder.to_string()]
+    );
+    let unknown = guard_destructive("checkout", &tree, true, None).unwrap_err();
+    assert!(unknown.next[0].argv.is_empty());
+    assert!(!unknown.next[0].why.is_empty());
 }
 
 #[test]

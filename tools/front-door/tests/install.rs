@@ -71,7 +71,7 @@ fn staged_binary(
         target: env!("PROVENANT_TARGET_TRIPLE").into(),
         toolchain: "fixture-toolchain".into(),
         record_schema_version: 1,
-        config_schema_version: 1,
+        config_schema_version: provenant_config::CONFIG_SCHEMA_VERSION,
     };
     let mut data = serde_json::to_value(&version)?;
     data.as_object_mut()
@@ -86,8 +86,8 @@ fn staged_binary(
     // A fake release executable, never a provider or a real harness. Its two
     // stdout envelopes exercise the actual bounded production smoke path.
     let script = format!(
-        "#!/bin/sh\ncase \"$1\" in\n--version) printf '%s\\n' '{version_json}' ;;\n--help|help) printf '%s\\n' '{help_json}' ;;\n--state-dir) exec '{}' \"$@\" ;;\n*) exit 2 ;;\nesac\n",
-        env!("CARGO_BIN_EXE_provenant").replace('\'', "'\\''")
+        "#!/bin/sh\ncase \"$1\" in\n--version) printf '%s\\n' '{version_json}' ;;\n--help|help) printf '%s\\n' '{help_json}' ;;\ninstall) printf '%s\\n' handoff > \"$TMPDIR/provenant-fixture-candidate-exec\"; PROVENANT_FIXTURE_CANDIDATE_REENTRY=1 exec '{candidate}' \"$@\" ;;\n--state-dir|uninstall|upgrade|check) PROVENANT_FIXTURE_CANDIDATE_REENTRY=1 exec '{candidate}' \"$@\" ;;\n*) exit 2 ;;\nesac\n",
+        candidate = env!("CARGO_BIN_EXE_provenant").replace('\'', "'\\''")
     );
     let binary = stage.join("bin/provenant");
     fs::write(&binary, script)?;
@@ -459,12 +459,14 @@ fn install_resolves_source_through_symlinked_temp_ancestor() -> Result {
     let alias = rig.root.join("source-alias");
     std::os::unix::fs::symlink(&rig.root, &alias)?;
     let aliased_stage = alias.join(stage.file_name().ok_or("stage name")?);
+    assert_eq!(fs::canonicalize(&aliased_stage)?, stage);
     let binary = Path::new(env!("CARGO_BIN_EXE_provenant"));
     let result = rig.execute_os(binary, &args(&aliased_stage, true), None)?;
     assert_eq!(
         code(&result),
         0,
-        "{}",
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&result.stdout.bytes),
         String::from_utf8_lossy(&result.stderr.bytes)
     );
     Ok(())
@@ -3220,5 +3222,40 @@ fn failed_first_install_verification_leaves_v2_unpublished() -> Result {
     assert_ne!(code(&output), 0, "{output:?}");
     assert!(!rig.state.exists());
     assert_eq!(snapshot(&legacy)?, before);
+    Ok(())
+}
+
+#[test]
+fn candidate_reentry_keeps_install_preflight_before_publication() -> Result {
+    if provenant_os::fs::effective_uid() == 0 {
+        return Ok(());
+    }
+    let rig = TestRig::new()?;
+    let stage = staged(&rig)?;
+    fs::File::create(rig.state.join("run.sqlite3"))?;
+    provenant_run::lease_migrate::migrate_database(&rig.state)?;
+    let marker = rig.root.join("provenant-fixture-candidate-exec");
+    assert!(!marker.exists());
+
+    fs::set_permissions(&rig.state, fs::Permissions::from_mode(0o500))?;
+    let result = rig.execute_os(
+        Path::new(env!("CARGO_BIN_EXE_provenant")),
+        &args(&stage, false),
+        None,
+    );
+    fs::set_permissions(&rig.state, fs::Permissions::from_mode(0o700))?;
+    let output = result?;
+
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout.bytes)?;
+    assert_ne!(code(&output), 0, "{report}");
+    assert_eq!(report["error"]["code"], "UPGRADE_MIGRATION_FAILED");
+    assert!(marker.is_file(), "candidate was not executed after smoke");
+    assert!(!rig.home.join(".local/bin/provenant").exists());
+    assert!(!rig.state.join("install/receipt.json").exists());
+    let db = provenant_sqlite::open_connection(&rig.state.join("run.sqlite3"), true)?;
+    assert_eq!(
+        provenant_sqlite::stored_version(&db)?,
+        provenant_run::RUN_STORE_SCHEMA_VERSION
+    );
     Ok(())
 }

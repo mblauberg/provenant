@@ -18,11 +18,14 @@ use serde::Serialize;
 use std::{fmt, path::Path};
 
 /// The overlay family's layers, lowest first. The bundled asset is the base;
-/// host and project configuration replace its entries. Host-project state is
-/// host state bound to a project, so it reports as the host layer to owners.
+/// host, host-project and project configuration replace its entries.
 /// Spec: docs/specs/state.md#every-setting-reports-its-layer
-pub const OVERLAY_PRECEDENCE: Precedence =
-    Precedence(&[Layer::Default, Layer::Host, Layer::Project]);
+pub const OVERLAY_PRECEDENCE: Precedence = Precedence(&[
+    Layer::Default,
+    Layer::Host,
+    Layer::HostProject,
+    Layer::Project,
+]);
 
 /// One skipped entry, with the layer and the reason for skipping it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -70,11 +73,11 @@ impl OverlayWarning {
     }
 }
 
-/// One layer's config text plus the source to attribute its entries to.
+/// One parsed config layer plus the source to attribute its entries to.
 #[derive(Debug, Clone)]
 pub struct OverlayLayer {
     pub source: Layer,
-    pub text: String,
+    pub document: toml_edit::DocumentMut,
     pub path: std::path::PathBuf,
 }
 
@@ -87,46 +90,28 @@ pub fn read_layers(
     project: Option<&Path>,
     name: &str,
 ) -> (Vec<OverlayLayer>, Vec<OverlayWarning>) {
-    let mut paths = vec![(Layer::Host, state.join("config.toml"))];
-    if let Some(dir) = project.and_then(|project| crate::host_project_dir(state, project)) {
-        paths.push((Layer::Host, dir.join("config.toml")));
-    }
-    if let Some(project) = project {
-        paths.push((
-            Layer::Project,
-            project.join(".provenant").join("config.toml"),
-        ));
-    }
-    let mut warnings = Vec::new();
-    let mut layers = Vec::new();
-    for (source, path) in paths {
-        let text = match std::fs::read_to_string(&path) {
-            Ok(text) => text,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => {
-                warnings.push(OverlayWarning::new(
-                    source,
-                    name,
-                    format!("{}: {error}", path.display()),
-                ));
-                continue;
-            }
-        };
-        // Validate TOML syntax here so a malformed layer cannot leak into an
-        // owner's entry decoder as an opaque error. Unknown top-level tables
-        // are ordinary config owned by other domains and stay untouched.
-        if let Err(error) = text.parse::<toml_edit::DocumentMut>() {
-            warnings.push(OverlayWarning::new(
-                source,
+    let resolved = crate::read_config_layers(state, project);
+    let warnings = resolved
+        .issues()
+        .iter()
+        .map(|issue| {
+            OverlayWarning::new(
+                issue.layer,
                 name,
-                format!("{}: invalid TOML: {error}", path.display()),
-            ));
-            continue;
-        }
-        layers.push(OverlayLayer { source, text, path });
-    }
-    // The one declaration owns the order: stable sorting keeps host and
-    // host-project (both reported as Host) in the order they were read.
+                format!("{}: {}", issue.path.display(), issue.reason),
+            )
+        })
+        .collect::<Vec<_>>();
+    let mut layers = resolved
+        .layers()
+        .iter()
+        .map(|layer| OverlayLayer {
+            source: layer.source.layer,
+            document: layer.document().clone(),
+            path: layer.path.clone(),
+        })
+        .collect::<Vec<_>>();
+    // The one declaration owns the order.
     layers.sort_by_key(|layer| {
         OVERLAY_PRECEDENCE
             .0
@@ -171,9 +156,19 @@ mod tests {
         let (layers, warnings) = read_layers(&state, Some(&project), "catalogue");
         assert!(warnings.is_empty(), "{warnings:?}");
         assert_eq!(layers.len(), 1, "{layers:?}");
-        assert_eq!(layers[0].source, Layer::Host);
-        assert!(layers[0].text.contains("from-binding"), "{:?}", layers[0]);
-        assert!(!layers[0].text.contains("from-old-key"), "{:?}", layers[0]);
+        assert_eq!(layers[0].source, Layer::HostProject);
+        assert_eq!(
+            layers[0]
+                .document
+                .get("catalogue")
+                .and_then(|item| item.get("entries"))
+                .and_then(toml_edit::Item::as_array)
+                .and_then(|entries| entries.get(0))
+                .and_then(toml_edit::Value::as_str),
+            Some("from-binding"),
+            "{:?}",
+            layers[0]
+        );
     }
 
     /// Spec: docs/specs/state.md#every-setting-reports-its-layer
@@ -202,7 +197,7 @@ mod tests {
                 .iter()
                 .map(|candidate| candidate.source.layer)
                 .collect::<Vec<_>>(),
-            [Layer::Default, Layer::Host]
+            [Layer::Default, Layer::Host, Layer::HostProject]
         );
         assert!(merge.ignored.is_empty());
     }

@@ -1,10 +1,15 @@
 use super::*;
 
+mod landing_reviews;
 mod migration;
 mod names;
+mod observations;
+mod status_summary;
+pub use landing_reviews::{LandingReviews, landing_reviews};
 #[cfg(test)]
 pub(super) use migration::migrate_checkpoint_bytes;
-pub use migration::{GRAPH_STORE_CUTOVER_ID, migrate, migrate_store};
+pub use migration::{GRAPH_STORE_CUTOVER_ID, migrate, migrate_store, preflight_store};
+pub use status_summary::StatusSummary;
 mod guidance;
 pub use guidance::{
     UnreadableCheckpointNotice, unreadable_graph_explanation, unreadable_graph_guidance,
@@ -13,7 +18,8 @@ pub use guidance::{
 /// Stored execution/checkpoint contract; older duplicate-pin records are rejected.
 /// Version 4 typed progress warnings and renamed sealed settings; the pure
 /// transform lives in [`migrate`] and runs once under the store's lock.
-pub(super) const CHECKPOINT_SCHEMA_VERSION: u64 = 5;
+pub const GRAPH_STORE_SCHEMA_VERSION: u64 = 5;
+pub(super) const CHECKPOINT_SCHEMA_VERSION: u64 = GRAPH_STORE_SCHEMA_VERSION;
 
 /// Digest of a validated plan. Writers and readers share the domain and version.
 pub(super) fn plan_digest(plan: &PlannedGraph) -> Result<provenant_core::Digest, CanonicalError> {
@@ -53,6 +59,27 @@ thread_local! { static READ_GRAPH_IDS: std::cell::RefCell<Vec<String>> = const {
 #[cfg(feature = "fixture")]
 pub fn take_checkpoint_read_ids() -> Vec<String> {
     READ_GRAPH_IDS.with(|ids| std::mem::take(&mut *ids.borrow_mut()))
+}
+
+/// A fixture-only capture of matching checkpoint reads across tick worker threads.
+#[cfg(feature = "fixture")]
+static SHARED_READ_CAPTURE: std::sync::Mutex<Option<(String, Vec<String>)>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(feature = "fixture")]
+pub fn capture_checkpoint_reads(prefix: &str) {
+    if let Ok(mut capture) = SHARED_READ_CAPTURE.lock() {
+        *capture = Some((prefix.to_owned(), Vec::new()));
+    }
+}
+
+#[cfg(feature = "fixture")]
+pub fn finish_checkpoint_read_capture() -> Vec<String> {
+    SHARED_READ_CAPTURE
+        .lock()
+        .ok()
+        .and_then(|mut capture| capture.take().map(|(_, ids)| ids))
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -102,6 +129,8 @@ pub enum JournalError {
     Decode(#[from] DecodeError),
     #[error("checkpoint file read failed")]
     Io(#[from] std::io::Error),
+    #[error("graph attempt reference proof unavailable: {detail}")]
+    AttemptReferenceProof { detail: String },
     #[error("unsupported graph checkpoint envelope")]
     BadEnvelope,
     #[error("graph checkpoint digest does not match its contents")]
@@ -168,6 +197,7 @@ impl JournalError {
             Self::Canonical(_) => "canonical",
             Self::Decode(_) => "decode",
             Self::Io(_) => "io",
+            Self::AttemptReferenceProof { .. } => "attempt_reference_proof",
             Self::BadEnvelope => "bad_envelope",
             Self::BadDigest => "bad_digest",
             Self::InvalidTopology => "invalid_topology",
@@ -182,8 +212,6 @@ pub struct FileJournal {
     /// Envelope extensions sit outside the checkpoint digest.
     pub(super) extra: provenant_records::ExtraFields,
     pub(super) graph_id: String,
-    state_root: StateRoot,
-    project: ProjectId,
     pub(super) directory: Directory,
     pub(super) execution: Option<GraphExecution>,
     pub(super) _lock: LockGuard,
@@ -195,6 +223,38 @@ pub struct GraphCollectionReport {
     pub removed: usize,
     pub interrupted_at: Option<std::path::PathBuf>,
     pub continuation: Option<String>,
+}
+
+/// Proof source used by graph collection to check run-attempt references.
+/// Implementations validate unresolved index/record identity before collection
+/// and answer each graph query against current store state.
+pub trait GraphAttemptReferenceProof {
+    fn validate_unresolved(&self) -> Result<(), String>;
+
+    fn has_live_or_unresolved_attempt(&self, graph: &str) -> Result<bool, String>;
+}
+
+fn reference_proof_error(error: impl std::fmt::Display) -> JournalError {
+    JournalError::AttemptReferenceProof {
+        detail: error.to_string(),
+    }
+}
+
+/// Peer graphs remain referenced by an origin on another host. The retained
+/// origin binding identifies that relationship, but does not prove that the
+/// origin has released it. The peer protocol has no durable release receipt,
+/// so preserve identified peer graphs until that proof exists. The `peer-`
+/// graph-name prefix used for peer graphs survives an interrupted cleanup
+/// that removed the sidecar first.
+fn peer_origin_unreleased(directory: &Directory, graph_id: &str) -> Result<bool, JournalError> {
+    if graph_id.starts_with("peer-") {
+        return Ok(true);
+    }
+    match directory.open_read(OsStr::new(&format!("peer-origin-{graph_id}.json"))) {
+        Ok(_) => Ok(true),
+        Err(error) if error.is_not_found() => Ok(false),
+        Err(error) => Err(error.into()),
+    }
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -294,6 +354,16 @@ impl GraphCollectionCursor {
             nested_directory: GraphDirectoryStamp::default(),
         }
     }
+    fn retired(cookie: provenant_os::fs::DirectoryPosition, stamp: GraphDirectoryStamp) -> Self {
+        Self {
+            phase: "retired".into(),
+            id: None,
+            cookie,
+            nested: Default::default(),
+            directory: stamp,
+            nested_directory: GraphDirectoryStamp::default(),
+        }
+    }
     fn nested(
         phase: &str,
         id: &str,
@@ -346,6 +416,7 @@ impl GraphCollectionCursor {
                 | "checkpoint-prompts"
                 | "orphan-prompts"
                 | "pending-prompts"
+                | "retired"
         ) {
             return None;
         }
@@ -426,67 +497,6 @@ impl FileJournal {
         .map_err(|error: JournalError| error.for_graph(&error_graph_id))
     }
 
-    /// Replay the latest committed checkpoint marker into the shared journal.
-    /// An unreadable checkpoint is quarantined once and skipped by later ticks;
-    /// a failed index otherwise never changes the authoritative graph.
-    pub fn index_observation(
-        root: &StateRoot,
-        project: ProjectId,
-        graph_id: &str,
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        let Some(stored) = load_checkpoint_for_tick(root, project, graph_id)? else {
-            return Ok(());
-        };
-        Self::index_stored_observation(
-            root,
-            project,
-            graph_id,
-            &graph_directory(root, project)?,
-            &stored,
-        )
-    }
-
-    fn index_stored_observation(
-        root: &StateRoot,
-        project: ProjectId,
-        graph_id: &str,
-        directory: &Directory,
-        stored: &StoredCheckpoint,
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        use provenant_records::lane_contract::{
-            Coverage, ObservationCursor, ObservationEvent, ObservationKind, ObservationLineage,
-        };
-        let source_digest =
-            CanonicalV1::record_digest("fabric-graph-event", 1, &stored.checkpoint)?.to_string();
-        let source_index = events::read(directory, graph_id)?
-            .iter()
-            .enumerate()
-            .rev()
-            .find(|(_, event)| {
-                event.kind == GraphEventKind::Checkpoint && event.digest == source_digest
-            })
-            .map(|(index, _)| index + 1)
-            .unwrap_or(0);
-        let clock = provenant_os::clock::SystemClock::new();
-        let cancel = CancelToken::new();
-        let request = provenant_fabric_store::Request {
-            clock: &clock,
-            cancel: &cancel,
-        };
-        let store = provenant_fabric_store::Store::open(root, &request)?;
-        store.append_observation(&ObservationEvent {
-            header: provenant_records::RecordHeader::V1,
-            id: format!("graph-checkpoint:{graph_id}:{source_index}:{}", stored.digest),
-            cursor: ObservationCursor { project, seq: 0 },
-            lineage: ObservationLineage { attempt: None, parent_attempt: None, work: None, extra: Default::default() },
-            kind: ObservationKind::GraphCheckpoint,
-            coverage: Coverage::Partial,
-            detail: serde_json::json!({"graph":graph_id,"digest":stored.digest,"source":"graph_checkpoint","source_index":source_index}),
-            extra: Default::default(),
-        }, provenant_core::WallTime::from_micros(0)?, &request)?;
-        Ok(())
-    }
-
     /// Persist cancellation without waiting for the graph's journal lock.
     pub fn request_cancellation(
         root: &StateRoot,
@@ -510,6 +520,19 @@ impl FileJournal {
     ) -> Result<bool, JournalError> {
         let error_graph_id = graph_id.to_owned();
         super::cancellation_intent::pending(root, project, graph_id, request_id)
+            .map_err(|error: JournalError| error.for_graph(&error_graph_id))
+    }
+
+    /// Whether the graph has any unacknowledged stop request. A launch reads
+    /// this while it prepares, so a stop recorded without an attempt to reach
+    /// still cancels the in-flight work.
+    pub fn cancellation_requested(
+        root: &StateRoot,
+        project: ProjectId,
+        graph_id: &str,
+    ) -> Result<bool, JournalError> {
+        let error_graph_id = graph_id.to_owned();
+        super::cancellation_intent::requested(root, project, graph_id)
             .map_err(|error: JournalError| error.for_graph(&error_graph_id))
     }
 
@@ -653,14 +676,53 @@ impl FileJournal {
             Ok(Self {
                 extra,
                 graph_id: graph_id.to_owned(),
-                state_root: root.clone(),
-                project,
                 directory: graphs_dir,
                 execution,
                 _lock: lock,
             })
         })()
         .map_err(|error: JournalError| error.for_graph(&error_graph_id))
+    }
+
+    /// Delete a graph's durable files under its lock, running `cleanup` with
+    /// the best-effort decoded checkpoint first. Returns false when the graph
+    /// directory does not exist. The name reservation is kept.
+    pub fn delete(
+        root: &StateRoot,
+        project: ProjectId,
+        graph_id: &str,
+        budget: WaitBudget,
+        cancel: &CancelToken,
+        clock: &dyn Clock,
+        cleanup: impl FnOnce(Option<&GraphCheckpoint>) -> Result<(), Box<dyn Error>>,
+    ) -> Result<bool, Box<dyn Error>> {
+        if !valid_identifier(graph_id) {
+            return Err(JournalError::InvalidGraphId.for_graph(graph_id).into());
+        }
+        let directory = match graph_directory(root, project) {
+            Ok(directory) => directory,
+            Err(error) if error.is_not_found() => return Ok(false),
+            Err(error) => return Err(error.into()),
+        };
+        let lock_name = format!("graph-{graph_id}.lock");
+        let lock = directory.lock(
+            OsStr::new(&lock_name),
+            LockMode::Exclusive,
+            budget,
+            cancel,
+            clock,
+        )?;
+        let bytes = read_checkpoint_bytes(&directory, graph_id)
+            .map_err(|error| error.for_graph(graph_id))?;
+        let recovered = bytes.as_deref().and_then(|bytes| {
+            let bytes = prompt_store::rehydrate(&directory, graph_id, bytes).ok()?;
+            let bytes = migration::upgrade_on_read(&bytes).ok()?;
+            decode_verified_checkpoint(&bytes, graph_id, bytes.len() as u64).ok()
+        });
+        cleanup(recovered.as_ref().map(|stored| &stored.checkpoint))?;
+        remove_graph_files(&directory, graph_id)?;
+        directory.retire_owner_lock(OsStr::new(&lock_name), &lock)?;
+        Ok(true)
     }
 
     /// Try the graph lock once. Stop uses this after writing its independent
@@ -689,8 +751,6 @@ impl FileJournal {
             Ok(Self {
                 extra,
                 graph_id: graph_id.to_owned(),
-                state_root: root.clone(),
-                project,
                 directory: graphs_dir,
                 execution,
                 _lock: lock,
@@ -699,10 +759,10 @@ impl FileJournal {
         .map_err(|error: JournalError| error.for_graph(&error_graph_id))
     }
 
-    /// Archive a graph and its durable sidecars under the graph lock. The
+    /// Delete a graph and its durable sidecars under the graph lock. The
     /// caller's finalizer parks queue ownership and releases external leases
-    /// after the archive is durable but before the live checkpoint is cleared.
-    /// If finalisation fails, the live graph remains byte-for-byte intact.
+    /// before deletion. If finalisation fails, the live graph remains
+    /// byte-for-byte intact. Returns false when no live record exists.
     pub fn retire(
         root: &StateRoot,
         project: ProjectId,
@@ -711,117 +771,24 @@ impl FileJournal {
         cancel: &CancelToken,
         clock: &dyn Clock,
         finalize: impl FnOnce(&GraphCheckpoint) -> Result<(), Box<dyn Error>>,
-    ) -> Result<Option<std::path::PathBuf>, Box<dyn Error>> {
+    ) -> Result<bool, Box<dyn Error>> {
         if !valid_identifier(graph_id) {
             return Err(JournalError::InvalidGraphId.for_graph(graph_id).into());
         }
-        let mut journal = Self::open(root, project, graph_id, budget, cancel, clock)?;
-        let Some(checkpoint) = journal.load(graph_id)? else {
-            return Ok(None);
+        let journal = Self::open(root, project, graph_id, budget, cancel, clock)?;
+        let Some(stored) = load_checkpoint(&journal.directory, graph_id)? else {
+            return Ok(false);
         };
-        let bytes = read_checkpoint_bytes(&journal.directory, graph_id)?
-            .ok_or(JournalError::BadEnvelope)?;
-        let stamp = clock.wall_now()?.as_micros();
-        match journal.directory.mkdir(OsStr::new("retired"), 0o700) {
-            Ok(()) => {}
-            Err(error) if error.is_exists() => {}
-            Err(error) => return Err(error.into()),
-        }
-        let retired = journal
-            .directory
-            .open_verified_directory(OsStr::new("retired"))?;
-        let archive_name = (0..100)
-            .find_map(|attempt| {
-                let name = if attempt == 0 {
-                    format!("{graph_id}-{stamp}")
-                } else {
-                    format!("{graph_id}-{stamp}-{attempt}")
-                };
-                match retired.mkdir(OsStr::new(&name), 0o700) {
-                    Ok(()) => Some(Ok(name)),
-                    Err(error) if error.is_exists() => None,
-                    Err(error) => Some(Err(error)),
-                }
-            })
-            .transpose()?
-            .ok_or("could not allocate a unique graph retirement archive")?;
-        let archive = retired.open_verified_directory(OsStr::new(&archive_name))?;
-        archive
-            .atomic_write(
-                &checkpoint_file_name(graph_id),
-                ".graph-retired.",
-                &bytes,
-                PublishMode::NoReplace,
-            )?
-            .require_durable()
-            .map_err(JournalError::DurabilityUnconfirmed)?;
-        prompt_store::archive(&journal.directory, &archive, graph_id)?;
-
-        for sidecar in [
-            unreadable_marker_name(graph_id),
-            advance_note_name(graph_id),
-            events::name(graph_id),
-            OsString::from(format!("graph-{graph_id}.reserved")),
-            OsString::from(format!("peer-origin-{graph_id}.json")),
-        ] {
-            copy_optional_sidecar(&journal.directory, &archive, &sidecar)?;
-        }
-        let pending = match journal
-            .directory
-            .open_verified_directory(OsStr::new("pending"))
-        {
-            Ok(markers) => Some(markers),
-            Err(error) if error.is_not_found() => None,
-            Err(error) => return Err(error.into()),
-        };
-        if let Some(markers) = pending.as_ref() {
-            let marker = pending_marker_name(graph_id);
-            if let Some(marker_bytes) = optional_sidecar(markers, &marker)? {
-                match archive.mkdir(OsStr::new("pending"), 0o700) {
-                    Ok(()) => {}
-                    Err(error) if error.is_exists() => {}
-                    Err(error) => return Err(error.into()),
-                }
-                let archive_markers = archive.open_verified_directory(OsStr::new("pending"))?;
-                archive_markers
-                    .atomic_write(
-                        &marker,
-                        ".graph-retired-pending.",
-                        &marker_bytes,
-                        PublishMode::NoReplace,
-                    )?
-                    .require_durable()
-                    .map_err(JournalError::DurabilityUnconfirmed)?;
-                archive_markers.sync()?;
-            }
-        }
-        archive.sync()?;
-        retired.sync()?;
-
-        // Cross-store finalisation happens only after a complete archive exists.
-        // A failure leaves every live graph file available for a safe retry.
+        let checkpoint = stored.checkpoint.clone();
+        observations::index_pending_for_open_journal(root, project, &journal, &stored)?;
+        observations::clear_cursor_for_open_journal(&journal)?;
         finalize(&checkpoint)?;
-
-        journal.directory.unlink(&checkpoint_file_name(graph_id))?;
-        prompt_store::remove(&journal.directory, graph_id)?;
-        for sidecar in [
-            unreadable_marker_name(graph_id),
-            advance_note_name(graph_id),
-            events::name(graph_id),
-            OsString::from(format!("graph-{graph_id}.reserved")),
-            OsString::from(format!("peer-origin-{graph_id}.json")),
-        ] {
-            unlink_optional_sidecar(&journal.directory, &sidecar)?;
-        }
-        if let Some(markers) = pending.as_ref() {
-            remove_pending_marker(markers, graph_id)?;
-        }
-        journal
-            .directory
-            .sync()
-            .map_err(JournalError::DurabilityUnconfirmed)?;
-        retired.sync()?;
-        Ok(Some(archive.current_path()?))
+        remove_graph_files(&journal.directory, graph_id)?;
+        journal.directory.retire_owner_lock(
+            OsStr::new(&format!("graph-{graph_id}.lock")),
+            &journal._lock,
+        )?;
+        Ok(true)
     }
 
     /// Give a hand-built fixture the same plan identity as a real admitted graph.
@@ -928,6 +895,7 @@ impl FileJournal {
         root: &StateRoot,
         project: ProjectId,
         before_ns: i128,
+        references: &dyn GraphAttemptReferenceProof,
         control: &provenant_core::SweepControl<'_>,
         clock: &dyn Clock,
     ) -> Result<GraphCollectionReport, JournalError> {
@@ -937,6 +905,9 @@ impl FileJournal {
             Err(error) if error.is_not_found() => return Ok(report),
             Err(error) => return Err(error.into()),
         };
+        references
+            .validate_unresolved()
+            .map_err(reference_proof_error)?;
         let cursor = GraphCollectionCursor::parse(control.detail);
         if cursor.as_ref().is_some_and(|cursor| {
             matches!(
@@ -949,7 +920,7 @@ impl FileJournal {
                     | "pending-prompts"
             )
         }) {
-            return Self::collect_unreferenced_artifacts(root, project, control, clock);
+            return Self::collect_unreferenced_artifacts(root, project, references, control, clock);
         }
         if let Some(cursor) = cursor
             .as_ref()
@@ -966,6 +937,7 @@ impl FileJournal {
                 &directory,
                 id,
                 &candidate,
+                references,
                 control,
                 clock,
                 cursor
@@ -1036,14 +1008,37 @@ impl FileJournal {
             ) {
                 Ok(journal) => journal,
                 Err(error) if error.is_lock_timeout() => continue,
-                Err(error) if error.is_unreadable() => continue,
+                Err(error) if error.is_unreadable() => {
+                    let name = checkpoint_file_name(id);
+                    let metadata = match directory.metadata_at(&name, false) {
+                        Ok(metadata) => metadata,
+                        Err(error) if error.is_not_found() => continue,
+                        Err(error) => return Err(JournalError::from(error).for_graph(id)),
+                    };
+                    if metadata.modified_ns < before_ns {
+                        let removed = Self::collect_unreadable(
+                            &directory, id, before_ns, references, control, clock,
+                        )?;
+                        report.removed = report.removed.saturating_add(usize::from(removed));
+                    }
+                    continue;
+                }
                 Err(error) => return Err(error),
             };
             let Some(stored) = load_checkpoint(&journal.directory, id)? else {
                 continue;
             };
+            if stored.execution.document.peer_origin_work_key.is_some()
+                || peer_origin_unreleased(&journal.directory, id)?
+                || references
+                    .has_live_or_unresolved_attempt(id)
+                    .map_err(reference_proof_error)?
+            {
+                continue;
+            }
             let checkpoint = &stored.checkpoint;
-            if stored_pending(&stored)
+            if checkpoint.pause.is_some()
+                || stored_pending(&stored)
                 || checkpoint.wake_at.is_some()
                 || checkpoint.nodes.iter().any(|node| {
                     node.land
@@ -1109,6 +1104,9 @@ impl FileJournal {
                     );
                     return Ok(());
                 }
+                observations::index_pending_for_open_journal(root, project, &journal, &stored)
+                    .map_err(|error| JournalError::Io(std::io::Error::other(error.to_string())))?;
+                observations::clear_cursor_for_open_journal(&journal)?;
                 journal.directory.unlink(&name)?;
                 report.removed = report.removed.saturating_add(1);
                 let prompts = prompt_store::collect(&journal.directory, id, control, None)?;
@@ -1127,7 +1125,11 @@ impl FileJournal {
                     );
                     return Ok(());
                 }
-                for sidecar in [unreadable_marker_name(id), advance_note_name(id)] {
+                for sidecar in [
+                    unreadable_marker_name(id),
+                    advance_note_name(id),
+                    events::name(id),
+                ] {
                     if !control.should_continue() {
                         interrupt_graph_collection(
                             &mut report,
@@ -1181,10 +1183,161 @@ impl FileJournal {
             cancel: control.cancel.clone(),
             keep_going: control.keep_going,
         };
-        let orphan = Self::collect_unreferenced_artifacts(root, project, &orphan_control, clock)?;
+        let orphan = Self::collect_unreferenced_artifacts(
+            root,
+            project,
+            references,
+            &orphan_control,
+            clock,
+        )?;
         report.removed = report.removed.saturating_add(orphan.removed);
-        report.interrupted_at = orphan.interrupted_at;
-        report.continuation = orphan.continuation;
+        if let Some(path) = orphan.interrupted_at {
+            report.interrupted_at = Some(path);
+            report.continuation = orphan.continuation;
+            return Ok(report);
+        }
+        let retired_resume = cursor
+            .as_ref()
+            .filter(|cursor| cursor.phase == "retired")
+            .map(|cursor| (cursor.cookie, cursor.directory));
+        let retired = Self::collect_retired_archives(
+            &directory,
+            before_ns,
+            references,
+            control,
+            retired_resume,
+        )?;
+        report.removed = report.removed.saturating_add(retired.removed);
+        if let Some(path) = retired.interrupted_at {
+            interrupt_graph_collection(
+                &mut report,
+                path,
+                GraphCollectionCursor::retired(
+                    retired.cookie.unwrap_or_default(),
+                    retired.directory,
+                ),
+            );
+        }
+        Ok(report)
+    }
+
+    /// Remove an unreadable checkpoint older than the retention age under its
+    /// graph lock. Derived files are left for the unreferenced-artifact pass,
+    /// which resumes if this sweep stops. A live writer keeps the graph.
+    fn collect_unreadable(
+        directory: &Directory,
+        graph_id: &str,
+        before_ns: i128,
+        references: &dyn GraphAttemptReferenceProof,
+        control: &provenant_core::SweepControl<'_>,
+        clock: &dyn Clock,
+    ) -> Result<bool, JournalError> {
+        let lock_name = format!("graph-{graph_id}.lock");
+        let lock = match directory.lock(
+            OsStr::new(&lock_name),
+            LockMode::Exclusive,
+            WaitBudget::nonblocking(clock.mono_now()),
+            &control.cancel,
+            clock,
+        ) {
+            Ok(lock) => lock,
+            Err(FsError::LockTimeout { .. }) => return Ok(false),
+            Err(error) => return Err(error.into()),
+        };
+        let name = checkpoint_file_name(graph_id);
+        let metadata = match directory.metadata_at(&name, false) {
+            Ok(metadata) => metadata,
+            Err(error) if error.is_not_found() => return Ok(false),
+            Err(error) => return Err(error.into()),
+        };
+        if metadata.modified_ns >= before_ns {
+            return Ok(false);
+        }
+        // Re-read under the lock: a save may have repaired it since the scan.
+        match load_checkpoint(directory, graph_id) {
+            Err(error) if error.is_unreadable() => {}
+            _ => return Ok(false),
+        }
+        if peer_origin_unreleased(directory, graph_id)?
+            || references
+                .has_live_or_unresolved_attempt(graph_id)
+                .map_err(reference_proof_error)?
+        {
+            return Ok(false);
+        }
+        directory.unlink(&name)?;
+        directory
+            .sync()
+            .map_err(JournalError::DurabilityUnconfirmed)?;
+        directory.retire_owner_lock(OsStr::new(&lock_name), &lock)?;
+        Ok(true)
+    }
+
+    /// Delete `retired/` archives left by older releases once they are older
+    /// than the retention age. Resumes at the saved directory cookie; a tree
+    /// half deleted is finished on the next pass.
+    fn collect_retired_archives(
+        directory: &Directory,
+        before_ns: i128,
+        references: &dyn GraphAttemptReferenceProof,
+        control: &provenant_core::SweepControl<'_>,
+        resume: Option<(provenant_os::fs::DirectoryPosition, GraphDirectoryStamp)>,
+    ) -> Result<RetiredCollection, JournalError> {
+        let mut report = RetiredCollection::default();
+        let retired = match directory.open_verified_directory(OsStr::new("retired")) {
+            Ok(retired) => retired,
+            Err(error) if error.is_not_found() => return Ok(report),
+            Err(error) => return Err(error.into()),
+        };
+        report.directory = GraphDirectoryStamp::read(&retired);
+        let mut entries = retired.entries()?;
+        if let Some((cookie, stamp)) = resume {
+            if stamp.matches(&retired) && entries.seek(cookie).is_ok() {
+                // Resume where the previous pass stopped.
+            } else {
+                entries = retired.entries()?;
+            }
+        }
+        loop {
+            let before = entries.position()?;
+            let Some(entry) = entries.next() else { break };
+            let entry = entry?;
+            let path = retired.anchored_path().join(&entry);
+            if !control.should_continue() {
+                report.interrupted_at = Some(path);
+                report.cookie = Some(before);
+                return Ok(report);
+            }
+            let metadata = match retired.metadata_at(&entry, false) {
+                Ok(metadata) => metadata,
+                Err(error) if error.is_not_found() => continue,
+                Err(error) => return Err(error.into()),
+            };
+            if metadata.modified_ns >= before_ns {
+                continue;
+            }
+            let child = match retired.open_verified_directory(&entry) {
+                Ok(child) => child,
+                Err(error) if error.is_not_found() => continue,
+                Err(error) => return Err(error.into()),
+            };
+            if retired_archive_has_live_references(&child, references)? {
+                continue;
+            }
+            let complete = remove_tree(&child, control)?;
+            drop(child);
+            if !complete {
+                report.interrupted_at = Some(path);
+                report.cookie = Some(before);
+                return Ok(report);
+            }
+            match retired.rmdir(&entry) {
+                Ok(()) => report.removed = report.removed.saturating_add(1),
+                Err(error) if error.is_not_found() => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        retired.sync()?;
         Ok(report)
     }
 
@@ -1197,6 +1350,7 @@ impl FileJournal {
     fn collect_unreferenced_artifacts(
         root: &StateRoot,
         project: ProjectId,
+        references: &dyn GraphAttemptReferenceProof,
         control: &provenant_core::SweepControl<'_>,
         clock: &dyn Clock,
     ) -> Result<GraphCollectionReport, JournalError> {
@@ -1239,6 +1393,7 @@ impl FileJournal {
                 &directory,
                 id,
                 &outer_path,
+                references,
                 control,
                 clock,
                 prompt_resume,
@@ -1311,7 +1466,7 @@ impl FileJournal {
                     continue;
                 }
                 let cleaned = Self::collect_unreferenced_id(
-                    root, project, &directory, id, &path, control, clock, None,
+                    root, project, &directory, id, &path, references, control, clock, None,
                 )?;
                 report.removed = report
                     .removed
@@ -1387,7 +1542,7 @@ impl FileJournal {
                 continue;
             };
             let cleaned = Self::collect_unreferenced_id(
-                root, project, &directory, id, &path, control, clock, None,
+                root, project, &directory, id, &path, references, control, clock, None,
             )?;
             report.removed = report
                 .removed
@@ -1420,6 +1575,7 @@ impl FileJournal {
         directory: &Directory,
         id: &str,
         candidate: &std::path::Path,
+        references: &dyn GraphAttemptReferenceProof,
         control: &provenant_core::SweepControl<'_>,
         clock: &dyn Clock,
         prompt_resume: Option<provenant_os::fs::DirectoryPosition>,
@@ -1449,6 +1605,13 @@ impl FileJournal {
             Err(error) if error.is_lock_timeout() || error.is_unreadable() => return Ok(result),
             Err(error) => return Err(error),
         };
+        if peer_origin_unreleased(&journal.directory, id)?
+            || references
+                .has_live_or_unresolved_attempt(id)
+                .map_err(reference_proof_error)?
+        {
+            return Ok(result);
+        }
         match journal.directory.open_read(&journal.checkpoint_name()) {
             Ok(_) => return Ok(result),
             Err(error) if error.is_not_found() => {}
@@ -1461,7 +1624,11 @@ impl FileJournal {
             result.prompt_cookie = prompts.continuation;
             return Ok(result);
         }
-        for sidecar in [unreadable_marker_name(id), advance_note_name(id)] {
+        for sidecar in [
+            unreadable_marker_name(id),
+            advance_note_name(id),
+            events::name(id),
+        ] {
             if !control.should_continue() {
                 result.interrupted_at = Some(candidate.to_path_buf());
                 return Ok(result);
@@ -1656,20 +1823,7 @@ impl FileJournal {
             let Some(mut stored) = load_checkpoint(&directory, graph_id)? else {
                 return Ok(None);
             };
-            if stored.checkpoint.nodes.iter().any(|node| {
-                node.state == NodeState::Succeeded
-                    && node.min_successful.is_none()
-                    && node.children.iter().any(|child| {
-                        stored
-                            .checkpoint
-                            .nodes
-                            .iter()
-                            .any(|member| &member.id == child && member.state == NodeState::Failed)
-                    })
-            }) {
-                super::recover_status_minima(&stored.execution.document, &mut stored.checkpoint)
-                    .map_err(|_| JournalError::BadEnvelope)?;
-            }
+            status_summary::recover_minima(&stored.execution, &mut stored.checkpoint)?;
             Ok(Some((stored.execution, stored.checkpoint)))
         })()
         .map_err(|error: JournalError| error.for_graph(&error_graph_id))
@@ -1727,7 +1881,6 @@ impl FileJournal {
         fn retire_bad_record(
             directory: &Directory,
             graph_id: &str,
-            clock: &dyn Clock,
             cleanup: impl FnOnce(Option<&GraphCheckpoint>) -> Result<(), Box<dyn Error>>,
         ) -> Result<bool, Box<dyn Error>> {
             let bytes = read_checkpoint_bytes(directory, graph_id)
@@ -1738,57 +1891,7 @@ impl FileJournal {
                 decode_verified_checkpoint(&bytes, graph_id, bytes.len() as u64).ok()
             });
             cleanup(recovered.as_ref().map(|stored| &stored.checkpoint))?;
-            // A retired graph is archived, never deleted. Copy the exact
-            // stored bytes (and its marker) under the graph lock before
-            // clearing the live checkpoint, so an interrupted clear still
-            // leaves a recoverable record.
-            let stamp = clock
-                .wall_now()
-                .map(|now| now.as_micros())
-                .unwrap_or_default();
-            let archive_name = format!("{graph_id}-{stamp}");
-            match directory.mkdir(OsStr::new("retired"), 0o700) {
-                Ok(()) => {}
-                Err(error) if error.is_exists() => {}
-                Err(error) => return Err(error.into()),
-            }
-            let retired = directory.open_verified_directory(OsStr::new("retired"))?;
-            match retired.mkdir(OsStr::new(&archive_name), 0o700) {
-                Ok(()) => {}
-                Err(error) if error.is_exists() => {}
-                Err(error) => return Err(error.into()),
-            }
-            let archive = retired.open_verified_directory(OsStr::new(&archive_name))?;
-            if let Some(bytes) = bytes.as_deref() {
-                archive
-                    .atomic_write(
-                        OsStr::new(&format!("graph-{graph_id}.json")),
-                        ".graph-retired.",
-                        bytes,
-                        PublishMode::Replace,
-                    )?
-                    .require_durable()
-                    .map_err(JournalError::DurabilityUnconfirmed)?;
-            }
-            let marker = unreadable_marker_name(graph_id);
-            if let Ok(marker_bytes) = directory.read_bounded(&marker, 4 * 1024) {
-                archive
-                    .atomic_write(
-                        &marker,
-                        ".graph-retired-marker.",
-                        &marker_bytes,
-                        PublishMode::Replace,
-                    )?
-                    .require_durable()
-                    .map_err(JournalError::DurabilityUnconfirmed)?;
-            }
-            archive.sync()?;
-            retired.sync()?;
-            directory.unlink(OsStr::new(&format!("graph-{graph_id}.json")))?;
-            directory
-                .sync()
-                .map_err(JournalError::DurabilityUnconfirmed)?;
-            let _ = directory.unlink(&marker);
+            remove_graph_files(directory, graph_id)?;
             Ok(true)
         }
         if !valid_identifier(graph_id) {
@@ -1811,23 +1914,27 @@ impl FileJournal {
             Err(_) => {}
         }
         let lock_name = format!("graph-{graph_id}.lock");
-        let _lock = directory.lock(
+        let lock = directory.lock(
             OsStr::new(&lock_name),
             LockMode::Exclusive,
             budget,
             cancel,
             clock,
         )?;
-        match load_checkpoint(&directory, graph_id) {
+        let removed = match load_checkpoint(&directory, graph_id) {
             Err(error) if error.is_unreadable() => {
-                retire_bad_record(&directory, graph_id, clock, cleanup)
+                retire_bad_record(&directory, graph_id, cleanup)?
             }
             Ok(Some(stored)) if !stored.checkpoint.expansion_pause_owns_graph_pause() => {
-                retire_bad_record(&directory, graph_id, clock, cleanup)
+                retire_bad_record(&directory, graph_id, cleanup)?
             }
-            Err(error) => Err(error.for_graph(graph_id).into()),
-            Ok(_) => Ok(false),
+            Err(error) => return Err(error.for_graph(graph_id).into()),
+            Ok(_) => false,
+        };
+        if removed {
+            directory.retire_owner_lock(OsStr::new(&lock_name), &lock)?;
         }
+        Ok(removed)
     }
 
     /// Record why an automatic advance failed, or clear the record with
@@ -2028,8 +2135,57 @@ struct ArtifactCleanup {
     prompt_cookie: Option<provenant_os::fs::DirectoryPosition>,
 }
 
+#[derive(Default)]
+struct RetiredCollection {
+    removed: usize,
+    interrupted_at: Option<std::path::PathBuf>,
+    cookie: Option<provenant_os::fs::DirectoryPosition>,
+    directory: GraphDirectoryStamp,
+}
+
+/// Remove one directory tree without following links, checking the sweep
+/// budget before every entry. False means the budget stopped it; the caller
+/// retries the same tree.
+fn remove_tree(
+    directory: &Directory,
+    control: &provenant_core::SweepControl<'_>,
+) -> Result<bool, JournalError> {
+    for entry in directory.entries()? {
+        if !control.should_continue() {
+            return Ok(false);
+        }
+        let name = entry?;
+        let metadata = match directory.metadata_at(&name, false) {
+            Ok(metadata) => metadata,
+            Err(error) if error.is_not_found() => continue,
+            Err(error) => return Err(error.into()),
+        };
+        match metadata.kind {
+            provenant_os::fs::FileKind::Directory => {
+                let child = directory.open_verified_directory(&name)?;
+                let complete = remove_tree(&child, control)?;
+                drop(child);
+                if !complete {
+                    return Ok(false);
+                }
+                directory.rmdir(&name)?;
+            }
+            provenant_os::fs::FileKind::Symlink => {
+                directory.unlink_symlink(&name, &metadata)?;
+            }
+            _ => directory.unlink(&name)?,
+        }
+    }
+    directory.sync()?;
+    Ok(true)
+}
+
 fn orphan_artifact_id(entry: &OsStr) -> Option<&str> {
-    let name = entry.to_str()?.strip_prefix("graph-")?;
+    let text = entry.to_str()?;
+    if let Some(id) = text.strip_suffix(".events.jsonl") {
+        return valid_identifier(id).then_some(id);
+    }
+    let name = text.strip_prefix("graph-")?;
     let id = [".lock", ".unreadable", ".advance-error"]
         .iter()
         .find_map(|suffix| name.strip_suffix(suffix))
@@ -2040,6 +2196,66 @@ fn orphan_artifact_id(entry: &OsStr) -> Option<&str> {
             })
         })?;
     valid_identifier(id).then_some(id)
+}
+
+fn retired_archive_has_live_references(
+    directory: &Directory,
+    references: &dyn GraphAttemptReferenceProof,
+) -> Result<bool, JournalError> {
+    for entry in directory.entries()? {
+        let entry = entry?;
+        let metadata = match directory.metadata_at(&entry, false) {
+            Ok(metadata) => metadata,
+            Err(error) if error.is_not_found() => continue,
+            Err(error) => return Err(error.into()),
+        };
+        if metadata.kind == provenant_os::fs::FileKind::Directory {
+            let child = directory.open_verified_directory(&entry)?;
+            if retired_archive_has_live_references(&child, references)? {
+                return Ok(true);
+            }
+            continue;
+        }
+        let graph_id = retired_archive_graph_id(&entry);
+        let Some(graph_id) = graph_id else {
+            // An unknown archived file has no graph identity to prove safe.
+            return Ok(true);
+        };
+        if peer_origin_unreleased(directory, graph_id)?
+            || references
+                .has_live_or_unresolved_attempt(graph_id)
+                .map_err(reference_proof_error)?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn retired_archive_graph_id(entry: &OsStr) -> Option<&str> {
+    let text = entry.to_str()?;
+    if let Some(graph_id) = text
+        .strip_prefix("graph-")
+        .and_then(|name| name.strip_suffix(".json"))
+    {
+        return valid_identifier(graph_id).then_some(graph_id);
+    }
+    if let Some(graph_id) = text
+        .strip_prefix("graph-")
+        .and_then(|name| name.strip_suffix(".reserved"))
+    {
+        return valid_identifier(graph_id).then_some(graph_id);
+    }
+    if let Some(graph_id) = text
+        .strip_prefix("peer-origin-")
+        .and_then(|name| name.strip_suffix(".json"))
+    {
+        return valid_identifier(graph_id).then_some(graph_id);
+    }
+    if let Some(graph_id) = text.strip_suffix(".pending") {
+        return valid_identifier(graph_id).then_some(graph_id);
+    }
+    orphan_artifact_id(entry)
 }
 
 fn entry_exists(directory: &Directory, name: &OsStr) -> Result<bool, JournalError> {
@@ -2084,8 +2300,9 @@ impl GraphJournal for FileJournal {
             if execution.bases != checkpoint.bases {
                 return Err(JournalError::GraphMismatch);
             }
-            let stored = StoredCheckpoint {
+            let mut stored = StoredCheckpoint {
                 extra: self.extra.clone(),
+                status_summary: None,
                 schema_version: CHECKPOINT_SCHEMA_VERSION,
                 digest: checkpoint_digest(checkpoint, execution)?.to_string(),
                 checkpoint: checkpoint.clone(),
@@ -2097,26 +2314,41 @@ impl GraphJournal for FileJournal {
                 &self.graph_id,
                 inline.as_bytes().len() as u64,
             )?;
+            let mut status_checkpoint = validated.checkpoint.clone();
+            status_summary::recover_minima(execution, &mut status_checkpoint)?;
+            stored.status_summary = Some(StatusSummary::from_checkpoint(&status_checkpoint));
             // Prompts live in the store, so the limit applies to the digest form.
             let mut compact = serde_json::to_value(&stored)
                 .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
             let original = compact.clone();
             prompt_store::externalise(&self.directory, &self.graph_id, &mut compact)?;
-            let bytes = CanonicalV1::bytes(&compact)?;
-            prompt_store::rehydrate_value(&self.directory, &self.graph_id, &mut compact)?;
-            if compact != original {
+            let mut restored = compact.clone();
+            prompt_store::rehydrate_value(&self.directory, &self.graph_id, &mut restored)?;
+            if restored != original {
                 return Err(JournalError::BadDigest);
             }
+            let bytes = CanonicalV1::bytes(&compact)?;
             if bytes.as_bytes().len() as u64 > MAX_CHECKPOINT_BYTES {
                 return Err(JournalError::TooLarge);
             }
             let previous_bytes = read_checkpoint_bytes(&self.directory, &self.graph_id)?;
+            let previous_publication_digest = previous_bytes
+                .as_deref()
+                .map(CanonicalV1::file_digest)
+                .map(|digest| digest.to_string());
             let previous_current = !previous_bytes
                 .as_deref()
                 .is_some_and(migration::needs_upgrade);
             let previous = previous_bytes
                 .map(|bytes| decode_checkpoint_in(&self.directory, &bytes, &self.graph_id))
                 .transpose()?;
+            let previous_checkpoint_digest = previous
+                .as_ref()
+                .map(|previous| {
+                    CanonicalV1::record_digest("fabric-graph-event", 1, &previous.checkpoint)
+                })
+                .transpose()?
+                .map(|digest| digest.to_string());
             // An older stored version is republished even when unchanged.
             // Otherwise a save that changes nothing publishes nothing: no event, no
             // rewritten checkpoint or reservation, no observation. A waiter
@@ -2133,13 +2365,23 @@ impl GraphJournal for FileJournal {
                 return self.confirm_unchanged(&stored);
             }
             self.reserve_name()?;
+            let publication_digest = CanonicalV1::file_digest(bytes.as_bytes()).to_string();
             events::append_changes(
                 &self.directory,
                 &self.graph_id,
                 previous.as_ref().map(|stored| &stored.checkpoint),
                 checkpoint,
                 Some(&execution.document),
+                events::PublicationDigests::new(
+                    &publication_digest,
+                    previous_publication_digest.as_deref(),
+                    previous_checkpoint_digest.as_deref(),
+                ),
             )?;
+            // This marker is the durable hand-off from save to host ingestion.
+            // It precedes the authoritative checkpoint so a crash cannot leave
+            // a committed revision with no work for the next tick.
+            observations::mark_pending(&self.directory, &self.graph_id)?;
             let markers = open_or_create(&self.directory, OsStr::new("pending"))?;
             let pending = stored_pending(&stored);
             if pending {
@@ -2160,24 +2402,6 @@ impl GraphJournal for FileJournal {
                 #[cfg(test)]
                 inject_crash(CrashPoint::TerminalCheckpoint);
                 remove_pending_marker(&markers, &self.graph_id)?;
-            }
-            // Index only after authoritative checkpoint publication. Failed
-            // hints are healed by the host tick and waiter gap reconciliation.
-            #[allow(clippy::disallowed_methods)]
-            if let Err(error) = Self::index_stored_observation(
-                &self.state_root,
-                self.project,
-                &self.graph_id,
-                &self.directory,
-                &validated,
-            ) {
-                use provenant_records::warning::{GRAPH_OBSERVATION_DEFERRED, Warning, warn};
-                // Spec: docs/specs/cli.md#warnings-are-typed-values
-                warn(Warning::new(
-                    GRAPH_OBSERVATION_DEFERRED,
-                    format!("graph observation indexing deferred: {error}"),
-                    provenant_records::warning::detected_source(GRAPH_OBSERVATION_DEFERRED),
-                ));
             }
             Ok(())
         })()
@@ -2481,6 +2705,13 @@ pub(super) fn read_checkpoint_bytes(
     CHECKPOINT_READS.with(|reads| reads.set(reads.get() + 1));
     #[cfg(feature = "fixture")]
     READ_GRAPH_IDS.with(|ids| ids.borrow_mut().push(graph_id.to_owned()));
+    #[cfg(feature = "fixture")]
+    if let Ok(mut capture) = SHARED_READ_CAPTURE.lock()
+        && let Some((prefix, ids)) = capture.as_mut()
+        && graph_id.starts_with(prefix.as_str())
+    {
+        ids.push(graph_id.to_owned());
+    }
     let file = match directory.open_read(OsStr::new(&format!("graph-{graph_id}.json"))) {
         Ok(file) => file,
         Err(error) if error.is_not_found() => return Ok(None),
@@ -2495,30 +2726,34 @@ pub(super) fn read_checkpoint_bytes(
     Ok(Some(bytes))
 }
 
-fn optional_sidecar(directory: &Directory, name: &OsStr) -> Result<Option<Vec<u8>>, JournalError> {
-    match directory.read_bounded(name, MAX_CHECKPOINT_BYTES) {
-        Ok(bytes) => Ok(Some(bytes)),
-        Err(error) if error.is_not_found() => Ok(None),
-        Err(error) => Err(error.into()),
+/// Delete a graph's checkpoint, prompt blobs, event log, markers and pending
+/// entry. The caller holds the graph lock and has already run any finalizer.
+/// The graph name reservation is kept so an identity is never reused.
+fn remove_graph_files(directory: &Directory, graph_id: &str) -> Result<(), JournalError> {
+    match directory.unlink(&checkpoint_file_name(graph_id)) {
+        Ok(()) => {}
+        Err(error) if error.is_not_found() => {}
+        Err(error) => return Err(error.into()),
     }
-}
-
-fn copy_optional_sidecar(
-    source: &Directory,
-    archive: &Directory,
-    name: &OsStr,
-) -> Result<(), JournalError> {
-    let Some(bytes) = optional_sidecar(source, name)? else {
-        return Ok(());
-    };
-    archive
-        .atomic_write(
-            name,
-            ".graph-retired-sidecar.",
-            &bytes,
-            PublishMode::NoReplace,
-        )?
-        .require_durable()
+    prompt_store::remove(directory, graph_id)?;
+    for sidecar in [
+        unreadable_marker_name(graph_id),
+        advance_note_name(graph_id),
+        events::name(graph_id),
+        OsString::from(format!("peer-origin-{graph_id}.json")),
+    ] {
+        unlink_optional_sidecar(directory, &sidecar)?;
+    }
+    match directory.open_verified_directory(OsStr::new("pending")) {
+        Ok(markers) => {
+            remove_pending_marker(&markers, graph_id)?;
+            markers.sync()?;
+        }
+        Err(error) if error.is_not_found() => {}
+        Err(error) => return Err(error.into()),
+    }
+    directory
+        .sync()
         .map_err(JournalError::DurabilityUnconfirmed)
 }
 
@@ -2660,57 +2895,12 @@ pub(super) struct StoredCheckpoint {
     /// Envelope extensions sit outside the checkpoint digest.
     #[serde(flatten)]
     pub extra: provenant_records::ExtraFields,
+    #[serde(rename = "!status", default, skip_serializing_if = "Option::is_none")]
+    pub(super) status_summary: Option<StatusSummary>,
     pub(super) schema_version: u64,
     pub(super) digest: String,
     pub(super) checkpoint: GraphCheckpoint,
     pub(super) execution: GraphExecution,
-}
-
-/// Review settlements and graph-specific sources that could not be read.
-#[derive(Debug, Default)]
-pub struct LandingReviews {
-    pub reviews: Vec<ReviewSettlement>,
-    pub unusable: Vec<String>,
-}
-
-/// Read typed Provenant review settlements covering exactly `head`.
-/// The graph settlement writes this projection; the query never reads verdict prose.
-pub fn landing_reviews(
-    root: &StateRoot,
-    project: ProjectId,
-    head: provenant_core::GitOid,
-) -> Result<LandingReviews, JournalError> {
-    let mut result = LandingReviews::default();
-    let ids = match FileJournal::graph_ids(root, project) {
-        Ok(ids) => ids,
-        Err(error) => {
-            result.unusable.push(format!(
-                "project {project}: cannot enumerate graph review sources: {error}"
-            ));
-            return Ok(result);
-        }
-    };
-    for id in ids {
-        let checkpoint = match FileJournal::read_checkpoint(root, project, &id) {
-            Ok(Some(checkpoint)) => checkpoint,
-            Ok(None) => continue,
-            Err(error) => {
-                result.unusable.push(error.for_graph(&id).to_string());
-                continue;
-            }
-        };
-        for node in &checkpoint.nodes {
-            if node.state == NodeState::Succeeded
-                && let Some(review) = node
-                    .review_settlement
-                    .as_ref()
-                    .filter(|review| review.head == head)
-            {
-                result.reviews.push(review.clone());
-            }
-        }
-    }
-    Ok(result)
 }
 
 pub(super) fn open_or_create(directory: &Directory, name: &OsStr) -> Result<Directory, FsError> {

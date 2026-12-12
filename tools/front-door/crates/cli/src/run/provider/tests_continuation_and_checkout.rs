@@ -1173,6 +1173,7 @@ fn missing_legacy_sessions_fail_and_retained_codex_remains_resumable()
                     executable: Path::new("/fixture/provenant/bin/provenant"),
                     git: Path::new("/usr/bin/git"),
                     state: context.state_root.as_path(),
+                    project: &cwd,
                     home: &home,
                     depth: 1,
                     attempt: AttemptId::from_bytes([6; 16]),
@@ -1277,7 +1278,8 @@ fn missing_legacy_sessions_fail_and_retained_codex_remains_resumable()
         } else {
             let error = result.unwrap_err();
             if AdapterSpec::get(adapter).is_some_and(|spec| {
-                spec.capabilities.answering_model.value == provenant_records::AnsweringModelSource::SessionDatabase
+                spec.capabilities.answering_model.value
+                    == provenant_records::AnsweringModelSource::SessionDatabase
             }) {
                 assert!(matches!(
                     &error,
@@ -1294,7 +1296,8 @@ fn missing_legacy_sessions_fail_and_retained_codex_remains_resumable()
                 assert!(error.contains("retained provider continuation is missing or expired"));
                 assert_eq!(
                     error.contains("attempt-private state"),
-                    AdapterSpec::get(adapter).is_some_and(|spec| spec.retention.relocated_session_state)
+                    AdapterSpec::get(adapter)
+                        .is_some_and(|spec| spec.retention.relocated_session_state)
                 );
                 assert!(error.contains("start a new lane"));
             }
@@ -1385,7 +1388,8 @@ fn opencode_host_continuation_uses_the_recorded_host_store_by_session_id()
     // the account identity a continuation must carry.
     let account_key = provenant_records::AdapterSpec::get("opencode")
         .ok_or("opencode adapter spec")?
-        .accounts.local_entry
+        .accounts
+        .local_entry
         .1;
     let route = ResolvedRoute {
         selection_context: Default::default(),

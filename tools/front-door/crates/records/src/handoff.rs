@@ -390,6 +390,42 @@ impl Handoff {
         Self::decode(value)
     }
 
+    /// Decode a declaration, defaulting the fields whose absence carries no
+    /// meaning of its own: the schema version and the note and lists that a
+    /// provider may omit. Returns the names of the defaulted fields so
+    /// settlement records one advisory warning instead of holding the lane.
+    /// `status` is never defaulted: it is the lane's own intent. A field that
+    /// is present but invalid still rejects the declaration.
+    pub fn from_declaration(json: &[u8]) -> Result<(Self, Vec<String>), HandoffError> {
+        if json.len() > HANDOFF_BYTES {
+            return Err(HandoffError::new("$", "handoff exceeds 12288 bytes"));
+        }
+        let mut value: serde_json::Value = serde_json::from_slice(json)
+            .map_err(|error| HandoffError::new("$", format!("invalid handoff JSON: {error}")))?;
+        let mut defaulted = Vec::new();
+        if let Some(object) = value.as_object_mut() {
+            let note = match object.get("status").and_then(|status| status.as_str()) {
+                Some(status) => format!("no note supplied; status {status}"),
+                None => "no note supplied".to_owned(),
+            };
+            let defaults = [
+                ("schema_version", serde_json::json!(2)),
+                ("note", serde_json::Value::String(note)),
+                ("remaining", serde_json::json!([])),
+                ("decisions", serde_json::json!([])),
+                ("verify", serde_json::json!([])),
+            ];
+            for (field, default) in defaults {
+                if !object.contains_key(field) {
+                    object.insert(field.to_owned(), default);
+                    defaulted.push(field.to_owned());
+                }
+            }
+        }
+        let handoff = Self::decode(value)?;
+        Ok((handoff, defaulted))
+    }
+
     pub fn unfinished(&self) -> bool {
         self.status != HandoffStatus::Done
     }
@@ -580,6 +616,33 @@ mod tests {
             let bytes = serde_json::to_vec(&handoff).unwrap();
             assert_eq!(Handoff::from_json(&bytes), Ok(handoff));
         }
+    }
+
+    /// A declaration missing the fields whose absence has no meaning is
+    /// accepted with defaults and reports what it defaulted; the lane's intent
+    /// (`status`) and a present-but-invalid field still reject it.
+    #[test]
+    fn declaration_defaults_only_absent_meaningless_fields() {
+        let (handoff, defaulted) = Handoff::from_declaration(
+            br#"{"status":"stopped_early","remaining":["Render"],"future":1}"#,
+        )
+        .unwrap();
+        assert_eq!(handoff.schema_version, 2);
+        assert_eq!(handoff.note, "no note supplied; status stopped_early");
+        assert_eq!(handoff.remaining, ["Render"]);
+        assert!(handoff.decisions.is_empty());
+        assert!(handoff.verify.is_empty());
+        assert_eq!(handoff.extra["future"], 1);
+        assert_eq!(defaulted, ["schema_version", "note", "decisions", "verify"]);
+
+        let (complete, defaulted) = Handoff::from_declaration(DECL.as_bytes()).unwrap();
+        assert_eq!(complete, Handoff::from_json(DECL.as_bytes()).unwrap());
+        assert!(defaulted.is_empty());
+
+        // Status is the lane's own intent, never defaulted.
+        assert!(Handoff::from_declaration(br#"{"note":"n"}"#).is_err());
+        // A present but invalid field is still malformed, not defaulted.
+        assert!(Handoff::from_declaration(br#"{"status":"done","schema_version":1}"#).is_err());
     }
 
     #[test]

@@ -118,16 +118,17 @@ impl CommandError {
         *self.0
     }
 
-    /// Construct an error and translate the former repair hint into a typed
-    /// next step. Commands beginning with `provenant` become argv; other text
-    /// remains a condition for the caller to satisfy.
+    /// Construct an error from a code, one-sentence message, optional cause
+    /// and typed next steps. There is no free-form repair string: callers
+    /// name a command with [`NextStep::from_args`] /
+    /// [`NextStep::from_command`], or a condition with
+    /// [`NextStep::condition`].
     pub fn new(
         code: impl Into<String>,
         message: impl Into<String>,
         cause: Option<&str>,
-        repair: impl Into<String>,
+        next: Vec<NextStep>,
     ) -> Self {
-        let repair = repair.into();
         let code = code.into();
         let class = if code == "PEER_UPGRADE_PENDING" {
             ErrorClass::Transient { retry_at: None }
@@ -143,7 +144,7 @@ impl CommandError {
             subject: None,
             setting: None,
             root: None,
-            next: vec![NextStep::from_text(&repair)],
+            next,
         }))
     }
 
@@ -162,8 +163,9 @@ impl CommandError {
         self
     }
 
-    /// Attach diagnostic details and move their legacy next hint into the
-    /// structured next-step list, avoiding a duplicate flattened `next` key.
+    /// Attach diagnostic details and move their legacy `next` hint into the
+    /// structured next-step list as a condition, avoiding a duplicate
+    /// flattened `next` key.
     pub fn set_diagnostic(&mut self, mut diagnostic: Option<crate::diagnostic::DiagnosticFields>) {
         if let Some(class) = diagnostic
             .as_mut()
@@ -174,7 +176,7 @@ impl CommandError {
         if let Some(details) = diagnostic.as_mut()
             && let Some(next) = details.next.take()
         {
-            let next = NextStep::from_text(&next);
+            let next = NextStep::condition(next);
             if !self.next.contains(&next) {
                 self.next.push(next);
             }
@@ -182,6 +184,14 @@ impl CommandError {
         self.diagnostic = diagnostic;
     }
 }
+impl std::fmt::Display for CommandError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.code, self.message)
+    }
+}
+
+impl std::error::Error for CommandError {}
+
 impl Outcome {
     /// Every status, in declaration order; the published schemas enumerate it.
     pub const ALL: [Outcome; 11] = [
@@ -243,13 +253,11 @@ impl NextStep {
         Self::new(command.split_whitespace().map(str::to_owned).collect(), why)
     }
 
-    /// Interpret a legacy free-form repair hint as a command or a condition.
-    pub fn from_text(text: &str) -> Self {
-        if text.split_whitespace().next() == Some("provenant") {
-            Self::from_command(text, "")
-        } else {
-            Self::new(Vec::new(), text)
-        }
+    /// A condition the caller must satisfy before retrying, carried as the
+    /// step's `why` with no command argv. This is the one form for a repair
+    /// that is not a `provenant` command.
+    pub fn condition(why: impl AsRef<str>) -> Self {
+        Self::new(Vec::new(), why.as_ref().to_owned())
     }
 
     /// Human-readable content without a `next:` prefix.

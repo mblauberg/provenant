@@ -1229,7 +1229,9 @@ fn warn_unrecognised_project(path: &Path) {
             provenant_records::warning::detected_source(PROJECT_DIRECTORY_IGNORED),
         )
         .subject(path.display().to_string())
-        .repair("move or remove the stray entry from the projects registry")
+        .next_step(provenant_records::command_result::NextStep::condition(
+            "move or remove the stray entry from the projects registry",
+        ))
         .once_per_change(),
     );
 }

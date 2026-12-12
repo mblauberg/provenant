@@ -205,7 +205,7 @@ pub fn run(command: Tracker, globals: &Globals) -> u8 {
                     Outcome::Invalid,
                     "ROOT",
                     &error.to_string(),
-                    crate::REPAIR_ROOT,
+                    provenant_records::command_result::NextStep::condition(crate::REPAIR_ROOT),
                     globals,
                 );
             }

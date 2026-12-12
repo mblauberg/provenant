@@ -256,7 +256,7 @@ pub(super) fn run(command: PrOpen, globals: &Globals) -> u8 {
                 Outcome::Invalid,
                 "PR",
                 &error.to_string(),
-                crate::REPAIR_ROOT,
+                provenant_records::command_result::NextStep::condition(crate::REPAIR_ROOT),
                 globals,
             );
         }
@@ -271,7 +271,9 @@ pub(super) fn run(command: PrOpen, globals: &Globals) -> u8 {
                 Outcome::Invalid,
                 code,
                 &error.to_string(),
-                "correct the reported pull request plan error and rerun `provenant pr open`",
+                provenant_records::command_result::NextStep::condition(
+                    "correct the reported pull request plan error and rerun `provenant pr open`",
+                ),
                 globals,
             );
         }
@@ -362,7 +364,9 @@ pub(super) fn run(command: PrOpen, globals: &Globals) -> u8 {
             Outcome::Error,
             "PR",
             &error.to_string(),
-            "resolve the reported pull request error and rerun `provenant pr open`",
+            provenant_records::command_result::NextStep::condition(
+                "resolve the reported pull request error and rerun `provenant pr open`",
+            ),
             globals,
         ),
     }

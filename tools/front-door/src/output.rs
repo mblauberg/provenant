@@ -941,7 +941,7 @@ fn too_large_warning(command: &str, omitted: usize, repair: &str) -> Warning {
             "[RESULT_TOO_LARGE] {command} exceeds 1 MiB (source: COMMAND_RESULT_MAX_BYTES); showing a bounded view with {omitted} bytes omitted"
         ),
      provenant_records::warning::detected_source(RESULT_TOO_LARGE))
-    .repair(repair)
+    .next_step(provenant_records::command_result::NextStep::condition(repair))
 }
 
 /// Render a result within `limit`, bounding the human view with an explicit

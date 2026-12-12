@@ -83,16 +83,11 @@ can read the host `login.keychain-db` (encrypted) so Agy works.
 
 `lanes.access` selects the profile for OpenCode lanes. The default `host` points
 OpenCode at the host's real XDG data, config, state and cache directories, which
-include its credential stores, and attaches to the host service when one is
-running. The service stores sessions, resumed by session ID; if the prior session
-is missing the lane warns and starts a fresh one, and with no service it warns and
-runs standalone on the host profile. Launch output records the effective profile
-and its source.
-
-When attached, OpenCode's tools run in the host service process with the attempt
-worktree as their directory, so the lane's sandbox confines the client process, not
-those tools. Standalone, the sandbox applies to the tools. `lanes.access =
-"isolated"` uses a private per-attempt profile instead.
+include its credential stores. Each lane runs its own standalone server under
+its sandbox and resumes by session ID from the host store. If the prior session
+is missing the lane warns and starts fresh. Launch output records the effective
+profile and its source. `lanes.access = "isolated"` uses a private per-attempt
+profile instead.
 
 Lane launches pass `--archived`, so a lane session does not appear in the owner's
 OpenCode session lists; the session ID stays addressable for a resumed lane.

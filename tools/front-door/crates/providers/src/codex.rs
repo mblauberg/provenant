@@ -220,7 +220,7 @@ fn prepare(
                 .any(|name| key == *name)
         });
     }
-    input.provenant.environment(
+    input.provenant.git_environment(
         &plan.scratch.path,
         &mut env,
         &mut setup,

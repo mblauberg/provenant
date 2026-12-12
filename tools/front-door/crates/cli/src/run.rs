@@ -294,7 +294,9 @@ fn command_error(fail: &Fail) -> CommandError {
         fail.kind.code(),
         fail.message.clone(),
         cause.as_deref(),
-        repair,
+        vec![provenant_records::command_result::NextStep::condition(
+            repair,
+        )],
     );
     error.set_diagnostic(fail.projection.as_deref().map(Into::into));
     error
@@ -1387,6 +1389,21 @@ impl Registry<'_> {
                 ProviderEvent::EarlyStop { .. } => {
                     decoded.signals.push(run::SettlementSignal::ProviderStop);
                     early_stop = true;
+                }
+                ProviderEvent::CaptureSkipped { line, kind } => {
+                    warn(
+                        Warning::new(
+                            provenant_records::warning::PROVIDER_CAPTURE_SKIPPED,
+                            format!(
+                                "provider capture at stdout.log line {line} was skipped: {kind} item could not be decoded"
+                            ),
+                            provenant_records::provenance::Source {
+                                layer: provenant_records::provenance::Layer::Host,
+                                origin: Some("stdout.log".into()),
+                            },
+                        )
+                        .subject(format!("stdout.log:{line}")),
+                    );
                 }
                 ProviderEvent::Usage(report) => {
                     has_usage = true;
@@ -2573,7 +2590,9 @@ fn report_config_notices(events: &[ProviderEvent], stderr: &[u8], scan_stderr: b
                     },
                 )
                 .subject(source)
-                .repair("Fix the key or use providers.codex.clean_config."),
+                .next_step(provenant_records::command_result::NextStep::condition(
+                    "Fix the key or use providers.codex.clean_config.",
+                )),
             );
         }
     };

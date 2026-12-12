@@ -636,6 +636,60 @@ fn session_lane_stream_reports_inventory_rows() -> Result {
 }
 
 #[test]
+fn session_lane_stream_reports_other_rows_when_one_is_unreadable() -> Result {
+    let rig = TestRig::new()?;
+    let bad = create_numbered_lane(&rig, 1)?;
+    let good = create_numbered_lane(&rig, 2)?;
+    let db = rusqlite::Connection::open(rig.state.join("run.sqlite3"))?;
+    db.execute(
+        "UPDATE attempts SET record=?1 WHERE id=?2",
+        rusqlite::params![b"invalid".as_slice(), bad.attempt],
+    )?;
+    drop(db);
+    let output = rig.command(&["status", "--session-stream", "--all", "--json"])?;
+    assert_ne!(code(&output), 0, "{output:?}");
+    let events = json_lines(&output.stdout.bytes)?;
+    assert!(
+        events
+            .iter()
+            .any(|event| event["lane"]["attempt_id"] == good.attempt),
+        "{events:?}"
+    );
+    assert!(
+        events.iter().any(|event| {
+            event["lane"]["attempt_id"] == bad.attempt
+                && event["lane"]["state"] == "unreadable"
+                && event["lane"]["reason"]
+                    .as_str()
+                    .is_some_and(|reason| reason.contains("run.sqlite3"))
+        }),
+        "{events:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn session_lane_stream_rejects_oversized_inventory_page() -> Result {
+    let rig = TestRig::new()?;
+    create_lane(&rig)?;
+    let output = rig.command(&[
+        "status",
+        "--session-stream",
+        "--all",
+        "--limit",
+        "500",
+        "--json",
+    ])?;
+    assert_ne!(code(&output), 0, "{output:?}");
+    let events = json_lines(&output.stdout.bytes)?;
+    let diagnostic = format!("{events:?}");
+    assert!(diagnostic.contains("--limit"), "{diagnostic}");
+    assert!(diagnostic.contains("100"), "{diagnostic}");
+    assert!(diagnostic.contains("--cursor"), "{diagnostic}");
+    Ok(())
+}
+
+#[test]
 fn session_lane_stream_cursor_preserves_each_inventory_order() -> Result {
     let rig = TestRig::new()?;
     let oldest = create_numbered_lane(&rig, 1)?;

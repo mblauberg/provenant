@@ -401,7 +401,9 @@ fn codex_terminal_observation_uses_final_route_bound_native_home()
 fn native_codex_continuation_uses_the_bound_account_home_without_copying_it()
 -> Result<(), Box<dyn std::error::Error>> {
     use provenant_core::{AttemptId, Digest};
-    use provenant_records::diagnostic::{ContinuationField as F, ContinuationIssue as I, ContinuationRule as R, };
+    use provenant_records::diagnostic::{
+        ContinuationField as F, ContinuationIssue as I, ContinuationRule as R,
+    };
 
     let temp = tempfile::tempdir()?;
     let base = temp.path().canonicalize()?;
@@ -566,7 +568,7 @@ fn native_codex_continuation_uses_the_bound_account_home_without_copying_it()
                 state_root: &state,
                 config_root: &state,
                 private_state: &child_state,
-            lane_access: None,
+                lane_access: None,
             },
             &Default::default(),
             None,
@@ -796,8 +798,14 @@ fn launch_credential_inventory_includes_unselected_and_host_sealed_stores()
         }),
     );
     host.provider_path_environment = [
-        ("XDG_DATA_HOME".into(), root.join("relocated-xdg").into_os_string()),
-        ("SSH_AUTH_SOCK".into(), root.join("agent/socket").into_os_string()),
+        (
+            "XDG_DATA_HOME".into(),
+            root.join("relocated-xdg").into_os_string(),
+        ),
+        (
+            "SSH_AUTH_SOCK".into(),
+            root.join("agent/socket").into_os_string(),
+        ),
     ]
     .into();
     // Custody encoding retains these host inputs across a cleared guardian
@@ -807,7 +815,14 @@ fn launch_credential_inventory_includes_unselected_and_host_sealed_stores()
         host: Some(&host),
         ..Default::default()
     };
-    let inventory = credential_roots(&registry, &home, &settings, &[], None, &provenant_records::policy::Policy::default())?;
+    let inventory = credential_roots(
+        &registry,
+        &home,
+        &settings,
+        &[],
+        None,
+        &provenant_records::policy::Policy::default(),
+    )?;
     assert!(
         inventory
             .skill_entry_refusal(&skills.join("SKILL.md"), &skills)
@@ -858,11 +873,19 @@ fn launch_credential_inventory_includes_unselected_and_host_sealed_stores()
     );
     assert_eq!(host_provider_var(&registry, "GH_CONFIG_DIR"), None);
     assert_eq!(
-        lane_provider_var(&registry, "SSH_AUTH_SOCK", provenant_records::LaneAccess::Host),
+        lane_provider_var(
+            &registry,
+            "SSH_AUTH_SOCK",
+            provenant_records::LaneAccess::Host
+        ),
         Some(root.join("agent/socket").into_os_string())
     );
     assert_eq!(
-        lane_provider_var(&registry, "SSH_AUTH_SOCK", provenant_records::LaneAccess::Isolated),
+        lane_provider_var(
+            &registry,
+            "SSH_AUTH_SOCK",
+            provenant_records::LaneAccess::Isolated
+        ),
         None
     );
     let mut inputs = provenant_core::RootInputs::new(home.clone(), root.join("source"));
@@ -1152,9 +1175,7 @@ fn launch_inventory_protects_owned_worktrees_in_another_registered_project()
     // A backlink that exists but cannot be parsed may still name a live
     // checkout, so it refuses rather than warns.
     std::fs::write(interrupted.join("gitdir"), b"")?;
-    assert!(
-        provenant_confinement::worktrees::owned_worktree_paths(&foreign_common, &[]).is_err()
-    );
+    assert!(provenant_confinement::worktrees::owned_worktree_paths(&foreign_common, &[]).is_err());
     std::fs::remove_file(interrupted.join("gitdir"))?;
     std::fs::remove_dir(&interrupted)?;
     assert!(
@@ -1419,6 +1440,7 @@ fn codex_attachment_argv_contains_image_flag() -> Result<(), Box<dyn std::error:
             executable: Path::new("/fixture/provenant/bin/provenant"),
             git: Path::new("/usr/bin/git"),
             state: &state,
+            project: &cwd,
             home: &home,
             depth: 1,
             attempt: provenant_core::AttemptId::from_bytes([7; 16]),
@@ -2751,7 +2773,10 @@ fn opencode_continuation_copies_a_linked_host_config_directory()
         nested.file_type().is_symlink(),
         "links inside the copied directory are kept as links"
     );
-    assert_eq!(std::fs::read_to_string(copied.join("shared.json"))?, "shared");
+    assert_eq!(
+        std::fs::read_to_string(copied.join("shared.json"))?,
+        "shared"
+    );
     Ok(())
 }
 
@@ -2767,10 +2792,7 @@ fn launch_inventory_skips_a_registered_project_whose_common_directory_is_gone()
     for path in [&home, &source, &state] {
         std::fs::create_dir(path)?;
     }
-    std::fs::set_permissions(
-        &state,
-        std::os::unix::fs::PermissionsExt::from_mode(0o700),
-    )?;
+    std::fs::set_permissions(&state, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
     let mut inputs = provenant_core::RootInputs::new(home, source.clone());
     inputs.state_dir = Some(state);
     let roots = inputs.resolve(&provenant_os::fs::SystemPathResolver)?;
@@ -2817,10 +2839,7 @@ fn launch_inventory_warns_and_protects_the_root_of_an_unreadable_registered_proj
     for path in [&home, &source, &state] {
         std::fs::create_dir(path)?;
     }
-    std::fs::set_permissions(
-        &state,
-        std::os::unix::fs::PermissionsExt::from_mode(0o700),
-    )?;
+    std::fs::set_permissions(&state, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
     let mut inputs = provenant_core::RootInputs::new(home, source.clone());
     inputs.state_dir = Some(state);
     let roots = inputs.resolve(&provenant_os::fs::SystemPathResolver)?;

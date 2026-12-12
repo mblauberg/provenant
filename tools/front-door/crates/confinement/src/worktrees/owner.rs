@@ -134,24 +134,23 @@ pub fn owned_worktree_paths(
         let registration_path = common.join("worktrees").join(&name);
         let path = match registered_checkout(&registration, &registration_path) {
             Ok(Some(path)) => path,
-            // An ownerless registration Git cannot resolve (an interrupted
-            // `worktree add` leaves an admin directory without `gitdir`)
-            // names no checkout. It stays protected under the common
-            // directory, lane checkouts stay protected by their declared
-            // allocation roots, and it is reported without refusing every
-            // writer on the host. Git itself treats it as prunable. A
-            // backlink that exists but cannot be read or parsed may still
-            // name a live checkout, so it refuses below.
-            Ok(None) if matches!(owner, Ok(None)) => {
+            // An interrupted `worktree add` leaves an admin directory
+            // without `gitdir`, so it names no checkout. The registration
+            // itself stays protected under the common directory, lane
+            // checkouts stay protected by their declared allocation roots,
+            // and it is reported without refusing every writer on the host.
+            // Owner evidence cannot name the checkout either, so it does not
+            // turn an unlocatable registration into a launch refusal. Git
+            // itself treats it as prunable. A backlink that exists but cannot
+            // be read or parsed may still name a live checkout, so it refuses
+            // below.
+            Ok(None) => {
                 listing.issues.push(OwnedWorktreeIssue {
                     path: registration_path,
                     reason: "registration has no gitdir backlink and names no checkout; `git worktree prune` in its repository clears it".to_owned(),
                 });
                 continue;
             }
-            // Owner evidence names a lane checkout this inventory cannot
-            // locate, so it cannot be protected: refuse.
-            Ok(None) => return Err(WorktreeError::InvalidOutput),
             Err(error) => return Err(error),
         };
         if matches!(owner, Ok(None)) && custody_slots.is_empty() {

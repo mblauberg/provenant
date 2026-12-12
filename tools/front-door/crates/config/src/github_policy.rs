@@ -135,6 +135,7 @@ impl GithubPolicy {
             crate::loader::warn_unknown_input_once(
                 state.as_path(),
                 &bytes,
+                provenant_records::provenance::Layer::HostProject,
                 &provenant_records::InputWarning {
                     source: source.clone(),
                     key: key.clone(),

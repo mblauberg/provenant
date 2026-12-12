@@ -225,5 +225,12 @@
       "local_exception_fraction": 0.05,
       "churn_clean_fraction": 0.99
     }
+  },
+  "generated": {
+    "source": "default",
+    "backend": {
+      "kind": "builtin"
+    },
+    "entries": []
   }
 }

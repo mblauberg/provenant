@@ -4133,6 +4133,7 @@ mod provisioned_writer_submission_tests {
                 fast_forward_only: false,
                 stored_ref: None,
                 launch_actor: &actor,
+                continuation: None,
             };
             // The graph supplies its writer's bound checkout separately from the
             // read-only node definition. Seal through the real submission owner.

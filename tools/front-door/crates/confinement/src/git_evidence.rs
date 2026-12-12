@@ -292,17 +292,14 @@ impl<'a> Git<'a> {
         Ok(paths)
     }
 
-    /// Changed and untracked paths when HEAD is still `base`; empty once the
-    /// writer committed. Ignored paths, `.review-snapshots/` and the project's
-    /// review-exempt paths never count.
+    /// Changed and untracked paths, whether or not the writer also committed:
+    /// a commit does not clean the tree. Ignored paths, `.review-snapshots/`
+    /// and the project's review-exempt paths never count.
     pub fn uncommitted_since(
         &self,
         base: GitOid,
         exempt: &ReviewExempt,
     ) -> Result<Vec<Vec<u8>>, GitEvidenceError> {
-        if self.head()? != base {
-            return Ok(Vec::new());
-        }
         let exempt = &exempt.with_symlinks(
             self.symlink_paths(&[base])
                 .map_err(|_| GitEvidenceError::UntrackedOrUnsupportedPath)?,
@@ -615,7 +612,7 @@ mod tests {
     use std::{error::Error, fs};
 
     #[test]
-    fn uncommitted_paths_skip_ignored_and_snapshots_and_need_an_unmoved_head()
+    fn uncommitted_paths_skip_ignored_and_snapshots_and_survive_a_commit()
     -> Result<(), Box<dyn Error>> {
         let fixture = Fixture::new()?;
         let base = fixture.head()?;
@@ -648,13 +645,13 @@ mod tests {
                 b"new/file.rs".to_vec()
             ]
         );
-        // A commit moves HEAD past the base: the lane delivered something.
+        // A commit moves HEAD past the base, but the other edits stay in the
+        // tree: a committed lane's dirty paths are still uncommitted work.
         fixture.run(&["add", "--", "edit.txt"])?;
         fixture.run(&["commit", "-m", "work"])?;
-        assert!(
-            git.uncommitted_since(base, &ReviewExempt::none())?
-                .is_empty()
-        );
+        let mut after = git.uncommitted_since(base, &ReviewExempt::none())?;
+        after.sort();
+        assert_eq!(after, [b".gitignore".to_vec(), b"new/file.rs".to_vec()]);
         Ok(())
     }
 

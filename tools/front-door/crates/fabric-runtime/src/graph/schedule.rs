@@ -354,15 +354,12 @@ fn effective_adjudicator_route(
         if let Some(node_index) = positions.get(&id).copied()
             && let Some(node) = plan.nodes.get(node_index)
             && review_retryable_leaf(node)
-            && let Some(route) = progress.attempts.last().map(|attempt| &attempt.route)
+            && let Some(attempt) = progress.attempts.last()
+            && let Some(route) = node.routes.get(usize::from(attempt.key.route_index))
         {
-            let policy = node
-                .routes
-                .iter()
-                .find(|candidate| *candidate == route)
-                .map(|route| effective_route_review_policy(node, route, checkpoint))
-                .unwrap_or_else(|| effective_review_policy(node, checkpoint));
-            return policy.adjudicator_route.value;
+            return effective_route_review_policy(node, route, checkpoint)
+                .adjudicator_route
+                .value;
         }
         pending.extend(progress.children.iter().rev().cloned());
     }

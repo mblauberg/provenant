@@ -57,6 +57,7 @@ fn accepted(handoff: Handoff) -> DeclarationEvidence {
         sequence: 1,
         request_id: "request".into(),
         digest: CanonicalV1::file_digest(b"payload"),
+        defaulted: Vec::new(),
         handoff,
     }))
 }
@@ -1091,6 +1092,31 @@ fn terminal_record(
     record.signals = fact.signals.clone();
     record.provider_launched = Some(launched);
     Ok(record)
+}
+
+#[test]
+fn cancellation_never_projects_preparation_failure_as_fallback()
+-> Result<(), Box<dyn std::error::Error>> {
+    use provenant_records::run::PreparationFailure;
+    let fact = settle(&base(LaneRole::ModelWriter, Outcome::Succeeded, None));
+    let mut record = terminal_record(&fact, false)?;
+    if let AttemptState::Terminal { outcome, cause, .. } = &mut record.state {
+        *outcome = Outcome::Cancelled;
+        *cause = Some(CauseKind::LaunchHandoffRefused);
+    }
+    for failure in [
+        PreparationFailure::AuthRequired,
+        PreparationFailure::UsageLimited,
+        PreparationFailure::AdapterUnavailable,
+        PreparationFailure::GitSetup,
+    ] {
+        record.preparation_failure = Some(failure);
+        assert_eq!(
+            graph_outcome(&record),
+            Some(GraphAttemptOutcome::OtherFailure)
+        );
+    }
+    Ok(())
 }
 
 // Spec: docs/specs/run-settlement.md#settlement, test 6 (projections agree).

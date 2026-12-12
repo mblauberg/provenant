@@ -468,7 +468,7 @@ fn native_sandbox_blocks_path_escape_probes() -> Result<(), Box<dyn std::error::
     };
     // A reader can atomically publish its own progress while the surrounding
     // state and checkout remain protected by the same rendered profile.
-    let handoff = provider_state.join("handoff.json");
+    let handoff = provider_state.join("declaration.json");
     let temporary_handoff = provider_state.join("handoff.tmp");
     let result = run_in(
         &read_only_sbpl,

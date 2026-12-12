@@ -5170,3 +5170,52 @@ fn the_pointer_is_found_by_git_when_the_scratch_path_needs_quoting() -> TestResu
     assert!(ok);
     Ok(())
 }
+
+#[test]
+fn remote_containing_names_only_remote_refs_that_carry_the_head() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let executable =
+        provenant_os::git::git_executable().ok_or("Git is unavailable for this fixture")?;
+    let repo = temp.path();
+    let run = |args: &[&str]| git(&executable, repo, repo, None, args);
+    run(&["init", "-q", "-b", "main"])?;
+    run(&[
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@e",
+        "commit",
+        "-q",
+        "--allow-empty",
+        "-m",
+        "base",
+    ])?;
+    let base = oid(run(&["rev-parse", "HEAD"])?)?;
+    run(&["update-ref", "refs/remotes/origin/main", &base.to_string()])?;
+    run(&[
+        "symbolic-ref",
+        "refs/remotes/origin/HEAD",
+        "refs/remotes/origin/main",
+    ])?;
+    run(&[
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@e",
+        "commit",
+        "-q",
+        "--allow-empty",
+        "-m",
+        "unpushed",
+    ])?;
+    let head = oid(run(&["rev-parse", "HEAD"])?)?;
+    let common = repo.join(".git");
+
+    // A remote at the head's parent does not carry the unpushed head.
+    assert_eq!(super::remote_containing(&common, head, None)?, None);
+    assert_eq!(
+        super::remote_containing(&common, base, None)?.as_deref(),
+        Some("refs/remotes/origin/main")
+    );
+    Ok(())
+}

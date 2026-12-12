@@ -115,11 +115,12 @@ fn capture(root: &Path, churn: bool) -> Result {
         directory: project,
         document,
     })?;
-    let checkpoint: GraphCheckpoint = serde_json::from_value(serde_json::json!({
-        "schema_version":1,"graph_id":"cpu","plan_digest":"fixture","nodes":[{
+    let mut checkpoint: GraphCheckpoint = serde_json::from_value(serde_json::json!({
+        "schema_version":2,"graph_id":"cpu","plan_digest":"fixture","nodes":[{
             "id":"parent","state":"running","attempts":[{"key":{"graph_id":"cpu","node_id":"parent","route_index":0, "attempt": 1},"launched":true,"route":{"alias":"junior"},"state":"running","attempt_ref":format!("{}/{}",ctx.identity.host,scope.attempt),"launch_actor":"fixture"}]
         }]
     }))?;
+    journal.prepare_fixture_checkpoint(&mut checkpoint)?;
     journal.save(&checkpoint)?;
     drop(journal);
     let socket = root.join("ready.sock");

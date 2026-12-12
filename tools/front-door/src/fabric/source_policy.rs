@@ -58,21 +58,22 @@ pub(super) fn read_source_choice(
         choice.layer = knob.source.layer;
         choice.origin = Some(origin);
     }
-    let mut layers = Vec::new();
-    if let Some(project_dir) = provenant_config::host_project_dir(state, project) {
-        layers.push((Layer::Host, project_dir.join("config.toml")));
-    }
-    layers.push((Layer::Project, project.join(".provenant/config.toml")));
-    for (layer, path) in layers {
-        let Some(value) = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|text| provenant_config::read_source_value(&text))
+    let config_layers = provenant_config::read_config_layers(state, Some(project));
+    for config_layer in config_layers.layers().iter().filter(|config_layer| {
+        matches!(
+            config_layer.source.layer,
+            Layer::HostProject | Layer::Project
+        )
+    }) {
+        let Some(value) = config_layer
+            .get_path("knobs.lanes.read_source")
+            .and_then(toml_edit::Item::as_str)
         else {
             continue;
         };
-        let origin = path.display().to_string();
-        choice.layer = layer;
-        choice.source = parse(&value, &origin);
+        let origin = config_layer.path.display().to_string();
+        choice.layer = config_layer.source.layer;
+        choice.source = parse(value, &origin);
         choice.origin = Some(origin);
     }
     if let Some(flag) = config.knobs.get("lanes.read_source_fetch_first") {
@@ -108,13 +109,11 @@ pub(super) fn read_source_report(
 
 /// Read the `lanes.writer_base` knob from one TOML layer, accepting both the
 /// flat dotted key and a `[knobs.lanes]` table, as the read-source reader does.
-pub(super) fn writer_base_value(text: &str) -> Option<String> {
-    let doc = text.parse::<toml_edit::DocumentMut>().ok()?;
-    let knobs = doc.get("knobs")?.as_table_like()?;
-    let item = knobs
-        .get(WRITER_BASE_KNOB)
-        .or_else(|| knobs.get("lanes")?.as_table_like()?.get("writer_base"))?;
-    item.as_str().map(str::to_owned)
+pub(super) fn writer_base_value(layer: &provenant_config::ConfigLayer) -> Option<String> {
+    layer
+        .get_path(&format!("knobs.{WRITER_BASE_KNOB}"))?
+        .as_str()
+        .map(str::to_owned)
 }
 
 /// Resolve `lanes.writer_base` through the host, host-project, repository and
@@ -140,31 +139,30 @@ pub(super) fn writer_base_choice(
             )),
         }
     }
-    let mut layers = Vec::new();
-    if let Some(project_dir) = provenant_config::host_project_dir(state, project) {
-        layers.push((Layer::Host, project_dir.join("config.toml")));
-    }
-    layers.push((Layer::Project, project.join(".provenant/config.toml")));
-    for (layer, path) in layers {
-        let Some(value) = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|text| writer_base_value(&text))
-        else {
+    let config_layers = provenant_config::read_config_layers(state, Some(project));
+    for config_layer in config_layers.layers().iter().filter(|config_layer| {
+        matches!(
+            config_layer.source.layer,
+            Layer::HostProject | Layer::Project
+        )
+    }) {
+        let Some(value) = writer_base_value(config_layer) else {
             continue;
         };
+        let origin = config_layer.path.display().to_string();
         match WriterBaseSetting::parse(&value) {
             Ok(setting) => {
                 choice.value = setting;
-                choice.layer = layer;
-                choice.origin = Some(path.display().to_string());
+                choice.layer = config_layer.source.layer;
+                choice.origin = Some(origin);
             }
             Err(_) => {
                 choice.value = WriterBaseSetting::DefaultBranch;
-                choice.layer = layer;
-                choice.origin = Some(path.display().to_string());
+                choice.layer = config_layer.source.layer;
+                choice.origin = Some(origin.clone());
                 warn_operator(format!(
                     "{WRITER_BASE_KNOB}={value:?} (source: {}) is not a valid writer base; using default_branch",
-                    path.display()
+                    origin
                 ));
             }
         }

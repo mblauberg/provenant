@@ -19,6 +19,11 @@ impl Default for AdvisoryBudget {
 }
 
 impl AdvisoryBudget {
+    /// A smaller allowance for the live-first graph overview.
+    pub fn status_listing() -> Self {
+        Self { remaining: 200_000 }
+    }
+
     /// Run one advisory read, cancelling its token when the allowance ends.
     /// Returns the read's value, if any allowance was left to start it, and
     /// whether the read finished inside the allowance.

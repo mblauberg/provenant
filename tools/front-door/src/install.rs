@@ -26,7 +26,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod candidate;
 mod migrations;
+mod publication;
 
 #[derive(Debug)]
 enum EdgeError {
@@ -536,7 +538,14 @@ fn install_error_result(command: &str, error: &InstallError) -> CommandResult<In
                 "resolve the reported install failure and rerun the install command".to_owned()
             }
         });
-    let mut failure = CommandError::new(code, error.to_string(), None, repair);
+    let mut failure = CommandError::new(
+        code,
+        error.to_string(),
+        None,
+        vec![provenant_records::command_result::NextStep::condition(
+            repair,
+        )],
+    );
     failure.set_diagnostic(diagnostic);
     result.error = Some(failure);
     result
@@ -546,7 +555,14 @@ const HOME_REPAIR: &str =
 
 fn home_error_result(command: &str, message: &str) -> CommandResult<()> {
     let mut result = CommandResult::new(command, Outcome::Invalid, ());
-    result.error = Some(CommandError::new("HOME", message, None, HOME_REPAIR));
+    result.error = Some(CommandError::new(
+        "HOME",
+        message,
+        None,
+        vec![provenant_records::command_result::NextStep::condition(
+            HOME_REPAIR,
+        )],
+    ));
     result
 }
 
@@ -562,7 +578,7 @@ fn edge_error(command: &str, error: EdgeError, globals: &cli::Globals) -> u8 {
             Outcome::Invalid,
             "INSTALL_ROOT",
             &error.to_string(),
-            crate::REPAIR_ROOT,
+            provenant_records::command_result::NextStep::condition(crate::REPAIR_ROOT),
             globals,
         ),
         EdgeError::Peer(error) => super::fail(
@@ -570,7 +586,9 @@ fn edge_error(command: &str, error: EdgeError, globals: &cli::Globals) -> u8 {
             Outcome::Error,
             "PEER_AGENT",
             &error.to_string(),
-            "resolve the reported peer agent error, then rerun the command",
+            provenant_records::command_result::NextStep::condition(
+                "resolve the reported peer agent error, then rerun the command",
+            ),
             globals,
         ),
         EdgeError::Home => home_error(command, "HOME must be an absolute directory", globals),
@@ -672,7 +690,7 @@ fn output_install_with(
                         "install target already matches the recorded receipt; no files were written",
                         provenant_records::warning::detected_source(UPGRADE_ALREADY_INSTALLED),
                     )
-                    .repair("provenant upgrade --verify"),
+                    .next_step(provenant_records::command_result::NextStep::from_command("provenant upgrade --verify", "")),
                 );
             }
             let (mut links, mut hooks) = (0, 0);
@@ -969,6 +987,9 @@ fn warn_live_record_change(
     destination: &provenant_core::Roots,
     context: &InstallContext<'_>,
 ) -> Option<String> {
+    if migrations::cutover_pending(destination.state.as_path()).unwrap_or(true) {
+        return None;
+    }
     let receipt = read_receipt_at(destination.state.as_path())
         .ok()
         .flatten()?;
@@ -1226,6 +1247,17 @@ enum Refused {
     Install(InstallError),
     Fail(Outcome, &'static str, String),
 }
+
+fn preflight_destination_stores(state_root: &Path) -> Result<(), Refused> {
+    migrations::preflight_stores(state_root).map_err(|error| {
+        Refused::Fail(
+            Outcome::Error,
+            "UPGRADE_MIGRATION_FAILED",
+            format!("candidate cannot migrate the installed stores: {error}"),
+        )
+    })
+}
+
 impl From<EdgeError> for Refused {
     fn from(error: EdgeError) -> Self {
         Self::Edge(error)
@@ -1246,7 +1278,9 @@ impl Refused {
                 status,
                 code,
                 &message,
-                "correct the reported condition and rerun the command",
+                provenant_records::command_result::NextStep::condition(
+                    "correct the reported condition and rerun the command",
+                ),
                 globals,
             ),
         }
@@ -1280,6 +1314,9 @@ struct SyncOptions {
 }
 
 pub(super) fn run_install(args: cli::Install, globals: &cli::Globals) -> u8 {
+    if let Some(exit_code) = candidate::delegate_install_to_candidate(&args, globals) {
+        return exit_code;
+    }
     let mut args = args;
     if args.upgrade_preflight {
         args.dry_run = true;
@@ -1297,36 +1334,8 @@ struct PreparedInstall {
     live_record_warning: Option<String>,
 }
 
-/// Publish, then migrate only once publication succeeded. Both steps record
-/// into the one `state` the caller reports from, so a stop made by migration
-/// is still visible after a failure.
-fn after_publication<S, T, U, E>(
-    state: &mut S,
-    publish: impl FnOnce(&mut S) -> Result<T, E>,
-    migrate: impl FnOnce(&mut S) -> Result<U, E>,
-) -> Result<(T, U), E> {
-    let published = publish(state)?;
-    let migrated = migrate(state)?;
-    Ok((published, migrated))
-}
-
 #[cfg(test)]
-mod publication_migration_tests {
-    #[test]
-    fn publication_failure_does_not_start_store_migration() {
-        let mut migration_started = false;
-        let result = super::after_publication::<bool, (), (), &str>(
-            &mut migration_started,
-            |_| Err("publication failed"),
-            |started| {
-                *started = true;
-                Ok(())
-            },
-        );
-        assert_eq!(result, Err("publication failed"));
-        assert!(!migration_started);
-    }
-}
+mod publication_migration_tests;
 
 fn supports_hooks(batch: &Targets) -> bool {
     batch.harnesses.iter().any(|target| {
@@ -1360,6 +1369,7 @@ fn preflight_install(
     context: &InstallContext<'_>,
     smoke: &SystemSmoke,
 ) -> Result<PreparedInstall, Refused> {
+    preflight_destination_stores(destination.state.as_path())?;
     let Batches {
         targets: mut batches,
         findings: skipped,
@@ -1564,8 +1574,9 @@ fn apply_install(
     reporter.home = Some(home.clone());
     let mut migrated = Vec::new();
     let result: Result<_, Refused> = (|| {
-        let (mut combined, applied) = after_publication(
+        let (mut combined, applied) = publication::preflight_before_publication(
             &mut reporter,
+            |_| preflight_destination_stores(environment.roots.state.as_path()),
             |reporter| {
                 let mut combined = InstallOutcome {
                     actions: Vec::new(),
@@ -2172,7 +2183,9 @@ pub(super) fn run_sync(
                         Outcome::Invalid,
                         "SYNC_ADOPT",
                         &message,
-                        "resolve the reported adopt error and rerun `provenant accounts sync --adopt <account>`",
+                        provenant_records::command_result::NextStep::condition(
+                            "resolve the reported adopt error and rerun `provenant accounts sync --adopt <account>`",
+                        ),
                         globals,
                     );
                 }
@@ -2192,7 +2205,9 @@ pub(super) fn run_sync(
                     Outcome::Error,
                     "SYNC_PRUNE",
                     &message,
-                    "resolve the reported prune error and rerun `provenant accounts sync`",
+                    provenant_records::command_result::NextStep::condition(
+                        "resolve the reported prune error and rerun `provenant accounts sync`",
+                    ),
                     globals,
                 );
             }
@@ -2213,7 +2228,9 @@ pub(super) fn run_sync(
             Outcome::Invalid,
             "SYNC_RECEIPT",
             "No install receipt; run install first",
-            "run `provenant install` first, then rerun `provenant accounts sync`",
+            provenant_records::command_result::NextStep::condition(
+                "run `provenant install` first, then rerun `provenant accounts sync`",
+            ),
             globals,
         ),
         Err(refused) => refused.emit("accounts sync", globals),
@@ -2396,43 +2413,8 @@ fn verify_installed_smoke_argv(
 }
 
 #[cfg(test)]
-mod verify_child_argv_tests {
-    use super::verify_installed_smoke_argv;
-    use provenant_cli::{CommonArgs, Upgrade};
-    use std::path::{Path, PathBuf};
-
-    #[test]
-    fn verification_child_receives_the_verify_host_flag() {
-        let args = Upgrade {
-            common: CommonArgs::default(),
-            yes: false,
-            from_source: None,
-            hosts: String::new(),
-            keep: false,
-            verify: true,
-            verify_only: true,
-            dry_run: false,
-            host: Some("remote".to_owned()),
-            route: None,
-            set: Vec::new(),
-        };
-        let argv = verify_installed_smoke_argv(
-            PathBuf::from("/bin/provenant"),
-            Path::new("/state"),
-            None,
-            &args,
-            180,
-        );
-        let captured: Vec<_> = argv.iter().map(|arg| arg.to_string_lossy()).collect();
-        assert!(
-            captured
-                .windows(2)
-                .any(|pair| pair == ["--verify-host", "remote"])
-        );
-        assert!(captured.windows(2).any(|pair| pair == ["--timeout", "180"]));
-        assert!(!captured.iter().any(|arg| arg == "--host"));
-    }
-}
+#[path = "install/verify_child_argv_tests.rs"]
+mod verify_child_argv_tests;
 
 /// The installed binary's own verify phase. It never installs or downloads;
 /// it reports the version that actually ran verification.
@@ -2483,7 +2465,9 @@ fn run_verify_only(
                 Outcome::Error,
                 &code,
                 &message,
-                "resolve the reported smoke cause, then rerun `provenant upgrade --verify`",
+                provenant_records::command_result::NextStep::condition(
+                    "resolve the reported smoke cause, then rerun `provenant upgrade --verify`",
+                ),
                 globals,
             )
         }
@@ -2542,7 +2526,10 @@ fn retain_smoke(project: &Path, graph: &str, keep: bool) -> Result<(), String> {
             provenant_records::warning::detected_source(SMOKE_GRAPH_RETAINED),
         )
         .subject(graph.to_owned())
-        .repair(format!("provenant retire graph:{graph}")),
+        .next_step(provenant_records::command_result::NextStep::from_command(
+            &format!("provenant retire graph:{graph}"),
+            "",
+        )),
     );
     Ok(())
 }
@@ -2696,7 +2683,9 @@ fn failed_upgrade_result(hosts: Vec<HostUpgrade>) -> CommandResult<serde_json::V
         "UPGRADE_FAILED",
         message,
         None,
-        "run `provenant upgrade --verify --json` for the full per-host detail, resolve the failing host, then rerun `provenant upgrade`",
+        vec![provenant_records::command_result::NextStep::condition(
+            "run `provenant upgrade --verify --json` for the full per-host detail, resolve the failing host, then rerun `provenant upgrade`",
+        )],
     ));
     result
 }
@@ -2828,7 +2817,9 @@ pub(super) fn run_upgrade(
                     Outcome::Error,
                     "UPGRADE_VERIFY",
                     &error,
-                    "configure a valid verify runner, then rerun `provenant upgrade --dry-run`",
+                    provenant_records::command_result::NextStep::condition(
+                        "configure a valid verify runner, then rerun `provenant upgrade --dry-run`",
+                    ),
                     globals,
                 );
             }
@@ -2864,7 +2855,9 @@ pub(super) fn run_upgrade(
                 Outcome::Error,
                 "UPGRADE_VERIFY",
                 &error,
-                "fix the reported smoke preview failure, then rerun `provenant upgrade --dry-run`",
+                provenant_records::command_result::NextStep::condition(
+                    "fix the reported smoke preview failure, then rerun `provenant upgrade --dry-run`",
+                ),
                 globals,
             ),
         };
@@ -2877,7 +2870,9 @@ pub(super) fn run_upgrade(
                 Outcome::Invalid,
                 "UPGRADE_RECEIPT",
                 "No install receipt; run install first",
-                "run `provenant install` first, then rerun `provenant upgrade`",
+                provenant_records::command_result::NextStep::condition(
+                    "run `provenant install` first, then rerun `provenant upgrade`",
+                ),
                 globals,
             );
         }
@@ -3124,7 +3119,9 @@ pub(super) fn run_upgrade(
             Outcome::Error,
             "UPGRADE_FAILED",
             &message,
-            "inspect the reported failure, resolve it, then rerun `provenant upgrade`",
+            provenant_records::command_result::NextStep::condition(
+                "inspect the reported failure, resolve it, then rerun `provenant upgrade`",
+            ),
             globals,
         ),
         Ok(mut hosts) => {
@@ -3208,7 +3205,9 @@ pub(super) fn run_uninstall(args: cli::Uninstall, globals: &cli::Globals) -> u8 
                 Outcome::Error,
                 "WAIT_BUDGET",
                 &error,
-                "wait for the running operation to release its lease, then rerun `provenant uninstall`",
+                provenant_records::command_result::NextStep::condition(
+                    "wait for the running operation to release its lease, then rerun `provenant uninstall`",
+                ),
                 globals,
             );
         }

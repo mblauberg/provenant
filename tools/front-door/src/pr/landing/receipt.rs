@@ -1,6 +1,7 @@
 use super::{LandingError, model::*};
 use provenant_os::fs::{Directory, PublishMode as FsPublishMode};
 use sha2::{Digest, Sha256};
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -385,6 +386,110 @@ fn retired_layer(layer: serde_json::Value, legacy: bool) -> serde_json::Value {
 /// Convert the old nested policy provenance while holding the publication lock.
 /// Validate the complete record before publishing it so interrupted landings
 /// are never replaced by a record the production reader cannot resume.
+fn rewrite_pending(bytes: &[u8]) -> Result<Option<Vec<u8>>, LandingError> {
+    let mut value: serde_json::Value =
+        provenant_records::decode(bytes, provenant_records::Limits::default())
+            .map_err(|error| failed("decode pending record", error))?;
+    let legacy = nested_layers(&value)
+        .iter()
+        .any(|layer| LEGACY_ONLY_LAYERS.contains(layer));
+    let mut rewritten = false;
+    for pointer in ["/policy", "/settled/record/policy"] {
+        let Some(policy) = value.pointer_mut(pointer) else {
+            continue;
+        };
+        for map in ["fields", "budget_rate_micros_per_minute"] {
+            let Some(fields) = policy
+                .get_mut(map)
+                .and_then(serde_json::Value::as_object_mut)
+            else {
+                continue;
+            };
+            for field in fields.values_mut() {
+                let Some(object) = field.as_object_mut() else {
+                    continue;
+                };
+                if object.contains_key("layer") {
+                    continue;
+                }
+                let Some(source) = object.remove("source") else {
+                    continue;
+                };
+                let source = source
+                    .as_object()
+                    .ok_or_else(|| LandingError::Failed("invalid pending policy source".into()))?;
+                let layer = source
+                    .get("layer")
+                    .cloned()
+                    .ok_or_else(|| LandingError::Failed("missing pending policy layer".into()))?;
+                let key = source
+                    .get("key")
+                    .and_then(serde_json::Value::as_str)
+                    .ok_or_else(|| LandingError::Failed("missing pending policy key".into()))?;
+                let origin = match source.get("path").filter(|path| !path.is_null()) {
+                    Some(path) => format!(
+                        "{}#{key}",
+                        path.as_str()
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| path.to_string())
+                    ),
+                    None => key.to_owned(),
+                };
+                object.insert("layer".into(), retired_layer(layer, legacy));
+                object.insert("origin".into(), origin.into());
+                rewritten = true;
+            }
+        }
+    }
+    let _: PendingAttempt = serde_json::from_value(value.clone())
+        .map_err(|error| failed("validate pending record", error))?;
+    if rewritten {
+        let bytes = serde_json::to_vec_pretty(&value)
+            .map_err(|error| failed("encode pending record", error))?;
+        Ok(Some(bytes))
+    } else {
+        Ok(None)
+    }
+}
+
+pub(crate) fn preflight_pending(state: &Path) -> Result<(), LandingError> {
+    let path = pending_dir(state);
+    let entries = match std::fs::read_dir(&path) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(failed("read pending directory", error)),
+    };
+    let landing = path
+        .parent()
+        .ok_or_else(|| failed("locate landing state directory", "missing parent"))?;
+    let landing_directory = Directory::open_anchor(landing)
+        .map_err(|error| failed("open landing state directory", error))?;
+    landing_directory
+        .probe_lock_openable(OsStr::new("publication.lock"))
+        .map_err(|error| failed("open landing publication lock", error))?;
+    landing_directory
+        .probe_writable()
+        .map_err(|error| failed("probe landing state directory", error))?;
+    for entry in entries {
+        let path = entry
+            .map_err(|error| failed("read pending entry", error))?
+            .path();
+        if path.extension().is_none_or(|ext| ext != "json") {
+            continue;
+        }
+        let bytes = std::fs::read(&path).map_err(|error| failed("read pending record", error))?;
+        if rewrite_pending(&bytes)?.is_some() {
+            let parent = path
+                .parent()
+                .ok_or_else(|| failed("locate pending record directory", "missing parent"))?;
+            Directory::open_anchor(parent)
+                .and_then(|directory| directory.probe_writable())
+                .map_err(|error| failed("probe pending record directory", error))?;
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn migrate_pending(state: &Path) -> Result<Vec<String>, LandingError> {
     let path = pending_dir(state);
     let entries = match std::fs::read_dir(&path) {
@@ -402,64 +507,7 @@ pub(crate) fn migrate_pending(state: &Path) -> Result<Vec<String>, LandingError>
             continue;
         }
         let bytes = std::fs::read(&path).map_err(|error| failed("read pending record", error))?;
-        let mut value: serde_json::Value =
-            provenant_records::decode(bytes.as_slice(), provenant_records::Limits::default())
-                .map_err(|error| failed("decode pending record", error))?;
-        let legacy = nested_layers(&value)
-            .iter()
-            .any(|layer| LEGACY_ONLY_LAYERS.contains(layer));
-        let mut rewritten = false;
-        for pointer in ["/policy", "/settled/record/policy"] {
-            let Some(policy) = value.pointer_mut(pointer) else {
-                continue;
-            };
-            for map in ["fields", "budget_rate_micros_per_minute"] {
-                let Some(fields) = policy
-                    .get_mut(map)
-                    .and_then(serde_json::Value::as_object_mut)
-                else {
-                    continue;
-                };
-                for field in fields.values_mut() {
-                    let Some(object) = field.as_object_mut() else {
-                        continue;
-                    };
-                    if object.contains_key("layer") {
-                        continue;
-                    }
-                    let Some(source) = object.remove("source") else {
-                        continue;
-                    };
-                    let source = source.as_object().ok_or_else(|| {
-                        LandingError::Failed("invalid pending policy source".into())
-                    })?;
-                    let layer = source.get("layer").cloned().ok_or_else(|| {
-                        LandingError::Failed("missing pending policy layer".into())
-                    })?;
-                    let key = source
-                        .get("key")
-                        .and_then(serde_json::Value::as_str)
-                        .ok_or_else(|| LandingError::Failed("missing pending policy key".into()))?;
-                    let origin = match source.get("path").filter(|path| !path.is_null()) {
-                        Some(path) => format!(
-                            "{}#{key}",
-                            path.as_str()
-                                .map(str::to_owned)
-                                .unwrap_or_else(|| path.to_string())
-                        ),
-                        None => key.to_owned(),
-                    };
-                    object.insert("layer".into(), retired_layer(layer, legacy));
-                    object.insert("origin".into(), origin.into());
-                    rewritten = true;
-                }
-            }
-        }
-        let _: PendingAttempt = serde_json::from_value(value.clone())
-            .map_err(|error| failed("validate pending record", error))?;
-        if rewritten {
-            let bytes = serde_json::to_vec_pretty(&value)
-                .map_err(|error| failed("encode pending record", error))?;
+        if let Some(bytes) = rewrite_pending(&bytes)? {
             write_publication(&path, &bytes)?;
             changed.push(path.display().to_string());
         }
@@ -495,6 +543,21 @@ pub(crate) mod tests {
         reason = "used only by #[test] functions, which the worktrees driver compiles out"
     )]
     use std::collections::BTreeMap;
+
+    #[test]
+    fn pending_migration_preflight_refuses_a_nonregular_publication_lock() {
+        let root = tempfile::tempdir().unwrap();
+        let landing = root.path().join("landing");
+        std::fs::create_dir_all(landing.join("pending")).unwrap();
+        std::fs::write(landing.join("pending").join("pending.json"), b"record").unwrap();
+        std::fs::create_dir(landing.join("publication.lock")).unwrap();
+
+        let result = preflight_pending(root.path());
+
+        assert!(result.is_err(), "nonregular landing lock passed preflight");
+        assert!(landing.join("pending/pending.json").exists());
+        assert!(landing.join("publication.lock").is_dir());
+    }
 
     pub(crate) fn candidate(commit: &str) -> Candidate {
         LandingFixture::candidate(commit)

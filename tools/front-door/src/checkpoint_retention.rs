@@ -7,6 +7,71 @@ use std::{
     path::{Path, PathBuf},
 };
 
+struct RunGraphReferences<'a> {
+    store: Option<provenant_run::RunStore>,
+    request: provenant_run::Request<'a>,
+    unproven: bool,
+}
+
+impl<'a> RunGraphReferences<'a> {
+    fn open(
+        state: &StateRoot,
+        project: ProjectId,
+        cancel: &'a provenant_core::CancelToken,
+        clock: &'a dyn Clock,
+    ) -> Result<Self, String> {
+        let request = provenant_run::Request { clock, cancel };
+        let context = provenant_run::ExecutionContext {
+            state_root: state.clone(),
+            project_id: project,
+            actor_id: provenant_core::ActorId::from_bytes([0; 16]),
+            read_prompts: false,
+        };
+        let store = provenant_run::RunStore::open_disk_read_only(&context, &request)
+            .map_err(|error| error.to_string())?;
+        // Without a run database, retained attempt records are the only
+        // evidence left; any of them withholds proof that no graph is used.
+        let unproven = store.is_none() && has_unproven_attempt_records(state.as_path());
+        Ok(Self {
+            store,
+            request,
+            unproven,
+        })
+    }
+}
+
+fn has_unproven_attempt_records(state: &Path) -> bool {
+    match std::fs::read_dir(state.join("attempts")) {
+        Ok(mut entries) => entries.next().is_some(),
+        Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+    }
+}
+
+impl provenant_fabric_runtime::graph::GraphAttemptReferenceProof for RunGraphReferences<'_> {
+    fn validate_unresolved(&self) -> Result<(), String> {
+        if let Some(store) = &self.store {
+            // Audit unresolved index/record identities across projects once
+            // per collection pass. Candidate lookups below remain fresh per
+            // graph while locked, so liveness decisions are not cached.
+            store
+                .validate_unresolved_graph_references(&self.request)
+                .map_err(|error| error.to_string())?;
+        }
+        Ok(())
+    }
+
+    fn has_live_or_unresolved_attempt(&self, graph: &str) -> Result<bool, String> {
+        if self.unproven {
+            return Ok(true);
+        }
+        self.store.as_ref().map_or(Ok(false), |store| {
+            store
+                .graph_has_live_or_unresolved_attempt(graph, &self.request)
+                .map_err(|error| error.to_string())
+        })
+    }
+}
+
 pub(crate) struct MeasureReport {
     pub observation: ByteObservation,
     pub interrupted_at: Option<PathBuf>,
@@ -313,10 +378,12 @@ pub(crate) fn collect(
             cancel: control.cancel.clone(),
             keep_going: control.keep_going,
         };
+        let references = RunGraphReferences::open(state, project, &control.cancel, clock)?;
         let collected = provenant_fabric_runtime::graph::FileJournal::collect_terminal(
             state,
             project,
             before_ns,
+            &references,
             &project_control,
             clock,
         )
@@ -410,6 +477,219 @@ fn open_optional(parent: &Directory, name: &OsStr) -> Result<Option<Directory>, 
 mod tests {
     use super::*;
     use std::cell::Cell;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn fixture_state() -> (tempfile::TempDir, StateRoot) {
+        let temporary = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(temporary.path()).unwrap();
+        let inputs = provenant_test_support::root_inputs(&base).unwrap();
+        let root = StateRoot::resolve(&inputs, &provenant_os::fs::SystemPathResolver).unwrap();
+        std::fs::create_dir_all(root.as_path()).unwrap();
+        std::fs::set_permissions(root.as_path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        (temporary, root)
+    }
+
+    fn old_checkpoint(root: &StateRoot, project: ProjectId, graph: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = root
+            .as_path()
+            .join("fabric/graphs")
+            .join(project.to_string());
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path = directory.join(format!("graph-{graph}.json"));
+        std::fs::write(&path, b"not a checkpoint").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1);
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(old))
+            .unwrap();
+        path
+    }
+
+    fn seed_run_attempt(
+        root: &StateRoot,
+        project: ProjectId,
+        graph: &str,
+        seed: u8,
+        clock: &dyn Clock,
+        cancel: &provenant_core::CancelToken,
+    ) -> provenant_run::AttemptRecord {
+        use provenant_core::{ActorId, AttemptId, OperationId, WallTime};
+        let context = provenant_run::ExecutionContext {
+            state_root: root.clone(),
+            project_id: project,
+            actor_id: ActorId::from_bytes([0; 16]),
+            read_prompts: false,
+        };
+        let request = provenant_run::Request { clock, cancel };
+        let store = provenant_run::RunStore::open(&context, &request).unwrap();
+        let prompt = "graph retention proof";
+        store
+            .create(
+                &provenant_run::PreparedRun {
+                    attempt_id: AttemptId::from_bytes([seed; 16]),
+                    operation_id: OperationId::parse(&format!("graph-retention-{seed}")).unwrap(),
+                    created_at: WallTime::from_micros(i64::from(seed) + 1).unwrap(),
+                    prompt: prompt.into(),
+                    request: serde_json::from_value(serde_json::json!({
+                        "schema_version": 1,
+                        "parent": null,
+                        "task": {
+                            "context": {"graph_id": graph, "node_id": "node", "attempt": 1},
+                            "prompt_digest": provenant_records::CanonicalV1::file_digest(prompt.as_bytes()),
+                            "route": {"kind": "model", "provider": "fixture", "model": "fixture/model"},
+                            "authority_digest": provenant_core::Digest::from_bytes([seed; 32]),
+                            "provider_timeout_seconds": 20,
+                            "delivery_id": null
+                        }
+                    })).unwrap(),
+                },
+                &request,
+            )
+            .unwrap()
+    }
+
+    fn make_custody_pending(
+        root: &StateRoot,
+        mut record: provenant_run::AttemptRecord,
+        clock: &dyn Clock,
+    ) {
+        let reason = "terminal custody remains pending";
+        record.state = provenant_run::AttemptState::Terminal {
+            extra: Default::default(),
+            cause: None,
+            terminal_note: None,
+            stop: None,
+            outcome: provenant_run::Outcome::Lost,
+            exit_code: None,
+            finished_at: clock.wall_now().unwrap(),
+            reason: Some(reason.into()),
+        };
+        record.terminal_basis = Some(provenant_run::TerminalBasis::Lost {
+            reason: reason.into(),
+        });
+        record.custody_pending = Some(true);
+        let bytes = provenant_records::CanonicalV1::bytes(&record)
+            .unwrap()
+            .as_bytes()
+            .to_vec();
+        let database = rusqlite::Connection::open(root.as_path().join("run.sqlite3")).unwrap();
+        database
+            .execute(
+                "UPDATE attempts SET terminal=1,record=?1 WHERE id=?2",
+                rusqlite::params![bytes, record.attempt_id.to_string()],
+            )
+            .unwrap();
+    }
+
+    fn collect_fixture_graph(
+        root: &StateRoot,
+        project: ProjectId,
+        references: &dyn provenant_fabric_runtime::graph::GraphAttemptReferenceProof,
+        clock: &dyn Clock,
+        cancel: &provenant_core::CancelToken,
+    ) -> provenant_fabric_runtime::graph::GraphCollectionReport {
+        provenant_fabric_runtime::graph::FileJournal::collect_terminal(
+            root,
+            project,
+            i128::MAX,
+            references,
+            &SweepControl {
+                cancel: cancel.clone(),
+                ..Default::default()
+            },
+            clock,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn unreadable_attempt_inventory_withholds_the_absence_proof() {
+        let temporary = tempfile::tempdir().unwrap();
+        assert!(!has_unproven_attempt_records(temporary.path()));
+        std::fs::write(temporary.path().join("attempts"), b"not a directory").unwrap();
+        assert!(has_unproven_attempt_records(temporary.path()));
+    }
+
+    #[test]
+    fn run_store_proof_retains_live_and_custody_pending_graphs() {
+        let project = ProjectId::from_bytes([31; 16]);
+        for (seed, graph, custody_pending) in
+            [(31, "g-live", false), (32, "g-custody-pending", true)]
+        {
+            let (_temporary, root) = fixture_state();
+            let checkpoint = old_checkpoint(&root, project, graph);
+            let clock = provenant_os::clock::SystemClock::new();
+            let cancel = provenant_core::CancelToken::new();
+            let record = seed_run_attempt(&root, project, graph, seed, &clock, &cancel);
+            if custody_pending {
+                make_custody_pending(&root, record, &clock);
+            }
+            let references = RunGraphReferences::open(&root, project, &cancel, &clock).unwrap();
+            let report = collect_fixture_graph(&root, project, &references, &clock, &cancel);
+            assert_eq!(report.removed, 0, "{graph}");
+            assert!(checkpoint.exists(), "{graph} must remain referenced");
+        }
+    }
+
+    #[test]
+    fn run_store_missing_with_attempt_records_keeps_graph_unproven() {
+        let (_temporary, root) = fixture_state();
+        let project = ProjectId::from_bytes([33; 16]);
+        let checkpoint = old_checkpoint(&root, project, "g-unproven");
+        std::fs::create_dir_all(
+            root.as_path()
+                .join("attempts/0123456789abcdef0123456789abcdef"),
+        )
+        .unwrap();
+        let clock = provenant_os::clock::SystemClock::new();
+        let cancel = provenant_core::CancelToken::new();
+        let references = RunGraphReferences::open(&root, project, &cancel, &clock).unwrap();
+        let report = collect_fixture_graph(&root, project, &references, &clock, &cancel);
+        assert_eq!(report.removed, 0);
+        assert!(checkpoint.exists(), "an unproven attempt keeps the graph");
+    }
+
+    #[test]
+    fn run_store_proof_refuses_a_mismatched_attempt_index() {
+        let (_temporary, root) = fixture_state();
+        let project = ProjectId::from_bytes([34; 16]);
+        let checkpoint = old_checkpoint(&root, project, "g-indexed");
+        let clock = provenant_os::clock::SystemClock::new();
+        let cancel = provenant_core::CancelToken::new();
+        let record = seed_run_attempt(&root, project, "g-indexed", 34, &clock, &cancel);
+        let database = rusqlite::Connection::open(root.as_path().join("run.sqlite3")).unwrap();
+        database
+            .execute(
+                "UPDATE attempts SET graph=?1 WHERE id=?2",
+                rusqlite::params!["g-other", record.attempt_id.to_string()],
+            )
+            .unwrap();
+        drop(database);
+        let references = RunGraphReferences::open(&root, project, &cancel, &clock).unwrap();
+        let error = provenant_fabric_runtime::graph::FileJournal::collect_terminal(
+            &root,
+            project,
+            i128::MAX,
+            &references,
+            &SweepControl {
+                cancel: cancel.clone(),
+                ..Default::default()
+            },
+            &clock,
+        )
+        .err()
+        .expect("a mismatched index cannot prove graph collection safe");
+        assert!(
+            error.to_string().contains("attempt index identity"),
+            "{error}"
+        );
+        assert!(checkpoint.exists(), "the referenced graph remains");
+    }
 
     #[test]
     fn measurement_walk_resumes_at_the_unread_entry() {

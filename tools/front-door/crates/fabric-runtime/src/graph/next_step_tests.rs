@@ -12,6 +12,7 @@ struct Owner {
     routes: Vec<GraphRoute>,
     prompts: Vec<String>,
     worktrees: Vec<Option<String>>,
+    continuations: Vec<Option<provenant_records::Continuation>>,
     facts: Option<DepletionFacts>,
     spawn_custody_released: Option<bool>,
     on_stop_defaults: provenant_records::OnStop,
@@ -59,11 +60,12 @@ impl AttemptOwner for Owner {
         route: &GraphRoute,
         _access: AccessMode,
         worktree: Option<&str>,
-        _replay: Replay<'_>,
+        replay: Replay<'_>,
     ) -> Result<AttemptObservation, Self::Error> {
         self.routes.push(route.clone());
         self.prompts.push(node.prompt.to_owned());
         self.worktrees.push(worktree.map(str::to_owned));
+        self.continuations.push(replay.continuation);
         Ok(self
             .observations
             .pop_front()
@@ -474,8 +476,8 @@ fn a_transient_stop_retries_once_on_its_route_then_takes_a_new_route() {
 // Spec: docs/specs/run.md#what-follows-a-stop
 #[test]
 fn transport_and_store_stops_follow_their_rows_through_the_graph() {
-    let fresh = NextStep::SameRoute {
-        continuation: provenant_records::Continuation::Fresh,
+    let resume = NextStep::SameRoute {
+        continuation: provenant_records::Continuation::Resume,
     };
     let stopped = |reference: &str, cause| {
         terminal(
@@ -503,8 +505,38 @@ fn transport_and_store_stops_follow_their_rows_through_the_graph() {
         assert_eq!(adapters(&owner), ["first", "first", "second"], "{access}");
         assert_eq!(
             restarts(&run.checkpoint),
-            [(transport, fresh), (transport, NextStep::NewRoute)],
+            [(transport, resume), (transport, NextStep::NewRoute)],
             "{access}"
+        );
+        assert_eq!(
+            owner.continuations,
+            [
+                None,
+                Some(provenant_records::Continuation::Resume),
+                Some(provenant_records::Continuation::Fresh),
+            ],
+            "{access}"
+        );
+        let node_id = run.checkpoint.nodes[0].id.as_str();
+        let mut only_resume = run.checkpoint.clone();
+        only_resume.expansions.retain(|expansion| {
+            expansion
+                .patch
+                .as_ref()
+                .and_then(|patch| patch.restart.as_ref())
+                .is_none_or(|restart| {
+                    restart.step.continuation() == Some(provenant_records::Continuation::Resume)
+                })
+        });
+        assert_eq!(
+            super::restart_continuation(&only_resume, node_id, 2),
+            Some(provenant_records::Continuation::Resume),
+            "the recorded restart authorizes its immediate successor"
+        );
+        assert_eq!(
+            super::restart_continuation(&only_resume, node_id, 3),
+            None,
+            "a later attempt must not inherit the stale Resume"
         );
         if access == "worktree_write" {
             assert_eq!(owner.worktrees[0], owner.worktrees[1]);
@@ -543,13 +575,13 @@ fn transport_and_store_stops_follow_their_rows_through_the_graph() {
 }
 
 /// The retry of a dropped connection does not depend on a second route: the
-/// only route of a writer or a reader gets its one fresh attempt, and a second
+/// only route of a writer or a reader gets its one same-session attempt, and a second
 /// drop, with nowhere else to go, goes to the chair rather than a third try.
 // Spec: docs/specs/run.md#what-follows-a-stop
 #[test]
 fn a_dropped_connection_on_the_only_route_is_retried_once_for_writers_and_readers() {
-    let fresh = NextStep::SameRoute {
-        continuation: provenant_records::Continuation::Fresh,
+    let resume = NextStep::SameRoute {
+        continuation: provenant_records::Continuation::Resume,
     };
     let dropped = |reference: &str| {
         terminal(
@@ -571,7 +603,12 @@ fn a_dropped_connection_on_the_only_route_is_retried_once_for_writers_and_reader
         assert_eq!(adapters(&owner), ["first", "first"], "{access}");
         assert_eq!(
             restarts(&run.checkpoint),
-            [(StopCause::ProviderTransport, fresh)],
+            [(StopCause::ProviderTransport, resume)],
+            "{access}"
+        );
+        assert_eq!(
+            owner.continuations,
+            [None, Some(provenant_records::Continuation::Resume)],
             "{access}"
         );
 

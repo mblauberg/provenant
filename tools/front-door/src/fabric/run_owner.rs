@@ -820,7 +820,7 @@ fn run_kind_next(kind: provenant_run::ErrorKind) -> &'static str {
         | E::DuplicatePacingProfile => {
             "supply the missing lane, parent or account context and retry"
         }
-        E::ForgeQuota => "wait for the forge quota reset named in the refusal, then retry",
+        E::ForgeQuotaExhausted => "wait for the forge quota reset named in the refusal, then retry",
         E::Contention | E::Processes | E::MemoryFloor | E::StaleReadiness | E::HostClock => {
             "wait for the named host resource observation to settle, then retry"
         }
@@ -1795,7 +1795,7 @@ impl BinaryRunOwner<'_> {
                     provenant_records::warning::REFUSAL_NOTICE_UNDELIVERED,
                     "refusal notice could not be delivered; inspect the chair binding and notice configuration",
                  provenant_records::warning::detected_source(provenant_records::warning::REFUSAL_NOTICE_UNDELIVERED))
-                .repair("run `provenant reconcile`"),
+                .next_step(provenant_records::command_result::NextStep::condition("run `provenant reconcile`")),
             );
         }
         let (admitted, started) = submission?;

@@ -980,7 +980,7 @@ fn prepare(
             .any(|name| key == *name)
         });
     }
-    input.provenant.environment(
+    input.provenant.git_environment(
         scratch,
         &mut env,
         &mut setup,
@@ -1293,6 +1293,18 @@ fn rate_limited(text: Option<String>, fallback: &str) -> E {
     }
 }
 
+/// Whether a result message names a login failure, using the adapter's one
+/// declared auth-marker table (the same table stderr classification reads).
+fn names_login(text: &str) -> bool {
+    let text = text.to_ascii_lowercase();
+    provenant_records::AdapterSpec::get("claude").is_some_and(|spec| {
+        spec.login
+            .auth_markers
+            .iter()
+            .any(|marker| text.contains(marker))
+    })
+}
+
 fn decode(bytes: &[u8]) -> Result<Vec<E>, ProviderError> {
     let event = wire::<Event>(bytes).map_err(|error| {
         // Startup failures can use a result shape without session metadata.
@@ -1484,6 +1496,11 @@ fn decode(bytes: &[u8]) -> Result<Vec<E>, ProviderError> {
                         result.filter(|message| !message.is_empty()),
                         "provider rate limited (HTTP 429)",
                     ));
+                } else if result.as_deref().is_some_and(names_login) {
+                    // An error result that names a login failure is the
+                    // provider's auth cause even without an HTTP status: it
+                    // must not block settlement as a generic error.
+                    events.push(E::AuthRequired);
                 } else {
                     if let Some(result) = result.filter(|message| !message.is_empty()) {
                         events.push(E::Text(result));

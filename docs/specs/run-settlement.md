@@ -95,7 +95,7 @@ and review source checkout therefore remain available through import and reconci
 
 A result or handoff a lane leaves group- or other-readable in Provenant's private attempt
 directory is a recoverable condition, not a settlement refusal. Settlement's read of a
-provider-written settlement input — `result.md`, the `handoff.json` snapshot, and the progress
+provider-written settlement input — `result.md`, the `declaration.json` snapshot, and the progress
 handoff under `provider-state` — tightens that regular, single-link, owned file through its open
 descriptor, warns with the path and the old mode, and continues. The class lives on
 `AttemptFile` (`PROVIDER_SETTLEMENT_INPUTS`), so a new provider-written input is covered by
@@ -262,7 +262,8 @@ event stating success and outranks a clean exit, `weak` requires the provider's 
 `absent` (raw command output) accepts a clean exit. A complete read-only answer can
 succeed without a handoff. A valid complete handoff before a host token-budget stop also succeeds
 when no unfinished-work signal remains, retaining the typed host stop and releasing dependants. A
-writer with non-exempt uncommitted work does not deliver it.
+writer with non-exempt uncommitted work does not deliver it, whether or not it also committed:
+a commit does not clean the tree.
 - Why: a crash, truncation or wrong identity must not read as success.
 
 A declared stop or a model writer with no accepted declaration makes an otherwise successful
@@ -313,7 +314,7 @@ back at once as `declaration field <field>: <error>`, so the lane can fix it and
 carries a sequence and a `request_id`: replaying the same id with the same bytes returns the original
 receipt, while the same id with different bytes is a conflict. Declarations close at settlement and
 the last accepted declaration wins; rejected submissions are journalled but never displace an
-accepted one. Prose, fenced blocks and an assistant-written `handoff.json` are never read: none can
+accepted one. Prose, fenced blocks and an assistant-written `declaration.json` are never read: none can
 settle a lane or change its sealed snapshot. This replaces the prior output-fence parsing and ordering
 tolerances: when no declaration is accepted, output prose is not a fallback result (#4020).
 - Why: one command and one journal give the host a single auditable declaration channel instead of
@@ -321,31 +322,31 @@ tolerances: when no declaration is accepted, output prose is not a fallback resu
 - Owner: `crates/cli/src/declaration.rs`, `crates/run/src/declaration.rs`,
   `crates/records/src/handoff.rs`
 
-The `<attempt>/handoff.json` snapshot slot is owned by settlement, not the lane. Settlement seals a
+The `<attempt>/declaration.json` snapshot slot is owned by settlement, not the lane. Settlement seals a
 `HandoffResult` envelope from the last accepted declaration in `<attempt>/declarations.jsonl`; the
 envelope shape and its journal provenance are the proof, so there is no separate tag and no window in
 which a snapshot exists without it. Bytes found in the
 slot at capture that do not decode as that envelope were written by the provider, including files
 left by older launches whose scratch lived under the attempt directory. Settlement keeps those bytes as
-`handoff.provider-written.json`, warns that the file was provider-written, clears the slot and seals
+`declaration.provider-written.json`, warns that the file was provider-written, clears the slot and seals
 the envelope from the journal: a lane with an accepted declaration still settles rather than retrying
 forever (#3844).
 Only a `HandoffResult` envelope is settlement's snapshot. Before #3078 the slot held a bare
 `Handoff` (or `Option<Handoff>`), which is foreign evidence with no compatibility path: an attempt
 sealed by that build is reconciled by moving its bare snapshot aside as
-`handoff.provider-written.json` and settling from its declaration journal, never by reading it as a
+`declaration.provider-written.json` and settling from its declaration journal, never by reading it as a
 sealed handoff. Bytes that were read but do not decode as an envelope after settlement settle
 `handoff_malformed` with the typed diagnostic and keep the raw file, instead of retrying an
 unchanging decode. An entry in the slot that cannot be read safely — an oversize file, a symlink, a
 hard link, a directory or another unsafe entry type — was left by a provider that is gone at
 settlement. Capture renames it aside by name without following or reading it, under
-`handoff.provider-written.json` (or the declared `handoff.provider-written.unsafe` when the entry
+`declaration.provider-written.json` (or the declared `declaration.provider-written.unsafe` when the entry
 is not a regular file), warns that it was provider-written, and seals the envelope from the journal. When the preferred evidence name is occupied by a directory, symlink or other non-regular
 entry, capture moves the slot entry to the declared unsafe name instead; only when both declared
 destinations are unusable does capture fail with the typed error. A transient storage IO failure on
 a safe entry is not an unsafe class: it
 keeps its typed, retriable cause and does not settle. The launch prompt tells the lane that the
-harness writes the attempt's own records, including the sealed `handoff.json`, while its result is
+harness writes the attempt's own records, including the sealed `declaration.json`, while its result is
 declared with `provenant declare` into `declarations.jsonl`. Provider scratch and
 `$TMPDIR` live in the sibling scratch root; settlement still validates ownership of its snapshot slot.
 - Why: a lane can discover supervisor records from its scratch and write a bare handoff object that
@@ -355,7 +356,12 @@ declared with `provenant declare` into `declarations.jsonl`. Provider scratch an
   left it cannot clear it.
 - Owner: `crates/run/src/completion.rs`, `crates/run/src/artifacts.rs`, `crates/run/src/launch.rs`
 
-`crates/records/src/handoff.rs` owns the fields, decoding and bounds. A valid JSON object keeps
+`crates/records/src/handoff.rs` owns the fields, decoding and bounds. A declaration that omits
+`schema_version`, `note`, `remaining`, `decisions` or `verify` is accepted: the host defaults the
+version to 2, the note to one derived from the status and the lists to empty, and records one
+`HANDOFF_PARSE_NOTICE` advisory naming the defaulted fields. `status` is never defaulted, because it
+is the lane's own intent, and a field that is present but invalid still drops the declaration. A
+valid JSON object keeps
 independently valid and forward fields and drops an invalid declared field whole; the diagnostic
 lists dropped paths. Retained fields are evidence for the chair and never turn a malformed
 declaration into completion or continuation authority. `blocked_on` is additive
@@ -523,7 +529,11 @@ abandonment proceeds; otherwise it refuses and names the blocker, including any 
 unidentifiable PID or omitted descendants. A terminal writer attempt whose retained fence is
 absent is different: it is still abandonable. Abandon completes the journal, retains the
 worktree and its uncommitted work, and warns with the custody slot that was to hold the fence
-instead of treating the record as corrupt.
+instead of treating the record as corrupt. A checkout already removed from disk cannot hold
+uncommitted work, so its census is free once the recorded writer head is reachable from a
+remote-tracking ref: abandon releases the attempt and warns
+`ABANDON_WORKTREE_REMOVED` naming the missing path and the ref. With no recorded head, no
+host repository, or a head no remote carries, it refuses and names that reason instead.
 
 Once the loss commits, an absent checkout whose
 registration proves this attempt's lane ownership is pruned by removing only that Git admin
@@ -596,6 +606,9 @@ reading as failed.
 
 A context handoff stops with a typed cause and a fresh graph continuation can receive the
 handoff. A dirty budget boundary takes precedence, and handoff is deferred during budget wrap-up.
+A fresh continuation is still the same lane: it inherits the predecessor's applied account, so a
+new provider session is not redrawn to a default account and does not lose its authentication
+environment.
 - Why: a continuation needs the prior work and a reliable reason for stopping.
 
 Provider identity conflicts and incomplete evidence from delimiter-complete frames, capture loss,

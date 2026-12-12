@@ -937,6 +937,7 @@ pub fn maintain(state: &Path, home: &Path, project: &Path, now: SystemTime) -> M
         home: home.to_path_buf(),
         strategy: super::strategy(&ports.build).value,
         cancel: CancelToken::new(),
+        process_observer: &provenant_supervisor::census::SystemProcessObserver,
     };
     let result = super::run_with_pinned_slot(job, &context, slot_guard);
     outcome.ran = true;

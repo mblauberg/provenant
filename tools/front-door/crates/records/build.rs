@@ -55,6 +55,21 @@ fn main() -> Result<(), Box<dyn Error>> {
             "none" => "None",
             value => return Err(format!("invalid policy boundary {value}").into()),
         };
+        let group = match row.get("group") {
+            None if boundary == "None" => {
+                return Err(format!("policy rule {code} needs a group").into());
+            }
+            None => "None".to_owned(),
+            Some(value) => {
+                let group = value
+                    .as_str()
+                    .ok_or_else(|| format!("policy group for {code} must be a string"))?;
+                if group.is_empty() {
+                    return Err(format!("policy group for {code} must not be empty").into());
+                }
+                format!("Some({group:?}.to_owned())")
+            }
+        };
         let strength = match required(row, "strength")? {
             "refuse" => "Refuse",
             "warn" => "Warn",
@@ -73,7 +88,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             code,
             boundary,
             strength,
-            optional(row, "group")?,
+            group,
             optional(row, "knob")?,
             required(row, "justification")?,
             required(row, "site")?,

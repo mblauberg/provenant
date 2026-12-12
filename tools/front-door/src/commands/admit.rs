@@ -23,7 +23,9 @@ fn run(inv: &Call) -> Result<Outcome, CommandError> {
             Outcome::Error,
             "INTERNAL",
             "admit is dispatched before the command table",
-            "report this internal dispatch error; rerun the command",
+            provenant_records::command_result::NextStep::condition(
+                "report this internal dispatch error; rerun the command",
+            ),
             globals,
         ),
         _ => return crate::commands::mismatched(),

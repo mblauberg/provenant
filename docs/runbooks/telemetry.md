@@ -80,7 +80,9 @@ aggregate: do not sum them.
 ## Quota
 
 `provenant quota` reads cached observations; `quota tick` refreshes due accounts
-(`--trigger` and `--power` record why); `quota display` sets the menu bar choices.
+(`--trigger` and `--power` record why). Timer ticks refresh model listings only
+when a quota account is due; other non-low-power triggers also refresh listings
+when no quota account is due. `quota display` sets the menu bar choices.
 Quota is admission advice: a reset or bookkeeping failure never grants
 permission to stop a healthy provider.
 

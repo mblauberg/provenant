@@ -142,6 +142,9 @@ still veto the success. The stop never upgrades a declaration other than `done`.
 
 ### Tick-driven settlement
 
+Only one host tick runs at a time. A concurrent invocation reports `tick=busy`
+and exits without running scheduled tasks; the lock is released on process exit.
+
 `provenant tick` queues recovery for settling and unattended attempts in every
 registered project from one bounded process census per pass; a project with no
 nonterminal or retained attempt costs one read-only existence check and no
@@ -369,11 +372,10 @@ independently: an exception for an enclosing runtime, package or authentication
 root cannot open a nested declared store, and a lane cannot hard-link a file in a
 credential root, the shared Git control directory or another lane's worktree.
 
-OpenCode under host access attaches to the host service when available and
-resumes by recorded session ID in the host store; an unavailable prior session
-warns and starts fresh, and without a service it warns and runs standalone.
-Attached tools run in the host service process, outside the lane's confinement;
-standalone tools stay under the lane profile. The client needs loopback access.
+OpenCode lanes always run a standalone server under the lane profile. Host access
+uses the host store and resumes by recorded session ID; an unavailable prior
+session warns and starts fresh. The private server needs loopback access and its
+tools remain under the lane's confinement.
 
 ### Host inventory problems stay local
 
@@ -704,6 +706,10 @@ Pruning proves subsumption or landing from declared retained-ref,
 tree-equivalent, integration or forge evidence, and revalidates it at mutation.
 Reference deletion needs landed evidence and the expected old OID; worktree-only
 retirement preserves the branch, and retained-ref subsumption always chooses it.
+A branch retirement holds each branch slot's admission gate across its custody
+check and the deletion, and reads the lease again under it: a writer that
+acquired the branch meanwhile is named in a `CUSTODY_CHANGED` warning and the
+branch survives, while a later one waits for the deletion to finish.
 One retirement scope names the default branch from the fetched upstream,
 `origin/HEAD` or `main`, and every checked-out branch. No GC path retires or
 modifies the default branch: the scope protects local and remote ledger records

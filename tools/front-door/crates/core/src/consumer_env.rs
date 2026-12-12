@@ -90,6 +90,7 @@ pub const ADMISSION_WORKTREE: &str = "PROVENANT_ADMISSION_WORKTREE";
 pub const ADMISSION_PROJECT: &str = "PROVENANT_ADMISSION_PROJECT";
 pub const ADMISSION_OWNER_PID: &str = "PROVENANT_ADMISSION_OWNER_PID";
 pub const ADMISSION_EPOCH: &str = "PROVENANT_ADMISSION_EPOCH";
+pub const ADMISSION_CONFIG: &str = "PROVENANT_ADMISSION_CONFIG";
 pub const PORT_REQUEST_PATH: &str = "PROVENANT_PORT_REQUEST_PATH";
 pub const PORT_IF_NONE_MATCH: &str = "PROVENANT_PORT_IF_NONE_MATCH";
 pub const VERIFY_SELECTION: &str = "PROVENANT_VERIFY_SELECTION";
@@ -400,8 +401,15 @@ pub const CONSUMER_ENV: &[EnvVar] = &[
         ADMISSION_SLOT_STATE,
         Lane,
         Internal,
-        "The host admission state directory.",
-        ADMITTED_COMMAND,
+        "The host admission state directory used by explicit lane slot commands.",
+        EVERY_LANE,
+    ),
+    var(
+        ADMISSION_CONFIG,
+        Lane,
+        Internal,
+        "The resolved host `build` admission settings, including the shared slot count.",
+        EVERY_LANE,
     ),
     var(
         ADMISSION_SLOTS,

@@ -281,7 +281,9 @@ pub fn unsupported_control_error(
         provenant_records::control::CONTROL_UNSUPPORTED,
         receipt.refusal_message(),
         None,
-        provenant_records::control::CONTROL_UNSUPPORTED_REPAIR,
+        vec![provenant_records::command_result::NextStep::condition(
+            provenant_records::control::CONTROL_UNSUPPORTED_REPAIR,
+        )],
     )
 }
 
@@ -474,7 +476,9 @@ pub fn run(
                 code,
                 error.to_string(),
                 cause.as_deref(),
-                repair,
+                vec![provenant_records::command_result::NextStep::condition(
+                    repair,
+                )],
             ));
             result
         }

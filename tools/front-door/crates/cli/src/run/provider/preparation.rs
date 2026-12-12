@@ -1596,6 +1596,20 @@ fn anchor_mismatch_at_refusal_names_path_and_stage() {
         Some("VALIDATION_VALIDATE_PROFILE_SPEC_IMPL_CREDENTIALS_2")
     );
     assert!(!refusal.policy_code.as_deref().unwrap().contains(&display));
+
+    // A boundary reached through a configuration origin keeps the same path
+    // and stage. `anchor_at` stages arrive wrapped this way.
+    let nested_stage = "mandatory path resolution";
+    let wrapped = PermissionError::ConfigOrigin {
+        origin: provenant_records::diagnostic::Layer::Host,
+        source: Box::new(PermissionError::AnchorMismatchAt {
+            path: path.clone(),
+            stage: nested_stage,
+        }),
+    };
+    let skipped = PlanCheckError::Permission(wrapped).skipped("r");
+    assert!(skipped.detail.contains(&display), "{}", skipped.detail);
+    assert!(skipped.detail.contains(nested_stage), "{}", skipped.detail);
 }
 
 #[cfg(test)]
@@ -4420,7 +4434,11 @@ pub(super) fn prepare_candidates_inner(
                             provenant_records::warning::ACCOUNT_READINESS_STALE,
                         ),
                     )
-                    .repair(diagnostic.next.as_deref().unwrap_or("re-probe the account")),
+                    .next_step(
+                        provenant_records::command_result::NextStep::condition(
+                            diagnostic.next.as_deref().unwrap_or("re-probe the account"),
+                        ),
+                    ),
                 );
             }
         }
@@ -5048,7 +5066,7 @@ pub(super) fn prepare_candidates_inner(
                 provenant_confinement::CodexPolicy::Inherited
             };
         }
-        let handoff = private_state.join("handoff.json");
+        let handoff = private_state.join("declaration.json");
         let writable_handoff = handoff_writable(&request.permissions);
         let provider_settings = config.providers.get(adapter.id());
         let stall_key = format!("providers.{}.stall_after_seconds", adapter.id());
@@ -5117,11 +5135,8 @@ pub(super) fn prepare_candidates_inner(
                         .map(PathBuf::from)
                 })
                 .flatten();
-        let mut brief = run::BriefPreamble::read(
-            Some(&state_root.join("config.toml")),
-            project_root,
-            launch_preamble.as_deref(),
-        );
+        let mut brief =
+            run::BriefPreamble::read(state_root, project_root, launch_preamble.as_deref());
         let role = if writer.is_some() {
             run::BriefRole::Writer
         } else if matches!(&task.route, run::RequestedRoute::Review { .. }) {
@@ -5469,6 +5484,7 @@ pub(super) fn prepare_candidates_inner(
                     executable: &provenant_executable,
                     git: &git,
                     state: roots.state.as_path(),
+                    project: &cwd,
                     home: &home,
                     depth: paths.lane_depth,
                     attempt: paths.attempt_id,
@@ -6045,7 +6061,7 @@ pub(super) fn prepare_candidates_inner(
             provider.lane_token = Some(true);
             provider.registered_lane_token = Some(true);
         }
-        provider.project_paths = Some(serde_json::from_value(project_paths)?);
+        provider.project_paths = Some(serde_json::from_value(project_paths.clone())?);
         provider.argv_prompt_limit = Some(provenant_records::run::ArgvPromptLimitReceipt {
             value: argv_limit as u64,
             key: ARGV_LIMIT_KEY.into(),
@@ -6311,6 +6327,7 @@ pub(super) fn prepare_candidates_inner(
             reasons.push(setup_skip(&label, error));
             continue;
         }
+        super::cache_environment::apply(&mut spec.env, &project_paths);
         return Ok(run::PreparedLaunch {
             limits,
             continuation_expectation,
@@ -7104,6 +7121,7 @@ mod user_skills_tests {
                             executable: &executable,
                             git: &executable,
                             state: &root,
+                            project: &root.join("repo"),
                             home: &home,
                             depth: 1,
                             attempt: AttemptId::from_bytes([7; 16]),

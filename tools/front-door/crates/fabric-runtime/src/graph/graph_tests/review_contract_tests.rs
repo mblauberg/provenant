@@ -922,6 +922,53 @@ fn malformed_lens_retries_same_route_with_durable_budget_without_repeating_sibli
 }
 
 #[test]
+fn launch_evidence_retry_limit_is_sealed_and_changes_review_attempts() {
+    let mut document = panel_with_lenses("f0-v0-s0", &["correctness"]);
+    document.schema_version = 2;
+    document.subject = Some(pinned_review_subject());
+    document.review_policy = Some(ReviewPolicyOverride {
+        evidence_retries: Some(0),
+        ..Default::default()
+    });
+    let (plan, _) = validate_plan(&document).unwrap();
+    let lens_id = plan
+        .nodes
+        .iter()
+        .find(|node| node.review_lens.as_deref() == Some("correctness"))
+        .unwrap()
+        .id
+        .clone();
+    let mut owner = FakeOwner {
+        observations: [terminal_with_result(
+            GraphAttemptOutcome::Succeeded,
+            &answer(json!([finding()]), ""),
+        )]
+        .into(),
+        ..Default::default()
+    };
+    let run = advance(&document, &mut owner, &mut MemoryJournal::default()).unwrap();
+    let policy = run.checkpoint.review_policy();
+    assert_eq!(policy.evidence_retries.value, 0);
+    assert_eq!(policy.evidence_retries.source.layer, Layer::Launch);
+    assert_eq!(
+        policy.evidence_retries.source.origin.as_deref(),
+        Some("launch#domains.review.evidence_retries")
+    );
+    assert_eq!(
+        owner.calls.len(),
+        1,
+        "zero permits no malformed-evidence retry"
+    );
+    let lens = run
+        .checkpoint
+        .nodes
+        .iter()
+        .find(|node| node.id == lens_id)
+        .unwrap();
+    assert_ne!(lens.state, NodeState::Succeeded);
+}
+
+#[test]
 fn realistic_aggregate_findings_do_not_require_overflow_proof() {
     for count in 5..=8 {
         let document = panel("f0-v1-s0");

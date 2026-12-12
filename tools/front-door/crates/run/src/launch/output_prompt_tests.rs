@@ -34,7 +34,7 @@ fn output_prompt_teaches_the_declaration_command_and_host_ownership() {
         "{prompt}"
     );
     assert!(
-        prompt.contains("sealed handoff.json in the attempt directory"),
+        prompt.contains("sealed declaration.json in the attempt directory"),
         "{prompt}"
     );
     assert!(prompt.contains("the lane never writes them"), "{prompt}");

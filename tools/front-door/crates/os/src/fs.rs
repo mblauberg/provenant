@@ -824,6 +824,39 @@ impl Directory {
         self.lock_with_timeout(name, mode, Duration::ZERO, &CancelToken::new())
     }
 
+    /// Check that an existing owner lock can be opened read/write by the lock
+    /// path without creating it or acquiring its flock. Returns false when the
+    /// lock is absent; callers that will create it must also probe the parent.
+    pub fn probe_lock_openable(&self, name: &OsStr) -> Result<bool> {
+        let name = component(name)?;
+        if !name.as_bytes().ends_with(b".lock") {
+            return Err(FsError::InvalidLockName { name: name.into() });
+        }
+        let path = self.path.join(name);
+        let owner_uid = os::effective_uid();
+        let directory_metadata = self.metadata()?;
+        verify_lock_directory(name, directory_metadata, owner_uid)?;
+        let before = match self.metadata_at(name, false) {
+            Ok(metadata) => metadata,
+            Err(error) if error.is_not_found() => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        if before.kind != FileKind::Regular {
+            return Err(FsError::NotRegular {
+                name: path.into_os_string(),
+            });
+        }
+        let file = os::open_lock_existing(&self.file, name)
+            .map_err(error("open existing owner lock", &path))?;
+        let opened = file
+            .metadata()
+            .map(Metadata::from_std)
+            .map_err(error("fstat existing owner lock", &path))?;
+        let after = self.metadata_at(name, false)?;
+        verify_owner_lock_metadata(name, Some(before), opened, after, self.device, owner_uid)?;
+        Ok(true)
+    }
+
     /// Observe a stable existing lock using a read-only descriptor. This never
     /// creates a missing lock or changes its contents, mode or timestamps.
     pub fn try_lock_existing(&self, name: &OsStr, mode: LockMode) -> Result<LockGuard> {
@@ -1261,6 +1294,37 @@ impl Directory {
         let mut operations = LocalAtomicWriteOperations;
         self.atomic_write_with_operations(name, prefix, bytes, mode, &mut operations)
     }
+
+    /// Exercise anchored create, write, publish, unlink and directory sync
+    /// without leaving an entry behind. Used by preflight paths that need to
+    /// prove a destination directory can accept an atomic replacement.
+    pub fn probe_writable(&self) -> Result<()> {
+        for _ in 0..128 {
+            let name = temporary_name()?;
+            let publication = match self.atomic_write(
+                &name,
+                ".provenant-write-probe.",
+                b"",
+                PublishMode::NoReplace,
+            ) {
+                Ok(publication) => publication,
+                Err(error) if error.is_exists() => continue,
+                Err(error) => return Err(error),
+            };
+            if let Err(error) = publication.require_durable() {
+                let _ = self.unlink(&name);
+                let _ = self.sync();
+                return Err(error);
+            }
+            self.unlink(&name)?;
+            return self.sync();
+        }
+        Err(error(
+            "reserve write probe",
+            &self.path.join("<write probe>"),
+        )(io::Error::from_raw_os_error(errno::EEXIST)))
+    }
+
     /// Fixture entry for other crates' fault tests; the trait is public only
     /// under `fixture`, so this cannot take the private method's place.
     #[cfg(any(test, feature = "fixture"))]

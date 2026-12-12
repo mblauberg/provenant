@@ -215,6 +215,14 @@ pub fn open_lock(dir: &File, name: &OsStr) -> io::Result<File> {
         0o600,
     )
 }
+pub fn open_lock_existing(dir: &File, name: &OsStr) -> io::Result<File> {
+    open_at(
+        dir.as_raw_fd(),
+        name,
+        libc::O_RDWR | libc::O_NOFOLLOW | libc::O_NONBLOCK,
+        0,
+    )
+}
 pub fn open_read(dir: &File, name: &OsStr) -> io::Result<File> {
     open_at(
         dir.as_raw_fd(),

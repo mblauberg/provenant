@@ -42,9 +42,8 @@ fn rig() -> Result<TestRig> {
     Ok(rig)
 }
 
-/// Declare `check` as the base branch's required status check. A wait settles
-/// only against a non-empty required set, so a rig that expects one to settle
-/// names the check its pull requests report.
+/// Declare `check` as the base branch's required status check, for the
+/// landing-gate rigs whose gate definition names it.
 fn require_check(rig: &TestRig, check: &str) -> Result {
     fake_forge::require_checks(&rig.project, check)?;
     Ok(())
@@ -251,6 +250,28 @@ fn wait_pr_reports_the_observed_head_and_passes() -> Result {
         "{calls}"
     );
     assert!(!calls.contains("pr checks"), "{calls}");
+    no_merge(&rig)
+}
+
+/// Regression (#4205): with no required checks configured, a head whose
+/// every check has concluded settles instead of staying pending until the
+/// timeout. The rig's default checks are a pass and a concluded skip, and
+/// no required set is declared.
+fn wait_pr_settles_when_every_check_concluded_without_a_required_set() -> Result {
+    let rig = self::rig()?;
+    let output = rig.command(&["wait", "--pr", "1668", "--timeout", "30s", "--json"])?;
+    assert_eq!(code(&output), 0, "{:?}", output);
+    let value: serde_json::Value = String::from_utf8(output.stdout.bytes)?
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .next_back()
+        .ok_or("wait emitted no JSON record")?;
+    assert_eq!(
+        value["data"]["targets"][0]["settle"], "succeeded",
+        "{value}"
+    );
+    assert_eq!(value["data"]["targets"][0]["data"]["head"], HEAD, "{value}");
+    assert_eq!(value["data"]["timed_out"], false, "{value}");
     no_merge(&rig)
 }
 
@@ -1659,6 +1680,10 @@ fn main() -> ExitCode {
             (
                 "wait_pr_reports_the_observed_head_and_passes",
                 wait_pr_reports_the_observed_head_and_passes,
+            ),
+            (
+                "wait_pr_settles_when_every_check_concluded_without_a_required_set",
+                wait_pr_settles_when_every_check_concluded_without_a_required_set,
             ),
             (
                 "wait_pr_holds_a_green_head_until_actions_runs_exist_or_the_grace_ends",

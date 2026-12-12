@@ -528,6 +528,39 @@ pub fn submit_with_host_and_wait(
     )
 }
 
+/// Resume a graph attempt's provider session, then hand the queued child to its
+/// host launcher. The operation id and attempt id are supplied by the graph
+/// owner so a replay observes the same accepted continuation.
+#[allow(clippy::disallowed_methods)] // The caller's wait is a real deadline.
+pub fn resume_graph_with_host_and_wait(
+    session: &Session,
+    edge: &Edge<'_>,
+    resume: run::Resume,
+    context: &run::WorkContext,
+    call: &run::Request<'_>,
+    host: &run::HostLaunchContext,
+    deadline: Option<Instant>,
+) -> Result<(run::AttemptRecord, Vec<run::Started>), Fail> {
+    let attempt = session.store.resume_graph(&resume, context, call)?;
+    // The operation may already have been accepted before graph checkpoint
+    // publication. Only hand a still-queued child to the launcher; Starting,
+    // Running, and terminal children belong to their existing execution.
+    let started = if matches!(attempt.state, run::AttemptState::Queued { .. }) {
+        launch_on_host_with_wait(
+            session,
+            attempt.attempt_id,
+            edge,
+            call,
+            Some(host),
+            None,
+            deadline.map(|end| end.saturating_duration_since(Instant::now()).as_secs()),
+        )?
+    } else {
+        Vec::new()
+    };
+    Ok((attempt, started))
+}
+
 #[allow(clippy::disallowed_methods)] // The caller's wait is a real deadline.
 fn submit_with_host_context(
     session: &Session,

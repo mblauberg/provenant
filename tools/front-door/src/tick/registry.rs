@@ -89,11 +89,20 @@ pub(super) struct TaskOutcome {
 #[derive(Clone)]
 pub(super) struct TaskLeases {
     root: PathBuf,
+    tick_lock: Option<Arc<provenant_os::fs::LockGuard>>,
 }
 
 impl TaskLeases {
     pub(super) fn new(root: PathBuf) -> Self {
-        Self { root }
+        Self {
+            root,
+            tick_lock: None,
+        }
+    }
+
+    pub(super) fn with_tick_lock(mut self, lock: Arc<provenant_os::fs::LockGuard>) -> Self {
+        self.tick_lock = Some(lock);
+        self
     }
 
     fn try_hold(&self, name: &'static str) -> Result<provenant_os::fs::LockGuard, String> {
@@ -333,10 +342,12 @@ pub(super) fn run_tasks<V: TickTask + 'static>(
                                 // The worker may outlive this call (an overrunning task), so it
                                 // owns a clone of the clock instead of borrowing it.
                                 let worker_clock = clock.clone();
+                                let tick_lock = leases.tick_lock.clone();
                                 let spawned = std::thread::Builder::new()
                                     .stack_size(provenant_fabric_runtime::graph::GRAPH_STACK_BYTES)
                                     .spawn(move || {
                                         let _guard = guard;
+                                        let _tick_lock = tick_lock;
                                         let started = worker_clock.mono_now();
                                         let cpu_started =
                                             provenant_os::sys::resources::thread_cpu_micros();
@@ -422,7 +433,10 @@ mod tests {
     #[test]
     fn overrun_reports_before_worker_exits_and_retains_lease() {
         let temp = tempfile::tempdir().unwrap();
-        let leases = TaskLeases::new(temp.path().to_owned());
+        let root = temp.path().canonicalize().unwrap();
+        let directory = provenant_config::private_directory(&root.join("tick"), true).unwrap();
+        let lock = super::super::tick_lock(&directory).unwrap().unwrap();
+        let leases = TaskLeases::new(root).with_tick_lock(Arc::new(lock));
         let (started_tx, started_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
         let release = Mutex::new(release_rx);
@@ -465,6 +479,8 @@ mod tests {
         .unwrap();
         assert_eq!(outcomes[0].result.state, "busy");
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+        drop(leases);
+        assert!(super::super::tick_lock(&directory).unwrap().is_none());
         release_tx.send(()).unwrap();
     }
 

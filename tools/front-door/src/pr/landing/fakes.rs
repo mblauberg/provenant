@@ -449,7 +449,12 @@ impl FakeReviews {
     }
 }
 impl ReviewRecords for FakeReviews {
-    fn reviews(&self, number: u64, _head: &str) -> Result<Reviews, LandingError> {
+    fn reviews(
+        &self,
+        number: u64,
+        _head: &str,
+        _since_micros: i64,
+    ) -> Result<Reviews, LandingError> {
         if let Some(failure) = &self.failure {
             return Err(LandingError::Failed(failure.clone()));
         }
@@ -640,6 +645,9 @@ impl Repo for FakeRepo {
     }
     fn parents(&mut self, commit: &str) -> Result<Vec<String>, LandingError> {
         Ok(self.parents.get(commit).cloned().unwrap_or_default())
+    }
+    fn commit_time(&mut self, _commit: &str) -> Result<i64, LandingError> {
+        Ok(0)
     }
     fn changed_paths(&mut self, from: &str, to: &str) -> Result<Vec<String>, LandingError> {
         Ok(self

@@ -166,8 +166,7 @@ observed is kept and reported with the reason.
 - Why: a crashed attempt with a missing receipt or an unreadable record would
   otherwise keep gigabytes of scratch on a full host indefinitely.
 
-Lanes do not build. Cargo targets here belong to the chair's warm check, CI or
-a person's worktree; the host never allocates one per lane. A warm slot target
+Projects may declare shared build cache paths for lanes. A warm slot target
 is keyed by `build.target` (default `toolchain,worktree`): `toolchain` uses the
 compiler selected by Cargo, including a `+toolchain` argument, and `worktree`
 sets Cargo's workspace-only rustc wrapper to a checkout-specific executable

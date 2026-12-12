@@ -8,14 +8,22 @@ use provenant_fabric_runtime::graph::{
 };
 use serde_json::{Value, json};
 
+mod status_listing;
 #[path = "unified_target_fault.rs"]
 mod target_faults;
+use status_listing::{compact_history, listing_summary};
 use target_faults::{
     TargetFault, command_target_fault, is_target_not_found, outside_project_fault, target_fault,
 };
 
 pub(super) mod graph_wait;
 use graph_wait::missing_graph_context;
+mod status;
+pub(crate) use self::status::{StateRank, graph_status_next, status_line, status_summary};
+use self::status::{
+    append_status_warnings, liveness_detail, mark_unreadable_attempt, plain, ranked_tally,
+    row_model, whole_text,
+};
 #[cfg(test)]
 pub(crate) use graph_wait::read_status_rows;
 pub(crate) use graph_wait::{
@@ -86,7 +94,7 @@ pub(crate) fn superseded_notice(
             format!("graph `{name}` was superseded by `{newest}` (different input); reading the older graph"),
          provenant_records::warning::detected_source(provenant_records::warning::NAME_ALIAS_USED))
         .subject(name)
-        .repair(format!("provenant {verb} {newest}")),
+        .next_step(provenant_records::command_result::NextStep::from_command(&format!("provenant {verb} {newest}"), "")),
     );
     provenant_records::command_result::NextStep::from_args(
         &["provenant", verb, newest],
@@ -745,358 +753,6 @@ pub(crate) fn render_graph_status(rows: &[Value]) -> String {
     human
 }
 
-/// Why the status read suggests its one command, from the row the owner
-/// already selected. A copied command is only useful when the reader knows the
-/// state that made it the next step.
-fn status_step_why(row: &Value) -> &'static str {
-    match row["state"].as_str() {
-        Some("failed" | "blocked" | "unresolved" | "unreadable") => "the graph failed",
-        Some("paused") => "the graph needs input",
-        Some("cancelled") => "the graph was cancelled",
-        Some("complete" | "succeeded" | "terminal")
-            if row["outcome"]
-                .as_str()
-                .is_some_and(|outcome| outcome != "succeeded") =>
-        {
-            "the graph did not succeed"
-        }
-        Some("complete" | "succeeded" | "terminal") => "the graph is complete",
-        Some("pending" | "running" | "starting") => "the graph is still running",
-        _ => "the graph needs attention",
-    }
-}
-
-/// The one suggested command a graph status read offers, as a typed step. The
-/// row projection already owns the command text; this only turns it into the
-/// value the JSON envelope carries and the edge renders once.
-pub(crate) fn graph_status_next(
-    rows: &[Value],
-) -> Option<provenant_records::command_result::NextStep> {
-    let priority = |row: &&Value| match row["state"].as_str() {
-        Some("failed" | "blocked" | "paused" | "unresolved" | "unreadable") => 0,
-        Some("complete" | "succeeded" | "terminal")
-            if row["outcome"]
-                .as_str()
-                .is_some_and(|outcome| outcome != "succeeded") =>
-        {
-            1
-        }
-        Some("pending" | "running" | "starting") => 2,
-        _ => 3,
-    };
-    let graphs: Vec<_> = rows.iter().filter(|row| row["kind"] == "graph").collect();
-    let nodes: Vec<_> = rows.iter().filter(|row| row["kind"] == "node").collect();
-    let lines: Vec<_> = if nodes.is_empty() {
-        rows.iter().filter(|row| row["kind"] == "attempt").collect()
-    } else {
-        nodes
-    };
-    let chosen = graphs
-        .iter()
-        .copied()
-        .chain(lines.iter().copied())
-        .min_by_key(|row| priority(row));
-    let command = chosen.map(|row| plain(&row["next"])).unwrap_or_default();
-    let why = chosen.map(status_step_why).unwrap_or_default();
-    (!command.is_empty())
-        .then(|| provenant_records::command_result::NextStep::from_command(&command, why))
-}
-
-fn plain(value: &Value) -> String {
-    provenant_fabric_runtime::hosts::plain_text(value.as_str().unwrap_or(""), 1024)
-}
-
-/// Peer text sanitised but not abbreviated. Row builders keep whole facts;
-/// only the compact renderer imposes `SUMMARY_ROW_BYTES`.
-fn whole_text(text: &str) -> String {
-    provenant_fabric_runtime::hosts::plain_text(text, usize::MAX)
-}
-
-/// Whether an attempt row is settled. Lane projections carry `finished_at` for
-/// every terminal attempt; graph rows carry a terminal state. Everything else
-/// — pending, running, starting, settling and the liveness-overridden
-/// unattended/unknown states — is still worth a liveness line: a dead writer is
-/// exactly the case where the last-event time matters most.
-fn settled_attempt(attempt: &Value) -> bool {
-    if !attempt["finished_at"].is_null() {
-        return true;
-    }
-    matches!(
-        attempt["state"].as_str(),
-        Some(
-            "succeeded"
-                | "complete"
-                | "terminal"
-                | "failed"
-                | "blocked"
-                | "skipped"
-                | "unreadable"
-                | "unresolved"
-        )
-    )
-}
-
-/// One bounded detail line for an unsettled attempt in `status --full`: its
-/// newest observed event, host-local attempt directory, masked current child
-/// command and known wait reason. Absent observations are simply omitted, never
-/// guessed.
-fn liveness_detail(attempt: &Value) -> String {
-    if settled_attempt(attempt) {
-        return String::new();
-    }
-    let mut parts = Vec::new();
-    if attempt["last_event_at"].is_string() {
-        let time = plain(&attempt["last_event_at"]);
-        let source = plain(&attempt["last_event_source"]);
-        if source.is_empty() {
-            parts.push(format!("last event {time}"));
-        } else {
-            parts.push(format!("last event {time} ({source})"));
-        }
-    }
-    if let Ok(path) = serde_json::from_value::<provenant_records::StructuredPathWire>(
-        attempt["attempt_directory"].clone(),
-    )
-    .and_then(|path| {
-        path.to_path_buf()
-            .map_err(|_| serde_json::Error::io(std::io::Error::other("host-only path")))
-    }) {
-        parts.push(format!(
-            "attempt {}",
-            plain(&json!(path.display().to_string()))
-        ));
-    }
-    if attempt["child_command"].is_string() {
-        parts.push(format!("command {}", plain(&attempt["child_command"])));
-    }
-    if attempt["waiting_for"].is_string() {
-        parts.push(format!("wait {}", plain(&attempt["waiting_for"])));
-    }
-    if parts.is_empty() {
-        return String::new();
-    }
-    let line = format!("  live: {}", parts.join("; "));
-    format!(
-        "{}\n",
-        provenant_cli::bounded_text(&line, provenant_cli::limits::SUMMARY_ROW_BYTES * 2)
-    )
-}
-
-/// The model an attempt row ran on, as `PROVIDER/MODEL`, or `-` when unknown.
-fn row_model(row: &Value) -> String {
-    ["observed_route", "applied_route"]
-        .iter()
-        .find_map(|field| {
-            let route = &row[*field];
-            let model = route["model"].as_str()?;
-            Some(match route["provider"].as_str() {
-                Some(provider) if !model.starts_with(&format!("{provider}/")) => {
-                    format!("{provider}/{model}")
-                }
-                _ => model.to_owned(),
-            })
-        })
-        .unwrap_or_else(|| "-".into())
-}
-
-/// One status line, `NAME STATE [MODEL]`, naming a stop or failure cause and
-/// its note when there is one. The whole line is returned; the compact renderer
-/// bounds it with `SUMMARY_ROW_BYTES`, while `--full` prints it whole.
-pub(crate) fn status_line(name: &str, row: &Value, model: Option<&str>) -> String {
-    let mut line = format!("{name} {}", plain(&row["state"]));
-    if let Some(model) = model
-        && (model != "-" || row["state"] != "waiting")
-    {
-        line.push(' ');
-        line.push_str(model);
-    }
-    if !row["cause_code"].is_null() {
-        line.push_str(&format!(" cause={}", plain(&row["cause_code"])));
-    }
-    let note = if row["reason"].is_null() {
-        &row["waiting_for"]
-    } else {
-        &row["reason"]
-    };
-    if !note.is_null() {
-        line.push_str(&format!(": {}", whole_text(note.as_str().unwrap_or(""))));
-    }
-    if let Some(work) = row.get("stop_work").filter(|value| !value.is_null()) {
-        let head = work["head"].as_str().unwrap_or("unknown");
-        let ahead = work["ahead"].as_u64();
-        let push = work["push"] == "pushed";
-        if let Some(ahead) = ahead.filter(|count| *count > 0) {
-            line.push_str(&format!(
-                " | {ahead} commits {} at {head}",
-                if push { "pushed" } else { "unpushed" }
-            ));
-        } else if push && ahead.is_none() {
-            line.push_str(&format!(" | committed work pushed at {head}"));
-        }
-        if let Some(dirty) = work["dirty_paths"].as_u64().filter(|count| *count > 0) {
-            line.push_str(&format!(" | {dirty} dirty paths left uncommitted"));
-        }
-    }
-    line.push('\n');
-    append_status_warnings(&mut line, row);
-    line
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum StateRank {
-    Failed = 0,
-    Blocked = 1,
-    Attention = 2,
-    Live = 3,
-    Done = 4,
-    Other = 5,
-}
-
-impl StateRank {
-    pub(crate) fn of(state: &str) -> Self {
-        match state {
-            "failed" | "unreadable" | "unresolved" => Self::Failed,
-            "blocked" => Self::Blocked,
-            "paused" | "input_required" | "refused" | "attention" => Self::Attention,
-            "running" | "starting" | "pending" | "launched" => Self::Live,
-            "succeeded" | "complete" => Self::Done,
-            _ => Self::Other,
-        }
-    }
-
-    pub(crate) fn needs_attention(self) -> bool {
-        matches!(self, Self::Failed | Self::Blocked | Self::Attention)
-    }
-
-    pub(crate) fn is_live(self) -> bool {
-        matches!(self, Self::Live)
-    }
-}
-
-fn ranked_tally<'a, I: Iterator<Item = &'a str>>(states: I) -> String {
-    let mut counts_map = std::collections::BTreeMap::<&'a str, usize>::new();
-    for state in states {
-        *counts_map.entry(state).or_default() += 1;
-    }
-    let mut counts_vec: Vec<(&'a str, usize)> = counts_map.into_iter().collect();
-    counts_vec.sort_by_key(|(s, _)| StateRank::of(s));
-    provenant_cli::Summary::tally(&counts_vec)
-}
-
-pub(crate) fn status_summary(rows: &[Value]) -> provenant_cli::Summary {
-    let nodes: Vec<_> = rows.iter().filter(|row| row["kind"] == "node").collect();
-    let lines: Vec<(&Value, Option<&Value>)> = if nodes.is_empty() {
-        rows.iter()
-            .filter(|row| row["kind"] == "attempt")
-            .map(|row| (row, Some(row)))
-            .collect()
-    } else {
-        nodes
-            .iter()
-            .map(|node| {
-                let newest = rows.iter().rfind(|row| {
-                    row["kind"] == "attempt"
-                        && row["graph_id"] == node["graph_id"]
-                        && row["node_id"] == node["node_id"]
-                });
-                (*node, newest)
-            })
-            .collect()
-    };
-
-    let tally = ranked_tally(lines.iter().map(|(node, attempt)| {
-        super::graph_status::lane_state(
-            node["state"].as_str().unwrap_or("unknown"),
-            attempt.and_then(|attempt| attempt["state"].as_str()),
-            attempt
-                .and_then(|attempt| attempt["presence"].as_str())
-                .or_else(|| node["presence"].as_str()),
-        )
-    }));
-    let headline = if tally.is_empty() {
-        "no rows".to_string()
-    } else {
-        tally
-    };
-
-    let is_live = |node: &Value, attempt: Option<&Value>| -> bool {
-        let state = super::graph_status::lane_state(
-            node["state"].as_str().unwrap_or(""),
-            attempt.and_then(|attempt| attempt["state"].as_str()),
-            attempt
-                .and_then(|attempt| attempt["presence"].as_str())
-                .or_else(|| node["presence"].as_str()),
-        );
-        StateRank::of(state).is_live()
-    };
-
-    let digests = super::graph_status::node_digests(rows);
-    let format_row = |node: &Value, attempt: Option<&Value>| -> String {
-        if let Some(digest) = digests.iter().find(|d| json!(d.key) == node["work_key"]) {
-            digest.line.trim_end().to_string()
-        } else {
-            let name = attempt.map_or_else(|| plain(&node["id"]), |att| plain(&att["id"]));
-            let model = attempt.map_or_else(|| "-".to_owned(), row_model);
-            status_line(&name, node, Some(&model))
-                .trim_end()
-                .to_string()
-        }
-    };
-
-    let mut summary_rows = Vec::new();
-    let mut shown_indices = std::collections::BTreeSet::new();
-
-    // 1) Every failed, attention or blocked row in full
-    for (i, (node, attempt)) in lines.iter().enumerate() {
-        if super::graph_status::needs_attention(node, *attempt) {
-            summary_rows.push(format_row(node, *attempt));
-            shown_indices.insert(i);
-        }
-    }
-
-    // 2) Then live rows up to the cap
-    let live_cap = provenant_cli::limits::SUMMARY_ROWS;
-    let live_slots = live_cap.saturating_sub(summary_rows.len());
-    if live_slots > 0 {
-        let mut added = 0;
-        for (i, (node, attempt)) in lines.iter().enumerate() {
-            if !shown_indices.contains(&i) && is_live(node, *attempt) {
-                summary_rows.push(format_row(node, *attempt));
-                shown_indices.insert(i);
-                added += 1;
-                if added >= live_slots {
-                    break;
-                }
-            }
-        }
-    }
-
-    let omitted = lines.len().saturating_sub(shown_indices.len());
-
-    provenant_cli::Summary::bounded(headline, summary_rows, omitted)
-}
-
-fn append_status_warnings(line: &mut String, row: &Value) {
-    if let Some(warnings) = row["warnings"].as_array() {
-        for warning in warnings
-            .iter()
-            .filter_map(|warning| warning["message"].as_str())
-        {
-            line.push_str(&format!(
-                "  warning: {}\n",
-                provenant_cli::bounded_text(warning, 2048)
-            ));
-        }
-    }
-}
-
-fn mark_unreadable_attempt(row: &mut Value, attempt: &str, error: &provenant_records::DecodeError) {
-    row["state"] = json!("unreadable");
-    row["reason"] = json!(format!(
-        "run store record for attempt {attempt}: decode error: {error}"
-    ));
-}
-
 fn status_keys(rows: &mut [Value], project: provenant_core::ProjectId) -> Result<(), FacadeError> {
     for row in rows.iter_mut() {
         if let (Some(graph), Some(node), Some(number)) = (
@@ -1706,7 +1362,7 @@ pub(crate) fn command_fail(
             provenant_records::Outcome::Timeout,
             "TIMEOUT",
             "the invocation deadline expired while reading graph state",
-            "retry with a longer --timeout",
+            provenant_records::command_result::NextStep::condition("retry with a longer --timeout"),
             globals,
         );
     }
@@ -1716,7 +1372,9 @@ pub(crate) fn command_fail(
             outcome,
             code,
             &message,
-            "use a valid, unambiguous target in the owning project and rerun the command",
+            provenant_records::command_result::NextStep::condition(
+                "use a valid, unambiguous target in the owning project and rerun the command",
+            ),
             globals,
         ),
         None => crate::fail(
@@ -1724,7 +1382,9 @@ pub(crate) fn command_fail(
             provenant_records::Outcome::Error,
             "graph_target",
             &error.to_string(),
-            "check the reported graph read error and rerun the command",
+            provenant_records::command_result::NextStep::condition(
+                "check the reported graph read error and rerun the command",
+            ),
             globals,
         ),
     }
@@ -1956,6 +1616,19 @@ fn graph_command_read(
         let mut cross_project = vec![None; targets.len().max(1)];
         if let Some(factory) = factory.as_ref().filter(|factory| !factory.context.in_lane) {
             for (index, target) in targets.iter().enumerate() {
+                if matches!(command, GraphCommand::Status)
+                    && target.node.is_none()
+                    && FileJournal::read_status_summary(
+                        &factory.context.roots.state,
+                        factory.context.identity.project,
+                        &target.name,
+                    )
+                    .ok()
+                    .flatten()
+                    .is_some()
+                {
+                    continue;
+                }
                 match resolve(
                     &factory.context.roots.state,
                     factory.context.identity.project,
@@ -2154,7 +1827,7 @@ fn graph_command_read(
             )?;
             if matches!(command, GraphCommand::Status)
                 && !selector.is_empty()
-                && let Some(target) = reader.graph_target(&selector)?
+                && let Some(target) = reader.graph_status_target(&selector)?
             {
                 let _ = graph_wait::wake_graph_for_reader(
                     reader,
@@ -2389,9 +2062,9 @@ fn settled_steer_result(
                  provenant_records::warning::detected_source(provenant_records::warning::STEER_TARGET_SETTLED))
                 .subject(target.clone())
                 .source(source)
-                .repair(format!(
+                .next_step(provenant_records::command_result::NextStep::condition(format!(
                     "set lanes.steer_settled=queue or run `provenant retry {follow_up} --brief-file FILE`"
-                )),
+                ))),
             );
             Ok(SteerResult::SettledWarned(serde_json::json!({
                 "queued": false,
@@ -2861,7 +2534,9 @@ pub(crate) fn unified_graph_steer(
             provenant_records::Outcome::Refused,
             "steer_target_refused",
             message,
-            "amend the brief and retry with `provenant steer <target> --brief-file FILE`",
+            provenant_records::command_result::NextStep::condition(
+                "amend the brief and retry with `provenant steer <target> --brief-file FILE`",
+            ),
             globals,
         ),
         Ok(SteerResult::NoTurn) => crate::fail(
@@ -2869,7 +2544,9 @@ pub(crate) fn unified_graph_steer(
             provenant_records::Outcome::Refused,
             "steer_no_turn",
             "the attempt has no graph continuation turn for steering",
-            "start a new graph round with the instruction in its brief",
+            provenant_records::command_result::NextStep::condition(
+                "start a new graph round with the instruction in its brief",
+            ),
             globals,
         ),
         Ok(SteerResult::SessionUnavailable(message)) => crate::fail(
@@ -2877,7 +2554,9 @@ pub(crate) fn unified_graph_steer(
             provenant_records::Outcome::Refused,
             "steer_session_unavailable",
             &message,
-            "start a new round on the same worktree with `provenant run implement --worktree WORKTREE --brief-file FILE`",
+            provenant_records::command_result::NextStep::condition(
+                "start a new round on the same worktree with `provenant run implement --worktree WORKTREE --brief-file FILE`",
+            ),
             globals,
         ),
         Ok(SteerResult::CompleteRefused { message, repair }) => crate::fail(
@@ -2885,7 +2564,7 @@ pub(crate) fn unified_graph_steer(
             provenant_records::Outcome::Refused,
             "steer_graph_complete",
             &message,
-            &repair,
+            provenant_records::command_result::NextStep::condition(&repair),
             globals,
         ),
         Ok(SteerResult::Unsupported(receipt)) => {
@@ -3053,22 +2732,80 @@ fn collect_graph_listing(
         let root = &factory.context.roots.state;
         let project = factory.context.identity.project;
         let mut graphs = Vec::new();
+        let mut active_unindexed = 0;
         // Every graph starts as a cheap checkpoint projection. Evidence is
         // added later only where it can change the page, so settled history
         // does not spend the shared wait budget. Keyed by name so the page
         // pass can find the rows for a graph after selection moves the graphs.
         let mut projections = std::collections::BTreeMap::<String, Vec<Value>>::new();
         for name in FileJournal::graph_ids(root, project)? {
+            if deadline.is_some_and(|deadline| deadline.is_expired(factory.clock.mono_now())) {
+                use provenant_records::warning::{STATUS_LISTING_PARTIAL, Warning, warn};
+                warn(
+                    Warning::new(
+                        STATUS_LISTING_PARTIAL,
+                        "graph listing stopped at the invocation deadline; counts are partial",
+                        provenant_records::warning::detected_source(STATUS_LISTING_PARTIAL),
+                    )
+                    .next_step(
+                        provenant_records::command_result::NextStep::from_command(
+                            "provenant status --all",
+                            "",
+                        ),
+                    ),
+                );
+                let now = factory.clock.wall_now()?.as_micros();
+                let mut listing = finish_listing(
+                    select_listing(
+                        graphs,
+                        now,
+                        command.all || globals.full,
+                        usize::try_from(command.limit).unwrap_or(usize::MAX),
+                        command.cursor,
+                    ),
+                    command.all || globals.full,
+                );
+                if active_unindexed > 0 {
+                    *listing.omitted.entry("unindexed".into()).or_default() += active_unindexed;
+                }
+                return Ok(listing);
+            }
+            if !command.all
+                && !globals.full
+                && let Some(graph) = compact_history(root, project, &name)?
+            {
+                graphs.push(graph);
+                continue;
+            }
+            if !command.all
+                && !globals.full
+                && matches!(
+                    FileJournal::read_status_summary(root, project, &name),
+                    Ok(None)
+                )
+            {
+                active_unindexed += 1;
+            }
             match FileJournal::read_status_checkpoint(root, project, &name) {
                 Ok(Some(checkpoint)) => {
                     use provenant_fabric_runtime::graph::{GraphOutcome, GraphStatus};
                     let run = graph_snapshot(checkpoint);
-                    let target = GraphTarget {
-                        graph: name.clone(),
-                        node: None,
-                        attempt: None,
-                    };
-                    projections.insert(name.clone(), status_rows(&run, &target));
+                    let settled =
+                        matches!(run.status, GraphStatus::Complete | GraphStatus::Cancelled);
+                    let possible_live = run.checkpoint.nodes.iter().any(|node| {
+                        node.recorded_attempts().any(|attempt| {
+                            attempt.attempt_ref.is_some() && attempt.state != AttemptState::Terminal
+                        })
+                    });
+                    let needs_events = command.all || globals.full || !settled || possible_live;
+                    if needs_events {
+                        let target = GraphTarget {
+                            graph: name.clone(),
+                            node: None,
+                            attempt: None,
+                        };
+                        projections.insert(name.clone(), status_rows(&run, &target));
+                    }
                     // A complete graph reads as how it ended.
                     let state = match run.outcome.filter(|_| run.status == GraphStatus::Complete) {
                         Some(outcome) => json!(outcome),
@@ -3085,12 +2822,13 @@ fn collect_graph_listing(
                         })
                         .flatten();
                     // An unreadable event log costs only the template and age.
-                    let events = FileJournal::read_events(root, project, &name).unwrap_or_default();
+                    let events = if needs_events {
+                        FileJournal::read_events(root, project, &name).unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
                     graphs.push(ListedGraph {
-                        settled: matches!(
-                            run.status,
-                            GraphStatus::Complete | GraphStatus::Cancelled
-                        ),
+                        settled,
                         state: state.as_str().unwrap_or("unknown").to_owned(),
                         template: events
                             .iter()
@@ -3107,21 +2845,23 @@ fn collect_graph_listing(
                     });
                 }
                 Ok(None) => {}
-                Err(error) if error.is_unreadable() => graphs.push(ListedGraph {
-                    reason: Some(
-                        provenant_fabric_runtime::graph::unreadable_graph_explanation(
-                            &name, &error,
+                Err(error) if error.is_unreadable() => {
+                    graphs.push(ListedGraph {
+                        reason: Some(
+                            provenant_fabric_runtime::graph::unreadable_graph_explanation(
+                                &name, &error,
+                            ),
                         ),
-                    ),
-                    name,
-                    state: "unreadable".into(),
-                    settled: false,
-                    digests: Vec::new(),
-                    template: None,
-                    nodes: 0,
-                    created_micros: None,
-                    changed_micros: None,
-                }),
+                        name,
+                        state: "unreadable".into(),
+                        settled: false,
+                        digests: Vec::new(),
+                        template: None,
+                        nodes: 0,
+                        created_micros: None,
+                        changed_micros: None,
+                    });
+                }
                 Err(error) => return Err(error.into()),
             }
         }
@@ -3130,7 +2870,7 @@ fn collect_graph_listing(
         // One bounded, advisory reading: uncommitted work in worktrees with no
         // live lane. It never changes graph selection or refuses the command.
         let (stranded_work, complete) =
-            crate::advisory::AdvisoryBudget::default().run(&factory.clock, |cancel| {
+            crate::advisory::AdvisoryBudget::status_listing().run(&factory.clock, |cancel| {
                 provenant_confinement::worktrees::with_context_using_workers(
                     &factory.context.roots,
                     &factory.home,
@@ -3151,7 +2891,12 @@ fn collect_graph_listing(
                     "stranded work was only partly surveyed within this command's allowance",
                     provenant_records::warning::detected_source(STRANDED_WORK_PARTIAL),
                 )
-                .repair("provenant worktree list"),
+                .next_step(
+                    provenant_records::command_result::NextStep::from_command(
+                        "provenant worktree list",
+                        "",
+                    ),
+                ),
             );
         }
         let budget = invocation_wait_budget(&factory.clock, deadline, 55)?;
@@ -3171,6 +2916,25 @@ fn collect_graph_listing(
             },
         );
         finished.stranded_work = stranded_work;
+        if active_unindexed > 0 {
+            *finished.omitted.entry("unindexed".into()).or_default() += active_unindexed;
+        }
+        if deadline.is_some_and(|deadline| deadline.is_expired(factory.clock.mono_now())) {
+            use provenant_records::warning::{STATUS_LISTING_PARTIAL, Warning, warn};
+            warn(
+                Warning::new(
+                    STATUS_LISTING_PARTIAL,
+                    "graph listing exceeded the invocation deadline; evidence may be partial",
+                    provenant_records::warning::detected_source(STATUS_LISTING_PARTIAL),
+                )
+                .next_step(
+                    provenant_records::command_result::NextStep::from_command(
+                        "provenant status --all",
+                        "",
+                    ),
+                ),
+            );
+        }
         if root.as_path().exists() {
             finished.admission_holders = listing_holders(
                 gathered,
@@ -3271,12 +3035,16 @@ pub(crate) fn graph_listing(
             let more = if command.all || globals.full {
                 "--cursor"
             } else {
-                "--full"
+                "--all"
             };
             for (state, count) in &listing.omitted {
-                human.push_str(&format!(
-                    "{count} {state} graph(s) not shown; use {more} to list them\n"
-                ));
+                if state == "unindexed" {
+                    human.push_str(&format!("{count} graphs without a status summary; preview retention with `provenant gc --dry-run`, then use `provenant gc --apply`\n"));
+                } else {
+                    human.push_str(&format!(
+                        "{count} {state} graph(s) not shown; use {more} to list them\n"
+                    ));
+                }
             }
             let page_next = listing.next.map(|cursor| {
                 provenant_records::command_result::NextStep::from_args(
@@ -3509,7 +3277,6 @@ fn listing_with_evidence<F>(
         }
     };
     let enriched = enrich_liveness_candidates(&mut graphs, projections, &mut enrich);
-    let settled_count = graphs.iter().filter(|graph| graph.settled).count();
     let mut listing = select_listing(graphs, now, full, limit, cursor);
     for graph in &mut listing.rows {
         if enriched.contains(&graph.name) {
@@ -3523,10 +3290,7 @@ fn listing_with_evidence<F>(
         }
         graph.digests = super::graph_status::node_digests(rows);
     }
-    (
-        finish_listing(listing, settled_count, full),
-        gathered.into_inner(),
-    )
+    (finish_listing(listing, full), gathered.into_inner())
 }
 
 /// Resolve liveness only for the graphs that can change the page: active work
@@ -3611,76 +3375,6 @@ fn listed_state(graph: &ListedGraph) -> &str {
         .map_or(graph.state.as_str(), |(state, _, _)| state)
 }
 
-fn listing_summary(
-    listing: &Listing,
-    _command_limit: u64,
-    now_micros: i64,
-) -> provenant_cli::Summary {
-    let tally = ranked_tally(listing.rows.iter().map(listed_state));
-    let mut headline = if tally.is_empty() {
-        "no graphs".to_string()
-    } else {
-        tally
-    };
-    let live = live_lanes(listing);
-    if live > 0 {
-        headline = format!("{live} live lanes; {headline}");
-    }
-
-    let mut summary_rows = Vec::new();
-    let mut shown_indices = std::collections::BTreeSet::new();
-
-    for (i, graph) in listing.rows.iter().enumerate() {
-        if StateRank::of(listed_state(graph)).needs_attention() {
-            let mut line = format!(
-                "{} {} {} {}",
-                graph.name,
-                listed_state(graph),
-                graph.template.as_deref().unwrap_or("-"),
-                graph.nodes
-            );
-            if let Some(reason) = &graph.reason {
-                line.push_str(&format!(": {reason}"));
-            }
-            summary_rows.push(line);
-            shown_indices.insert(i);
-        }
-    }
-
-    let live_cap = provenant_cli::limits::SUMMARY_ROWS;
-    let live_slots = live_cap.saturating_sub(summary_rows.len());
-    if live_slots > 0 {
-        let mut added = 0;
-        for (i, graph) in listing.rows.iter().enumerate() {
-            if !shown_indices.contains(&i) && StateRank::of(listed_state(graph)).is_live() {
-                summary_rows.push(format!(
-                    "{} {} {} {}",
-                    graph.name,
-                    listed_state(graph),
-                    graph.template.as_deref().unwrap_or("-"),
-                    graph.nodes
-                ));
-                shown_indices.insert(i);
-                added += 1;
-                if added >= live_slots {
-                    break;
-                }
-            }
-        }
-    }
-
-    let omitted = listing.rows.len().saturating_sub(shown_indices.len());
-
-    provenant_cli::Summary {
-        lines: std::iter::once(headline)
-            .chain(summary_rows)
-            .chain(admission_lines(listing, now_micros))
-            .chain(summary_lines(&listing.stranded_work))
-            .collect(),
-        omitted,
-    }
-}
-
 fn admission_waiter_description(waiter: &provenant_os::admission::WaitInfo) -> String {
     provenant_cli::run::admission_actor_description(
         waiter.pid,
@@ -3705,31 +3399,25 @@ fn graph_age(now_micros: i64, graph: &ListedGraph) -> String {
         .map_or_else(|| "-".to_owned(), |created| age_text(now_micros - created))
 }
 
-/// Order a page with live lanes first and, outside `--full`, hide settled rows
-/// behind one count. A settled graph still has its lanes shown when a digest
+/// Order a page with live lanes first and, outside `--full`, count settled
+/// outcomes and unreadable graphs. A settled graph still has its lanes shown when a digest
 /// reports a live attempt: settlement and liveness are separate facts, and a
 /// cancelled graph can leave lanes running. `select_listing` has already
 /// classified by liveness and ordered each group by age.
-pub(crate) fn finish_listing(mut listing: Listing, settled_count: usize, full: bool) -> Listing {
+pub(crate) fn finish_listing(mut listing: Listing, full: bool) -> Listing {
     listing
         .rows
         .sort_by_key(|graph| !graph_has_live_lane(graph));
     if !full {
-        listing
-            .rows
-            .retain(|graph| !graph.settled || graph_has_live_lane(graph));
+        listing.rows.retain(|graph| {
+            let hidden = (graph.settled && !graph_has_live_lane(graph))
+                || matches!(graph.state.as_str(), "unreadable" | "unindexed");
+            if hidden {
+                *listing.omitted.entry(graph.state.clone()).or_default() += 1;
+            }
+            !hidden
+        });
         listing.next = None;
-        // The settled graphs still on the page are exactly the ones kept for
-        // their live lanes. Everything else in the full settled population is
-        // omitted, including graphs outside the window or past the page limit
-        // that never reached this listing. Counting only dropped page rows
-        // would make those older graphs vanish from the omitted total.
-        let shown_settled = listing.rows.iter().filter(|graph| graph.settled).count();
-        let omitted = settled_count.saturating_sub(shown_settled);
-        listing.omitted.clear();
-        if omitted > 0 {
-            listing.omitted.insert("settled".to_owned(), omitted);
-        }
     }
     listing
 }
@@ -4601,7 +4289,9 @@ fn output_fail(
         code,
         message,
         None,
-        "use a valid, unambiguous target and rerun `provenant output`",
+        vec![provenant_records::command_result::NextStep::condition(
+            "use a valid, unambiguous target and rerun `provenant output`",
+        )],
     ));
     provenant_cli::run::Reply {
         result,

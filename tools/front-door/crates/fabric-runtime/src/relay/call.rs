@@ -395,6 +395,15 @@ impl ServiceError {
                         value[key] = revision.into();
                     }
                 }
+                // A writer-parent refusal names the failing check and the
+                // supported next step on the wire; both are host-authored.
+                if self.code() == "writer_parent_required" {
+                    for key in ["check", "next"] {
+                        if let Some(text) = data.get(key).and_then(Value::as_str) {
+                            value[key] = text.into();
+                        }
+                    }
+                }
                 if self.code() == provenant_records::control::CONTROL_UNSUPPORTED
                     && let Ok(receipt) = serde_json::from_value::<
                         provenant_records::control::ControlReceipt,

@@ -112,7 +112,7 @@ fn run(inv: &Call) -> Result<Outcome, CommandError> {
                     status,
                     "ROOT",
                     &error.to_string(),
-                    crate::REPAIR_ROOT,
+                    provenant_records::command_result::NextStep::condition(crate::REPAIR_ROOT),
                     globals,
                 )
             }

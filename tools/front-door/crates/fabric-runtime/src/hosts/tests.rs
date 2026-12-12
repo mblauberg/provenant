@@ -1221,7 +1221,9 @@ fn mixed_releases_refuse_before_dispatch_and_project_transient() {
             projected.code(),
             projected.to_string(),
             None,
-            projected.diagnostic().next.unwrap(),
+            vec![provenant_records::command_result::NextStep::condition(
+                projected.diagnostic().next.unwrap(),
+            )],
         );
         assert!(matches!(
             command_error.class,

@@ -54,7 +54,12 @@ impl Approved {
 struct NoRecords;
 #[cfg(test)]
 impl ReviewRecords for NoRecords {
-    fn reviews(&self, _number: u64, _head: &str) -> Result<super::ports::Reviews, LandingError> {
+    fn reviews(
+        &self,
+        _number: u64,
+        _head: &str,
+        _since_micros: i64,
+    ) -> Result<super::ports::Reviews, LandingError> {
         Ok(super::ports::Reviews::default())
     }
 }
@@ -211,37 +216,47 @@ impl Approver<'_, '_> {
         if tier == ApprovalTier::None {
             return Ok(Decision::Approved(Approved::by("ci-only")));
         }
+        // A graph cannot review a head before that commit existed. Graphs last
+        // written earlier are unrelated, so never read them (or report their
+        // unreadable records) while collecting approvals.
+        let since_micros = self
+            .repo
+            .commit_time(head)
+            .map(|seconds| seconds.saturating_mul(1_000_000))
+            .unwrap_or(0);
         let mut unusable = Vec::new();
         let mut evidence_set = Vec::new();
         for source in approvals.sources {
             let candidates = match source {
-                ApprovalSource::ProvenantReview => match approvals.records.reviews(number, head) {
-                    Ok(reviews) => {
-                        unusable.extend(reviews.unusable);
-                        reviews
-                            .records
-                            .into_iter()
-                            .filter(|record| {
-                                record.head == head
-                                    && record.independent
-                                    && matches!(record.verdict,
+                ApprovalSource::ProvenantReview => {
+                    match approvals.records.reviews(number, head, since_micros) {
+                        Ok(reviews) => {
+                            unusable.extend(reviews.unusable);
+                            reviews
+                                .records
+                                .into_iter()
+                                .filter(|record| {
+                                    record.head == head
+                                        && record.independent
+                                        && matches!(record.verdict,
                                     provenant_records::workflow::ReviewVerdict::Approve
                                     | provenant_records::workflow::ReviewVerdict::ApproveWithNits)
-                            })
-                            .map(|record| ApprovalEvidence {
-                                source: *source,
-                                reference: record.reference,
-                                reviewer: record.reviewer,
-                                head: record.head,
-                                extra: Default::default(),
-                            })
-                            .collect::<Vec<_>>()
+                                })
+                                .map(|record| ApprovalEvidence {
+                                    source: *source,
+                                    reference: record.reference,
+                                    reviewer: record.reviewer,
+                                    head: record.head,
+                                    extra: Default::default(),
+                                })
+                                .collect::<Vec<_>>()
+                        }
+                        Err(error) => {
+                            unusable.push(format!("{source:?}: {error}"));
+                            Vec::new()
+                        }
                     }
-                    Err(error) => {
-                        unusable.push(format!("{source:?}: {error}"));
-                        Vec::new()
-                    }
-                },
+                }
                 ApprovalSource::Forge => match forge.approvals(number, head) {
                     Ok(records) => records
                         .into_iter()
@@ -361,6 +376,11 @@ impl Approver<'_, '_> {
                 let mut carried = Vec::new();
                 if enabled && (clean_merge || format_only) {
                     let mut unavailable_sources = Vec::new();
+                    let since_micros = self
+                        .repo
+                        .commit_time(&receipt.approved_head)
+                        .map(|seconds| seconds.saturating_mul(1_000_000))
+                        .unwrap_or(0);
                     carried = approval_evidence_at(
                         approvals.sources,
                         approvals.records,
@@ -368,6 +388,7 @@ impl Approver<'_, '_> {
                         number,
                         &receipt.approved_head,
                         author,
+                        since_micros,
                         &mut unusable,
                         &mut unavailable_sources,
                     );
@@ -423,6 +444,11 @@ impl Approver<'_, '_> {
             let mut carried = Vec::new();
             let mut unavailable_sources = Vec::new();
             for commit in candidates {
+                let since_micros = self
+                    .repo
+                    .commit_time(&commit)
+                    .map(|seconds| seconds.saturating_mul(1_000_000))
+                    .unwrap_or(0);
                 let evidence = approval_evidence_at(
                     approvals.sources,
                     approvals.records,
@@ -430,6 +456,7 @@ impl Approver<'_, '_> {
                     number,
                     &commit,
                     author,
+                    since_micros,
                     &mut unusable,
                     &mut unavailable_sources,
                 );
@@ -609,6 +636,7 @@ fn approval_evidence_at(
     number: u64,
     head: &str,
     author: &str,
+    since_micros: i64,
     unusable: &mut Vec<String>,
     unavailable_sources: &mut Vec<ApprovalSource>,
 ) -> Vec<ApprovalEvidence> {
@@ -639,7 +667,7 @@ fn approval_evidence_at(
                     unavailable_sources.push(*source);
                 }
             },
-            ApprovalSource::ProvenantReview => match records.reviews(number, head) {
+            ApprovalSource::ProvenantReview => match records.reviews(number, head, since_micros) {
                 Ok(reviews) => {
                     unusable.extend(reviews.unusable);
                     evidence.extend(

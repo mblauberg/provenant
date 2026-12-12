@@ -420,6 +420,17 @@ fn declared_writes_in(
         .get(&project)
         .map(|settings| settings.shared_paths.as_slice())
         .unwrap_or_default();
+    let cache_paths = lanes
+        .projects
+        .get(&project)
+        .map(|settings| {
+            settings
+                .cache_env
+                .values()
+                .map(PathBuf::from)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
     // A `~/` entry that no home can resolve is a guard that cannot be built:
     // refuse rather than leave the directory out of the roots.
     if homes.is_empty() && shared.iter().any(|entry| entry.starts_with("~")) {
@@ -437,6 +448,7 @@ fn declared_writes_in(
             Err(_) => declared.push(root.join(entry)),
         }
     }
+    declared.extend(cache_paths);
     Ok(declared)
 }
 
@@ -821,7 +833,13 @@ mod tests {
         let root = base.join("project");
         let state = base.join("state");
         let writes = base.join("writes");
-        for dir in [root.join(".git"), state.clone(), writes.clone()] {
+        let cache = base.join("shared-build-cache");
+        for dir in [
+            root.join(".git"),
+            state.clone(),
+            writes.clone(),
+            cache.clone(),
+        ] {
             std::fs::create_dir_all(dir)?;
         }
         let id = provenant_config::project_id_for_path(&root).ok_or("project id")?;
@@ -849,8 +867,11 @@ mod tests {
                  [domains.lanes.projects.\"{id}\"]\n\
                  shared_paths = ['shared/locks']\n\
                  read_paths = ['host-scripts']\n\
+                 [domains.lanes.projects.\"{id}\".cache_env]\n\
+                 BUILD_CACHE = '{}'\n\
                  [domains.run.projects.\"{id}\"]\n\
                  writer_writes = ['{}']\n",
+                cache.display(),
                 writes.display()
             ),
         )?;
@@ -859,6 +880,7 @@ mod tests {
         refused(&roots, file_in(writes.clone()))?;
         assert!(!roots.contains(&file_in(root.join("host-scripts"))));
         assert!(!roots.contains(&file_in(root.join("shared"))));
+        assert!(roots.contains(&file_in(cache.clone())));
         // Without host state the declarations are unavailable, as host ports are.
         let without = LaneRoots::project_without_host_state(&root)?;
         assert!(!without.contains(&file_in(root.join("shared/locks"))));

@@ -201,7 +201,9 @@ pub(crate) fn route(params: RouteParams<'_>) -> u8 {
                 Outcome::Cancelled,
                 "CANCELLED",
                 "event delivery was cancelled",
-                "rerun `provenant events` to resume from the consumer cursor",
+                provenant_records::command_result::NextStep::condition(
+                    "rerun `provenant events` to resume from the consumer cursor",
+                ),
                 globals,
             );
             return worst_exit.max(status);
@@ -459,7 +461,9 @@ pub(crate) fn route(params: RouteParams<'_>) -> u8 {
                             Outcome::Error,
                             "EVENTS_ACK",
                             &error,
-                            "rerun `provenant events --consumer NAME` to redeliver this page",
+                            provenant_records::command_result::NextStep::condition(
+                                "rerun `provenant events --consumer NAME` to redeliver this page",
+                            ),
                             globals,
                         );
                         return worst_exit.max(status);
@@ -486,7 +490,9 @@ pub(crate) fn route(params: RouteParams<'_>) -> u8 {
                 Outcome::Error,
                 "EVENTS_WAIT",
                 &error,
-                "check the monotonic clock and try again",
+                provenant_records::command_result::NextStep::condition(
+                    "check the monotonic clock and try again",
+                ),
                 globals,
             );
             return worst_exit.max(status);

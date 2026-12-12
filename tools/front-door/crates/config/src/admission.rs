@@ -121,6 +121,11 @@ impl ResolvedAdmissionClass {
     /// The host-project directory comes from [`crate::host_project_dir`], the
     /// same binding resolver install and the other config layers use.
     pub fn resolve(class: &str, state: &Path, project: Option<&Path>) -> Self {
+        let configs = crate::read_config_layers(state, project);
+        Self::resolve_from_layers(class, state, &configs)
+    }
+
+    fn resolve_from_layers(class: &str, state: &Path, configs: &crate::ConfigLayers) -> Self {
         let is_build = class == DEFAULT_CLASS;
         let host_build_settings = LaneBuildSettings::read(state).unwrap_or_default();
         let total_ram =
@@ -134,18 +139,9 @@ impl ResolvedAdmissionClass {
         // Collect one config per declaring layer, then merge each field with
         // the family's single precedence declaration.
         let mut layers: Vec<(Layer, AdmissionClassConfig)> = Vec::new();
-        if let Some(config) = read_class_from_file(&state.join("config.toml"), class) {
-            layers.push((Layer::Host, config));
-        }
-        if let Some(dir) = project.and_then(|project| crate::host_project_dir(state, project))
-            && let Some(config) = read_class_from_file(&dir.join("config.toml"), class)
-        {
-            layers.push((Layer::HostProject, config));
-        }
-        if let Some(project) = project {
-            let path = project.join(".provenant").join("config.toml");
-            if let Some(config) = read_class_from_file(&path, class) {
-                layers.push((Layer::Project, config));
+        for config_layer in configs.layers() {
+            if let Some(config) = read_class_from_layer(config_layer, class) {
+                layers.push((config_layer.source.layer, config));
             }
         }
 
@@ -180,61 +176,33 @@ impl ResolvedAdmissionClass {
         state: &Path,
         project: Option<&Path>,
     ) -> BTreeMap<String, ResolvedAdmissionClass> {
+        let configs = crate::read_config_layers(state, project);
         let mut classes = BTreeMap::new();
         classes.insert(
             DEFAULT_CLASS.to_string(),
-            Self::resolve(DEFAULT_CLASS, state, project),
+            Self::resolve_from_layers(DEFAULT_CLASS, state, &configs),
         );
 
-        for name in list_classes_in_file(&state.join("config.toml")) {
-            if !classes.contains_key(&name) {
-                classes.insert(name.clone(), Self::resolve(&name, state, project));
-            }
-        }
-
-        if let Some(dir) = project.and_then(|project| crate::host_project_dir(state, project)) {
-            for name in list_classes_in_file(&dir.join("config.toml")) {
-                if !classes.contains_key(&name) {
-                    classes.insert(name.clone(), Self::resolve(&name, state, project));
-                }
-            }
-        }
-
-        if let Some(project) = project {
-            for name in list_classes_in_file(&project.join(".provenant").join("config.toml")) {
-                if !classes.contains_key(&name) {
-                    classes.insert(name.clone(), Self::resolve(&name, state, Some(project)));
-                }
-            }
+        let declared = configs
+            .layers()
+            .iter()
+            .filter_map(|layer| layer.document().get("admission")?.as_table())
+            .flat_map(|table| table.iter().map(|(name, _)| name.to_owned()))
+            .collect::<std::collections::BTreeSet<_>>();
+        for name in declared {
+            classes.insert(
+                name.clone(),
+                Self::resolve_from_layers(&name, state, &configs),
+            );
         }
 
         classes
     }
 }
 
-fn read_class_from_file(path: &Path, class: &str) -> Option<AdmissionClassConfig> {
-    let content = std::fs::read_to_string(path).ok()?;
-    let doc: toml_edit::DocumentMut = content.parse().ok()?;
-    let admission_table = doc.get("admission")?.as_table()?;
-    let class_item = admission_table.get(class)?;
-    let text = class_item.to_string();
-    toml_edit::de::from_str::<AdmissionClassConfig>(&text).ok()
-}
-
-fn list_classes_in_file(path: &Path) -> Vec<String> {
-    let Ok(content) = std::fs::read_to_string(path) else {
-        return Vec::new();
-    };
-    let Ok(doc) = content.parse::<toml_edit::DocumentMut>() else {
-        return Vec::new();
-    };
-    let Some(admission_table) = doc.get("admission").and_then(|item| item.as_table()) else {
-        return Vec::new();
-    };
-    admission_table
-        .iter()
-        .map(|(key, _)| key.to_string())
-        .collect()
+fn read_class_from_layer(layer: &crate::ConfigLayer, class: &str) -> Option<AdmissionClassConfig> {
+    let item = layer.document().get("admission")?.as_table()?.get(class)?;
+    toml_edit::de::from_str::<AdmissionClassConfig>(&item.to_string()).ok()
 }
 
 #[cfg(test)]

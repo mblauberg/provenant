@@ -111,7 +111,7 @@ fn graph_review_launch_submits_pinned_source_and_base() -> Result<(), Box<dyn st
                 branch: None,
                 fast_forward_only: false,
                 stored_ref: None,
-                launch_actor: &actor,
+                launch_actor: &actor, continuation: None,
             },
         )?;
         let operation = store
@@ -256,7 +256,7 @@ fn child_launch_refuses_credential_and_state_roots_at_the_host()
                     branch: None,
                     fast_forward_only: false,
                     stored_ref: None,
-                    launch_actor: &actor,
+                    launch_actor: &actor, continuation: None,
                 },
             );
             // A Provenant state root remains a host admission boundary, while
@@ -400,7 +400,7 @@ fn pinned_review_range_survives_moved_ref_and_another_checkout()
                 branch: None,
                 fast_forward_only: false,
                 stored_ref: None,
-                launch_actor: &actor,
+                launch_actor: &actor, continuation: None,
             },
         )
         .map_err(|error| format!("first launch: {error:?}"))?;
@@ -426,7 +426,7 @@ fn pinned_review_range_survives_moved_ref_and_another_checkout()
                 branch: None,
                 fast_forward_only: false,
                 stored_ref: None,
-                launch_actor: &actor,
+                launch_actor: &actor, continuation: None,
             },
         )
         .map_err(|error| format!("operation replay: {error:?}"))?;
@@ -466,7 +466,7 @@ fn pinned_review_range_survives_moved_ref_and_another_checkout()
             branch: None,
             fast_forward_only: false,
             stored_ref: Some(&reference),
-            launch_actor: &actor,
+            launch_actor: &actor, continuation: None,
         },
     )?;
     let run_owner = BinaryRunOwner {
@@ -685,7 +685,7 @@ fn integrating_graph_writer_refuses_a_source_outside_the_pinned_base()
                 branch: None,
                 fast_forward_only: false,
                 stored_ref: None,
-                launch_actor: &actor,
+                launch_actor: &actor, continuation: None,
             },
         )
         .err()

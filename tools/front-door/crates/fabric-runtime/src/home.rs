@@ -324,7 +324,7 @@ fn is_retryable_refusal(error: &facade::FacadeError) -> bool {
         // A spent forge allowance clears with time, like contention; its typed
         // refusal must be retried instead of treated as a permanent verdict.
         facade::FacadeError::RunKind { run_code, .. }
-            if run_code == "FORGE_QUOTA" || run_code == PEER_UPGRADE_PENDING =>
+            if run_code == "FORGE_QUOTA_EXHAUSTED" || run_code == PEER_UPGRADE_PENDING =>
         {
             RetryCause::Contention
         }
@@ -1091,11 +1091,12 @@ mod tests {
     }
 
     /// Issue #3986: a spent forge allowance is a wait, not a permanent verdict,
-    /// so a peer refusing with FORGE_QUOTA is resent like other transient causes.
+    /// so a peer refusing with FORGE_QUOTA_EXHAUSTED is resent like other
+    /// transient causes. One quota code exists: the observer's transient.
     #[test]
     fn forge_quota_refusal_is_retryable() {
         let quota = facade::FacadeError::RunKind {
-            run_code: "FORGE_QUOTA".into(),
+            run_code: "FORGE_QUOTA_EXHAUSTED".into(),
             next: "retry after 2026-11-26T12:00:00Z".into(),
             detail: None,
             resource: None,

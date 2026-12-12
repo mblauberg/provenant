@@ -6,13 +6,13 @@ Observed first-hand with `opencode v2.3.2` on 2026-11-20; flags and environment 
 
 ## Run and stream
 
-- The adapter runs `opencode run --archived --format json --print-logs --log-level info -m provider/model#variant`, adds `-s <id>` for a validated continuation and `--standalone` unless host access finds a running service. `--archived` keeps lane sessions out of the owner's session lists. The prompt arrives on stdin and runs normally.
+- The adapter runs `opencode run --archived --format json --print-logs --log-level info -m provider/model#variant`, adds `-s <id>` for a validated continuation and `--standalone` for a private server per lane. `--archived` keeps lane sessions out of the owner's session lists. The prompt arrives on stdin and runs normally.
 - `-s <unknown id>` creates a session with that id, so only a recorded session id may be passed.
 - `run -w` creates a worktree under the OpenCode data dir and registers it in the primary repository. Lanes own their worktree and do not pass it.
 - Stdout is one JSON object per line with `type`, `timestamp` and `sessionID`: `step_start`, `text`, `reasoning`, `tool_use`, `step_finish`, `retry`, `error`. Text arrives as whole parts. `tool_use` is emitted when the call completes.
 - `step_finish.reason` is `stop` on the last step and `tool-calls` otherwise; it carries per-step `tokens` and `cost`. Text can appear mid-run, so the answer is the last `text` before the final `stop`. Success also needs exit 0.
 - Exit is 0 after a normal end and 1 after an `error` event.
-- The stream never names the answering model (`MODEL_ON_WIRE = false`). `session_message` rows of `type = 'assistant'` in `opencode.db` carry `data.model.{providerID,id,variant}`, with variant `default` when none was given. `session_exists` and `observe_model` read `session_v2` and `session_message`. Under an attached service the rows are in the host database.
+- The stream never names the answering model (`MODEL_ON_WIRE = false`). `session_message` rows of `type = 'assistant'` in `opencode.db` carry `data.model.{providerID,id,variant}`, with variant `default` when none was given. `session_exists` and `observe_model` read `session_v2` and `session_message`. Host-profile standalone runs use the host database.
 
 ## Errors
 
@@ -48,7 +48,7 @@ Not yet handled by the adapter, each tracked in the tracker:
 
 - A headless `ask` does not hang: the tool call fails with `This non-interactive run cannot ask the user for permission...`. `--auto` runs it. A `shell` deny removes the tool, and the model used `write` instead, so it does not confine a model that can write.
 - The V1 object form the adapter sends (`"permission": {"*":"allow", ...}`) still parses on 2.3.2.
-- The client finds the host service through `$XDG_STATE_HOME/opencode/service.json` (`id`, `version`, `url`, `pid`, `password`), keyed on the state dir only; `service_reachable` reads it. The password is a bearer secret.
+- The client finds the host service through `$XDG_STATE_HOME/opencode/service.json` (`id`, `version`, `url`, `pid`, `password`), keyed on the state dir only; lane launches do not consult it. The password is a bearer secret.
 - An attached run ignores the client's `OPENCODE_CONFIG_CONTENT`, `XDG_DATA_HOME` and private config dir. Tools run in an `opencode-pty` daemon under the service, outside the client's confinement ([supervisor](../specs/supervisor.md#permission-policy)); the client's environment does reach them.
 - `[bin]` The adapter's `OPENCODE_DISABLE_PROJECT_CONFIG` and `OPENCODE_DISABLE_FILEWATCHER` work only through fallbacks for `OPENCODE_CONFIG_PROJECT_DISABLE` and `OPENCODE_FILEWATCHER_DISABLE`. `OPENCODE_DISABLE_AUTOUPDATE` and `OPENCODE_DISABLE_CLAUDE_CODE` are present.
 - A plain run leaves the repository's `.git` unchanged and writes nothing to the cwd. OpenCode writes under its data dir (`opencode.db`, `snapshot/`, `worktree/`, `tool-output/`), cache (`bin/`) and state (`service.json`, `locks/`). `snapshot/` holds bare git dirs whose alternates point at the repository.

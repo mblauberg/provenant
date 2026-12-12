@@ -30,6 +30,10 @@ pub use launch::{OwnCommit, OwnCommitInput, OwnCommitRequest, commit_own_paths};
 pub mod worktree_carry;
 pub use worktree_carry::{CarryError, CarrySnapshot};
 pub mod lease_migrate;
+
+/// Run-store schema version; install cut-over receipts are bound to this value.
+pub const RUN_STORE_SCHEMA_VERSION: i64 = db::SCHEMA.version;
+pub const RUN_STORE_CUTOVER_ID: &str = "run-store-cutover-v18";
 mod ledger;
 mod objects;
 mod overview;
@@ -125,8 +129,8 @@ use provenant_records::custody::Chair;
 pub use provenant_records::run::*;
 pub use provenant_supervisor::custody::AdmissionError;
 pub use reader::{
-    ArtifactPart, AttemptReader, Attempts, ByteRange, LanePage, LaneQuery, OutputChunk, fact,
-    observed_commands,
+    ArtifactPart, AttemptReader, Attempts, ByteRange, LANE_PAGE_MAX, LanePage, LaneQuery,
+    LaneStreamEntry, OutputChunk, fact, observed_commands,
 };
 pub use store::{PreparedRun, TerminalPublication};
 use thiserror::Error;

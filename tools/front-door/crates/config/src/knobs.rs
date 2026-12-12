@@ -3,7 +3,7 @@
 //! `config unset` make to the user's `config.toml`, plus the one config editor
 //! that every command uses to rewrite that file.
 use crate::{ConfigError, Profile};
-use provenant_records::{Layer, Precedence, Source, Sourced};
+use provenant_records::{Layer, Merge, Precedence, Source, Sourced};
 use serde::Deserialize;
 use serde_json::Value;
 use std::{collections::BTreeMap, sync::OnceLock};
@@ -57,6 +57,16 @@ pub(crate) struct Spec {
     safe: Option<Value>,
     #[serde(default)]
     pub(crate) host_only: bool,
+    /// Production-reader paths from the registry, read only by the
+    /// warn-only inventory test.
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[serde(default)]
+    pub(crate) reader: Option<String>,
+    /// Registry wiring status (`wired`/`declared`), read only by the
+    /// warn-only inventory test.
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[serde(default)]
+    pub(crate) status: Option<String>,
 }
 #[derive(Deserialize)]
 pub(crate) struct Preset {
@@ -135,8 +145,30 @@ impl<D> crate::ResolvedConfig<D> {
         &self,
         overrides: &[String],
     ) -> Result<provenant_records::run::HarnessProfile, ConfigError> {
+        self.dispatch_profile_with_template(overrides, None)
+    }
+
+    /// Resolve template PR metadata between host config and launch overrides.
+    pub fn dispatch_profile_with_template(
+        &self,
+        overrides: &[String],
+        template_pr_policy: Option<crate::PrPolicy>,
+    ) -> Result<provenant_records::run::HarnessProfile, ConfigError> {
         let registry = registry()?;
         let mut knobs = self.knobs.clone();
+        if let Some(policy) = template_pr_policy
+            && knobs
+                .get(crate::PR_KNOB)
+                .is_none_or(|setting| setting.source.layer != Layer::Host)
+        {
+            knobs.insert(
+                crate::PR_KNOB.into(),
+                Sourced {
+                    value: Value::String(policy.as_str().into()),
+                    source: Source::at(Layer::Template, "template#pr_policy"),
+                },
+            );
+        }
         for entry in overrides {
             let (name, text) = entry
                 .split_once('=')
@@ -231,6 +263,8 @@ pub(crate) fn registry() -> Result<&'static Registry, ConfigError> {
                         strict: false,
                         safe: None,
                         host_only: false,
+                        reader: None,
+                        status: None,
                     },
                 );
             }
@@ -466,7 +500,11 @@ pub(crate) struct KnobProblem {
 }
 
 /// Each knob with the layer that set it, plus the problems found on the way.
-type ResolvedKnobs = (BTreeMap<String, Sourced<Value>>, Vec<KnobProblem>);
+pub(crate) struct ResolvedKnobs {
+    pub(crate) values: BTreeMap<String, Sourced<Value>>,
+    pub(crate) resolutions: BTreeMap<String, Merge<Value>>,
+    pub(crate) problems: Vec<KnobProblem>,
+}
 
 /// Registry default, then the profile preset, then the user's `[knobs]`.
 /// An unknown name or an invalid value is ignored and reported; it never
@@ -488,14 +526,18 @@ pub(crate) fn resolve(
             // other knobs keep the preset or default they would otherwise use.
             if let Some(safe) = safe {
                 candidates.push(sourced(safe, Layer::Default));
-            } else if let Some(value) = preset.and_then(|preset| preset.knobs.get(name)) {
+            } else if !spec.host_only
+                && let Some(value) = preset.and_then(|preset| preset.knobs.get(name))
+            {
                 candidates.push(sourced(value.clone(), Layer::Profile));
             } else {
                 candidates.push(sourced(spec.default.clone(), Layer::Default));
             }
         } else {
             candidates.push(sourced(spec.default.clone(), Layer::Default));
-            if let Some(value) = preset.and_then(|preset| preset.knobs.get(name)) {
+            if !spec.host_only
+                && let Some(value) = preset.and_then(|preset| preset.knobs.get(name))
+            {
                 candidates.push(sourced(value.clone(), Layer::Profile));
             }
         }
@@ -543,15 +585,32 @@ pub(crate) fn resolve(
         }
     }
     let mut knobs = BTreeMap::new();
+    let mut resolutions = BTreeMap::new();
     for (name, candidates) in by_name {
-        let merge = KNOB_PRECEDENCE.merge(candidates);
+        let spec = registry
+            .knobs
+            .get(&name)
+            .ok_or_else(|| invalid(&name, "missing"))?;
+        let precedence = if spec.host_only {
+            &HOST_ONLY_PRECEDENCE
+        } else {
+            &KNOB_PRECEDENCE
+        };
+        let merge = precedence.merge(candidates);
         provenant_records::warn_ignored(&merge.ignored, &name);
-        if let Some(winner) = merge.winner {
-            knobs.insert(name, winner);
+        if let Some(winner) = merge.winner.clone() {
+            knobs.insert(name.clone(), winner);
         }
+        resolutions.insert(name, merge);
     }
-    Ok((knobs, problems))
+    Ok(ResolvedKnobs {
+        values: knobs,
+        resolutions,
+        problems,
+    })
 }
+
+const HOST_ONLY_PRECEDENCE: Precedence = Precedence(&[Layer::Default, Layer::Host]);
 
 impl KnobEdit<'_> {
     /// Apply the edit to the config document, keeping every other byte,
@@ -964,14 +1023,72 @@ mod deleted_key_catalogue_tests {
             "keys §6 deletes are still declared in the catalogue: {overlap:?}"
         );
     }
-}
 
-/// Read the read-source knob from a single TOML layer, preserving its spelling.
-pub fn read_source_value(text: &str) -> Option<String> {
-    let doc = text.parse::<toml_edit::DocumentMut>().ok()?;
-    let knobs = doc.get("knobs")?.as_table_like()?;
-    let item = knobs
-        .get("lanes.read_source")
-        .or_else(|| knobs.get("lanes")?.as_table_like()?.get("read_source"))?;
-    item.as_str().map(str::to_owned)
+    /// Inventory only: reader metadata can lag wiring, so this reports the
+    /// undeclared seam without turning it into a build or launch gate.
+    #[test]
+    #[allow(clippy::print_stderr)]
+    fn warn_only_lists_declared_knobs_without_a_production_reader() {
+        let registry = registry().expect("knob registry");
+        let repository = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../..");
+        let mut missing = Vec::new();
+        let mut unconfirmed = Vec::new();
+        for (name, spec) in &registry.knobs {
+            let Some(readers) = spec.reader.as_deref() else {
+                missing.push(format!(
+                    "{name} ({})",
+                    spec.status.as_deref().unwrap_or("status missing")
+                ));
+                continue;
+            };
+            let paths = readers
+                .split(',')
+                .map(str::trim)
+                .filter(|reader| !reader.is_empty())
+                .collect::<Vec<_>>();
+            let mut sources = Vec::new();
+            let mut unavailable = Vec::new();
+            for reader in paths {
+                match std::fs::read_to_string(repository.join(reader)) {
+                    Ok(source) => sources.push(
+                        source
+                            .split_once("#[cfg(test)]")
+                            .map_or(source.as_str(), |(production, _)| production)
+                            .to_owned(),
+                    ),
+                    Err(error) => unavailable.push(format!("{reader}: {error}")),
+                }
+            }
+            if !unavailable.is_empty() {
+                missing.push(format!(
+                    "{name} (reader paths unavailable: {})",
+                    unavailable.join(", ")
+                ));
+                continue;
+            }
+            if sources.is_empty() {
+                missing.push(format!("{name} (no reader source path)"));
+                continue;
+            }
+            let field = name.rsplit('.').next().unwrap_or(name);
+            let referenced = sources
+                .iter()
+                .any(|source| source.contains(name) || source.contains(field));
+            if !referenced {
+                unconfirmed.push(name.clone());
+            }
+        }
+        for names in missing.chunks(12) {
+            eprintln!(
+                "warning: declared knobs without a production reader: {}",
+                names.join(", ")
+            );
+        }
+        for names in unconfirmed.chunks(12) {
+            eprintln!(
+                "warning: reader metadata paths exist but do not name the knob directly: {}",
+                names.join(", ")
+            );
+        }
+    }
 }

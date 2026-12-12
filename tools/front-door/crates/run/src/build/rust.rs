@@ -612,8 +612,7 @@ mod tests {
     fn slot_tmpdir_is_the_short_alias_and_resolves_to_slot_tmp() {
         // `sun_path` is the part of `sockaddr_un` after the family field; a
         // socket path must fit it with its NUL terminator.
-        let sun_path_capacity =
-            std::mem::size_of::<libc::sockaddr_un>() - std::mem::size_of::<libc::sa_family_t>();
+        let sun_path_capacity = provenant_os::sys::unix_socket_path_capacity();
         let temp = tempfile::tempdir().unwrap();
         let home = std::fs::canonicalize(temp.path()).unwrap().join("home");
         let slot = super::super::slots::SlotPaths::new(&home, "project", 0);

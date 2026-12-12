@@ -42,7 +42,9 @@ fn run(inv: &Call) -> Result<Outcome, CommandError> {
                             "RECONCILE_INCOMPLETE",
                             message,
                             None,
-                            "rerun `provenant reconcile`",
+                            vec![provenant_records::command_result::NextStep::condition(
+                                "rerun `provenant reconcile`",
+                            )],
                         ));
                     }
                 }
