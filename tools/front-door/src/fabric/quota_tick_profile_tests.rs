@@ -54,6 +54,10 @@ fn quota_tick_idle_timer_cpu_with_fake_model_listing_provider()
     use provenant_quota::{AccountScope, ProbeCapture, ProbeFailure, QuotaError, QuotaProbePlan};
     use std::os::unix::fs::PermissionsExt;
     use std::time::Instant;
+    let model_log_base =
+        std::path::PathBuf::from(std::env::var_os("MODEL_LIST_LOG").ok_or("model listing log")?);
+    let baseline_log = model_log_base.with_file_name("model-list-baseline.log");
+    let after_log = model_log_base.with_file_name("model-list-after.log");
 
     struct Effects(std::sync::atomic::AtomicUsize);
     impl provenant_quota::QuotaEffects for Effects {
@@ -137,11 +141,12 @@ fn quota_tick_idle_timer_cpu_with_fake_model_listing_provider()
     let after_binary = std::env::var_os("PROVENANT_PROFILE_AFTER_BIN")
         .map(std::path::PathBuf::from)
         .ok_or("set PROVENANT_PROFILE_AFTER_BIN to the current release executable")?;
-    let run = |binary: &std::path::Path, state: &std::path::Path| {
+    let run = |binary: &std::path::Path, state: &std::path::Path, model_log: &std::path::Path| {
         let output = std::process::Command::new(binary)
             .arg("--state-dir")
             .arg(state)
             .args(["quota", "tick", "--trigger", "timer", "--json"])
+            .env("MODEL_LIST_LOG", model_log)
             .output()?;
         assert!(
             output.status.success(),
@@ -164,13 +169,13 @@ fn quota_tick_idle_timer_cpu_with_fake_model_listing_provider()
         after_version.status.success(),
         "current version query failed"
     );
-    let _ = run(&baseline_binary, &baseline_state)?;
-    let _ = run(&after_binary, &after_state)?;
+    let _ = run(&baseline_binary, &baseline_state, &baseline_log)?;
+    let _ = run(&after_binary, &after_state, &after_log)?;
     let mut baseline_samples = Vec::new();
     for _ in 0..4 {
         let cpu_before = provenant_os::sys::resources::cpu_millis();
         let started = Instant::now();
-        let _ = run(&baseline_binary, &baseline_state)?;
+        let _ = run(&baseline_binary, &baseline_state, &baseline_log)?;
         baseline_samples.push((
             provenant_os::sys::resources::cpu_millis().saturating_sub(cpu_before),
             started.elapsed().as_micros(),
@@ -205,23 +210,28 @@ fn quota_tick_idle_timer_cpu_with_fake_model_listing_provider()
     for _ in 0..4 {
         let cpu_before = provenant_os::sys::resources::cpu_millis();
         let started = Instant::now();
-        let _ = run(&after_binary, &after_state)?;
+        let _ = run(&after_binary, &after_state, &after_log)?;
         after_samples.push((
             provenant_os::sys::resources::cpu_millis().saturating_sub(cpu_before),
             started.elapsed().as_micros(),
         ));
     }
-    let invocations =
-        std::fs::read_to_string(std::env::var_os("MODEL_LIST_LOG").ok_or("model listing log")?)?;
-    let args: Vec<_> = invocations.lines().collect();
+    let baseline_invocations = std::fs::read_to_string(&baseline_log)?;
+    let baseline_args: Vec<_> = baseline_invocations.lines().collect();
+    let after_invocations = std::fs::read_to_string(&after_log).unwrap_or_default();
+    let after_args: Vec<_> = after_invocations.lines().collect();
     assert_eq!(
-        args, ["debug models"; 5],
-        "baseline should list once per timer tick; current idle timer should skip listing"
+        baseline_args, ["debug models"; 5],
+        "baseline should list once per timer tick"
+    );
+    assert!(
+        after_args.is_empty(),
+        "current idle timer listed models: {after_args:?}"
     );
     use std::io::Write;
     writeln!(
         std::io::stderr().lock(),
-        "quota idle timer configured codex account, no probe; baseline={} cpu_ms/wall_us={baseline_samples:?} after_release={} cpu_ms/wall_us={after_samples:?} in_process_probe_count={} model-list-args={args:?}",
+        "quota idle timer configured codex account, no probe; baseline={} cpu_ms/wall_us={baseline_samples:?} after_release={} cpu_ms/wall_us={after_samples:?} in_process_probe_count={} baseline_model-list-args={baseline_args:?} after_model-list-args={after_args:?}",
         String::from_utf8_lossy(&baseline_version.stdout).trim(),
         String::from_utf8_lossy(&after_version.stdout).trim(),
         effects.0.load(std::sync::atomic::Ordering::SeqCst),
