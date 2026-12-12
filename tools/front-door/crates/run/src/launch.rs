@@ -424,6 +424,12 @@ pub fn commit_own_paths(
             )
             .map_err(to_error)?;
         if update.ok {
+            // The branch moved through a private index, so the checkout's own
+            // index still names the old tree. Converge it when it holds
+            // exactly the tree this commit started from, so a later host-side
+            // commit cannot revert the lane's work. A host's staged changes
+            // leave it untouched.
+            sync_worktree_index(&git, env, &expected_text, &new_text);
             return Ok(OwnCommit {
                 head: new,
                 ref_name: ref_name.to_owned(),
@@ -456,6 +462,52 @@ pub fn commit_own_paths(
             operation: "update-ref",
             detail: update.stderr,
         }));
+    }
+}
+
+/// Point the checkout's own index at a commit made through a private index.
+/// Only an index that still holds exactly `expected` is converged: `read-tree
+/// -m` then preserves unrelated entries and refuses rather than clobbers a
+/// host's staged changes. Any other index is left alone.
+fn sync_worktree_index(
+    git: &GitOwnContext<'_>,
+    env: &[(OsString, OsString)],
+    expected: &str,
+    new: &str,
+) {
+    let shared_env: Vec<(OsString, OsString)> = env
+        .iter()
+        .filter(|(key, _)| key != "GIT_INDEX_FILE")
+        .cloned()
+        .collect();
+    let shared = GitOwnContext {
+        env: &shared_env,
+        ..*git
+    };
+    // `diff-index --quiet` exits 0 only when the index holds exactly the
+    // expected tree; 1 means a host staged or committed something of its own.
+    let Ok(observed) = shared.run(
+        &["diff-index", "--cached", "--quiet", expected, "--"],
+        "diff-index",
+    ) else {
+        return;
+    };
+    if !observed.ok {
+        return;
+    }
+    if let Ok(synced) = shared.run(&["read-tree", "-m", expected, new], "read-tree index sync")
+        && !synced.ok
+    {
+        use provenant_records::warning::{NATIVE_INDEX_SYNC_FAILED, Warning, warn};
+        // Spec: docs/specs/cli.md#warnings-are-typed-values
+        warn(Warning::new(
+            NATIVE_INDEX_SYNC_FAILED,
+            format!(
+                "checkout index not advanced to {new}: {}",
+                synced.stderr.trim()
+            ),
+            provenant_records::warning::detected_source(NATIVE_INDEX_SYNC_FAILED),
+        ));
     }
 }
 
