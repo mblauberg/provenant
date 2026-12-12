@@ -10,7 +10,7 @@ fn repository_review_floors_resolve_section_and_inline_tables()
     let config_dir = checkout.join(".provenant");
     std::fs::create_dir_all(&config_dir)?;
     let review = provenant_routing::RoutingConfig::default().review;
-    let document: GraphDocument = serde_json::from_value(json!({
+    let document: provenant_fabric_runtime::graph::GraphDocument = serde_json::from_value(json!({
         "schema_version": 2,
         "graph_id": "project-review-floor",
         "nodes": [{"id": "review", "use": "review-panel"}],
@@ -27,7 +27,7 @@ fn repository_review_floors_resolve_section_and_inline_tables()
     ];
     for config in configs {
         std::fs::write(config_dir.join("config.toml"), config)?;
-        let layered = with_repository_floors(&review, checkout)?;
+        let layered = with_repository_floors(checkout, &review, checkout)?;
         let hard = layered.hard_path_floors(&["credentials/token.json".into()]);
         assert_eq!(hard.classes, ["project_boundary"]);
         assert_eq!(hard.tier.as_deref(), Some("crucial"));

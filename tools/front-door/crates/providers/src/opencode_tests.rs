@@ -1055,12 +1055,13 @@ fn read_only_search_runs_in_native_profile() -> Result<(), Box<dyn std::error::E
     let prompt = crate::Prompt::new("fixture".into());
     let mut input = crate::tests::fixture_input(&route, &plan, &prompt, &root, None);
     input.host_var = &|name| std::env::var_os(name);
-    let spec = prepare(
+    let mut spec = prepare(
         &input,
         Access::ReadOnly,
         Session::Fresh,
         OpenCode.stream(None, &provenant_records::policy::Policy::default())?,
     )?;
+    crate::launch::prepare_tool_requirements(&input, &mut spec)?;
     let requirement = spec
         .prepared_tools()
         .iter()

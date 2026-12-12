@@ -73,7 +73,7 @@ pub(super) fn read_source_choice(
         };
         let origin = config_layer.path.display().to_string();
         choice.layer = config_layer.source.layer;
-        choice.source = parse(&value, &origin);
+        choice.source = parse(value, &origin);
         choice.origin = Some(origin);
     }
     if let Some(flag) = config.knobs.get("lanes.read_source_fetch_first") {

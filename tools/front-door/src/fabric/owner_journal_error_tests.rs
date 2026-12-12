@@ -971,6 +971,7 @@ fn unreadable_graph_journal_preserves_the_cause() {
 fn a_stale_transport_resume_does_not_skip_the_owner_worktree_check()
 -> Result<(), Box<dyn std::error::Error>> {
     use super::*;
+    use provenant_fabric_runtime::graph::{self, AttemptOwner};
 
     struct Free;
     impl WorkerObserver for Free {
@@ -1088,21 +1089,19 @@ fn a_stale_transport_resume_does_not_skip_the_owner_worktree_check()
         actor: None,
         chair: None,
     };
-    let error = graph_owner
-        .start_attempt(
-            &mut run_owner,
-            &key,
-            node,
-            &route,
-            graph::AccessMode::WorktreeWrite,
-            Some("/missing-stale-resume-worktree"),
-            replay,
-            Some(&refusal),
-        )
-        .unwrap_err();
+    let result = graph_owner.start_attempt(
+        &mut run_owner,
+        &key,
+        node,
+        &route,
+        graph::AccessMode::WorktreeWrite,
+        Some("/missing-stale-resume-worktree"),
+        replay,
+        Some(&refusal),
+    );
     assert!(
-        matches!(error, FacadeError::WorktreeMissing { .. }),
-        "stale Resume must go through fresh owner validation: {error:?}"
+        matches!(result, Err(FacadeError::WorktreeMissing { .. })),
+        "stale Resume must go through fresh owner validation"
     );
     Ok(())
 }

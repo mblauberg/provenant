@@ -1629,7 +1629,7 @@ fn prepare_with_partial_account_estimates(
             directory.display()
         ));
     }
-    std::fs::write(state.join("config.toml"), config)?;
+    std::fs::write(state.join("config.toml"), &config)?;
     let roots = provenant_core::RootInputs {
         state_dir: Some(state.clone()),
         ..provenant_core::RootInputs::new(home.clone(), project.clone())
