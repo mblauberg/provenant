@@ -528,6 +528,176 @@ mod provisioning_tests {
         Ok(())
     }
 
+    // Spec: docs/specs/run-launch.md#admission-and-custody
+    #[test]
+    fn read_only_task_parent_provisions_a_writer_from_the_integration_base()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use provenant_fabric_runtime::graph::{GraphBaseBinding, GraphCheckpoint, GraphDocument};
+        let (_root, context, project, source) = authority_fixture()?;
+        let git = |args: &[&str]| fixture_git_text(&project, args);
+        let clock = provenant_os::clock::SystemClock;
+        let cancel = CancelToken::new();
+        let parent = project.canonicalize()?;
+        let document: GraphDocument = serde_json::from_value(json!({
+            "schema_version":2,"graph_id":"read-only-parent","integration_branch":"main",
+            "nodes":[{"id":"parent","access":"read_only","worktree":parent,"prompt":"Go","route":{"alias":"senior"}}]
+        }))?;
+        let bases = GraphBaseBinding::new(None, Some(provenant_core::GitOid::parse(&source)?))
+            .ok_or("integration base")?;
+        let mut checkpoint: GraphCheckpoint = serde_json::from_value(json!({
+            "schema_version":2,"graph_id":"read-only-parent","plan_digest":"fixture",
+            "nodes":[{"id":"parent","state":"running","worktree":parent,"attempts":[{
+                "launched":true,"key":{"graph_id":"read-only-parent","node_id":"parent","route_index":0,"attempt":1},
+                "route":{"alias":"senior"},"state":"running",
+                "attempt_ref":format!("{}/caller",context.identity.host),
+                "outcome":null,"launch_actor":"fixture"
+            }]}]
+        }))?;
+        checkpoint.bases = Some(bases);
+        {
+            let mut journal = FileJournal::open(
+                &context.roots.state,
+                context.identity.project,
+                "read-only-parent",
+                WaitBudget::cli(clock.mono_now(), 5)?,
+                &cancel,
+                &clock,
+            )?;
+            journal.bind(GraphExecution {
+                peer_origin_context: None,
+                peer_submission_digest: None,
+                requester_path: None,
+                extra: Default::default(),
+                bases: Some(bases),
+                directory: project.clone(),
+                document,
+            })?;
+            journal.prepare_fixture_checkpoint(&mut checkpoint)?;
+            journal.save(&checkpoint)?;
+        }
+        let receipt = serve_with_read_and_parent(
+            &context,
+            "caller",
+            json!({"op":"add","id":"writer","use":"implement","prompt":"Write","writer":true,
+                "write_scope":["src"],"idempotency_key":"write"}),
+            RelayCall {
+                budget: WaitBudget::cli(clock.mono_now(), 5)?,
+                cancel: &cancel,
+                clock: &clock,
+            },
+            None,
+            &|_| unreachable!("no reads"),
+        )?;
+        let path = receipt["worktree"].as_str().ok_or("worktree")?;
+        assert_ne!(path, parent.to_str().ok_or("path")?);
+        assert_eq!(git(&["-C", path, "rev-parse", "HEAD"])?, source);
+        Ok(())
+    }
+
+    #[test]
+    fn relay_refusal_names_the_failing_parent_check() {
+        fn check(error: &ServiceError) -> Option<&str> {
+            match error {
+                ServiceError::Cli { data, .. } => data["check"].as_str(),
+                _ => None,
+            }
+        }
+        for expected in [
+            WriterCheck::IdentityInvalid,
+            WriterCheck::InspectionFailed,
+            WriterCheck::IncarnationChanged,
+            WriterCheck::NoParentAuthority,
+            WriterCheck::NotOwnerWorktree,
+            WriterCheck::ParentPathDiffers,
+            WriterCheck::ProvisionFlag,
+            WriterCheck::WriterResolve,
+        ] {
+            let error = writer_refused(expected, "PROMPT_SENTINEL");
+            assert_eq!(
+                check(&error),
+                Some(expected.as_str()),
+                "{expected:?}: {error:?}"
+            );
+            match error {
+                ServiceError::Cli {
+                    code,
+                    message,
+                    data,
+                } => {
+                    assert_eq!(code, "writer_parent_required");
+                    assert!(message.contains(expected.as_str()), "{message}");
+                    assert!(message.contains("next: "), "{message}");
+                    assert!(data["next"].as_str().is_some_and(|next| !next.is_empty()));
+                }
+                other => panic!("unexpected error: {other:?}"),
+            }
+        }
+    }
+
+    // Spec: docs/specs/run-launch.md#admission-and-custody
+    #[test]
+    fn shared_writer_refusal_names_which_authority_check_failed()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use provenant_fabric_runtime::graph::GraphCheckpoint;
+        let (_root, context, project, source) = authority_fixture()?;
+        let parent = project.join(".worktrees/parent");
+        provision_writer(
+            &context,
+            ".worktrees/parent",
+            "parent",
+            &source,
+            WaitBudget::cli(provenant_os::clock::SystemClock.mono_now(), 5)?,
+            &CancelToken::new(),
+        )?;
+        let parent = parent.canonicalize()?;
+        let sealed = crate::fabric::checkout_subject(&context.roots, &parent)?;
+        let checkpoint = |path: &std::path::Path| -> Result<GraphCheckpoint, serde_json::Error> {
+            serde_json::from_value(json!({
+                "schema_version":2,"graph_id":"sharing","plan_digest":"fixture",
+                "nodes":[{"id":"parent--child","state":"pending","worktree":path,"attempts":[]}],
+                "expansions":[{"source":"parent","nodes":[{
+                    "id":"parent--child","access":"worktree_write","worktree":path,"prompt":"write"
+                }]}]
+            }))
+        };
+        let check = |error: ServiceError| match error {
+            ServiceError::Cli { data, .. } => data["check"].as_str().map(str::to_owned),
+            other => panic!("unexpected error: {other:?}"),
+        };
+        assert_eq!(
+            check(bind_shared_writers(&context, &mut checkpoint(&parent)?, None).unwrap_err()),
+            Some("no_parent_authority".into())
+        );
+        assert_eq!(
+            check(
+                bind_shared_writers(
+                    &context,
+                    &mut checkpoint(&project.join(".worktrees/unrelated"))?,
+                    Some(&sealed)
+                )
+                .unwrap_err()
+            ),
+            Some("not_owner_worktree".into())
+        );
+        let forged = CustodySubject::worktree("/fixture/gone", "generation");
+        assert_eq!(
+            check(
+                bind_shared_writers(&context, &mut checkpoint(&parent)?, Some(&forged))
+                    .unwrap_err()
+            ),
+            Some("inspection_failed".into())
+        );
+        let invalid = CustodySubject::worktree("", "");
+        assert_eq!(
+            check(
+                bind_shared_writers(&context, &mut checkpoint(&parent)?, Some(&invalid))
+                    .unwrap_err()
+            ),
+            Some("identity_invalid".into())
+        );
+        Ok(())
+    }
+
     // Spec: docs/specs/fabric.md#graph-admission-and-refusal-causes
     #[test]
     fn registry_lock_refusal_forwards_the_recorded_holder() {

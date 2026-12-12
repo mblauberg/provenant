@@ -1267,12 +1267,12 @@
     },
     "lanes.verification": {
       "type": "enum",
-      "values": ["check", "targeted", "full"],
+      "values": ["check", "named", "targeted", "full"],
       "default": "targeted",
       "status": "wired",
       "reader": "tools/front-door/crates/run/src/verification.rs",
-      "effect": "Verification guidance in a writer lane's preamble. The lane formats only: it never compiles, seeds or admits a build. targeted (default) names the touched crates and their tests that the chair's integrated check compiles and lints; check narrows that to the touched crates; full names the whole workspace. CI runs the full suite in every case. A brief line `Verification scope: targeted` (or check or full) overrides the knob; the preamble then names source brief. Host and project [knobs] name source host or project. Set with `provenant config set lanes.verification targeted` or under [knobs] in config.toml.",
-      "trade_off": "Advisory guidance; a wider scope spends the chair's host build cap, never the lane's, because lanes do not build."
+      "effect": "Verification guidance in a writer lane's preamble. check, targeted (default) and full inject format-only text naming what the chair's integrated check covers (touched crates, touched crates and their tests, the whole workspace) while the lane only formats; CI runs the full suite in every case. named injects no build prohibition: the lane runs only the commands its brief names (specific failing tests and generators), serially on the warm cache, with no suites and no cold builds, under the same build-slot cap. A brief line `Verification scope: check|named|targeted|full` overrides the knob; the preamble then names source brief. Host and project [knobs] name source host or project. Set with `provenant config set lanes.verification targeted` or under [knobs] in config.toml.",
+      "trade_off": "Advisory guidance; a wider scope spends the chair's host build cap, never the lane's, because lanes do not build except the exact commands a named brief allows."
     },
     "lanes.brief_preamble": {
       "type": "string", "default": "", "status": "wired",

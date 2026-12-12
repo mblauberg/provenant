@@ -64,6 +64,13 @@ pub enum ProviderEvent {
         message: String,
         source: Option<String>,
     },
+    /// One item frame the adapter could not decode was skipped, so the rest of
+    /// the capture still replays. Only tool items (never an answer) are
+    /// skipped; the host records it as a capture warning.
+    CaptureSkipped {
+        line: usize,
+        kind: String,
+    },
     Denied {
         action: String,
     },
@@ -178,17 +185,25 @@ impl ProviderOutcome {
 }
 pub(crate) type Decoder = fn(&[u8]) -> Result<Vec<ProviderEvent>, ProviderError>;
 const MAX_LINE_BYTES: usize = provenant_os::exec::PROVIDER_LINE_LIMIT;
-/// An oversized Codex `command_execution` item (its `aggregated_output` echoes
-/// whatever a command printed) is not evidence; every other oversized line
-/// still fails closed. The item type sits in the first bytes of the frame.
-fn oversize_ignorable(adapter: &str, head: &[u8]) -> bool {
-    provenant_records::AdapterSpec::get(adapter)
-        .is_some_and(|spec| spec.launch.oversize_command_frames)
-        && (head.starts_with(br#"{"type":"item.completed","item":{"id":""#)
-            || head.starts_with(br#"{"type":"item.started","item":{"id":""#))
-        && head[..head.len().min(256)]
-            .windows(26)
-            .any(|window| window == br#""type":"command_execution""#)
+/// An oversized Codex item frame is not evidence when it carries tool
+/// activity: a `command_execution` echoes whatever a command printed and an
+/// `mcp_tool_call` nests a whole JSON payload as text. The item kind is read
+/// from the frame's own `item.type`, which precedes any payload, and an
+/// `agent_message` (the answer) is never skipped.
+fn skipped_item_kind(adapter: &str, head: &[u8]) -> Option<String> {
+    if !provenant_records::AdapterSpec::get(adapter)
+        .is_some_and(|spec| spec.launch.oversize_tool_frames)
+    {
+        return None;
+    }
+    let rest = head
+        .strip_prefix(br#"{"type":"item.completed","item":{"#)
+        .or_else(|| head.strip_prefix(br#"{"type":"item.started","item":{"#))?;
+    let at = rest.windows(8).position(|window| window == br#""type":"#)?;
+    let tail = &rest[at + 8..];
+    let end = tail.iter().position(|byte| *byte == b'"')?;
+    let kind = std::str::from_utf8(&tail[..end]).ok()?;
+    (kind != "agent_message").then(|| kind.to_owned())
 }
 /// Bounded incremental framing and evidence reduction. Only decoded protocol
 /// positions can affect identity or completion; prose is never searched.
@@ -330,6 +345,17 @@ impl StreamState {
                 match self.line(&line) {
                     Ok(decoded) => events.extend(decoded),
                     Err(error) => {
+                        if matches!(
+                            error,
+                            ProviderError::IncompleteFrame | ProviderError::Malformed
+                        ) && let Some(kind) = skipped_item_kind(self.adapter, &line)
+                        {
+                            events.push(ProviderEvent::CaptureSkipped {
+                                line: current_line,
+                                kind,
+                            });
+                            continue;
+                        }
                         self.malformed = true;
                         self.retained_events = events;
                         let error = match error {
@@ -346,9 +372,11 @@ impl StreamState {
             } else if self.discarding {
             } else {
                 if self.pending.len() == MAX_LINE_BYTES {
-                    if oversize_ignorable(self.adapter, &self.pending) {
+                    if let Some(kind) = skipped_item_kind(self.adapter, &self.pending) {
+                        let line = self.line_count + 1;
                         self.discarding = true;
                         self.pending.clear();
+                        events.push(ProviderEvent::CaptureSkipped { line, kind });
                         continue;
                     }
                     self.malformed = true;

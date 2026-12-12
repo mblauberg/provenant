@@ -86,6 +86,45 @@ fn terminal_replay_never_classifies_a_prefix_before_an_unread_final_answer()
 }
 
 #[test]
+fn codex_mcp_tool_item_does_not_abort_replay() -> Result<(), Box<dyn std::error::Error>> {
+    // Shape of #4142: an MCP tool result nests a whole JSON payload as text and
+    // the item frame passes the line limit. One odd item must not lose a
+    // completed review, so it is skipped with a capture warning.
+    let temp = tempfile::tempdir()?;
+    let route = run::RouteRecord {
+        provider: Some("codex".into()),
+        model: Some("codex/gpt-6-luna".into()),
+        ..Default::default()
+    };
+    let filler = "x".repeat(1_100_000);
+    let stream = format!(
+        "{{\"type\":\"thread.started\",\"thread_id\":\"t1\"}}\n\
+         {{\"type\":\"item.completed\",\"item\":{{\"id\":\"item_12\",\"type\":\"mcp_tool_call\",\"server\":\"codex_apps\",\"tool\":\"github.fetch_pr\",\"result\":{{\"content\":[{{\"type\":\"text\",\"text\":\"{filler}\"}}]}}}}}}\n\
+         {{\"type\":\"item.completed\",\"item\":{{\"type\":\"agent_message\",\"text\":\"Final findings.\\nVERDICT: PASS\"}}}}\n\
+         {{\"type\":\"turn.completed\",\"usage\":{{\"input_tokens\":1,\"output_tokens\":2}}}}\n"
+    );
+    let (decoded, warnings) = provenant_records::warning::capture(|| {
+        Registry::default().decode_captures(
+            &route,
+            stream.as_bytes(),
+            &[],
+            &clean_exit(),
+            temp.path(),
+            None,
+        )
+    });
+    let decoded = decoded?;
+    assert_eq!(decoded.outcome, run::Outcome::Succeeded);
+    assert_eq!(decoded.result, "Final findings.\nVERDICT: PASS");
+    assert!(
+        warnings.iter().any(|warning| warning.code.as_ref()
+            == provenant_records::warning::PROVIDER_CAPTURE_SKIPPED.as_str()),
+        "{warnings:?}"
+    );
+    Ok(())
+}
+
+#[test]
 fn capacity_guardian_context_records_and_reports_config_failure()
 -> Result<(), Box<dyn std::error::Error>> {
     use std::os::unix::fs::DirBuilderExt;

@@ -20,6 +20,8 @@ pub const CHECK_PARAGRAPH: &str = "Verification: format only. Run `cargo fmt` (o
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum VerificationScope {
     Check,
+    /// Run only the commands the brief names.
+    Named,
     #[default]
     Targeted,
     Full,
@@ -29,6 +31,7 @@ impl VerificationScope {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Check => "check",
+            Self::Named => "named",
             Self::Targeted => "targeted",
             Self::Full => "full",
         }
@@ -37,6 +40,7 @@ impl VerificationScope {
     fn parse(value: &str) -> Option<Self> {
         match value {
             "check" => Some(Self::Check),
+            "named" => Some(Self::Named),
             "targeted" => Some(Self::Targeted),
             "full" => Some(Self::Full),
             _ => None,
@@ -100,6 +104,9 @@ impl VerificationResolution {
             VerificationScope::Check => {
                 "Verification: format only. Run the repository's formatter on the files you touched; do not compile, seed or admit a build. The chair's integrated check compiles and lints the touched crates, and CI runs the full suite. Then commit and push."
             }
+            VerificationScope::Named => {
+                "Verification: run only the commands this brief names: specific failing tests and generators, serially, on the warm cache. Run no suites and start no cold build. The build-slot cap still applies. Then commit and push."
+            }
             VerificationScope::Targeted => {
                 "Verification: format only. Run the repository's formatter on the files you touched; do not compile, seed or admit a build. The chair's integrated check compiles and lints the touched crates and their tests, and CI runs the full suite. Then commit and push."
             }
@@ -111,7 +118,7 @@ impl VerificationResolution {
     }
 }
 
-/// A line `Verification scope: check|targeted|full` in the chair brief.
+/// A line `Verification scope: check|named|targeted|full` in the chair brief.
 fn brief_scope(brief: &str) -> Option<VerificationScope> {
     brief.lines().find_map(|line| {
         let rest = line.trim().strip_prefix("Verification scope:")?;
@@ -224,6 +231,47 @@ mod tests {
             assert!(!text.contains("CARGO_TARGET_DIR"), "{scope:?}: {text}");
             assert!(!text.contains("seeded warm"), "{scope:?}: {text}");
         }
+    }
+
+    #[test]
+    fn a_named_brief_scope_does_not_contradict_the_test_it_names() {
+        let mut profile = HarnessProfile::default();
+        profile.knobs.insert(KNOB.into(), "targeted".into());
+        profile.knob_sources.insert(KNOB.into(), Layer::Host);
+        let brief = "Fix the capture.\nVerification scope: named\nRun `cargo test -p providers codex_mcp_tool_item_is_skipped_with_a_capture_warning`.\n";
+        let (resolved, warnings) =
+            warning::capture(|| VerificationResolution::resolve(&profile, brief));
+        assert_eq!(resolved.scope.value, VerificationScope::Named);
+        assert_eq!(resolved.scope.source, "brief");
+        let text = resolved.paragraph();
+        assert!(
+            text.contains("run only the commands this brief names"),
+            "{text}"
+        );
+        assert!(text.contains("serially, on the warm cache"), "{text}");
+        assert!(text.contains("build-slot cap still applies"), "{text}");
+        assert!(text.contains("source: brief"), "{text}");
+        // The brief names a test command, so the injected text must not forbid
+        // compiling, and it must not claim the lane formats only.
+        assert!(!text.contains("do not compile"), "{text}");
+        assert!(!text.contains("format only"), "{text}");
+        // The knob is still named as the setting the brief overrode.
+        let warning = warnings.first().expect("override warning");
+        assert_eq!(warning.code.as_ref(), VERIFICATION_BRIEF_OVERRIDES.as_str());
+        assert!(warning.message.contains("named"), "{}", warning.message);
+    }
+
+    #[test]
+    fn a_named_scope_from_config_names_that_layer() {
+        let mut profile = HarnessProfile::default();
+        profile.knobs.insert(KNOB.into(), "named".into());
+        profile.knob_sources.insert(KNOB.into(), Layer::Project);
+        let text = VerificationResolution::resolve(&profile, "implement it").paragraph();
+        assert!(
+            text.contains("run only the commands this brief names"),
+            "{text}"
+        );
+        assert!(text.contains("source: project"), "{text}");
     }
 
     #[test]

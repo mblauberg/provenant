@@ -75,9 +75,11 @@ refs intact. Failed and cancelled lanes keep their worktrees.
 
 Writer lanes run the commands and scopes declared in the project's `verify.lane`
 port. A valid declaration is authoritative over the resolved legacy
-`lanes.verification` format-only scope; its tiers, commands, scopes and source
+`lanes.verification` scope; its tiers, commands, scopes and source
 also appear in the launch receipt. With no valid declaration writers run the
-repository formatter and declared pre-commit hooks. Git hooks are part of
+repository formatter and declared pre-commit hooks. A `named` verification scope
+lets the brief's named tests and generators run serially on the warm cache under
+the build-slot cap. Git hooks are part of
 commit and push. Build admission and shared caches remain subject to host
 policy.
 

@@ -1515,6 +1515,77 @@ fn every_adapter_finalises_missing_lane_environment() -> Result<(), ProviderErro
     Ok(())
 }
 
+// Spec: docs/specs/run-launch.md#admission-and-custody
+#[test]
+fn every_adapter_isolated_launch_reaches_provenant_declare() -> Result<(), ProviderError> {
+    let prompt = Prompt::new("fixture".into());
+    let token = fixture_token();
+    let argv = vec!["/bin/echo".to_owned(), "fixture".to_owned()];
+    for entry in REGISTRY {
+        let id = entry.adapter.id();
+        for access in [Access::ReadOnly, Access::WorktreeWrite] {
+            if id == "command" && access == Access::WorktreeWrite {
+                continue; // The command adapter cannot enforce writer access.
+            }
+            let auth = match id {
+                "codex" | "cursor" | "opencode" => Some("login"),
+                "agy" => Some("keychain"),
+                _ => None,
+            };
+            let plan = fixture_access_plan(access, auth, false);
+            let mut route = route(id, if id == "command" { "" } else { "fixture-model" });
+            route.account_key = None;
+            let mut input = fixture_input(
+                &route,
+                &plan,
+                &prompt,
+                Path::new("/fixture/repo"),
+                (id == "claude").then_some(&token),
+            );
+            if id == "command" {
+                input.command = Some(command::Invocation {
+                    argv: &argv,
+                    program: Path::new("/bin/echo"),
+                    runtimes: &[],
+                });
+            }
+            let spec = entry.adapter.prepare(input)?;
+            let bin = plan.permissions().scratch.path.join("bin");
+            let launchers: Vec<_> = spec
+                .setup
+                .iter()
+                .filter_map(|step| match step {
+                    SetupStep::WriteExecutable { path, .. } if path == &bin.join("provenant") => {
+                        Some(path)
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(launchers.len(), 1, "{id} {access:?}: one lane launcher");
+            let value = |name: &str| {
+                spec.env
+                    .iter()
+                    .rev()
+                    .find(|(key, _)| key == name)
+                    .map(|(_, value)| value.clone())
+            };
+            let path = value("PATH").expect("lane PATH");
+            assert_eq!(
+                std::env::split_paths(&path).next().as_deref(),
+                Some(bin.as_path()),
+                "{id} {access:?}: the launcher leads PATH"
+            );
+            for name in [
+                provenant_core::STATE_DIRECTORY_ENV,
+                provenant_core::consumer_env::PARENT_ATTEMPT_ID,
+            ] {
+                assert!(value(name).is_some(), "{id} {access:?} {name}");
+            }
+        }
+    }
+    Ok(())
+}
+
 // Spec: docs/specs/routing.md#provider-configuration-and-local-diagnostics
 #[test]
 fn codex_configuration_is_a_writer_preference_and_read_only_authority()

@@ -980,7 +980,7 @@ fn prepare(
             .any(|name| key == *name)
         });
     }
-    input.provenant.environment(
+    input.provenant.git_environment(
         scratch,
         &mut env,
         &mut setup,

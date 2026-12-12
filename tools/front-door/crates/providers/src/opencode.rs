@@ -590,12 +590,6 @@ fn prepare(
             .into_os_string(),
         ),
     ]);
-    // Shell tools reach the lane's own `provenant` (declare, progress) through
-    // the pinned launcher, as Codex and Claude lanes do: an isolated
-    // environment carries no state directory or attempt of its own.
-    input
-        .provenant
-        .launcher(&plan.scratch.path, &mut env, &mut setup, input.policy)?;
     if !host_access {
         env.push(("OPENCODE_CONFIG_CONTENT".into(), config.into()));
     }
