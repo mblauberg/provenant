@@ -3135,11 +3135,13 @@ mod tests {
             };
             // Interleave a writer acquisition after the caller's custody check
             // and before the branch custody gate: the gate must see it.
+            context
+                .project_state
+                .mkdir(std::ffi::OsStr::new("interleaved-writer"), 0o700)?;
             let slot_path = context
                 .project_state
                 .current_path()?
                 .join("interleaved-writer");
-            std::fs::create_dir_all(&slot_path)?;
             let holder: std::rc::Rc<
                 std::cell::RefCell<Option<provenant_supervisor::custody::CustodyLease>>,
             > = Default::default();

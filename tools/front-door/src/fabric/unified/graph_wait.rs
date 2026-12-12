@@ -808,6 +808,62 @@ pub(in crate::fabric) fn wake_graph_for_reader(
     )
 }
 
+/// Forwards the graph's recorded stop request into the advance's cancel token.
+/// A stop that finds no attempt record yet can only write the request, so the
+/// in-flight launch must observe it here or it waits out its Git or provider
+/// timeout. The request is read without the graph journal lock.
+struct CancellationForward {
+    done: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl CancellationForward {
+    fn start(
+        state: &provenant_core::StateRoot,
+        project: provenant_core::ProjectId,
+        graph_id: &str,
+        cancel: &CancelToken,
+    ) -> Self {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let done = std::sync::Arc::new(AtomicBool::new(false));
+        let stop = done.clone();
+        let target = cancel.clone();
+        let state = state.clone();
+        let graph_id = graph_id.to_owned();
+        let thread = std::thread::Builder::new()
+            .name("graph-cancel".into())
+            .spawn(move || {
+                while !stop.load(Ordering::Acquire) {
+                    if provenant_fabric_runtime::graph::FileJournal::cancellation_requested(
+                        &state, project, &graph_id,
+                    )
+                    .unwrap_or(false)
+                    {
+                        target.cancel();
+                        return;
+                    }
+                    provenant_core::Pause::wait(
+                        &provenant_core::ThreadPause,
+                        provenant_core::DurationMicros::from_micros(200_000),
+                        &CancelToken::new(),
+                    );
+                }
+            })
+            .ok();
+        Self { done, thread }
+    }
+}
+
+impl Drop for CancellationForward {
+    fn drop(&mut self) {
+        self.done.store(true, std::sync::atomic::Ordering::Release);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
 /// Host-side wake. The reader owns the subject's host context, so it drives
 /// the shared coordinator with a subject-scoped advance that reuses the
 /// graph's existing recovery path. The frame grants no mutation authority.
@@ -844,6 +900,12 @@ pub(in crate::fabric) fn wake_in_host(
         crate::fabric::progress::WakeSubjectRef::Graph { id, .. } => id.clone(),
         crate::fabric::progress::WakeSubjectRef::QueueItem { .. } => String::new(),
     };
+    // Stop is durable in the graph journal, but a node still preparing its
+    // launch has no attempt record for the stop command to reach. Forward the
+    // request into this advance's token so the in-flight launch unwinds.
+    let _cancellation = (!graph_id.is_empty()).then(|| {
+        CancellationForward::start(&factory.context.roots.state, project, &graph_id, cancel)
+    });
 
     struct HostWake<'a> {
         factory: &'a mut Factory,

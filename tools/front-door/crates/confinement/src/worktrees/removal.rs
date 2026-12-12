@@ -517,29 +517,34 @@ pub fn lock_branch_custody(
         .iter()
         .filter(|reservation| reservation.branch.as_deref() == Some(reference.as_str()))
     {
-        if reservation.live == Some(false) {
-            continue;
-        }
         let Some(slot_name) = reservation.custody_directory().and_then(Path::file_name) else {
-            custody.holder = Some(reservation.scope.attempt);
-            return Ok(custody);
+            if reservation.live != Some(false) {
+                custody.holder = Some(reservation.scope.attempt);
+                return Ok(custody);
+            }
+            continue;
         };
         let slot = match project_state.open_verified_directory(slot_name) {
             Ok(slot) => slot,
             Err(_) => {
-                custody.holder = Some(reservation.scope.attempt);
-                return Ok(custody);
+                if reservation.live != Some(false) {
+                    custody.holder = Some(reservation.scope.attempt);
+                    return Ok(custody);
+                }
+                continue;
             }
         };
         let gate = match provenant_supervisor::custody::writer_admission_guard(&slot) {
             Ok(gate) => gate,
-            // Someone is in admission right now: name the recorded holder
-            // rather than delete under it.
+            // Someone is in admission right now: keep the branch rather than
+            // delete under an acquisition we cannot observe.
             Err(_) => {
                 custody.holder = Some(reservation.scope.attempt);
                 return Ok(custody);
             }
         };
+        // Re-read under the gate: a writer that acquired after the caller's
+        // first observation is now visible, and no later one can slip in.
         let local = provenant_supervisor::custody::list_writer_reservations_in_slot(&slot)
             .unwrap_or_default();
         if let Some(acquired) = local.reservations.iter().find(|held| {

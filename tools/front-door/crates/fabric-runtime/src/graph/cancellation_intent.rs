@@ -153,6 +153,21 @@ pub(super) fn record(
     Ok(id)
 }
 
+/// Whether any stop request for `graph_id` is still waiting for the graph to
+/// acknowledge it. Reads the bounded sidecar without the graph journal lock, so
+/// an in-flight launch can forward cancellation into its own token.
+pub(super) fn requested(
+    root: &StateRoot,
+    project: ProjectId,
+    graph_id: &str,
+) -> Result<bool, JournalError> {
+    let directory = graph_directory(root, project)?;
+    Ok(read(&directory, graph_id)?
+        .requests
+        .iter()
+        .any(|request| request.graph_id == graph_id))
+}
+
 pub(super) fn pending(
     root: &StateRoot,
     project: ProjectId,

@@ -513,6 +513,19 @@ impl FileJournal {
             .map_err(|error: JournalError| error.for_graph(&error_graph_id))
     }
 
+    /// Whether the graph has any unacknowledged stop request. A launch reads
+    /// this while it prepares, so a stop recorded without an attempt to reach
+    /// still cancels the in-flight work.
+    pub fn cancellation_requested(
+        root: &StateRoot,
+        project: ProjectId,
+        graph_id: &str,
+    ) -> Result<bool, JournalError> {
+        let error_graph_id = graph_id.to_owned();
+        super::cancellation_intent::requested(root, project, graph_id)
+            .map_err(|error: JournalError| error.for_graph(&error_graph_id))
+    }
+
     /// Read complete event records in order, ignoring a torn final record.
     pub fn read_events(
         root: &StateRoot,
