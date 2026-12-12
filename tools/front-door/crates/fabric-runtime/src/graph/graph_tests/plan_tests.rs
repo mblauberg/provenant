@@ -3987,6 +3987,69 @@ fn initial_submission_refuses_changed_snapshot_before_checkpoint_or_launch() {
 }
 
 #[test]
+fn initial_submission_rejects_tampered_template_policy_metadata() {
+    let mut library = template::TemplateLibrary::bundled();
+    library
+        .insert_toml(
+            template::Layer::Project,
+            "snapshot-writer",
+            r#"
+brief = "Make the requested change"
+tier = "junior"
+access = "worktree_write"
+"#,
+        )
+        .unwrap();
+    library
+        .insert_toml(
+            template::Layer::Project,
+            "snapshot-pipeline",
+            r#"
+pr_policy = "never"
+nodes = [{ id = "writer", use = "snapshot-writer", worktree = "/fixture/writer", write_scope = ["."] }]
+"#,
+        )
+        .unwrap();
+    let node = template::Compiler::new(&library)
+        .compile(&json!({"id":"root", "use":"snapshot-pipeline"}))
+        .unwrap();
+    assert_eq!(
+        node.composite.as_ref().unwrap().nodes[0]
+            .attempt
+            .as_ref()
+            .and_then(|attempt| attempt.template_pr_policy),
+        Some(provenant_config::PrPolicy::Never)
+    );
+    let mut document: GraphDocument = serde_json::from_value(json!({
+        "schema_version": 1,
+        "graph_id": "template-policy-snapshot",
+        "nodes": [node],
+        "template_library": library.snapshot()
+    }))
+    .unwrap();
+    patch::submission(
+        &mut document,
+        "template-policy-operation",
+        &plans::generous(),
+        provenant_config::PortTable::builtin().worktree_layout,
+    )
+    .unwrap();
+
+    let mut forged = serde_json::to_value(&document).unwrap();
+    forged
+        .pointer_mut("/nodes/0/composite/nodes/0/attempt/template_pr_policy")
+        .map(|policy| *policy = json!("allowed"))
+        .expect("compiled writer policy");
+    let forged: GraphDocument = serde_json::from_value(forged).unwrap();
+    assert!(patch::validate_submission_snapshot(
+        &forged,
+        &plans::generous(),
+        provenant_config::PortTable::builtin().worktree_layout,
+    )
+    .is_err());
+}
+
+#[test]
 fn initial_submission_envelope_counts_prompt_references_not_brief_copies() {
     let library = TemplateLibrary::bundled();
     let resolvers = Default::default();

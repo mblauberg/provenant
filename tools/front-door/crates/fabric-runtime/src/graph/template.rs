@@ -184,12 +184,14 @@ fn check_authored_fields(
     node: &Map<String, Value>,
     stage: &str,
     instance: bool,
+    allow_compiled_metadata: bool,
 ) -> Result<(), String> {
     check_extensions(node).map_err(|error| format!("node {stage}: {error}"))?;
-    if node
-        .get("attempt")
-        .and_then(Value::as_object)
-        .is_some_and(|attempt| attempt.contains_key("template_pr_policy"))
+    if !allow_compiled_metadata
+        && node
+            .get("attempt")
+            .and_then(Value::as_object)
+            .is_some_and(|attempt| attempt.contains_key("template_pr_policy"))
     {
         return Err(format!(
             "node {stage}: attempt.template_pr_policy is template metadata"
@@ -214,7 +216,7 @@ fn check_authored_fields(
             for child in children {
                 let fields = child.as_object().ok_or("template node must be a table")?;
                 let stage = fields.get("id").and_then(Value::as_str).unwrap_or(stage);
-                check_authored_fields(fields, stage, true)?;
+                check_authored_fields(fields, stage, true, allow_compiled_metadata)?;
             }
         }
     }
@@ -1628,20 +1630,22 @@ pub struct Compiler<'a> {
 
 static NO_RESOLVERS: BTreeMap<String, Vec<String>> = BTreeMap::new();
 
-fn apply_pr_policy_default(node: &mut Value, policy: provenant_config::PrPolicy) {
+pub(super) fn apply_pr_policy_default(
+    node: &mut Value,
+    inherited: Option<provenant_config::PrPolicy>,
+    library: Option<&TemplateLibrary>,
+) {
     let Some(fields) = node.as_object_mut() else {
         return;
     };
-    if fields.get("access").and_then(Value::as_str) == Some("worktree_write") {
-        let attempt = fields
-            .entry("attempt")
-            .or_insert_with(|| Value::Object(Map::new()));
-        if let Some(attempt) = attempt.as_object_mut() {
-            attempt
-                .entry("template_pr_policy")
-                .or_insert_with(|| Value::String(policy.as_str().to_owned()));
-        }
-    }
+    let own = library.and_then(|library| {
+        fields
+            .get(TEMPLATE_FIELD)
+            .and_then(Value::as_str)
+            .and_then(|name| library.resolve(name).ok())
+            .and_then(|template| template.pr_policy)
+    });
+    let policy = own.or(inherited);
     for (container, members) in [("composite", "nodes"), ("loop", "body")] {
         if let Some(children) = fields
             .get_mut(container)
@@ -1649,8 +1653,20 @@ fn apply_pr_policy_default(node: &mut Value, policy: provenant_config::PrPolicy)
             .and_then(Value::as_array_mut)
         {
             for child in children {
-                apply_pr_policy_default(child, policy);
+                apply_pr_policy_default(child, policy, library);
             }
+        }
+    }
+    if let Some(policy) = policy
+        && fields.get("access").and_then(Value::as_str) == Some("worktree_write")
+    {
+        let attempt = fields
+            .entry("attempt")
+            .or_insert_with(|| Value::Object(Map::new()));
+        if let Some(attempt) = attempt.as_object_mut() {
+            attempt
+                .entry("template_pr_policy")
+                .or_insert_with(|| Value::String(policy.as_str().to_owned()));
         }
     }
 }
@@ -1720,6 +1736,7 @@ impl<'a> Compiler<'a> {
                     .and_then(Value::as_str)
                     .unwrap_or("<unknown>"),
                 true,
+                !stack.is_empty(),
             )?;
         }
         // A constrained direct review uses the same host-resolved panel as an
@@ -1783,6 +1800,7 @@ impl<'a> Compiler<'a> {
                     .and_then(Value::as_str)
                     .unwrap_or("<unknown>"),
                 true,
+                !stack.is_empty(),
             )?;
         }
         self.resolve_when(&mut node, bindings, stack)?;
@@ -2573,8 +2591,8 @@ impl<'a> Compiler<'a> {
             .get("id")
             .and_then(Value::as_str)
             .unwrap_or("<unknown>");
-        check_authored_fields(&template.node, stage, false)?;
-        check_authored_fields(&overrides, stage, true)?;
+        check_authored_fields(&template.node, stage, false, false)?;
+        check_authored_fields(&overrides, stage, true, false)?;
         if template.is_composite() {
             if let Some(key) = ["prompt", "tier", "route", "routes"]
                 .into_iter()
@@ -2605,7 +2623,7 @@ impl<'a> Compiler<'a> {
             }
             if let Some(policy) = template.pr_policy {
                 for child in &mut children {
-                    apply_pr_policy_default(child, policy);
+                    apply_pr_policy_default(child, Some(policy), None);
                 }
             }
             if template.composite_behaviour == Some(CompositeBehaviour::ReviewPanel)
@@ -2802,7 +2820,7 @@ impl<'a> Compiler<'a> {
         for (key, value) in &template.node {
             leaf.insert(key.clone(), interpolate(value, parameters)?);
         }
-        check_authored_fields(&leaf, stage, false)?;
+        check_authored_fields(&leaf, stage, false, false)?;
         if let Some(brief) = &template.brief {
             leaf.insert(
                 "prompt".into(),
@@ -2852,7 +2870,7 @@ impl<'a> Compiler<'a> {
         }
         if let Some(policy) = template.pr_policy {
             let mut node = Value::Object(leaf);
-            apply_pr_policy_default(&mut node, policy);
+            apply_pr_policy_default(&mut node, Some(policy), None);
             leaf = node.as_object().cloned().unwrap_or_default();
         }
         if template.is_implementation_template()

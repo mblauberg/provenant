@@ -2466,6 +2466,20 @@ nodes = [
         "never"
     );
     assert_eq!(lowered["composite"]["nodes"][1]["attempt"]["pr"], "draft");
+
+    let authored_metadata = json!({
+        "id": "user-supplied-metadata",
+        "use": "writer",
+        "attempt": {"template_pr_policy": "never"}
+    });
+    let error = Compiler::new(&library)
+        .lower(&authored_metadata)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("attempt.template_pr_policy is template metadata"),
+        "{error}"
+    );
 }
 
 #[test]

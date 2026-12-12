@@ -12,38 +12,10 @@ use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 
-pub const PATCH_SCHEMA_VERSION: u64 = 1;
-/// Validate a supplied sealed submission before the host performs Git effects.
-pub fn validate_submission_snapshot(
-    document: &GraphDocument,
-    limits: &crate::config::GraphLimits,
-    worktree_layout: provenant_config::WorktreeLayoutPort,
-) -> Result<(), PatchError> {
-    let Some(patch) = &document.submission_patch else {
-        return Ok(());
-    };
-    let library = TemplateLibrary::bundled();
-    let resolvers = BTreeMap::new();
-    let context = PatchContext {
-        catalogue: None,
-        library: &library,
-        resolvers: &resolvers,
-        journal: None,
-        limits,
-        worktree_layout,
-    };
-    let compiled = compile_submission(
-        &document.graph_id,
-        patch,
-        &context,
-        document.integration_branch.as_deref(),
-    )?;
-    if compiled.nodes != document.nodes {
-        return Err(PatchError::invalid("submission differs from bound nodes"));
-    }
-    Ok(())
-}
+mod submission_snapshot;
+pub use submission_snapshot::{submission, validate_submission_snapshot};
 
+pub const PATCH_SCHEMA_VERSION: u64 = 1;
 const KEY_BYTES: usize = 128;
 const REASON_BYTES: usize = 512;
 
@@ -208,7 +180,7 @@ pub struct Restart {
     pub cause: provenant_records::StopCause,
     #[serde(flatten)]
     pub step: provenant_records::NextStep,
-    /// Attempt ordinal authorized by this restart. A later retry of the same
+    /// Attempt ordinal authorised by this restart. A later retry of the same
     /// node must not inherit an old continuation mode.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_attempt: Option<u32>,
@@ -1020,15 +992,7 @@ fn admit_patch_for_retry(
                 "initial submission must precede launch",
             ));
         }
-        let compiled = compile_submission(
-            &graph.document.graph_id,
-            patch,
-            context,
-            graph.document.integration_branch.as_deref(),
-        )?;
-        if compiled.nodes != graph.document.nodes {
-            return Err(PatchError::invalid("submission differs from bound nodes"));
-        }
+        submission_snapshot::verify_submission_snapshot(graph.document, patch, context)?;
         let uses = patch
             .nodes
             .iter()
@@ -1052,9 +1016,13 @@ fn admit_patch_for_retry(
                 })
             })
             .collect();
-        let incoming: BTreeSet<String> =
-            compiled.nodes.iter().map(|node| node.id.clone()).collect();
-        let warnings = advisory_write_scope_warnings(&compiled.nodes, &incoming);
+        let incoming: BTreeSet<String> = graph
+            .document
+            .nodes
+            .iter()
+            .map(|node| node.id.clone())
+            .collect();
+        let warnings = advisory_write_scope_warnings(&graph.document.nodes, &incoming);
         let mut record = PatchRecord {
             extra: Default::default(),
             child_receipt: None,
@@ -1734,104 +1702,6 @@ fn reset_progress(old: &NodeProgress, container: bool) -> Result<NodeProgress, P
         fields.insert("container_retry".into(), true.into());
     }
     serde_json::from_value(reset).map_err(|e| PatchError::invalid(e.to_string()))
-}
-
-/// Retain the initial mutation alongside the immutable submitted topology.
-/// Host binding has already resolved routes and worktrees. Inline snapshots
-/// keep those effective nodes replayable without consulting mutable layers.
-pub fn submission(
-    document: &mut GraphDocument,
-    key: &str,
-    limits: &crate::config::GraphLimits,
-    worktree_layout: provenant_config::WorktreeLayoutPort,
-) -> Result<(), PatchError> {
-    *document = prompt_text::normalise(document, prompt_text::Context::Document)
-        .map_err(PatchError::invalid)?;
-    for node in &mut document.nodes {
-        node.template.get_or_insert_with(|| "raw".into());
-    }
-    let mut patch = Patch {
-        schema_version: PATCH_SCHEMA_VERSION,
-        expected_revision: Some(0),
-        idempotency_key: Some(key.to_owned()),
-        reason: Some("initial submission".into()),
-        ..Default::default()
-    };
-    let parameters = document
-        .provenance
-        .as_ref()
-        .map(|provenance| provenance.parameters.clone())
-        .unwrap_or_default();
-    for (index, node) in document.nodes.iter().enumerate() {
-        let mut raw = serde_json::to_value(node).map_err(|e| PatchError::invalid(e.to_string()))?;
-        // Snapshot compiled nodes without inheriting template behaviour a
-        // second time. A requested sizing plan must not run again after the
-        // original brief has already been compiled.
-        // Explicit extensions retain their provenance.
-        let original = raw.get("template").and_then(Value::as_str).unwrap_or("raw");
-        let name = if original == "implement" || original.contains('.') {
-            format!("submission-node-{index}")
-        } else {
-            original.to_owned()
-        };
-        let mut template = Template::default();
-        let mut supplied = Map::new();
-        for (name, value) in &parameters {
-            use super::template::{ParameterKind, TemplateParameter};
-            let kind = match value {
-                Value::Null => continue,
-                Value::Bool(_) => ParameterKind::Boolean,
-                Value::Number(number) if number.is_i64() || number.is_u64() => {
-                    ParameterKind::Integer
-                }
-                Value::Number(_) => ParameterKind::Number,
-                Value::String(_) => ParameterKind::String,
-                Value::Array(_) => ParameterKind::List,
-                Value::Object(_) => ParameterKind::Table,
-            };
-            template.parameters.insert(
-                name.clone(),
-                TemplateParameter {
-                    extra: Default::default(),
-                    kind,
-                    default: None,
-                    min: None,
-                    max: None,
-                    allowed: Vec::new(),
-                    doc: None,
-                },
-            );
-            supplied.insert(name.clone(), value.clone());
-        }
-        patch.templates.insert(name.clone(), template);
-        template::preserve_compiled_metadata(&mut raw).map_err(PatchError::invalid)?;
-        raw["use"] = Value::String(name);
-        raw["with"] = Value::Object(supplied);
-        patch.nodes.push(raw);
-    }
-    let library = TemplateLibrary::bundled();
-    let resolvers = BTreeMap::new();
-    let context = PatchContext {
-        catalogue: None,
-        library: &library,
-        resolvers: &resolvers,
-
-        journal: None,
-        limits,
-        worktree_layout,
-    };
-    let compiled = compile_submission(
-        &document.graph_id,
-        &patch,
-        &context,
-        document.integration_branch.as_deref(),
-    )?;
-    if compiled.nodes != document.nodes {
-        return Err(PatchError::invalid("submission differs from bound nodes"));
-    }
-    document.submission_patch = Some(patch);
-    admit_submission(document, &context)?;
-    Ok(())
 }
 
 /// Compile a submitted patch into a new graph document. Submission uses the
