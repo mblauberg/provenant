@@ -618,6 +618,16 @@ mod provisioning_tests {
                 Some(expected.as_str()),
                 "{expected:?}: {error:?}"
             );
+            // The check and next step reach the lane's structured error.
+            let structured = error.structured_error();
+            assert_eq!(structured["check"], expected.as_str());
+            assert!(
+                structured["next"]
+                    .as_str()
+                    .is_some_and(|next| !next.is_empty()),
+                "{structured}"
+            );
+            assert!(!structured.to_string().contains("PROMPT_SENTINEL"));
             match error {
                 ServiceError::Cli {
                     code,
