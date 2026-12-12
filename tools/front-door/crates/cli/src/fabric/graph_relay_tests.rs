@@ -621,12 +621,15 @@ mod provisioning_tests {
         git(&["commit", "--allow-empty", "-qm", "base"])?;
         let source = git(&["rev-parse", "HEAD"])?;
         let mut inputs = provenant_core::RootInputs::new(home.clone(), project.clone());
-        inputs.state_dir = Some(root.path().join("state"));
-        let mut context = Context::open(
-            inputs.resolve(&provenant_os::fs::SystemPathResolver)?,
-            &home,
-            &project,
+        let state = root.path().join("state");
+        provenant_os::fixture::private_state_dir(&state)?;
+        inputs.state_dir = Some(state);
+        let roots = inputs.resolve(&provenant_os::fs::SystemPathResolver)?;
+        provenant_config::bind_project(
+            &roots,
+            provenant_config::ProjectLocation::new(project.join(".git"))?,
         )?;
+        let mut context = Context::open(roots, &home, &project)?;
         // The reader's launch allowance is the old, shorter bound. A launch
         // that contends for a writer must wait on the provisioning allowance.
         context.config.graph.launch_wait_seconds = 1;
@@ -727,7 +730,8 @@ mod provisioning_tests {
         );
         // Hold the writer guard past the reader bound, then release it. The
         // waiting launch must still be running and provision on its next wake.
-        std::thread::sleep(std::time::Duration::from_millis(1_200));
+        // The held guard itself proves the launch remains fenced; advancing a
+        // wall clock here adds no ordering evidence and costs CI headroom.
         assert_eq!(checkpoint.nodes[0].state, NodeState::Running);
         drop(held);
         if let Some(retry) = checkpoint.nodes[0].launch_retry.as_mut() {

@@ -932,6 +932,7 @@ fn run_build_job(
         home: context.host_home,
         strategy: resolved.value,
         cancel: provenant_core::CancelToken::new(),
+        process_observer: &provenant_supervisor::census::SystemProcessObserver,
     };
     let code = match provenant_run::build::run(job, &run_context) {
         Ok(result) => {

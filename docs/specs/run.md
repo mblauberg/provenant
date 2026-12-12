@@ -97,6 +97,8 @@ and a nonzero `slot_changes` count is reported on stderr. Stream output maps slo
 the worktree; no `--message-format` flag is injected. A slot job's `TMPDIR` is the short
 alias to the slot's real `tmp` in the host cache, so a socket path under it fits `sun_path`;
 only that env string uses the alias, and it is unlinked when a full reset frees `tmp`.
+Unix socket path checks use the `sun_path` field offset in `sockaddr_un` to
+derive capacity on each platform, reserving one byte for the terminating NUL.
 
 The slot's Cargo target uses `build.target` (default `toolchain,worktree`).
 `toolchain` is derived from the compiler selected by Cargo, including an

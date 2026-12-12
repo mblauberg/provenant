@@ -558,7 +558,8 @@ pub fn execute_staged(
     let home = context.home.clone();
     let state = context.state.clone();
     let owner = owned_job.owner.clone();
-    let mut on_spawn = move |pid| match mark_job(&path, pid, &owner) {
+    let observer = context.process_observer;
+    let mut on_spawn = move |pid| match mark_job(&path, pid, &owner, observer) {
         Ok(Some(identity)) => {
             if let Ok(mut slot) = callback_identity.lock() {
                 *slot = Some(identity);
@@ -1233,6 +1234,7 @@ fn mark_job(
     path: &Path,
     pid: u32,
     owner: &str,
+    observer: &dyn ProcessObserver,
 ) -> std::io::Result<Option<provenant_supervisor::census::ProcessIdentity>> {
     // A step can finish before the launcher observes it. A zombie still
     // carries the start time, group and session that let the marker find and
@@ -1241,7 +1243,7 @@ fn mark_job(
     // platform reports no record for the exited leader, leave the intent
     // marker in place: the inherited intent lease already keeps the slot
     // occupied until the whole process tree has exited.
-    let identity = match SystemProcessObserver.observe(i64::from(pid)) {
+    let identity = match observer.observe(i64::from(pid)) {
         ProcessObservation::Present(fact) => fact.identity,
         ProcessObservation::Absent => return Ok(None),
         _ => return Err(std::io::Error::other("child start time unavailable")),
@@ -1538,7 +1540,7 @@ mod tests {
             .process_group(0)
             .spawn()
             .unwrap();
-        mark_job(&paths.job, child.id(), "test-owner")
+        mark_job(&paths.job, child.id(), "test-owner", &SystemProcessObserver)
             .unwrap()
             .unwrap();
         reap_orphan(&paths.job, &custody, &home, &state).unwrap();
@@ -1577,7 +1579,7 @@ mod tests {
             |exited| *exited == Some(true),
         )
         .expect("leader exits");
-        let recorded = mark_job(&paths.job, child.id(), "test-owner")
+        let recorded = mark_job(&paths.job, child.id(), "test-owner", &SystemProcessObserver)
             .expect("an exited leader is not an observation failure");
         match recorded {
             // Linux still exposes the zombie with the identity a later cleanup

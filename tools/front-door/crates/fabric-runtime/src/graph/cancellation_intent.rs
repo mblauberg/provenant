@@ -279,7 +279,10 @@ mod tests {
         let project = ProjectId::from_bytes([1; 16]);
         let clock = SystemClock::new();
         let cancel = CancelToken::new();
-        let budget = WaitBudget::cli(clock.mono_now(), 5).unwrap();
+        // File-backed journal operations can exceed a 5 ms CLI budget under
+        // parallel test load. The test checks lock-independent intent
+        // durability, not timeout behaviour.
+        let budget = WaitBudget::cli(clock.mono_now(), 30_000).unwrap();
         let fixture: serde_json::Value =
             serde_json::from_str(include_str!("../fixtures/graph-checkpoint.json")).unwrap();
         let execution: GraphExecution =
