@@ -493,6 +493,15 @@ fn sync_worktree_index(
         return;
     };
     if !observed.ok {
+        use provenant_records::warning::{NATIVE_INDEX_SYNC_FAILED, Warning, warn};
+        // Spec: docs/specs/cli.md#warnings-are-typed-values
+        warn(Warning::new(
+            NATIVE_INDEX_SYNC_FAILED,
+            format!(
+                "checkout index not advanced to {new}: it holds changes of its own; commit or reset them"
+            ),
+            provenant_records::warning::detected_source(NATIVE_INDEX_SYNC_FAILED),
+        ));
         return;
     }
     if let Ok(synced) = shared.run(&["read-tree", "-m", expected, new], "read-tree index sync")

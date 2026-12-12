@@ -395,6 +395,11 @@ impl RunStore {
             match prepare() {
                 Ok(context) => holder_context = context,
                 Err(error) => {
+                    // A forwarded stop aborts a Git read during delivery
+                    // preparation. That is a cancellation, not a refusal.
+                    if setup_cancel.is_cancelled() {
+                        local_or_withdraw!(Err::<(), _>(local("launch", &CANCELLED_BEFORE_LAUNCH)));
+                    }
                     local_or_withdraw!(Err::<(), _>(typed_local(&policy, "delivery", &error)));
                 }
             }
