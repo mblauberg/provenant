@@ -47,7 +47,8 @@ Writer lanes run the checks and generators their change needs. The advisory
 `[knobs] lanes.builds` policy is `targeted` by default; `allowed` permits wider
 builds and `off` leaves builds and tests to the chair and CI. The project's
 `verify.lane` port supplies commands, scopes and their source in the preamble
-and launch receipt. Git hooks remain part of commit and push.
+and launch receipt. Instructions in the brief override this generated guidance.
+Git hooks remain part of commit and push.
 
 ## Publication order
 
