@@ -56,6 +56,22 @@ fn lock_openability_probe_does_not_disturb_a_live_holder() {
 }
 
 #[test]
+fn lock_openability_probe_refuses_an_unwritable_existing_lock() {
+    use std::os::unix::fs::PermissionsExt;
+    if os::effective_uid() == 0 {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let directory = Directory::open_anchor(temp.path()).unwrap();
+    let name = OsStr::new("writer.lock");
+    drop(directory.try_lock(name, LockMode::Exclusive).unwrap());
+    let path = temp.path().join(name);
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400)).unwrap();
+    assert!(directory.probe_lock_openable(name).is_err());
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+#[test]
 fn retired_owner_lock_refuses_stale_and_shared_guards() {
     let temp = tempfile::tempdir().unwrap();
     let directory = Directory::open_anchor(temp.path()).unwrap();
