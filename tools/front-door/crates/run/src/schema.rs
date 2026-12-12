@@ -1,6 +1,6 @@
 provenant_sqlite::Schema {
     sql: include_str!("schema.sql"),
-    version: crate::RUN_STORE_SCHEMA_VERSION,
+    version: include!("schema_version.rs"),
     migrations: &[
         provenant_sqlite::Migration {
             from: 12,
