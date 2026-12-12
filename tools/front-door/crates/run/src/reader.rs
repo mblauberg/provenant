@@ -9,6 +9,9 @@ use provenant_records::{AttemptFact, AttemptFile, OutputRef, ReviewerFact, Revie
 use rusqlite::{OptionalExtension, params};
 use std::collections::VecDeque;
 
+#[path = "reader_artifacts.rs"]
+mod reader_artifacts;
+
 type AttemptIndexKey = (String, String, u32);
 type AttemptIndexRow = (Vec<u8>, i64, i64, bool, AttemptIndexKey);
 
@@ -1012,14 +1015,20 @@ impl RunStore {
                 )?,
             }
         {
-            let writer: crate::writer::WriterTerminal = crate::db::decode(&raw)?;
+            let writer: crate::writer::WriterTerminal =
+                reader_artifacts::decode(&attempt, "writer-terminal.json", "WriterTerminal", &raw)?;
             if record.head.is_some_and(|head| head != writer.head) {
                 // An early outcome may still name the launch head. Only its
                 // sealed deferred-import disposition permits the later head.
                 let raw =
                     crate::artifacts::read_sealed(&attempt, "terminal-effects.json", RECORD_LIMIT)?
                         .ok_or(RunError::Conflict)?;
-                let effects: crate::store::TerminalEffects = crate::db::decode(&raw)?;
+                let effects: crate::store::TerminalEffects = reader_artifacts::decode(
+                    &attempt,
+                    "terminal-effects.json",
+                    "TerminalEffects",
+                    &raw,
+                )?;
                 if effects.scope != Self::scope(&record)
                     || !effects.effects.iter().any(|(effect, disposition)| {
                         *effect == SettlementEffect::GitImport
@@ -1057,7 +1066,8 @@ impl RunStore {
                 }
             }
         {
-            let delivery: WriterDeliveryReceipt = crate::db::decode(&raw)?;
+            let delivery: WriterDeliveryReceipt =
+                reader_artifacts::decode(&attempt, "delivery.json", "WriterDeliveryReceipt", &raw)?;
             // Only an integrate receipt may name a head other than the sealed
             // writer head: integration publishes the lane to its destination and
             // the receipt can carry the integrated tip. That exception holds only

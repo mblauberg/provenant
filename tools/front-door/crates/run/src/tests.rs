@@ -1397,6 +1397,28 @@ fn review_required_identity_mismatch_keeps_the_writers_head() -> TestResult {
 }
 
 #[test]
+fn unreadable_delivery_receipt_names_its_artifact() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let context = context(temp.path())?;
+    let clock = clock();
+    let cancel = CancelToken::new();
+    let call = call(&clock, &cancel);
+    let store = RunStore::open(&context, &call)?;
+    let input = input();
+    let id = input.attempt_id;
+    store.create(&input, &call)?;
+    crate::dispatch_tests::seal_exit(&store, &exit())?;
+    store.publish_terminal(id, 1, &publication(), &exit(), &call)?;
+    let attempt = store.attempt_dir(id, false)?;
+    artifacts::seal(&attempt, "delivery.json", b"invalid", RECORD_LIMIT)?;
+    let error = store.record_observed(id, &call).unwrap_err();
+    let message = error.to_string();
+    assert!(message.contains("delivery.json"), "{message}");
+    assert!(message.contains("WriterDeliveryReceipt"), "{message}");
+    Ok(())
+}
+
+#[test]
 fn unreadable_attempt_inventory_identifies_the_record() -> TestResult {
     let temp = tempfile::tempdir()?;
     let context = context(temp.path())?;

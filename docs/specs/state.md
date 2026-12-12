@@ -101,7 +101,8 @@ to classify a corrupt record as settled.
 ### Attempt inventory reads
 
 An attempt record that cannot be decoded identifies its SQLite database and
-attempt ID in the diagnostic. Attempt and settlement rows are read in one
+attempt ID in the diagnostic; an unreadable delivery or terminal artifact names
+its path and record type. Attempt and settlement rows are read in one
 snapshot so a concurrent terminal publication cannot mix their revisions. A
 session inventory stream reports an unreadable row and continues the page,
 then returns an error so callers can recognise the partial inventory.
