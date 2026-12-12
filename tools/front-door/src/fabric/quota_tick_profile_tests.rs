@@ -36,7 +36,8 @@ fn quota_tick_idle_timer_cpu_with_fake_model_listing_provider()
         assert_eq!(
             output.status.code(),
             Some(0),
-            "{}",
+            "child stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
         let stdout = String::from_utf8_lossy(&output.stdout);
