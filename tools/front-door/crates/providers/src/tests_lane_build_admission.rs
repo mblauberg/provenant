@@ -1,8 +1,5 @@
 use super::*;
-use std::{
-    os::unix::fs::PermissionsExt,
-    path::{Path, PathBuf},
-};
+use std::{os::unix::fs::PermissionsExt, path::PathBuf};
 
 #[test]
 fn lane_build_lock_is_pinned_and_readable_but_not_writable() -> Result<(), ProviderError> {
