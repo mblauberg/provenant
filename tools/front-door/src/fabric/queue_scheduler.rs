@@ -1178,7 +1178,7 @@ mod tests {
 
         let rig = crate::worktree_tests::support::TestRig::new()?;
         let roots = crate::roots::child(&rig.home, &rig.project, rig.state.clone())?;
-        let factory = Factory {
+        let mut factory = Factory {
             context: Context::open(roots.clone(), &rig.home, &rig.project)?,
             project_attribution: false,
             clock: SystemClock::new(),
@@ -1334,6 +1334,22 @@ mod tests {
         drop(journal);
         // Crash after the pause checkpoint, before the registry releases its slot.
         drop(registry);
+        // A host reader reopening the parked graph must not mutate its checkpoint.
+        let outcome = super::super::unified::graph_wait::wake_in_host(
+            &mut factory,
+            budget,
+            &cancel,
+            super::super::progress::WakeSubjectRef::Graph {
+                project,
+                id: item.graph_id.clone(),
+            },
+            super::super::progress::WakeReason::Status,
+        );
+        assert_eq!(outcome, super::super::progress::WakeOutcome::Idle);
+        assert_eq!(
+            FileJournal::read_checkpoint(&roots.state, project, &item.graph_id)?,
+            Some(checkpoint)
+        );
         let registry = QueueRegistry::open(roots.state.as_path())?;
         let resolved = crate::roots::Resolved {
             assets: rig.project.clone(),

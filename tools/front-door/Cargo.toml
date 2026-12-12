@@ -235,6 +235,10 @@ name = "integration"
 path = "tests/integration.rs"
 
 [[test]]
+name = "epic_e_contract"
+path = "tests/epic_e_contract.rs"
+
+[[test]]
 name = "git_config_helper"
 path = "tests/git_config_helper.rs"
 
