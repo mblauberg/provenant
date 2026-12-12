@@ -127,43 +127,59 @@ fn quota_tick_idle_timer_cpu_with_fake_model_listing_provider()
 
     let baseline_state = rig.root.join("quota-baseline-state");
     let after_state = rig.root.join("quota-after-state");
+    let in_process_state = rig.root.join("quota-in-process-state");
     super::tick_profile_tests::copy_store(&rig.state, &baseline_state)?;
     super::tick_profile_tests::copy_store(&rig.state, &after_state)?;
+    super::tick_profile_tests::copy_store(&rig.state, &in_process_state)?;
     let baseline_binary = std::env::var_os("PROVENANT_PROFILE_BASELINE_BIN")
         .map(std::path::PathBuf::from)
         .ok_or("set PROVENANT_PROFILE_BASELINE_BIN to the baseline executable")?;
-    let command = || {
-        vec![
-            std::ffi::OsString::from("--state-dir"),
-            baseline_state.clone().into_os_string(),
-            "quota".into(),
-            "tick".into(),
-            "--trigger".into(),
-            "timer".into(),
-            "--json".into(),
-        ]
-    };
-    let mut baseline_samples = Vec::new();
-    for _ in 0..4 {
-        let cpu_before = provenant_os::sys::resources::cpu_millis();
-        let started = Instant::now();
-        let output = std::process::Command::new(&baseline_binary)
-            .args(command())
+    let after_binary = std::env::var_os("PROVENANT_PROFILE_AFTER_BIN")
+        .map(std::path::PathBuf::from)
+        .ok_or("set PROVENANT_PROFILE_AFTER_BIN to the current release executable")?;
+    let run = |binary: &std::path::Path, state: &std::path::Path| {
+        let output = std::process::Command::new(binary)
+            .arg("--state-dir")
+            .arg(state)
+            .args(["quota", "tick", "--trigger", "timer", "--json"])
             .output()?;
         assert!(
             output.status.success(),
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
+        Ok::<_, Box<dyn std::error::Error>>(output)
+    };
+    let baseline_version = std::process::Command::new(&baseline_binary)
+        .arg("--version")
+        .output()?;
+    assert!(
+        baseline_version.status.success(),
+        "baseline version query failed"
+    );
+    let after_version = std::process::Command::new(&after_binary)
+        .arg("--version")
+        .output()?;
+    assert!(
+        after_version.status.success(),
+        "current version query failed"
+    );
+    let _ = run(&baseline_binary, &baseline_state)?;
+    let _ = run(&after_binary, &after_state)?;
+    let mut baseline_samples = Vec::new();
+    for _ in 0..4 {
+        let cpu_before = provenant_os::sys::resources::cpu_millis();
+        let started = Instant::now();
+        let _ = run(&baseline_binary, &baseline_state)?;
         baseline_samples.push((
             provenant_os::sys::resources::cpu_millis().saturating_sub(cpu_before),
             started.elapsed().as_micros(),
         ));
     }
 
-    let after_roots = crate::roots::child(&rig.home, &rig.assets, after_state.clone())?;
+    let after_roots = crate::roots::child(&rig.home, &rig.assets, in_process_state.clone())?;
     let globals = provenant_cli::Globals {
-        state_dir: Some(after_state),
+        state_dir: Some(in_process_state),
         ..Default::default()
     };
     let effects = Effects(std::sync::atomic::AtomicUsize::new(0));
@@ -172,48 +188,43 @@ fn quota_tick_idle_timer_cpu_with_fake_model_listing_provider()
         trigger: provenant_cli::quota::Trigger::Timer,
         power: provenant_cli::quota::Power::Ac,
     };
+    let status = provenant_cli::quota::run(
+        command,
+        &globals,
+        &after_roots,
+        provenant_providers::REGISTRY,
+        &effects,
+        |_| {
+            provenant_records::AbsolutePath::new(&rig.root.join("quota-report.json"))
+                .map_err(std::io::Error::other)
+        },
+    );
+    assert_eq!(status, 0, "current in-process quota timer tick failed");
+    assert_eq!(effects.0.load(std::sync::atomic::Ordering::SeqCst), 0);
     let mut after_samples = Vec::new();
     for _ in 0..4 {
         let cpu_before = provenant_os::sys::resources::cpu_millis();
         let started = Instant::now();
-        let status = provenant_cli::quota::run(
-            command.clone(),
-            &globals,
-            &after_roots,
-            provenant_providers::REGISTRY,
-            &effects,
-            |_| {
-                provenant_records::AbsolutePath::new(&rig.root.join("quota-report.json"))
-                    .map_err(std::io::Error::other)
-            },
-        );
+        let _ = run(&after_binary, &after_state)?;
         after_samples.push((
             provenant_os::sys::resources::cpu_millis().saturating_sub(cpu_before),
             started.elapsed().as_micros(),
-            status,
         ));
-        assert_eq!(status, 0, "current quota timer tick failed");
     }
-    assert_eq!(effects.0.load(std::sync::atomic::Ordering::SeqCst), 0);
     let invocations =
         std::fs::read_to_string(std::env::var_os("MODEL_LIST_LOG").ok_or("model listing log")?)?;
     let args: Vec<_> = invocations.lines().collect();
     assert_eq!(
-        args, ["debug models"; 4],
+        args, ["debug models"; 5],
         "baseline should list once per timer tick; current idle timer should skip listing"
     );
     use std::io::Write;
     writeln!(
         std::io::stderr().lock(),
-        "quota idle timer configured codex account, no probe; baseline={} cpu_ms/wall_us={baseline_samples:?} current source={} cpu_ms/wall_us/status={after_samples:?}; model-list-args={args:?}",
-        String::from_utf8_lossy(
-            &std::process::Command::new(&baseline_binary)
-                .arg("--version")
-                .output()?
-                .stdout
-        )
-        .trim(),
-        env!("CARGO_PKG_VERSION"),
+        "quota idle timer configured codex account, no probe; baseline={} cpu_ms/wall_us={baseline_samples:?} after_release={} cpu_ms/wall_us={after_samples:?} in_process_probe_count={} model-list-args={args:?}",
+        String::from_utf8_lossy(&baseline_version.stdout).trim(),
+        String::from_utf8_lossy(&after_version.stdout).trim(),
+        effects.0.load(std::sync::atomic::Ordering::SeqCst),
     )?;
     Ok(())
 }
