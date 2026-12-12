@@ -3279,7 +3279,7 @@ fn advance_inner<R: AttemptOwner, J: GraphJournal>(
             if candidate.source != *document
                 || candidate.checkpoint != stored
                 || candidate.extensions != extensions
-                || candidate.review_policy != resolved_review_policy
+                || candidate.requested_review_policy != resolved_review_policy
             {
                 return Err(GraphError::Invalid(
                     "admitted candidate does not match the execution state".into(),
@@ -3335,7 +3335,7 @@ fn advance_inner<R: AttemptOwner, J: GraphJournal>(
             checkpoint
         }
         None => {
-            let review_policy = resolved_review_policy;
+            let review_policy = admitted.review_policy.clone();
             review_policy
                 .validate()
                 .map_err(|error| GraphError::Invalid(error.into()))?;
