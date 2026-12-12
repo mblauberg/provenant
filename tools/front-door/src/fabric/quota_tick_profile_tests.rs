@@ -150,7 +150,9 @@ fn quota_tick_idle_timer_cpu_with_fake_model_listing_provider()
             .output()?;
         assert!(
             output.status.success(),
-            "{}",
+            "quota tick exited {:?}; stdout={} stderr={}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
         Ok::<_, Box<dyn std::error::Error>>(output)
