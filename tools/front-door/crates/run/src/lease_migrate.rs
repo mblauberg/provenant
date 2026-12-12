@@ -42,7 +42,7 @@ fn migrate_attempt_file_name(
     match directory.metadata_at(OsStr::new(from), false) {
         Ok(_) => {}
         Err(error) if error.is_not_found() => return Ok(false),
-        Err(error) => return Err(error.into()),
+        Err(error) => return Err(MigrationError::new(error.to_string())),
     }
     directory
         .rename_noreplace(OsStr::new(from), directory, OsStr::new(to))

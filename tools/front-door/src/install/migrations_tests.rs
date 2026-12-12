@@ -844,7 +844,7 @@ leaf_source = "dispatch"
             ),
             (
                 provenant_run::RUN_STORE_CUTOVER_ID,
-                provenant_run::RUN_STORE_SCHEMA_VERSION,
+                provenant_run::RUN_STORE_SCHEMA_VERSION.unsigned_abs(),
             ),
             (
                 provenant_config::CONFIG_STORE_CUTOVER_ID,
