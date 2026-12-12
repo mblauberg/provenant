@@ -362,8 +362,9 @@ pub const SETTLEMENT_EVIDENCE_REDRIVE_DIFFERS: WarningCode =
 pub const SETTLEMENT_POLICY_INVALID: WarningCode = WarningCode("SETTLEMENT_POLICY_INVALID");
 /// The settlement backstop cursor was unreadable; a full pass ran and rewrote it.
 pub const SETTLEMENT_CURSOR_UNREADABLE: WarningCode = WarningCode("SETTLEMENT_CURSOR_UNREADABLE");
-/// A PR journal could not be read; reconciliation covers the gap.
-pub const PR_JOURNAL_UNAVAILABLE: WarningCode = WarningCode("PR_JOURNAL_UNAVAILABLE");
+/// A pull-request observation could not be read; the waiter keeps polling
+/// and reports the stall instead of blocking silently.
+pub const PR_OBSERVATION_UNAVAILABLE: WarningCode = WarningCode("PR_OBSERVATION_UNAVAILABLE");
 /// A build context, Git binding or repository was unavailable; build ran locally.
 pub const BUILD_CONTEXT_UNAVAILABLE: WarningCode = WarningCode("BUILD_CONTEXT_UNAVAILABLE");
 /// A chair switch proceeded on stale or unavailable quota.

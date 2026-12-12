@@ -667,10 +667,13 @@ pub(super) fn ci_completion(
     {
         return CiCompletion::Pending;
     }
+    // A concluded skipped or neutral required check is satisfied by the
+    // forge and cannot later pass, so it must not hold a head pending once
+    // every check has concluded. A head with no passing check at all stays
+    // unavailable: nothing verified it.
     if selected
         .iter()
         .any(|check| !matches!(check.bucket.as_str(), "pass" | "skipping"))
-        || (!required.is_empty() && selected.iter().any(|check| check.bucket == "skipping"))
         || !selected.iter().any(|check| check.bucket == "pass")
     {
         return CiCompletion::Unavailable;
@@ -889,13 +892,12 @@ fn summarise_ci(
         .count();
     let pending = selected.iter().filter(|c| c.bucket == "pending").count();
     let total = selected.len();
+    // As in `ci_completion`: a concluded skipped required check does not
+    // hold a passing head unavailable, and a head with no pass at all falls
+    // through to `passed == 0` below.
     let state = if checks.is_empty() {
         CiState::NotScheduled
-    } else if total == 0
-        || missing > 0
-        || passed + skipped + failed + pending != total
-        || (required.is_some() && skipped > 0)
-    {
+    } else if total == 0 || missing > 0 || passed + skipped + failed + pending != total {
         CiState::Unavailable
     } else if failed > 0 {
         CiState::Failed
@@ -1249,10 +1251,11 @@ fn status_line_with(
                 .iter()
                 .filter(|need| !is_review_gate_context(&need.name, review_gate_contexts))
                 .filter(|need| {
-                    !checks
-                        .unwrap_or(&[])
-                        .iter()
-                        .any(|check| need.matches(&check.name, check.app) && check.bucket == "pass")
+                    // A concluded skipped check is satisfied, not pending.
+                    !checks.unwrap_or(&[]).iter().any(|check| {
+                        need.matches(&check.name, check.app)
+                            && matches!(check.bucket.as_str(), "pass" | "skipping")
+                    })
                 })
                 .map(|need| need.name.clone())
                 .collect();
