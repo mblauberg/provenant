@@ -32,7 +32,7 @@ pub use worktree_carry::{CarryError, CarrySnapshot};
 pub mod lease_migrate;
 
 /// Run-store schema version; install cut-over receipts are bound to this value.
-pub const RUN_STORE_SCHEMA_VERSION: i64 = 18;
+pub const RUN_STORE_SCHEMA_VERSION: i64 = db::SCHEMA.version;
 pub const RUN_STORE_CUTOVER_ID: &str = "run-store-cutover-v18";
 mod ledger;
 mod objects;
