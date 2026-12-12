@@ -3141,7 +3141,7 @@ fn collect_graph_listing(
         // One bounded, advisory reading: uncommitted work in worktrees with no
         // live lane. It never changes graph selection or refuses the command.
         let (stranded_work, complete) =
-            crate::advisory::AdvisoryBudget::default().run(&factory.clock, |cancel| {
+            crate::advisory::AdvisoryBudget::status_listing().run(&factory.clock, |cancel| {
                 provenant_confinement::worktrees::with_context_using_workers(
                     &factory.context.roots,
                     &factory.home,

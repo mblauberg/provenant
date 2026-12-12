@@ -399,9 +399,10 @@ text before the first `;`) inside that bound.
 operation and no live holder, with the `run implement --worktree` command that
 adopts it. A clean worktree, one with a live lane and one whose holder cannot be
 determined are not stranded. The section is advisory and never refuses a command
-or signals a process. `status` spends at most two seconds on it and on the
-checkout behind a repair hint; a survey that runs out of time reports the rows
-it read and warns `STRANDED_WORK_PARTIAL`.
+or signals a process. The graph overview allots 200 ms to this survey;
+targeted status allots two seconds to the checkout behind a repair hint.
+A survey that runs out of time reports the rows it read and warns
+`STRANDED_WORK_PARTIAL`.
 
 `adopt`, `release` and `fabric claim` share one subject spelling. Run launch,
 worktree creation, PR binding and landing, and cloud launch take custody
