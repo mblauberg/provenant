@@ -8,8 +8,10 @@ use provenant_fabric_runtime::graph::{
 };
 use serde_json::{Value, json};
 
+mod status_listing;
 #[path = "unified_target_fault.rs"]
 mod target_faults;
+use status_listing::{compact_history, listing_summary, published_graph};
 use target_faults::{
     TargetFault, command_target_fault, is_target_not_found, outside_project_fault, target_fault,
 };
@@ -3059,7 +3061,36 @@ fn collect_graph_listing(
         // pass can find the rows for a graph after selection moves the graphs.
         let mut projections = std::collections::BTreeMap::<String, Vec<Value>>::new();
         for name in FileJournal::graph_ids(root, project)? {
-            match FileJournal::read_status_checkpoint(root, project, &name) {
+            if deadline.is_some_and(|deadline| deadline.is_expired(factory.clock.mono_now())) {
+                use provenant_records::warning::{STATUS_LISTING_PARTIAL, Warning, warn};
+                warn(
+                    Warning::new(
+                        STATUS_LISTING_PARTIAL,
+                        "graph listing stopped at the invocation deadline; counts are partial",
+                        provenant_records::warning::detected_source(STATUS_LISTING_PARTIAL),
+                    )
+                    .repair("provenant status --all"),
+                );
+                let now = factory.clock.wall_now()?.as_micros();
+                return Ok(finish_listing(
+                    select_listing(
+                        graphs,
+                        now,
+                        command.all || globals.full,
+                        usize::try_from(command.limit).unwrap_or(usize::MAX),
+                        command.cursor,
+                    ),
+                    command.all || globals.full,
+                ));
+            }
+            if !command.all
+                && !globals.full
+                && let Some(graph) = compact_history(root, project, &name)?
+            {
+                graphs.push(graph);
+                continue;
+            }
+            match FileJournal::read_overview_checkpoint(root, project, &name) {
                 Ok(Some(checkpoint)) => {
                     use provenant_fabric_runtime::graph::{GraphOutcome, GraphStatus};
                     let run = graph_snapshot(checkpoint);
@@ -3118,21 +3149,25 @@ fn collect_graph_listing(
                     });
                 }
                 Ok(None) => {}
-                Err(error) if error.is_unreadable() => graphs.push(ListedGraph {
-                    reason: Some(
-                        provenant_fabric_runtime::graph::unreadable_graph_explanation(
-                            &name, &error,
-                        ),
-                    ),
-                    name,
-                    state: "unreadable".into(),
-                    settled: false,
-                    digests: Vec::new(),
-                    template: None,
-                    nodes: 0,
-                    created_micros: None,
-                    changed_micros: None,
-                }),
+                Err(error) if error.is_unreadable() => {
+                    graphs.push(published_graph(root, project, &name).unwrap_or_else(|| {
+                        ListedGraph {
+                            reason: Some(
+                                provenant_fabric_runtime::graph::unreadable_graph_explanation(
+                                    &name, &error,
+                                ),
+                            ),
+                            name,
+                            state: "unreadable".into(),
+                            settled: false,
+                            digests: Vec::new(),
+                            template: None,
+                            nodes: 0,
+                            created_micros: None,
+                            changed_micros: None,
+                        }
+                    }));
+                }
                 Err(error) => return Err(error.into()),
             }
         }
@@ -3182,6 +3217,17 @@ fn collect_graph_listing(
             },
         );
         finished.stranded_work = stranded_work;
+        if deadline.is_some_and(|deadline| deadline.is_expired(factory.clock.mono_now())) {
+            use provenant_records::warning::{STATUS_LISTING_PARTIAL, Warning, warn};
+            warn(
+                Warning::new(
+                    STATUS_LISTING_PARTIAL,
+                    "graph listing exceeded the invocation deadline; evidence may be partial",
+                    provenant_records::warning::detected_source(STATUS_LISTING_PARTIAL),
+                )
+                .repair("provenant status --all"),
+            );
+        }
         if root.as_path().exists() {
             finished.admission_holders = listing_holders(
                 gathered,
@@ -3285,9 +3331,13 @@ pub(crate) fn graph_listing(
                 "--all"
             };
             for (state, count) in &listing.omitted {
-                human.push_str(&format!(
-                    "{count} {state} graph(s) not shown; use {more} to list them\n"
-                ));
+                if state == "unindexed" {
+                    human.push_str(&format!("{count} graphs without a status summary; preview retention with `provenant gc --dry-run`, then use `provenant gc --apply`\n"));
+                } else {
+                    human.push_str(&format!(
+                        "{count} {state} graph(s) not shown; use {more} to list them\n"
+                    ));
+                }
             }
             let page_next = listing.next.map(|cursor| {
                 provenant_records::command_result::NextStep::from_args(
@@ -3616,81 +3666,6 @@ fn listed_state(graph: &ListedGraph) -> &str {
         })
         .min_by_key(|(_, rank, live)| (*rank, *live))
         .map_or(graph.state.as_str(), |(state, _, _)| state)
-}
-
-fn listing_summary(
-    listing: &Listing,
-    _command_limit: u64,
-    now_micros: i64,
-) -> provenant_cli::Summary {
-    let tally = ranked_tally(listing.rows.iter().map(listed_state));
-    let mut headline = if tally.is_empty() && !listing.omitted.is_empty() {
-        "graph history".to_owned()
-    } else if tally.is_empty() {
-        "no graphs".to_string()
-    } else {
-        tally
-    };
-    let live = live_lanes(listing);
-    if live > 0 {
-        headline = format!("{live} live lanes; {headline}");
-    }
-
-    let mut summary_rows = Vec::new();
-    let mut shown_indices = std::collections::BTreeSet::new();
-
-    for (i, graph) in listing.rows.iter().enumerate() {
-        if StateRank::of(listed_state(graph)).needs_attention() {
-            let mut line = format!(
-                "{} {} {} {}",
-                graph.name,
-                listed_state(graph),
-                graph.template.as_deref().unwrap_or("-"),
-                graph.nodes
-            );
-            if let Some(reason) = &graph.reason {
-                line.push_str(&format!(": {reason}"));
-            }
-            summary_rows.push(line);
-            shown_indices.insert(i);
-        }
-    }
-
-    let live_cap = provenant_cli::limits::SUMMARY_ROWS;
-    let live_slots = live_cap.saturating_sub(summary_rows.len());
-    if live_slots > 0 {
-        let mut added = 0;
-        for (i, graph) in listing.rows.iter().enumerate() {
-            if !shown_indices.contains(&i) && StateRank::of(listed_state(graph)).is_live() {
-                summary_rows.push(format!(
-                    "{} {} {} {}",
-                    graph.name,
-                    listed_state(graph),
-                    graph.template.as_deref().unwrap_or("-"),
-                    graph.nodes
-                ));
-                shown_indices.insert(i);
-                added += 1;
-                if added >= live_slots {
-                    break;
-                }
-            }
-        }
-    }
-
-    let omitted = listing.rows.len().saturating_sub(shown_indices.len());
-
-    provenant_cli::Summary {
-        lines: std::iter::once(headline)
-            .chain(summary_rows)
-            .chain(listing.omitted.iter().map(|(state, count)| {
-                format!("{count} {state} graph(s) not shown; use --all to list them")
-            }))
-            .chain(admission_lines(listing, now_micros))
-            .chain(summary_lines(&listing.stranded_work))
-            .collect(),
-        omitted,
-    }
 }
 
 fn admission_waiter_description(waiter: &provenant_os::admission::WaitInfo) -> String {

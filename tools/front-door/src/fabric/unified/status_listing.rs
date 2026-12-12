@@ -1,0 +1,127 @@
+//! Compact first phase of graph listing.
+use super::*;
+
+pub(super) fn compact_history(
+    root: &provenant_core::StateRoot,
+    project: provenant_core::ProjectId,
+    name: &str,
+) -> Result<Option<ListedGraph>, JournalError> {
+    let (state, settled, nodes) = match FileJournal::read_status_summary(root, project, name) {
+        Ok(Some(summary)) if summary.settled && !summary.possible_live => {
+            (summary.state, true, summary.nodes)
+        }
+        Ok(Some(_)) => return Ok(None),
+        Ok(None) => ("unindexed".into(), true, 0),
+        Err(error) if error.is_unreadable() => ("unreadable".into(), false, 0),
+        Err(error) => return Err(error),
+    };
+    Ok(Some(ListedGraph {
+        name: name.to_owned(),
+        state,
+        settled,
+        nodes,
+        template: None,
+        created_micros: None,
+        changed_micros: None,
+        reason: None,
+        digests: Vec::new(),
+    }))
+}
+
+pub(super) fn published_graph(
+    root: &provenant_core::StateRoot,
+    project: provenant_core::ProjectId,
+    name: &str,
+) -> Option<ListedGraph> {
+    let summary = FileJournal::read_status_summary(root, project, name).ok()??;
+    Some(ListedGraph {
+        name: name.to_owned(),
+        state: summary.state,
+        settled: summary.settled,
+        nodes: summary.nodes,
+        template: None,
+        created_micros: None,
+        changed_micros: None,
+        reason: None,
+        digests: Vec::new(),
+    })
+}
+
+pub(super) fn listing_summary(
+    listing: &Listing,
+    _command_limit: u64,
+    now_micros: i64,
+) -> provenant_cli::Summary {
+    let tally = ranked_tally(listing.rows.iter().map(listed_state));
+    let mut headline = if tally.is_empty() && !listing.omitted.is_empty() {
+        "graph history".to_owned()
+    } else if tally.is_empty() {
+        "no graphs".to_string()
+    } else {
+        tally
+    };
+    let live = live_lanes(listing);
+    if live > 0 {
+        headline = format!("{live} live lanes; {headline}");
+    }
+
+    let mut summary_rows = Vec::new();
+    let mut shown_indices = std::collections::BTreeSet::new();
+
+    for (i, graph) in listing.rows.iter().enumerate() {
+        if StateRank::of(listed_state(graph)).needs_attention() {
+            let mut line = format!(
+                "{} {} {} {}",
+                graph.name,
+                listed_state(graph),
+                graph.template.as_deref().unwrap_or("-"),
+                graph.nodes
+            );
+            if let Some(reason) = &graph.reason {
+                line.push_str(&format!(": {reason}"));
+            }
+            summary_rows.push(line);
+            shown_indices.insert(i);
+        }
+    }
+
+    let live_cap = provenant_cli::limits::SUMMARY_ROWS;
+    let live_slots = live_cap.saturating_sub(summary_rows.len());
+    if live_slots > 0 {
+        let mut added = 0;
+        for (i, graph) in listing.rows.iter().enumerate() {
+            if !shown_indices.contains(&i) && StateRank::of(listed_state(graph)).is_live() {
+                summary_rows.push(format!(
+                    "{} {} {} {}",
+                    graph.name,
+                    listed_state(graph),
+                    graph.template.as_deref().unwrap_or("-"),
+                    graph.nodes
+                ));
+                shown_indices.insert(i);
+                added += 1;
+                if added >= live_slots {
+                    break;
+                }
+            }
+        }
+    }
+
+    let omitted = listing.rows.len().saturating_sub(shown_indices.len());
+
+    provenant_cli::Summary {
+        lines: std::iter::once(headline)
+            .chain(summary_rows)
+            .chain(listing.omitted.iter().map(|(state, count)| {
+                if state == "unindexed" {
+                    format!("{count} graphs without a status summary; preview retention with `provenant gc --dry-run`, then use `provenant gc --apply`")
+                } else {
+                    format!("{count} {state} graph(s) not shown; use --all to list them")
+                }
+            }))
+            .chain(admission_lines(listing, now_micros))
+            .chain(summary_lines(&listing.stranded_work))
+            .collect(),
+        omitted,
+    }
+}

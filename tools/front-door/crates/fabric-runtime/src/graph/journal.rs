@@ -2,9 +2,11 @@ use super::*;
 
 mod migration;
 mod names;
+mod status_summary;
 #[cfg(test)]
 pub(super) use migration::migrate_checkpoint_bytes;
 pub use migration::{GRAPH_STORE_CUTOVER_ID, migrate, migrate_store};
+pub use status_summary::StatusSummary;
 mod guidance;
 pub use guidance::{
     UnreadableCheckpointNotice, unreadable_graph_explanation, unreadable_graph_guidance,
@@ -1656,20 +1658,7 @@ impl FileJournal {
             let Some(mut stored) = load_checkpoint(&directory, graph_id)? else {
                 return Ok(None);
             };
-            if stored.checkpoint.nodes.iter().any(|node| {
-                node.state == NodeState::Succeeded
-                    && node.min_successful.is_none()
-                    && node.children.iter().any(|child| {
-                        stored
-                            .checkpoint
-                            .nodes
-                            .iter()
-                            .any(|member| &member.id == child && member.state == NodeState::Failed)
-                    })
-            }) {
-                super::recover_status_minima(&stored.execution.document, &mut stored.checkpoint)
-                    .map_err(|_| JournalError::BadEnvelope)?;
-            }
+            status_summary::recover_minima(&stored.execution, &mut stored.checkpoint)?;
             Ok(Some((stored.execution, stored.checkpoint)))
         })()
         .map_err(|error: JournalError| error.for_graph(&error_graph_id))
@@ -2084,8 +2073,9 @@ impl GraphJournal for FileJournal {
             if execution.bases != checkpoint.bases {
                 return Err(JournalError::GraphMismatch);
             }
-            let stored = StoredCheckpoint {
+            let mut stored = StoredCheckpoint {
                 extra: self.extra.clone(),
+                status_summary: None,
                 schema_version: CHECKPOINT_SCHEMA_VERSION,
                 digest: checkpoint_digest(checkpoint, execution)?.to_string(),
                 checkpoint: checkpoint.clone(),
@@ -2097,16 +2087,20 @@ impl GraphJournal for FileJournal {
                 &self.graph_id,
                 inline.as_bytes().len() as u64,
             )?;
+            let mut status_checkpoint = validated.checkpoint.clone();
+            status_summary::recover_minima(execution, &mut status_checkpoint)?;
+            stored.status_summary = Some(StatusSummary::from_checkpoint(&status_checkpoint));
             // Prompts live in the store, so the limit applies to the digest form.
             let mut compact = serde_json::to_value(&stored)
                 .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
             let original = compact.clone();
             prompt_store::externalise(&self.directory, &self.graph_id, &mut compact)?;
-            let bytes = CanonicalV1::bytes(&compact)?;
-            prompt_store::rehydrate_value(&self.directory, &self.graph_id, &mut compact)?;
-            if compact != original {
+            let mut restored = compact.clone();
+            prompt_store::rehydrate_value(&self.directory, &self.graph_id, &mut restored)?;
+            if restored != original {
                 return Err(JournalError::BadDigest);
             }
+            let bytes = CanonicalV1::bytes(&compact)?;
             if bytes.as_bytes().len() as u64 > MAX_CHECKPOINT_BYTES {
                 return Err(JournalError::TooLarge);
             }
@@ -2660,6 +2654,8 @@ pub(super) struct StoredCheckpoint {
     /// Envelope extensions sit outside the checkpoint digest.
     #[serde(flatten)]
     pub extra: provenant_records::ExtraFields,
+    #[serde(rename = "!status", default, skip_serializing_if = "Option::is_none")]
+    pub(super) status_summary: Option<StatusSummary>,
     pub(super) schema_version: u64,
     pub(super) digest: String,
     pub(super) checkpoint: GraphCheckpoint,

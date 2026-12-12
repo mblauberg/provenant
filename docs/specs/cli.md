@@ -323,6 +323,14 @@ lane's children through the owner relay.
 
 Status lists all active graph work and counts omitted settled work by outcome;
 unreadable graphs are counted together, with details available through `--all`.
+The default overview reads each checkpoint's compact published summary before
+opening detail for active or possibly live work. A summary is part of the same
+atomic publication as its checkpoint; overview does not validate the detail or
+referenced text. Targeted status, output and result reads validate detail. Older
+checkpoints without summaries are counted separately and remain accessible by
+name and through `--all`; `provenant gc --dry-run` previews retention. If the
+invocation deadline cuts off the scan, `STATUS_LISTING_PARTIAL` marks its counts
+as partial.
 A session inventory stream accepts a `--limit` from 1 to 100 and reports a
 usage error before opening the store for other values; `--cursor` continues it.
 A settled

@@ -278,6 +278,28 @@ fn recover_minima(checkpoint: &mut GraphCheckpoint, plan: &PlannedGraph) -> bool
     recovered
 }
 
+/// Coarse state used by both the published overview and detailed status.
+pub fn checkpoint_status(checkpoint: &GraphCheckpoint) -> GraphStatus {
+    let unfinished = checkpoint
+        .nodes
+        .iter()
+        .any(|node| node.expansion_pause.is_some())
+        || (checkpoint.delivery_required && !checkpoint.delivered && checkpoint.successful())
+        || checkpoint
+            .nodes
+            .iter()
+            .any(|node| matches!(node.state, NodeState::Pending | NodeState::Running));
+    if checkpoint.cancelled {
+        GraphStatus::Cancelled
+    } else if !unfinished {
+        GraphStatus::Complete
+    } else if checkpoint.pause.is_some() {
+        GraphStatus::Paused
+    } else {
+        GraphStatus::Pending
+    }
+}
+
 fn recover_status_minima(
     document: &GraphDocument,
     checkpoint: &mut GraphCheckpoint,

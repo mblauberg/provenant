@@ -687,6 +687,7 @@ fn assert_fits_with_repair_metadata(document: GraphDocument, tier: &str, grew: b
     };
     let stored = StoredCheckpoint {
         extra: Default::default(),
+        status_summary: None,
         schema_version: 1,
         digest: checkpoint_digest(&checkpoint, &execution)
             .unwrap()
@@ -721,8 +722,7 @@ fn queue_prep_retries_reserve_each_possible_attempt_row() {
     queue.prep_retries.value = 0;
     document.queue = Some(queue);
     let single_attempt_plan = planned(&document);
-    let single_attempt_bound =
-        checkpoint_bound(&document, &[], &[], &single_attempt_plan);
+    let single_attempt_bound = checkpoint_bound(&document, &[], &[], &single_attempt_plan);
 
     let mut escalated = document.clone();
     escalated.nodes[0].escalate = Some(EscalateSpec {
@@ -1210,13 +1210,13 @@ fn ci_failed_checks_and_findings_fit_the_configured_envelope() {
             };
             let stored = StoredCheckpoint {
                 extra: Default::default(),
+                status_summary: None,
                 schema_version: 1,
                 digest: "sha256:".to_owned() + &"f".repeat(64),
                 checkpoint,
                 execution,
             };
-            let bound =
-                checkpoint_bound(&document, &[], &stored.checkpoint.extensions, &plan);
+            let bound = checkpoint_bound(&document, &[], &stored.checkpoint.extensions, &plan);
             assert!(persisted_len(&stored) <= bound, "cap={cap} count={count}");
         }
     }
@@ -1290,6 +1290,7 @@ fn disposition_checkpoint_fits_its_reduced_bound() {
     let size = |checkpoint: &GraphCheckpoint| {
         persisted_len(&StoredCheckpoint {
             extra: Default::default(),
+            status_summary: None,
             schema_version: 1,
             digest: "d".repeat(80),
             checkpoint: checkpoint.clone(),
@@ -1330,7 +1331,8 @@ fn principal_scope_report_and_assessment_fit_checkpoint_bound() {
             {"id":"scope","kind":"gate","access":"read_only","depends_on":["design"],
              "condition":{"type":"repair_scope"}}
         ]
-    })).unwrap();
+    }))
+    .unwrap();
     assert_fits_with_repair_metadata(document, "substantial", false);
 }
 

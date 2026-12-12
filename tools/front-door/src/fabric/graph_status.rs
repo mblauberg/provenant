@@ -498,27 +498,12 @@ pub(super) fn graph_status_elapsed(
 pub(super) fn graph_snapshot(
     mut checkpoint: provenant_fabric_runtime::graph::GraphCheckpoint,
 ) -> provenant_fabric_runtime::graph::GraphRun {
-    use provenant_fabric_runtime::graph::{GraphRun, GraphStatus, NodeState};
-    let unfinished = checkpoint
-        .nodes
-        .iter()
-        .any(|node| node.expansion_pause.is_some())
-        || (checkpoint.delivery_required && !checkpoint.delivered && checkpoint.successful())
-        || checkpoint
-            .nodes
-            .iter()
-            .any(|node| matches!(node.state, NodeState::Pending | NodeState::Running));
-    let status = if checkpoint.cancelled {
-        GraphStatus::Cancelled
-    } else if !unfinished {
+    use provenant_fabric_runtime::graph::{GraphRun, GraphStatus, checkpoint_status};
+    let status = checkpoint_status(&checkpoint);
+    if status == GraphStatus::Complete {
         // A crash can leave a pause behind after the final node was saved.
         checkpoint.pause = None;
-        GraphStatus::Complete
-    } else if checkpoint.pause.is_some() {
-        GraphStatus::Paused
-    } else {
-        GraphStatus::Pending
-    };
+    }
     // Name the node that actually failed rather than the first dependant
     // blocked by an upstream failure. The walk is shared with `wait`, `run`
     // and `upgrade --verify` (#4102).

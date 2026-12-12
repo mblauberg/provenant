@@ -179,6 +179,15 @@ Edge-built facts are `Serialize` only.
   non-test extension-map reads and writes, with no allowlist.
 - Owner: `crates/records/src/`
 
+### Graph status summary
+
+A graph checkpoint publishes its bounded `!status` projection in the same
+atomic file as its detail. The projection is outside the checkpoint digest;
+overview reads it without opening prompt blobs or validating detail. A detail
+read still validates the checkpoint and its referenced text. Checkpoints with
+no projection are not indexed or converted on overview reads.
+- Owner: `crates/fabric-runtime/src/graph/journal/status_summary.rs`
+
 ### One digest preimage
 
 `CanonicalV1` bytes are deterministic and domain-framed; it is not RFC 8785.

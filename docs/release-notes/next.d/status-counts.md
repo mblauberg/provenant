@@ -1,5 +1,9 @@
 Default status groups settled graphs by outcome and counts unreadable graphs
-on one line. Use `status --all` for the individual graph records.
+on one line. The overview reads compact summaries published with checkpoints,
+and counts older checkpoints without one separately. Use `status --all` for
+the individual graph records and `provenant gc --dry-run` to preview retention.
+If the listing deadline interrupts the scan, `STATUS_LISTING_PARTIAL` marks
+the counts as incomplete.
 The overview bounds its advisory stranded-work survey to 200 ms, reporting a
 partial-survey warning when it cannot finish in that time.
 

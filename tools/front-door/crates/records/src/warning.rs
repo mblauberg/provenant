@@ -163,6 +163,8 @@ pub const UNREADABLE_PROCESS_NON_OCCUPYING: WarningCode =
     WarningCode("UNREADABLE_PROCESS_NON_OCCUPYING");
 /// The stranded-work survey ran out of its allowance; some checkouts were not read.
 pub const STRANDED_WORK_PARTIAL: WarningCode = WarningCode("STRANDED_WORK_PARTIAL");
+/// The graph status listing ran out of its invocation budget.
+pub const STATUS_LISTING_PARTIAL: WarningCode = WarningCode("STATUS_LISTING_PARTIAL");
 /// The origin default branch was unavailable, so local HEAD was used.
 pub const DEFAULT_BASE_FALLBACK: WarningCode = WarningCode("DEFAULT_BASE_FALLBACK");
 /// A post-create check failed; the worktree remains usable at its path.
