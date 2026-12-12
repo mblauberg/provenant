@@ -94,6 +94,27 @@ struct GitOwnContext<'a> {
 }
 
 impl GitOwnContext<'_> {
+    fn prepare_index(
+        &self,
+        git_dir: &Path,
+        previous: provenant_core::GitOid,
+        target: provenant_core::GitOid,
+    ) -> Result<crate::objects::IndexUpdate> {
+        let directory = provenant_os::fs::Directory::open_anchor(git_dir)?;
+        crate::objects::IndexUpdate::prepare(directory, previous, target, |copy, command| {
+            let mut env = self.env.to_vec();
+            env.retain(|(key, _)| key != "GIT_INDEX_FILE");
+            env.push(("GIT_INDEX_FILE".into(), copy.as_os_str().to_owned()));
+            let merged = GitOwnContext { env: &env, ..*self }
+                .run(command, "read-tree index sync")
+                .map_err(|error| RunError::Io(std::io::Error::other(error)))?;
+            if !merged.ok {
+                return Err(RunError::Io(std::io::Error::other(merged.stderr)));
+            }
+            Ok(())
+        })
+    }
+
     fn run(
         &self,
         args: &[&str],
@@ -154,10 +175,10 @@ fn retry_error(retries: u32, detail: &str) -> CommandError {
     .with_class(ErrorClass::Transient { retry_at: None })
 }
 
-/// Commit selected worktree paths or an exact patch through a private index,
-/// leaving the shared index untouched. The branch moves only through a
-/// compare-and-swap `update-ref`; a lost race reapplies the same input to the
-/// new head, while index-lock contention retries with a cancellable backoff.
+/// Commit selected worktree paths or an exact patch through a private index.
+/// A compare-and-swap moves the branch before the checkout index follows the
+/// commit. A lost race reapplies the input to the new head, and private index
+/// contention retries with a cancellable backoff.
 pub fn commit_own_paths(
     request: OwnCommitRequest<'_>,
 ) -> std::result::Result<OwnCommit, CommandError> {
@@ -426,6 +447,7 @@ pub fn commit_own_paths(
             .map_err(|_| to_error(CommitOwnError::InvalidOid(made.stdout.trim().to_owned())))?;
         let new_text = new.to_string();
 
+        let prepared = git.prepare_index(git_dir, expected, new);
         let update = git
             .run(
                 &[
@@ -438,18 +460,22 @@ pub fn commit_own_paths(
             )
             .map_err(to_error)?;
         if update.ok {
-            // The branch moved through a private index, so the checkout's own
-            // index still names the old tree. Converge it when it holds
-            // exactly the tree this commit started from, so a later host-side
-            // commit cannot revert the lane's work. A host's staged changes
-            // leave it untouched.
-            sync_worktree_index(&git, env, &expected_text, &new_text);
+            if let Err(detail) = prepared.and_then(crate::objects::IndexUpdate::install) {
+                use provenant_records::warning::{NATIVE_INDEX_SYNC_FAILED, Warning, warn};
+                // Spec: docs/specs/cli.md#warnings-are-typed-values
+                warn(Warning::new(
+                    NATIVE_INDEX_SYNC_FAILED,
+                    format!("checkout index not advanced to {new}: {detail}"),
+                    provenant_records::warning::detected_source(NATIVE_INDEX_SYNC_FAILED),
+                ));
+            }
             return Ok(OwnCommit {
                 head: new,
                 ref_name: ref_name.to_owned(),
                 paths: path_strings,
             });
         }
+        drop(prepared);
         if cas_mismatch(&update.stderr) || index_contention(&update.stderr) {
             attempt += 1;
             if attempt > retries {
@@ -476,61 +502,6 @@ pub fn commit_own_paths(
             operation: "update-ref",
             detail: update.stderr,
         }));
-    }
-}
-
-/// Point the checkout's own index at a commit made through a private index.
-/// Only an index that still holds exactly `expected` is converged: `read-tree
-/// -m` then preserves unrelated entries and refuses rather than clobbers a
-/// host's staged changes. Any other index is left alone.
-fn sync_worktree_index(
-    git: &GitOwnContext<'_>,
-    env: &[(OsString, OsString)],
-    expected: &str,
-    new: &str,
-) {
-    let shared_env: Vec<(OsString, OsString)> = env
-        .iter()
-        .filter(|(key, _)| key != "GIT_INDEX_FILE")
-        .cloned()
-        .collect();
-    let shared = GitOwnContext {
-        env: &shared_env,
-        ..*git
-    };
-    // `diff-index --quiet` exits 0 only when the index holds exactly the
-    // expected tree; 1 means a host staged or committed something of its own.
-    let Ok(observed) = shared.run(
-        &["diff-index", "--cached", "--quiet", expected, "--"],
-        "diff-index",
-    ) else {
-        return;
-    };
-    if !observed.ok {
-        use provenant_records::warning::{NATIVE_INDEX_SYNC_FAILED, Warning, warn};
-        // Spec: docs/specs/cli.md#warnings-are-typed-values
-        warn(Warning::new(
-            NATIVE_INDEX_SYNC_FAILED,
-            format!(
-                "checkout index not advanced to {new}: it holds changes of its own; commit or reset them"
-            ),
-            provenant_records::warning::detected_source(NATIVE_INDEX_SYNC_FAILED),
-        ));
-        return;
-    }
-    if let Ok(synced) = shared.run(&["read-tree", "-m", expected, new], "read-tree index sync")
-        && !synced.ok
-    {
-        use provenant_records::warning::{NATIVE_INDEX_SYNC_FAILED, Warning, warn};
-        // Spec: docs/specs/cli.md#warnings-are-typed-values
-        warn(Warning::new(
-            NATIVE_INDEX_SYNC_FAILED,
-            format!(
-                "checkout index not advanced to {new}: {}",
-                synced.stderr.trim()
-            ),
-            provenant_records::warning::detected_source(NATIVE_INDEX_SYNC_FAILED),
-        ));
     }
 }
 

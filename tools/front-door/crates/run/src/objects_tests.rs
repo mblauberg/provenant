@@ -27,7 +27,7 @@ fn publish_plain(
     repo: &provenant_confinement::repo::VerifiedRepo,
     publication: super::BranchPublication<'_>,
 ) -> crate::Result<super::Published> {
-    super::publish_branch(git, repo, publication, |_| Ok(()))
+    super::publish_branch(git, repo, publication, |_, _| Ok(()))
 }
 
 #[test]
@@ -3073,19 +3073,7 @@ fn stopped_merge_retains_private_state_without_adoption_by_a_new_attempt() -> Te
             custody: None,
         },
     )?;
-    publish_plain(
-        &fixture.git,
-        fixture.worktree.repo(),
-        super::BranchPublication {
-            branch: "refs/heads/lane",
-            base: fixture.base,
-            launch_ref: None,
-            head: fixture.head,
-            attempt: fixture.import_attempt,
-            history: LaneHistory::default(),
-        },
-    )?;
-    super::sync_native_index(fixture.worktree.repo(), fixture.base);
+    publish_indexed(&fixture, fixture.head, fixture.import_attempt)?;
     let import_attempt = provenant_core::AttemptId::from_bytes([0; 16]);
     super::clear_import_refs(&fixture.git, fixture.worktree.repo(), import_attempt)?;
     assert!(
@@ -3199,19 +3187,7 @@ fn native_index_advance_keeps_private_flags_and_exposes_worktree_edits() -> Test
         };
         assert_eq!(hidden.stdout, expected);
         fixture.import()?;
-        publish_plain(
-            &fixture.git,
-            fixture.worktree.repo(),
-            super::BranchPublication {
-                branch: "refs/heads/lane",
-                base: fixture.base,
-                launch_ref: None,
-                head: fixture.head,
-                attempt: fixture.import_attempt,
-                history: LaneHistory::default(),
-            },
-        )?;
-        super::sync_native_index(fixture.worktree.repo(), fixture.base);
+        publish_indexed(&fixture, fixture.head, fixture.import_attempt)?;
         assert_eq!(
             fixture.git_overlay(&scratch, &["ls-files", "-v"])?.stdout,
             expected
@@ -3275,7 +3251,7 @@ fn publish_recorded(
             attempt,
             history: LaneHistory::default(),
         },
-        |tip| {
+        |_, tip| {
             *recorded = Some(tip);
             Ok(())
         },
@@ -3305,216 +3281,296 @@ fn sibling_commit(fixture: &Fixture, parent: GitOid, content: &str) -> TestResul
     Ok(commit)
 }
 
-fn assert_native_index_follows(fixture: &Fixture, tip: GitOid, content: &[u8]) -> TestResult {
+fn publish_indexed(
+    fixture: &Fixture,
+    head: GitOid,
+    attempt: AttemptId,
+) -> TestResult<(super::Published, super::IndexSync)> {
+    Ok(super::publish_checkout(
+        &fixture.git,
+        fixture.worktree.repo(),
+        super::BranchPublication {
+            branch: "refs/heads/lane",
+            base: fixture.base,
+            launch_ref: None,
+            head,
+            attempt,
+            history: LaneHistory::default(),
+        },
+        true,
+        |_| Ok(()),
+    )?)
+}
+
+#[test]
+// Spec: docs/specs/run.md#lane-git-and-import
+fn native_index_follows_publications_after_a_host_commit_and_reset() -> TestResult {
+    let mut fixture = Fixture::new("sha1")?;
+    let (_attempt, _) = fixture.overlay()?;
+    fixture.import()?;
+    let (_, sync) = publish_indexed(&fixture, fixture.head, fixture.import_attempt)?;
     let native = |args: &[&str]| git(&fixture.git, &fixture.home, &fixture.lane, None, args);
-    assert_eq!(
-        native(&["diff", "--cached", "--name-only"])?.stdout,
-        Vec::<u8>::new(),
-        "the native index must match the published tip"
+    assert_eq!(sync, super::IndexSync::Synced);
+    assert!(
+        native(&["diff", "--cached", "--name-only"])?
+            .stdout
+            .is_empty()
     );
-    assert_eq!(native(&["show", ":file"])?.stdout, content);
-    assert_eq!(
-        super::followed_native_index(fixture.worktree.repo())?,
-        Some(tip)
-    );
+
+    for (step, expected) in [
+        (1, "after a host commit"),
+        (2, "after a host reset"),
+        (3, "next lane"),
+    ] {
+        match step {
+            1 => {
+                fs::write(fixture.lane.join("file"), "host committed blob\n")?;
+                native(&["add", "file"])?;
+                native(&["commit", "-m", "host commit"])?;
+            }
+            2 => {
+                let reset = sibling_commit(&fixture, fixture.head, "host reset blob\n")?;
+                native(&["reset", "--hard", &reset.to_string()])?;
+            }
+            _ => {}
+        }
+        let before = oid(native(&["rev-parse", "HEAD"])?)?;
+        let head = sibling_commit(&fixture, before, expected)?;
+        let (published, sync) = publish_indexed(&fixture, head, AttemptId::from_bytes([step; 16]))?;
+        assert_eq!(published.previous, before);
+        assert_eq!(sync, super::IndexSync::Synced, "{expected}");
+        assert!(
+            native(&["diff", "--cached", "--name-only"])?
+                .stdout
+                .is_empty()
+        );
+        assert_eq!(native(&["show", ":file"])?.stdout, expected.as_bytes());
+    }
     Ok(())
 }
 
 #[test]
-// Spec: docs/specs/run-launch.md#admission-and-custody
-fn a_native_index_changed_since_the_record_is_left_alone_instead_of_merged_from_a_stale_commit()
--> TestResult {
+fn native_index_prepare_disables_split_index_expiry() -> TestResult {
     let mut fixture = Fixture::new("sha1")?;
-    let (_attempt, _scratch) = fixture.overlay()?;
+    let (_attempt, _) = fixture.overlay()?;
     fixture.import()?;
-    super::seed_native_index(fixture.worktree.repo(), fixture.base)?;
-    let first = publish_tip(&fixture, fixture.head, fixture.import_attempt)?;
-    assert_eq!(
-        super::sync_native_index(fixture.worktree.repo(), first.previous),
-        super::IndexSync::Synced
-    );
-    // A person restages `file` in the shared worktree after the index followed
-    // the first tip; the record still describes the index Provenant left.
     let native = |args: &[&str]| git(&fixture.git, &fixture.home, &fixture.lane, None, args);
-    fs::write(fixture.lane.join("file"), "person staged blob\n")?;
-    native(&["add", "file"])?;
+    native(&["config", "core.splitIndex", "true"])?;
+    native(&["config", "splitIndex.sharedIndexExpire", "now"])?;
+    native(&["update-index", "--split-index"])?;
     let index = fixture.worktree.repo().private_git_dir().join("index");
-    let person_index = fs::read(&index)?;
-    let second_head = sibling_commit(&fixture, fixture.head, "second lane blob\n")?;
-    publish_tip(&fixture, second_head, AttemptId::from_bytes([1; 16]))?;
-    let super::IndexSync::OutOfSync(report) =
-        super::sync_native_index(fixture.worktree.repo(), fixture.base)
-    else {
-        return Err("a changed index must not be merged from the recorded commit".into());
-    };
-    assert_eq!(report.followed, Some(fixture.head));
-    assert_eq!(report.target, Some(second_head));
-    assert_eq!(report.paths, vec!["file".to_owned()]);
-    assert_eq!(fs::read(&index)?, person_index);
-    assert_eq!(
-        super::followed_native_index(fixture.worktree.repo())?,
-        Some(fixture.head)
-    );
-    // The advertised remedy repairs the index and the record together.
-    let remedy = std::process::Command::new("sh")
-        .arg("-c")
-        .arg(super::NATIVE_INDEX_REMEDY)
-        .current_dir(&fixture.lane)
-        .env("HOME", &fixture.home)
-        .status()?;
-    assert!(remedy.success());
-    assert_eq!(
-        super::sync_native_index(fixture.worktree.repo(), fixture.base),
-        super::IndexSync::Synced
-    );
-    assert_native_index_follows(&fixture, second_head, b"second lane blob\n")
+    let shared = fixture.worktree.repo().private_git_dir();
+    assert!(fs::read(&index)?.starts_with(b"DIRC"));
+    assert!(fs::read_dir(shared)?.any(|entry| {
+        entry
+            .map(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("sharedindex.")
+            })
+            .unwrap_or(false)
+    }));
+
+    let (_, sync) = publish_indexed(&fixture, fixture.head, fixture.import_attempt)?;
+    assert_eq!(sync, super::IndexSync::Synced);
+    assert!(native(&["status", "--porcelain"])?.status.success());
+    assert!(native(&["ls-files", "--stage"])?.status.success());
+    Ok(())
 }
 
 #[test]
-// Spec: docs/specs/run-launch.md#admission-and-custody
-fn native_index_record_and_inspection_failures_are_typed_results_that_change_nothing() -> TestResult
-{
+fn native_index_advance_preserves_original_mtime() -> TestResult {
     let mut fixture = Fixture::new("sha1")?;
-    let (_attempt, _scratch) = fixture.overlay()?;
+    let (_attempt, _) = fixture.overlay()?;
     fixture.import()?;
-    super::seed_native_index(fixture.worktree.repo(), fixture.base)?;
-    publish_tip(&fixture, fixture.head, fixture.import_attempt)?;
-    let private = fixture.worktree.repo().private_git_dir().to_path_buf();
-    let record = private.join("provenant-native-index.json");
-    let index = private.join("index");
-    let good_record = fs::read(&record)?;
-    let good_index = fs::read(&index)?;
-    // A corrupt record is unknown: nothing advances and nothing is rewritten.
-    fs::write(&record, "{ not json")?;
-    let corrupt = super::sync_native_index(fixture.worktree.repo(), fixture.base);
+    let index = fixture.worktree.repo().private_git_dir().join("index");
+    let old = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    fs::File::open(&index)?.set_times(fs::FileTimes::new().set_modified(old))?;
+    let original = fs::metadata(&index)?;
+    let expected = (original.mtime(), original.mtime_nsec());
+    let (_, sync) = publish_indexed(&fixture, fixture.head, fixture.import_attempt)?;
+    assert_eq!(sync, super::IndexSync::Synced);
+    let installed = fs::metadata(index)?;
+    assert_eq!((installed.mtime(), installed.mtime_nsec()), expected);
+    Ok(())
+}
+
+#[test]
+fn native_index_advance_preserves_original_mode() -> TestResult {
+    let mut fixture = Fixture::new("sha1")?;
+    let (_attempt, _) = fixture.overlay()?;
+    fixture.import()?;
+    let index = fixture.worktree.repo().private_git_dir().join("index");
+    fs::set_permissions(&index, fs::Permissions::from_mode(0o640))?;
+    let (_, sync) = publish_indexed(&fixture, fixture.head, fixture.import_attempt)?;
+    assert_eq!(sync, super::IndexSync::Synced);
+    assert_eq!(fs::metadata(index)?.mode() & 0o7777, 0o640);
+    Ok(())
+}
+
+#[test]
+fn sparse_checkout_does_not_mark_absent_committed_files_uncommitted() -> TestResult {
+    let fixture = Fixture::new("sha1")?;
+    let native = |args: &[&str]| git(&fixture.git, &fixture.home, &fixture.lane, None, args);
+    native(&["reset", "--hard", &fixture.base.to_string()])?;
+    fs::create_dir_all(fixture.lane.join("inside"))?;
+    fs::create_dir_all(fixture.lane.join("outside"))?;
+    fs::write(fixture.lane.join("inside/visible"), "visible\n")?;
+    fs::write(fixture.lane.join("outside/hidden"), "hidden\n")?;
+    native(&["add", "inside/visible", "outside/hidden"])?;
+    native(&["commit", "-qm", "sparse checkout fixture"])?;
+    native(&["sparse-checkout", "init", "--cone"])?;
+    native(&["sparse-checkout", "set", "inside"])?;
+
+    let sparse = crate::writer::sparse_checkout_paths(&fixture.git, fixture.worktree.repo())?;
+    assert!(sparse.contains(b"outside/hidden".as_slice()));
+    assert!(!sparse.contains(b"inside/visible".as_slice()));
+
+    let index = fixture.root.join("fresh-index");
+    let run = |arguments: &[&str]| {
+        super::execute_bounded(
+            &fixture.git,
+            fixture.worktree.repo().private_git_dir(),
+            &fixture.lane,
+            &super::args(arguments),
+            None,
+            super::Execution {
+                index_file: Some(&index),
+                ..super::Execution::default()
+            },
+        )
+    };
+    run(&["read-tree", "HEAD"])?;
+    let status = run(&[
+        "--no-optional-locks",
+        "status",
+        "--porcelain",
+        "-z",
+        "--untracked-files=all",
+    ])?;
     assert!(
-        matches!(corrupt, super::IndexSync::OutOfSync(_)),
-        "{corrupt:?}"
+        status
+            .windows(b"outside/hidden".len())
+            .any(|part| part == b"outside/hidden")
     );
-    assert_eq!(fs::read(&record)?, b"{ not json");
-    assert_eq!(fs::read(&index)?, good_index);
-    // A missing index is unknown as well.
-    fs::write(&record, &good_record)?;
+    let filtered =
+        crate::writer::filter_sparse_checkout_paths(vec![b"outside/hidden".to_vec()], &sparse);
+    assert!(filtered.is_empty());
+    Ok(())
+}
+
+#[test]
+// Spec: docs/specs/run.md#lane-git-and-import
+fn unreadable_native_index_is_an_advisory_result_and_is_left_alone() -> TestResult {
+    let mut fixture = Fixture::new("sha1")?;
+    let (_attempt, _) = fixture.overlay()?;
+    fixture.import()?;
+    let index = fixture.worktree.repo().private_git_dir().join("index");
+    fs::write(&index, b"invalid index")?;
+    assert!(matches!(
+        publish_indexed(&fixture, fixture.head, fixture.import_attempt)?.1,
+        super::IndexSync::OutOfSync(_)
+    ));
+    assert_eq!(fs::read(&index)?, b"invalid index");
     fs::remove_file(&index)?;
-    let missing = super::sync_native_index(fixture.worktree.repo(), fixture.base);
-    assert!(
-        matches!(missing, super::IndexSync::OutOfSync(_)),
-        "{missing:?}"
-    );
-    assert_eq!(fs::read(&record)?, good_record);
+    assert!(matches!(
+        publish_indexed(&fixture, fixture.head, fixture.import_attempt)?.1,
+        super::IndexSync::OutOfSync(_)
+    ));
     assert!(!index.exists());
     Ok(())
 }
 
 #[test]
-// Spec: docs/specs/run-launch.md#admission-and-custody
-fn sequential_publications_touching_one_path_advance_the_native_index_from_the_recorded_commit()
--> TestResult {
+// Spec: docs/specs/run.md#lane-git-and-import
+fn native_index_refuses_replay_even_when_it_still_equals_the_previous_tree() -> TestResult {
     let mut fixture = Fixture::new("sha1")?;
-    let (_attempt, _scratch) = fixture.overlay()?;
+    let (_attempt, _) = fixture.overlay()?;
     fixture.import()?;
-    super::seed_native_index(fixture.worktree.repo(), fixture.base)?;
-    let first = publish_tip(&fixture, fixture.head, fixture.import_attempt)?;
-    assert_eq!(first.previous, fixture.base);
-    assert_eq!(
-        super::sync_native_index(fixture.worktree.repo(), first.previous),
-        super::IndexSync::Synced
-    );
-    let second_head = sibling_commit(&fixture, fixture.head, "second lane blob\n")?;
-    let second = publish_tip(&fixture, second_head, AttemptId::from_bytes([1; 16]))?;
-    assert_eq!(second.previous, fixture.head);
-    // The launch base is stale after the first publication; the record is not.
-    assert_eq!(
-        super::sync_native_index(fixture.worktree.repo(), fixture.base),
-        super::IndexSync::Synced
-    );
-    assert_native_index_follows(&fixture, second_head, b"second lane blob\n")
-}
-
-#[test]
-// Spec: docs/specs/run-launch.md#admission-and-custody
-fn a_publication_that_crashed_before_the_index_advance_resumes_from_the_recorded_commit()
--> TestResult {
-    let mut fixture = Fixture::new("sha1")?;
-    let (_attempt, _scratch) = fixture.overlay()?;
-    fixture.import()?;
-    super::seed_native_index(fixture.worktree.repo(), fixture.base)?;
-    let first = publish_tip(&fixture, fixture.head, fixture.import_attempt)?;
-    super::sync_native_index(fixture.worktree.repo(), first.previous);
-    // B publishes on top of A and dies before advancing the index.
-    let second_head = sibling_commit(&fixture, fixture.head, "second lane blob\n")?;
-    let b = AttemptId::from_bytes([1; 16]);
-    publish_tip(&fixture, second_head, b)?;
-    // On resume the branch is already at B's tip, so the replaced tip is gone
-    // and the launch base is the only fallback. The record still drives it.
-    let resumed = publish_tip(&fixture, second_head, b)?;
-    assert_eq!(resumed.previous, second_head);
-    assert_eq!(
-        super::sync_native_index(fixture.worktree.repo(), fixture.base),
-        super::IndexSync::Synced
-    );
-    assert_native_index_follows(&fixture, second_head, b"second lane blob\n")
-}
-
-#[test]
-// Spec: docs/specs/run-launch.md#admission-and-custody
-fn a_sibling_advancing_past_a_crashed_publication_leaves_nothing_for_it_to_revert() -> TestResult {
-    let mut fixture = Fixture::new("sha1")?;
-    let (_attempt, _scratch) = fixture.overlay()?;
-    fixture.import()?;
-    super::seed_native_index(fixture.worktree.repo(), fixture.base)?;
-    // A's compare-and-swap lands, then A dies before advancing the index.
-    publish_tip(&fixture, fixture.head, fixture.import_attempt)?;
-    // B publishes on A's tip and advances the index; it started at A's tip,
-    // but the index never followed A, so B's advance must start from the record.
-    let second_head = sibling_commit(&fixture, fixture.head, "second lane blob\n")?;
-    let b = publish_tip(&fixture, second_head, AttemptId::from_bytes([1; 16]))?;
-    assert_eq!(b.previous, fixture.head);
-    assert_eq!(
-        super::sync_native_index(fixture.worktree.repo(), b.previous),
-        super::IndexSync::Synced
-    );
-    assert_native_index_follows(&fixture, second_head, b"second lane blob\n")?;
-    // A resumes: its publication is already contained, and there is nothing
-    // left to advance or to revert.
     let index = fixture.worktree.repo().private_git_dir().join("index");
     let before = fs::read(&index)?;
+    // Simulate interruption after CAS but before installation. An undo
+    // staged after a successful installation has the same tree.
     publish_tip(&fixture, fixture.head, fixture.import_attempt)?;
-    assert_eq!(
-        super::sync_native_index(fixture.worktree.repo(), fixture.base),
-        super::IndexSync::Synced
-    );
-    assert_eq!(fs::read(&index)?, before);
-    assert_native_index_follows(&fixture, second_head, b"second lane blob\n")
+    let (_, sync) = publish_indexed(&fixture, fixture.head, fixture.import_attempt)?;
+    assert!(matches!(sync, super::IndexSync::OutOfSync(_)));
+    assert_eq!(fs::read(index)?, before);
+    Ok(())
 }
 
 #[test]
-// Spec: docs/specs/run-launch.md#admission-and-custody
-fn native_index_advance_preserves_staged_snapshots_on_conflicts_and_disjoint_updates() -> TestResult
-{
-    for (path, advances, busy) in [
-        ("file", false, false),
-        ("native-only", true, false),
-        ("file", false, true),
-    ] {
-        let mut fixture = Fixture::new("sha1")?;
-        let (_attempt, scratch) = fixture.overlay()?;
-        fs::write(fixture.lane.join(path), "native staged snapshot\n")?;
-        git(
-            &fixture.git,
-            &fixture.home,
-            &fixture.lane,
-            None,
-            &["add", path],
-        )?;
-        fs::write(fixture.lane.join(path), "working version after staging\n")?;
-        let index = fixture.worktree.repo().private_git_dir().join("index");
-        let staged_index = fs::read(&index)?;
-        let private_index = fs::read(scratch.join("git-common/index"))?;
-        fixture.import()?;
-        publish_plain(
-            &fixture.git,
-            fixture.worktree.repo(),
+// Spec: docs/specs/run.md#lane-git-and-import
+fn native_index_held_by_host_stays_untouched_through_publish_and_resume() -> TestResult {
+    let mut fixture = Fixture::new("sha1")?;
+    let (_attempt, _) = fixture.overlay()?;
+    fixture.import()?;
+    let repo = fixture.worktree.repo();
+    let index = repo.private_git_dir().join("index");
+    let before = fs::read(&index)?;
+    let lock = index.with_extension("lock");
+    fs::write(&lock, b"host pending write")?;
+    let (published, sync) = publish_indexed(&fixture, fixture.head, fixture.import_attempt)?;
+    assert_eq!(published.tip, fixture.head);
+    assert!(matches!(sync, super::IndexSync::OutOfSync(_)));
+    // A crash after CAS also leaves a lock with no provable owner.
+    // A resume must still report it, never clear or install its payload.
+    let (_, resumed) = publish_indexed(&fixture, fixture.head, fixture.import_attempt)?;
+    let super::IndexSync::OutOfSync(notice) = resumed else {
+        return Err("missing interrupted index warning".into());
+    };
+    assert!(notice.reason.contains("index.lock"));
+    assert_eq!(fs::read(&lock)?, b"host pending write");
+    assert_eq!(fs::read(&index)?, before);
+    fs::remove_file(lock)?;
+    git(
+        &fixture.git,
+        &fixture.home,
+        &fixture.lane,
+        None,
+        &["rm", "--cached", "-f", "file"],
+    )?;
+    let staged = fs::read(&index)?;
+    publish_indexed(&fixture, fixture.head, fixture.import_attempt)?;
+    assert_eq!(fs::read(index)?, staged);
+    Ok(())
+}
+
+#[test]
+// Spec: docs/specs/run.md#lane-git-and-import
+fn native_index_lock_excludes_git_staging_and_is_discarded_on_failed_cas() -> TestResult {
+    let mut fixture = Fixture::new("sha1")?;
+    let (_attempt, _) = fixture.overlay()?;
+    fixture.import()?;
+    let repo = fixture.worktree.repo();
+    let index = repo.private_git_dir().join("index");
+    let before = fs::read(&index)?;
+    let wrapper = fixture.root.join("race-git");
+    // Interpose a real Git staging command at the branch CAS. Have the CAS
+    // fail after the probe so no prepared index may be installed.
+    fs::write(
+        &wrapper,
+        format!(
+            r#"#!/bin/sh
+for arg do
+    if [ "$arg" = --stdin ]; then
+        '{}' -C '{}' add file 2>'{}'
+        exit 1
+    fi
+done
+exec '{}' "$@"
+"#,
+            fixture.git.display(),
+            fixture.lane.display(),
+            fixture.root.join("probe").display(),
+            fixture.git.display()
+        ),
+    )?;
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700))?;
+    assert!(
+        super::publish_checkout(
+            &wrapper,
+            repo,
             super::BranchPublication {
                 branch: "refs/heads/lane",
                 base: fixture.base,
@@ -3523,65 +3579,62 @@ fn native_index_advance_preserves_staged_snapshots_on_conflicts_and_disjoint_upd
                 attempt: fixture.import_attempt,
                 history: LaneHistory::default(),
             },
-        )?;
-        let lock = fixture.worktree.repo().private_git_dir().join("index.lock");
-        if busy {
-            fs::write(&lock, "another Git writer owns this lock\n")?;
-        }
-        super::seed_native_index(fixture.worktree.repo(), fixture.base)?;
-        let synced = super::sync_native_index(fixture.worktree.repo(), fixture.base);
-        assert_eq!(matches!(synced, super::IndexSync::Synced), advances);
-        if !advances {
-            // A refused merge leaves the index alone, never silently diverges:
-            // it reports the paths the branch moved and keeps the record.
-            let super::IndexSync::OutOfSync(report) = synced else {
-                return Err("a refused merge reports out-of-sync".into());
+            true,
+            |_| Ok(())
+        )
+        .is_err()
+    );
+    assert!(fs::read_to_string(fixture.root.join("probe"))?.contains("index.lock"));
+    assert_eq!(before, fs::read(&index)?);
+    assert!(!index.with_extension("lock").exists());
+    assert_eq!(
+        super::resolve_ref(&fixture.git, repo, "refs/heads/lane")?,
+        fixture.base
+    );
+    Ok(())
+}
+
+#[test]
+// Spec: docs/specs/run.md#lane-git-and-import
+fn native_index_advance_keeps_host_staging_without_lane_inverses() -> TestResult {
+    for path in ["file", "native-only"] {
+        let mut fixture = Fixture::new("sha1")?;
+        let (_attempt, scratch) = fixture.overlay()?;
+        fixture.import()?;
+        let native = |args: &[&str]| git(&fixture.git, &fixture.home, &fixture.lane, None, args);
+        fs::write(fixture.lane.join(path), "native staged snapshot\n")?;
+        native(&["add", path])?;
+        fs::write(fixture.lane.join(path), "working version after staging\n")?;
+        let index = fixture.worktree.repo().private_git_dir().join("index");
+        let staged_index = fs::read(&index)?;
+        let private_index = fs::read(scratch.join("git-common/index"))?;
+        let (_, sync) = publish_indexed(&fixture, fixture.head, fixture.import_attempt)?;
+        if path == "file" {
+            let super::IndexSync::OutOfSync(report) = sync else {
+                return Err("overlapping staging must warn and be retained".into());
             };
-            assert_eq!(report.followed, Some(fixture.base));
-            assert_eq!(report.target, Some(fixture.head));
-            assert_eq!(report.paths, vec!["file".to_owned()]);
-            assert_eq!(
-                super::followed_native_index(fixture.worktree.repo())?,
-                Some(fixture.base)
-            );
+            assert_eq!(report.paths, vec![path.to_owned()]);
             assert_eq!(fs::read(&index)?, staged_index);
+        } else {
+            assert_eq!(sync, super::IndexSync::Synced);
+            assert_eq!(
+                native(&["diff", "--cached", "--name-only", "-z"])?.stdout,
+                b"native-only\0"
+            );
+            assert_eq!(
+                native(&["show", ":file"])?.stdout,
+                native(&["show", "HEAD:file"])?.stdout
+            );
         }
-        if busy {
-            assert_eq!(fs::read(&lock)?, b"another Git writer owns this lock\n");
-        }
-        assert_eq!(fs::read(scratch.join("git-common/index"))?, private_index);
         assert_eq!(
-            git(
-                &fixture.git,
-                &fixture.home,
-                &fixture.lane,
-                None,
-                &["show", &format!(":{path}")]
-            )?
-            .stdout,
+            native(&["show", &format!(":{path}")])?.stdout,
             b"native staged snapshot\n"
         );
-        assert_eq!(
-            fixture.git_overlay(&scratch, &["show", ":file"])?.stdout,
-            b"private lane blob\n"
-        );
+        assert_eq!(fs::read(scratch.join("git-common/index"))?, private_index);
         assert_eq!(
             fs::read(fixture.lane.join(path))?,
             b"working version after staging\n"
         );
-        if advances {
-            assert_eq!(
-                git(
-                    &fixture.git,
-                    &fixture.home,
-                    &fixture.lane,
-                    None,
-                    &["show", ":file"]
-                )?
-                .stdout,
-                b"private lane blob\n"
-            );
-        }
     }
     Ok(())
 }

@@ -12,7 +12,7 @@ terminal effects have separate exclusion. Import precedes writer branch publicat
 record is committed before custody release, and an import refusal retains private Git for
 recovery. Staging, stopped merges and private staged indexes stay in attempt-private Git through
 terminal cleanup and remain a worktree-removal fence until reconciled; native index convergence
-uses only committed trees and preserves conflicting native staging or operations
+uses only committed trees and preserves native staging and operations
 ([lane Git](run.md#lane-git-and-import)). Each attempt publishes only its private ref; a
 sibling-divergent host tip is merged and published when no conflict exists, and otherwise
 retains both commits with the conflict and setting named. A lane rewrite replaces its unchanged,

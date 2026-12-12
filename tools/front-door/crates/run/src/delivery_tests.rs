@@ -14,6 +14,7 @@ struct TerminalFixtureOptions {
     // Publish a host merge, then crash before the worktree advance so the
     // resumed settlement must recognise its own merge.
     merge_after_publish: bool,
+    stage_deletion: Option<&'static str>,
     // Crash after a fast-forward, then move the branch to a foreign two-parent
     // merge of the verified head. `Some(true)` puts the head first.
     foreign_merge_after_publish: Option<bool>,
@@ -379,6 +380,7 @@ impl PrepareFixture {
     }
     fn terminal_via_merged_resume(
         &self,
+        stage_deletion: Option<&'static str>,
         write: impl FnOnce() -> std::result::Result<(), Box<dyn std::error::Error>>,
     ) -> std::result::Result<bool, Box<dyn std::error::Error>> {
         self.terminal_via_with(
@@ -387,6 +389,7 @@ impl PrepareFixture {
             TerminalFixtureOptions {
                 resume_after_publish: true,
                 merge_after_publish: true,
+                stage_deletion,
                 ..TerminalFixtureOptions::default()
             },
             None,
@@ -430,6 +433,7 @@ impl PrepareFixture {
                 advance_after_publish,
                 budget_stop,
                 merge_after_publish: false,
+                stage_deletion: None,
                 foreign_merge_after_publish: None,
             },
             None,
@@ -452,6 +456,7 @@ impl PrepareFixture {
             advance_after_publish,
             budget_stop,
             merge_after_publish,
+            stage_deletion,
             foreign_merge_after_publish,
         } = options;
         use provenant_confinement::{GitRead, UtilityBudget, UtilityRuntime};
@@ -601,18 +606,13 @@ impl PrepareFixture {
                     Ok(String::from_utf8(outcome.stdout)?.trim().to_owned())
                 };
             if merge_after_publish {
-                // Move the shared lane branch onto a competing commit off the
-                // launch base so this publication merges it into the lane head.
-                let tree = capture(&["rev-parse", &format!("{base}^{{tree}}")])?;
-                let divergent = capture(&[
-                    "commit-tree",
-                    &tree,
-                    "-p",
-                    &base.to_string(),
-                    "-m",
-                    "host diverged",
-                ])?;
-                self.git(&["update-ref", launch.branch.as_str(), &divergent])?;
+                // The host commits from the launch base without entering the
+                // lane's private Git. Its native index holds the host commit.
+                self.git(&["update-ref", launch.branch.as_str(), &base.to_string()])?;
+                self.lane_git(&["read-tree", &base.to_string()])?;
+                std::fs::write(self.writer.worktree.join("host.txt"), "host work\n")?;
+                self.lane_git(&["add", "host.txt"])?;
+                self.commit(&self.writer.worktree, "host diverged")?;
             }
             if let Some(head_first) = foreign_merge_after_publish {
                 // A manual merge someone else made from the verified head: the
@@ -651,7 +651,7 @@ impl PrepareFixture {
                 let extra_pin = format!("refs/provenant/import-extra/{}/extra", scope.attempt);
                 self.git(&["update-ref", &extra_pin, &tip.to_string()])?;
             }
-            crate::objects::publish_branch(
+            crate::objects::publish_checkout(
                 &git_executable,
                 launch.worktree.repo(),
                 crate::objects::BranchPublication {
@@ -664,8 +664,13 @@ impl PrepareFixture {
                 },
                 // Record the planned tip before the branch CAS, as the writer
                 // does, so the crash leaves a durable witness of this merge.
+                true,
                 |tip| settlement.set_publication_tip(tip),
             )?;
+            if let Some(path) = stage_deletion {
+                // The host undoes the addition between CAS and phase checkpoint.
+                self.lane_git(&["rm", "--cached", "--", path])?;
+            }
             if advance_after_publish {
                 std::fs::write(self.writer.worktree.join("AGENTS.md"), "later writer\n")?;
                 self.lane_git(&["add", "AGENTS.md"])?;

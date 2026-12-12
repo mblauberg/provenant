@@ -17,19 +17,20 @@ use std::{
     time::Duration,
 };
 
+mod index;
 mod proof;
 mod view;
 pub(crate) mod worktree;
+pub(crate) use index::{IndexSync, IndexUpdate, publish_checkout};
 pub(crate) use proof::{ViewState, view_holds_only};
 #[cfg(test)]
 use view::object_binding;
 pub(crate) use view::{
-    IndexSync, NATIVE_INDEX_REMEDY, ObjectSource, bound_source, incomplete_git_operation,
-    merge_objects, prepare_bound, prepare_read_only, private_tip, rebase_operation_ref,
-    sync_native_index, update_private_tip,
+    ObjectSource, bound_source, incomplete_git_operation, merge_objects, prepare_bound,
+    prepare_read_only, private_tip, rebase_operation_ref, update_private_tip,
 };
 #[cfg(test)]
-pub(crate) use view::{bind, followed_native_index, prepare_refs, seed_native_index};
+pub(crate) use view::{bind, prepare_refs};
 
 fn invalid() -> RunError {
     RunError::Validation("lane Git import failed")
@@ -935,15 +936,14 @@ fn host_merge(git: &Path, repo: &VerifiedRepo, current: GitOid, head: GitOid) ->
     }
 }
 
-/// `checkpoint` runs after the target commit exists but before the branch ref
-/// moves. It durably records the planned OID in this attempt's publication
-/// progress, the only witness on resume that a tip is this attempt's own merge
-/// rather than a two-parent commit another writer made from the verified head.
+/// `checkpoint` records the expected and planned branch tips before the ref
+/// moves. The planned tip witnesses the attempt's own merge on resume. The
+/// expected tip records the baseline that the ref update replaced.
 pub(crate) fn publish_branch(
     git: &Path,
     repo: &VerifiedRepo,
     publication: BranchPublication<'_>,
-    checkpoint: impl FnOnce(GitOid) -> Result<()>,
+    checkpoint: impl FnOnce(GitOid, GitOid) -> Result<()>,
 ) -> Result<Published> {
     let BranchPublication {
         branch,
@@ -1088,8 +1088,8 @@ pub(crate) fn publish_branch(
     // again; it accepts only the tip recorded here. When the branch already
     // contained the head there is nothing of this attempt's own to record, so
     // a foreign tip cannot become a planned tip on a later resume.
-    if !contains_head {
-        checkpoint(target)?;
+    if current != target {
+        checkpoint(current, target)?;
     }
     // receive-pack has checked the graph. Git's CAS protects concurrent host
     // updates, including when a lane rebases or merges its private branch.

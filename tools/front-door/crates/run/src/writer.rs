@@ -3007,8 +3007,9 @@ impl WriterLaunch {
         )?;
         Ok(())
     }
-    /// Committed paths in `base..head` and untracked worktree paths, read once
-    /// through the clean-view Git helper shared by the settlement reports.
+    /// Committed paths in `base..head` and all staged or working-file changes.
+    /// Compare the working files with a tree-seeded index so flags in the
+    /// writer's index cannot hide edits from sibling attribution.
     fn commit_diff_paths(
         &self,
         base: GitOid,
@@ -3036,7 +3037,7 @@ impl WriterLaunch {
         let index = ref_index;
         let source_objects = source_objects.as_deref();
         let alternate = repo.common_git_dir().join("objects");
-        let (changed, status) =
+        let (changed, staged, status) =
             crate::objects::with_clean_view(&git, repo, head, None, |_, path| {
                 let run = |arguments: &[&str], index: &Path| {
                     crate::objects::execute_bounded(
@@ -3068,6 +3069,20 @@ impl WriterLaunch {
                     ],
                     &index,
                 )?;
+                let staged = run(
+                    &[
+                        "diff-index",
+                        "--cached",
+                        "--no-renames",
+                        "--name-only",
+                        "-z",
+                        &head.to_string(),
+                        "--",
+                    ],
+                    &index,
+                )?;
+                let worktree_index = path.join("index");
+                run(&["read-tree", &head.to_string()], &worktree_index)?;
                 let status = run(
                     &[
                         "--no-optional-locks",
@@ -3081,9 +3096,9 @@ impl WriterLaunch {
                         "--untracked-files=all",
                         "--ignore-submodules=all",
                     ],
-                    &index,
+                    &worktree_index,
                 )?;
-                Ok((changed, status))
+                Ok((changed, staged, status))
             })?;
         let mut committed: Vec<Vec<u8>> = changed
             .split(|byte| *byte == 0)
@@ -3092,10 +3107,18 @@ impl WriterLaunch {
             .collect();
         committed.sort();
         committed.dedup();
-        let mut untracked = status_paths_raw(&status, true)?;
-        untracked.sort();
-        untracked.dedup();
-        Ok((committed, untracked))
+        let mut dirty = status_paths_raw(&status, true)?;
+        let sparse_paths = sparse_checkout_paths(&git, repo)?;
+        dirty = filter_sparse_checkout_paths(dirty, &sparse_paths);
+        dirty.extend(
+            staged
+                .split(|byte| *byte == 0)
+                .filter(|path| !path.is_empty())
+                .map(<[u8]>::to_vec),
+        );
+        dirty.sort();
+        dirty.dedup();
+        Ok((committed, dirty))
     }
 
     fn report_write_scope(
@@ -3499,9 +3522,14 @@ impl WriterLaunch {
                     .ok_or(RunError::NotFound)?,
             )?;
             let recorded_tip = settlement.publication_tip();
-            let published = crate::objects::publish_branch(
+            let repo = self.worktree.repo();
+            let sync_index = source.is_some() && !lane_operation;
+            // Take the same lock as the checkout census before reading the
+            // branch. Hold it until the working files follow publication.
+            let _checkout = shared_worktree::lock_checkout(repo.private_dir(), &import_cancel)?;
+            let (published, sync) = crate::objects::publish_checkout(
                 &git_executable,
-                self.worktree.repo(),
+                repo,
                 crate::objects::BranchPublication {
                     branch: self.branch.as_str(),
                     base,
@@ -3510,8 +3538,10 @@ impl WriterLaunch {
                     attempt: custody.scope().attempt,
                     history,
                 },
+                sync_index,
                 |tip| settlement.set_publication_tip(tip),
             )?;
+            Self::record_native_index_sync(attempt, custody.scope(), sync);
             let ancestor = &published.ancestor;
             // The ancestry judged is the lane head's, before any host merge, so the
             // warning names that head rather than a merge that descends from the
@@ -3562,11 +3592,8 @@ impl WriterLaunch {
                     published.ends_at_head(verified_tip, recorded_tip)
                         && crate::objects::private_tip(source, self.branch.as_str())?
                             == verified_tip
-                        && crate::objects::resolve_ref(
-                            &git_executable,
-                            self.worktree.repo(),
-                            self.branch.as_str(),
-                        )? == published.tip
+                        && crate::objects::resolve_ref(&git_executable, repo, self.branch.as_str())?
+                            == published.tip
                 }
                 None => false,
             };
@@ -3574,17 +3601,6 @@ impl WriterLaunch {
             // until a person resumes it; convergence would overwrite that.
             if at_published_tip && !lane_operation {
                 self.advance_files(attempt, published.tip)?;
-            }
-            if source.is_some() && !lane_operation {
-                // Every settlement and resume runs this: it advances from the
-                // recorded commit to the branch tip, whichever lane moved it,
-                // and does nothing when the index already follows the tip.
-                let fallback = if published.previous == verified_tip {
-                    base
-                } else {
-                    published.previous
-                };
-                self.sync_native_index(attempt, custody.scope(), fallback);
             }
             if at_published_tip {
                 crate::objects::clear_import_refs(
@@ -3813,6 +3829,10 @@ impl WriterLaunch {
         Ok(())
     }
 }
+
+#[path = "writer_sparse_checkout.rs"]
+mod sparse_checkout;
+pub(crate) use sparse_checkout::{filter_sparse_checkout_paths, sparse_checkout_paths};
 impl WriterLaunch {
     /// Put the bound worktree's files back at the branch the host still holds
     /// when the lane's commits could not be published, and say where the work
@@ -3897,15 +3917,11 @@ impl WriterLaunch {
         attempt_work().unwrap_or_else(|error| format!("worktree files not restored: {error}"))
     }
 
-    /// Bring the shared native index to the branch tip. The index is advisory
-    /// state beside the branch, so no failure here fails settlement: a refused,
-    /// uninspectable or externally changed index leaves a typed notice that a
-    /// later settlement replaces or clears, and anything unwritable only warns.
-    fn sync_native_index(
-        &self,
+    /// Record the advisory result of advancing the shared native index.
+    fn record_native_index_sync(
         attempt: &Directory,
         scope: provenant_records::custody::Scope,
-        fallback: GitOid,
+        sync: crate::objects::IndexSync,
     ) {
         let warn = |message: String| {
             use provenant_records::warning::{NATIVE_INDEX_SYNC_FAILED, Warning};
@@ -3916,7 +3932,7 @@ impl WriterLaunch {
                 provenant_records::warning::detected_source(NATIVE_INDEX_SYNC_FAILED),
             ));
         };
-        match crate::objects::sync_native_index(self.worktree.repo(), fallback) {
+        match sync {
             crate::objects::IndexSync::Deferred => {}
             crate::objects::IndexSync::Synced => {
                 match attempt.unlink(std::ffi::OsStr::new(INDEX_OUT_OF_SYNC)) {
@@ -3927,7 +3943,7 @@ impl WriterLaunch {
             }
             crate::objects::IndexSync::OutOfSync(report) => {
                 warn(format!(
-                    "index_out_of_sync: native index left unchanged; {} path(s) differ: {}",
+                    "index_out_of_sync: native index may not follow the branch; {} path(s) differ: {}",
                     report.paths.len(),
                     report.reason
                 ));
