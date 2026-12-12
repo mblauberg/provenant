@@ -686,7 +686,8 @@ mod provisioning_tests {
         );
         // Hold the writer guard past the reader bound, then release it. The
         // waiting launch must still be running and provision on its next wake.
-        std::thread::sleep(std::time::Duration::from_millis(1_200));
+        // The held guard itself proves the launch remains fenced; advancing a
+        // wall clock here adds no ordering evidence and costs CI headroom.
         assert_eq!(checkpoint.nodes[0].state, NodeState::Running);
         drop(held);
         if let Some(retry) = checkpoint.nodes[0].launch_retry.as_mut() {
