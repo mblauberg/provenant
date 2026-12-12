@@ -241,10 +241,22 @@ pub(super) fn graph_stop_cancels_live_delivery_fetch() -> Result {
         "graph preparation entered",
     )?;
     ok(&rig, &["stop", "preparation-first", "--json"])?;
-    ok(
+    // A stopped graph settles as `cancelled`, which `wait` deliberately
+    // reports as an unsuccessful settle. What this case bounds is that the
+    // held fetch was cancelled: the wait must return well inside the ceiling.
+    let waited = command(
         &rig,
         &["wait", "preparation-first", "--timeout", "20s", "--json"],
     )?;
+    let waited_value = json(&waited)?;
+    assert_eq!(
+        waited_value["data"]["timed_out"], false,
+        "{phase}: {waited_value}"
+    );
+    assert_eq!(
+        waited_value["data"]["targets"][0]["data"]["rows"][0]["state"], "cancelled",
+        "{phase}: {waited_value}"
+    );
     let first = finish_graph_command(first, phase)?;
     assert!(
         first["data"]["checkpoint"]["nodes"][0]["attempts"][0]["attempt_ref"].is_string(),
