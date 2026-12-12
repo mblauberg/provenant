@@ -197,6 +197,7 @@ mod tests {
             home: tmp.path().join("home"),
             strategy: super::super::super::strategy(&port).value,
             cancel: provenant_core::CancelToken::new(),
+            process_observer: &provenant_supervisor::census::SystemProcessObserver,
         };
         let job_for = |source: &Path| Job {
             id: "fixture".into(),

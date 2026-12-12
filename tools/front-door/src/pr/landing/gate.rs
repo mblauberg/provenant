@@ -303,6 +303,22 @@ pub fn execute_commands(
     candidate: &Candidate,
     definition: &GateDefinition,
 ) -> Result<GateEvidence, LandingError> {
+    execute_commands_with_observer(
+        project,
+        state,
+        candidate,
+        definition,
+        &provenant_supervisor::census::SystemProcessObserver,
+    )
+}
+
+fn execute_commands_with_observer(
+    project: &std::path::Path,
+    state: &std::path::Path,
+    candidate: &Candidate,
+    definition: &GateDefinition,
+    process_observer: &'static (dyn provenant_supervisor::census::ProcessObserver + Send + Sync),
+) -> Result<GateEvidence, LandingError> {
     if definition.commands.is_empty() {
         return Err(failed("unmet gate: no gate commands are configured"));
     }
@@ -396,6 +412,7 @@ pub fn execute_commands(
             .unwrap_or_else(|| project.to_path_buf()),
         strategy: build::strategy(&ports.build).value,
         cancel: provenant_core::CancelToken::new(),
+        process_observer,
     };
     // The gate deadline includes admission, not just the spawned commands.
     let (finished, wait) = std::sync::mpsc::channel::<()>();
@@ -661,6 +678,103 @@ mod tests {
     use std::cell::Cell;
 
     const HEAD: &str = "1111111111111111111111111111111111111111";
+
+    struct GateCensusObserver {
+        child_pid_file: std::sync::Mutex<Option<std::path::PathBuf>>,
+    }
+
+    impl provenant_supervisor::census::ProcessObserver for GateCensusObserver {
+        fn boot_identity(&self) -> Result<String, provenant_supervisor::census::CensusError> {
+            provenant_supervisor::census::SystemProcessObserver.boot_identity()
+        }
+
+        fn observe(&self, pid: i64) -> provenant_supervisor::census::ProcessObservation {
+            provenant_supervisor::census::SystemProcessObserver.observe(pid)
+        }
+
+        fn census(
+            &self,
+            max_entries: usize,
+        ) -> Result<provenant_supervisor::census::Census, provenant_supervisor::census::CensusError>
+        {
+            use provenant_supervisor::census::{Census, ProcessObservation, ProcessObserver as _};
+            let pid_file = self
+                .child_pid_file
+                .lock()
+                .map_err(|_| provenant_supervisor::census::CensusError::InvalidRecord)?
+                .clone();
+            let child_pid = match pid_file {
+                Some(path) => {
+                    let bytes = match std::fs::read_to_string(path) {
+                        Ok(bytes) => bytes,
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+                        Err(error) => {
+                            return Err(provenant_supervisor::census::CensusError::ProcessList(
+                                error,
+                            ));
+                        }
+                    };
+                    if bytes.is_empty() {
+                        None
+                    } else {
+                        Some(bytes.trim().parse().map_err(|_| {
+                            provenant_supervisor::census::CensusError::InvalidRecord
+                        })?)
+                    }
+                }
+                None => None,
+            };
+            let observation = child_pid.map_or(ProcessObservation::Absent, |pid| {
+                provenant_supervisor::census::SystemProcessObserver.observe(pid)
+            });
+            let (facts, unknown, absent) = match observation {
+                ProcessObservation::Present(fact) => (vec![fact], vec![], vec![]),
+                ProcessObservation::Unknown(issue) => (
+                    vec![],
+                    child_pid.into_iter().map(|pid| (pid, issue)).collect(),
+                    vec![],
+                ),
+                ProcessObservation::Absent => (vec![], vec![], child_pid.into_iter().collect()),
+            };
+            // The test names the one background PID it starts, so this
+            // controlled census is complete for its cleanup assertion.
+            provenant_supervisor::census::Census::from_observations(
+                facts,
+                unknown,
+                absent,
+                true,
+                false,
+                max_entries,
+            )
+        }
+    }
+
+    static GATE_CENSUS_OBSERVER: GateCensusObserver = GateCensusObserver {
+        child_pid_file: std::sync::Mutex::new(None),
+    };
+
+    fn gate_census_child(pid_file: Option<&std::path::Path>) {
+        if let Ok(mut current) = GATE_CENSUS_OBSERVER.child_pid_file.lock() {
+            *current = pid_file.map(std::path::Path::to_path_buf);
+        }
+    }
+
+    #[test]
+    fn gate_background_child_waits_for_trigger() {
+        let (Ok(trigger), Ok(marker), Ok(pid_file)) = (
+            std::env::var("PROVENANT_GATE_CHILD_TRIGGER"),
+            std::env::var("PROVENANT_GATE_CHILD_MARKER"),
+            std::env::var("PROVENANT_GATE_CHILD_PID_FILE"),
+        ) else {
+            return;
+        };
+        std::fs::write(&pid_file, std::process::id().to_string()).unwrap();
+        let trigger = std::path::Path::new(trigger);
+        while !trigger.exists() {
+            std::thread::park_timeout(Duration::from_millis(10));
+        }
+        std::fs::write(marker, b"alive").unwrap();
+    }
 
     fn open_info(number: u64, head: &str) -> PullRequestInfo {
         PullRequestInfo {
@@ -1041,10 +1155,17 @@ mod tests {
         def.kind = GateKind::Commands;
         def.executor = Some("local".into());
         def.commands = vec!["test -z \"$GH_TOKEN$GITHUB_TOKEN$GH_ENTERPRISE_TOKEN\"".into()];
+        gate_census_child(None);
         assert_eq!(
-            execute_commands(repository.path(), repository.path(), &cand, &def)
-                .unwrap()
-                .result,
+            execute_commands_with_observer(
+                repository.path(),
+                repository.path(),
+                &cand,
+                &def,
+                &GATE_CENSUS_OBSERVER,
+            )
+            .unwrap()
+            .result,
             GateResult::Passed
         );
         def.env_passthrough = vec!["GH_TOKEN".into()];
@@ -1053,9 +1174,15 @@ mod tests {
                 .into(),
         ];
         assert_eq!(
-            execute_commands(repository.path(), repository.path(), &cand, &def)
-                .unwrap()
-                .result,
+            execute_commands_with_observer(
+                repository.path(),
+                repository.path(),
+                &cand,
+                &def,
+                &GATE_CENSUS_OBSERVER,
+            )
+            .unwrap()
+            .result,
             GateResult::Passed
         );
         def.env_passthrough.clear();
@@ -1090,14 +1217,27 @@ mod tests {
         for (suffix, expected_success) in [("0", true), ("1", false)] {
             let trigger_path = dir.path().join(format!("trigger-{suffix}"));
             let marker_path = dir.path().join(format!("background-{suffix}"));
+            let child_pid_path = dir.path().join(format!("child-pid-{suffix}"));
+            gate_census_child(Some(&child_pid_path));
+            let child_test = "pr::landing::gate::tests::gate_background_child_waits_for_trigger";
             let command = format!(
-                "(while [ ! -e '{}' ]; do sleep 0.01; done; echo alive > '{}') & test -z \"$GH_TOKEN$GITHUB_TOKEN$GH_ENTERPRISE_TOKEN\"; exit {suffix}",
+                "PROVENANT_GATE_CHILD_TRIGGER='{}' PROVENANT_GATE_CHILD_MARKER='{}' PROVENANT_GATE_CHILD_PID_FILE='{}' '{}' --exact '{}' --nocapture & while [ ! -s '{}' ]; do :; done; test -z \"$GH_TOKEN$GITHUB_TOKEN$GH_ENTERPRISE_TOKEN\"; exit {suffix}",
                 trigger_path.display(),
-                marker_path.display()
+                marker_path.display(),
+                child_pid_path.display(),
+                std::env::current_exe().unwrap().display(),
+                child_test,
+                child_pid_path.display()
             );
             def.commands = vec![command];
-            let result =
-                execute_commands(repository.path(), repository.path(), &cand, &def).unwrap();
+            let result = execute_commands_with_observer(
+                repository.path(),
+                repository.path(),
+                &cand,
+                &def,
+                &GATE_CENSUS_OBSERVER,
+            )
+            .unwrap();
             assert_eq!(result.result == GateResult::Passed, expected_success);
             std::fs::write(&trigger_path, b"").unwrap();
             assert!(

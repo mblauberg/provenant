@@ -481,6 +481,7 @@ pub fn run(tier: Option<&str>, commit: Option<&str>, affected: bool, globals: &G
         home: context.host_home,
         strategy: build::strategy(&context.port).value,
         cancel: CancelToken::new(),
+        process_observer: &provenant_supervisor::census::SystemProcessObserver,
     };
     let result = build::run(job, &run_context);
     let (mut execution, build_outcome) = match result {
