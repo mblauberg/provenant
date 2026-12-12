@@ -1165,6 +1165,67 @@ fn policy_code_for_resource(
         _ => None,
     }
 }
+
+/// Whether a dispatch refusal is the router finding no eligible pool member.
+fn no_eligible_route(error: &crate::route::DispatchError) -> bool {
+    use crate::route::{DispatchError, EdgeError};
+    use provenant_routing::RoutingError;
+    match error {
+        DispatchError::Catalogue(RoutingError::NoEligiblePoolMember { .. }) => true,
+        DispatchError::Edge(boxed) => matches!(
+            boxed.as_ref(),
+            EdgeError::Routing(RoutingError::NoEligiblePoolMember { .. })
+        ),
+        _ => false,
+    }
+}
+
+/// Resolve the next neighbouring route tier after one had no eligible member.
+/// The first tier admission offers a candidate for wins and warns; a tier the
+/// router refuses is skipped. `None` restores the original choice, so a
+/// caller can report the first refusal unchanged.
+fn resolve_next_tier(
+    request: &mut provenant_routing::RouteRequest,
+    fallback: &mut std::collections::VecDeque<String>,
+    mut resolve: impl FnMut(
+        &provenant_routing::RouteRequest,
+    ) -> Result<
+        crate::route::admission::AdmittedRoutes,
+        crate::route::DispatchError,
+    >,
+) -> Option<Result<crate::route::admission::AdmittedRoutes, crate::route::DispatchError>> {
+    let original = request.choice.clone();
+    let from = match &original {
+        provenant_routing::RouteChoice::NamedRoute(name) => name.as_str().to_owned(),
+        provenant_routing::RouteChoice::Model(_) => return None,
+    };
+    while let Some(tier) = fallback.pop_front() {
+        let Ok(name) = provenant_routing::RouteName::parse(&tier) else {
+            continue;
+        };
+        request.choice = provenant_routing::RouteChoice::NamedRoute(name);
+        match resolve(request) {
+            Ok(admitted) if !admitted.candidates.is_empty() => {
+                warn(Warning::new(
+                    provenant_records::warning::ROUTE_TIER_FALLBACK,
+                    format!("route {from} has no eligible member; using {tier}"),
+                    provenant_records::warning::detected_source(
+                        provenant_records::warning::ROUTE_TIER_FALLBACK,
+                    ),
+                ));
+                return Some(Ok(admitted));
+            }
+            Ok(_) => continue,
+            Err(error) if no_eligible_route(&error) => continue,
+            Err(error) => {
+                request.choice = original;
+                return Some(Err(error));
+            }
+        }
+    }
+    request.choice = original;
+    None
+}
 impl PrepareError {
     pub(super) fn registered_project_inventory(error: provenant_config::ConfigError) -> Self {
         match ReadOnlyPlanError::from(error) {
@@ -4021,10 +4082,11 @@ pub(super) fn prepare_candidates_inner(
             .map(|(adapter, error)| error.skipped(adapter))
             .collect(),
     };
-    let resolve = |availability: &[provenant_providers::AvailabilityRecord],
+    let resolve = |request: &provenant_routing::RouteRequest,
+                   availability: &[provenant_providers::AvailabilityRecord],
                    rejected: &[provenant_routing::ModelId]| {
         crate::route::admission_family_resolve(
-            &request,
+            request,
             roots,
             provider_registry,
             selected,
@@ -4069,9 +4131,43 @@ pub(super) fn prepare_candidates_inner(
             admitted
         })
     };
-    let mut admitted = resolve(&availability, &[]).map_err(route_error)?;
+    // A named route tier that cannot serve falls back to its configured
+    // neighbours, warned when one serves (#4189).
+    let mut tier_fallback: std::collections::VecDeque<String> = match &request.choice {
+        provenant_routing::RouteChoice::NamedRoute(name) => config
+            .domains
+            .routing
+            .depletion
+            .adjacent_tiers(name.as_str())
+            .map(str::to_owned)
+            .collect(),
+        provenant_routing::RouteChoice::Model(_) => Default::default(),
+    };
+    let mut admitted = match resolve(&request, &availability, &[]) {
+        Ok(admitted) => admitted,
+        Err(error) if no_eligible_route(&error) => {
+            match resolve_next_tier(&mut request, &mut tier_fallback, |request| {
+                resolve(request, &availability, &[])
+            }) {
+                Some(Ok(admitted)) => admitted,
+                Some(Err(error)) => return Err(route_error(error)),
+                None => return Err(route_error(error)),
+            }
+        }
+        Err(error) => return Err(route_error(error)),
+    };
     if let Some(error) = admitted.router_refusal() {
-        return Err(route_error(crate::route::DispatchError::from(error)));
+        let error = crate::route::DispatchError::from(error);
+        if !no_eligible_route(&error) {
+            return Err(route_error(error));
+        }
+        admitted = match resolve_next_tier(&mut request, &mut tier_fallback, |request| {
+            resolve(request, &availability, &[])
+        }) {
+            Some(Ok(admitted)) => admitted,
+            Some(Err(error)) => return Err(route_error(error)),
+            None => return Err(route_error(error)),
+        };
     }
     let named_pool = admitted
         .candidates
@@ -4105,8 +4201,28 @@ pub(super) fn prepare_candidates_inner(
     let label_ci_warning = policy_gh.is_some() && provenant_config::label_events_trigger_ci(&cwd);
     loop {
         if queue.is_empty() {
+            // The requested tier may have offered members that admission then
+            // excluded. Once it is spent, its neighbouring tier gets the turn.
+            if let Some(next) = resolve_next_tier(&mut request, &mut tier_fallback, |request| {
+                resolve(
+                    request,
+                    &without_refused_accounts(&availability, &refused_accounts),
+                    &rejected,
+                )
+            }) {
+                match next {
+                    Ok(admitted) => {
+                        record_admission_exclusions(&admitted, &mut reasons, &mut rejected);
+                        queue.extend(admitted.candidates.into_iter().flat_map(candidates));
+                    }
+                    Err(error) => return Err(route_error(error)),
+                }
+            }
+        }
+        if queue.is_empty() {
             let next = if named_pool {
                 match resolve(
+                    &request,
                     &without_refused_accounts(&availability, &refused_accounts),
                     &rejected,
                 ) {
@@ -4747,7 +4863,7 @@ pub(super) fn prepare_candidates_inner(
                     {
                         rejected.retain(|tried| *tried != model);
                     }
-                    if let Ok(next) = resolve(&remaining, &rejected) {
+                    if let Ok(next) = resolve(&request, &remaining, &rejected) {
                         record_admission_exclusions(&next, &mut reasons, &mut rejected);
                         queue.extend(next.candidates.into_iter().flat_map(candidates));
                     }
@@ -6818,6 +6934,88 @@ mod receipt_tests {
         );
         assert!(wire.get("prompt").is_none());
         assert!(wire.get("credential").is_none());
+        Ok(())
+    }
+
+    /// #4189: a requested tier with no eligible member hands the launch to its
+    /// configured neighbour with a warning instead of refusing.
+    #[test]
+    fn a_spent_tier_falls_back_to_its_neighbour_with_a_warning()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let catalogue = Catalogue::bundled()?;
+        let model = catalogue
+            .models()
+            .iter()
+            .find(|entry| entry.model.adapter() == "codex")
+            .ok_or("missing fixture model")?
+            .model
+            .clone();
+        let mut config = RoutingConfig::default();
+        config.depletion.adjacent = vec![provenant_routing::TierStep::Higher];
+        config.pools.insert("junior".into(), Vec::new());
+        config.routes.insert(
+            "senior".into(),
+            NamedRoute {
+                model: model.clone(),
+                effort: None,
+            },
+        );
+        let context = RoutingContext {
+            policy_account_hint: None,
+            choice_context: None,
+            selection_evidence: None,
+            catalogue: &catalogue,
+            config: &config,
+            registry: REGISTRY,
+            availability: &[],
+            quota: &[],
+            capacity_cooldowns: &[],
+            accounts: &[],
+            quota_policies: &[],
+            readiness: None,
+            access: &[],
+            now: provenant_core::WallTime::from_micros(100_000_000)?,
+            host: "fixture",
+        };
+        let mut request = RouteRequest {
+            intent: Default::default(),
+            choice: RouteChoice::NamedRoute(RouteName::parse("junior")?),
+            effort: None,
+            confidential: false,
+            fallback: Fallback::None,
+        };
+        let mut fallback: std::collections::VecDeque<String> = config
+            .depletion
+            .adjacent_tiers("junior")
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(fallback.iter().cloned().collect::<Vec<_>>(), ["senior"]);
+        let (resolved, warnings) = provenant_records::warning::capture(|| {
+            resolve_next_tier(&mut request, &mut fallback, |request| {
+                provenant_routing::resolve(request, &context)
+                    .map(|route| crate::route::admission::AdmittedRoutes {
+                        candidates: vec![route],
+                        ..Default::default()
+                    })
+                    .map_err(crate::route::DispatchError::Catalogue)
+            })
+        });
+        let admitted = resolved
+            .expect("fallback was not attempted")
+            .expect("fallback resolved");
+        assert_eq!(admitted.candidates[0].model, model.model());
+        assert_eq!(
+            request.choice,
+            RouteChoice::NamedRoute(RouteName::parse("senior")?)
+        );
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| warning.code.as_ref() == "ROUTE_TIER_FALLBACK"
+                    && warning.message.contains("junior")
+                    && warning.message.contains("senior")),
+            "{warnings:?}"
+        );
         Ok(())
     }
 

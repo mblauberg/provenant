@@ -252,6 +252,11 @@ bounded message follows it unless a diagnostic replaced that text, and a quota o
 refusal in the same stream wins ([what follows a stop](run.md#what-follows-a-stop)). Retries spend the single lineage allowance in
 [retry owner](retry-owner.md).
 
+When a named tier has no eligible member, preparation walks the neighbouring
+tiers in `depletion.tiers` order as `depletion.adjacent` declares, and warns
+`ROUTE_TIER_FALLBACK` naming the requested and serving tiers when one serves. An
+exact model pin has no tier to leave and keeps its refusal.
+
 - Why: capacity and quota need different remedies without multiplying retries.
 
 ## Unknown never means ready

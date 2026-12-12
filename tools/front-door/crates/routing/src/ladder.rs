@@ -63,6 +63,20 @@ impl DepletionPolicy {
         RoutingConfig::default().depletion
     }
 
+    /// The tiers neighbouring `tier`, in the policy's adjacency order. A tier
+    /// outside the declared order has no neighbours.
+    pub fn adjacent_tiers<'a>(&'a self, tier: &str) -> impl Iterator<Item = &'a str> + 'a {
+        let at = self.tiers.iter().position(|name| name == tier);
+        self.adjacent.iter().filter_map(move |step| {
+            let at = at?;
+            let index = match step {
+                TierStep::Lower => at.checked_sub(1)?,
+                TierStep::Higher => at + 1,
+            };
+            self.tiers.get(index).map(String::as_str)
+        })
+    }
+
     pub(crate) fn validate(&self, errors: &mut Vec<SectionError>) {
         let mut refuse = |field: &str| {
             errors.push(SectionError {
@@ -318,19 +332,11 @@ fn other_provider_same_tier(input: &DepletionInput<'_>) -> Option<Handoff> {
 }
 
 fn adjacent_tier(input: &DepletionInput<'_>) -> Option<Handoff> {
-    let tiers = &input.config.depletion.tiers;
     let stopped = stopped_tier(input)?;
-    let at = tiers.iter().position(|tier| *tier == stopped)?;
     input
         .config
         .depletion
-        .adjacent
-        .iter()
-        .filter_map(|step| match step {
-            TierStep::Lower => at.checked_sub(1),
-            TierStep::Higher => Some(at + 1),
-        })
-        .filter_map(|index| tiers.get(index))
+        .adjacent_tiers(&stopped)
         .find_map(|tier| pool_handoff(input, Rung::AdjacentTier, tier, |_| true))
 }
 

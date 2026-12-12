@@ -326,6 +326,8 @@ pub const INSTALL_FINDING_ADVISORY: WarningCode = WarningCode("INSTALL_FINDING_A
 pub const WAIT_BUDGET_CLAMPED: WarningCode = WarningCode("WAIT_BUDGET_CLAMPED");
 /// A wait inside a lane named no targets follows the lane's children instead.
 pub const WAIT_TARGET_FALLBACK: WarningCode = WarningCode("WAIT_TARGET_FALLBACK");
+/// A requested route tier had no eligible member; a neighbouring tier served.
+pub const ROUTE_TIER_FALLBACK: WarningCode = WarningCode("ROUTE_TIER_FALLBACK");
 /// A writer worktree carried an advisory that did not block the handoff.
 pub const WRITER_ADVISORY: WarningCode = WarningCode("WRITER_ADVISORY");
 /// The model catalogue could not be read; a bundled or empty catalogue applied.
