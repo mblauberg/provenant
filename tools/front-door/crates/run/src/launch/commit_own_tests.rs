@@ -124,6 +124,43 @@ fn commit_own_stages_only_claimed_paths_and_cas_updates_the_branch()
 }
 
 #[test]
+fn commit_own_converges_the_checkout_index_when_it_holds_the_expected_tree()
+-> std::result::Result<(), Box<dyn std::error::Error>> {
+    let fixture = Fixture::new()?;
+    fs::write(fixture.repo.join("own.txt"), "own\n")?;
+    fixture
+        .commit(fixture.head, 0)
+        .map_err(|e| std::io::Error::other(e.message.clone()))?;
+    assert!(
+        git(&fixture.repo, &["diff", "--cached", "HEAD"]).is_empty(),
+        "the checkout index must match the commit the lane made"
+    );
+    assert!(
+        git(&fixture.repo, &["status", "--porcelain", "--", "own.txt"]).is_empty(),
+        "a committed path must not read as staged or modified"
+    );
+    Ok(())
+}
+
+#[test]
+fn commit_own_leaves_a_host_staged_index_alone()
+-> std::result::Result<(), Box<dyn std::error::Error>> {
+    let fixture = Fixture::new()?;
+    fs::write(fixture.repo.join("host.txt"), "host staged\n")?;
+    git(&fixture.repo, &["add", "host.txt"]);
+    fs::write(fixture.repo.join("own.txt"), "own\n")?;
+    fixture
+        .commit(fixture.head, 0)
+        .map_err(|e| std::io::Error::other(e.message.clone()))?;
+    assert_eq!(git(&fixture.repo, &["show", ":host.txt"]), "host staged");
+    assert_eq!(
+        git(&fixture.repo, &["diff", "--cached", "--name-only"]),
+        "host.txt"
+    );
+    Ok(())
+}
+
+#[test]
 fn commit_own_cas_retries_on_race() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let fixture = Fixture::new()?;
     // Move the branch on from `fixture.head`, so a CAS against the stale
