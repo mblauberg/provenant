@@ -216,7 +216,7 @@ fn commit_own_patch_retries_from_new_head_without_staging_worktree_bytes()
         fs::read_to_string(fixture.repo.join("base.txt"))?,
         "co-writer edit\n"
     );
-    assert_eq!(git(&fixture.repo, &["show", ":base.txt"]), "base");
+    assert_eq!(git(&fixture.repo, &["show", ":base.txt"]), "generated");
     Ok(())
 }
 

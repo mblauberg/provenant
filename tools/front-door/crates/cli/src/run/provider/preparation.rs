@@ -1601,7 +1601,7 @@ fn anchor_mismatch_at_refusal_names_path_and_stage() {
     // and stage. `anchor_at` stages arrive wrapped this way.
     let nested_stage = "mandatory path resolution";
     let wrapped = PermissionError::ConfigOrigin {
-        path: home.join(".config/provenant/config.toml"),
+        origin: provenant_records::diagnostic::Layer::Host,
         source: Box::new(PermissionError::AnchorMismatchAt {
             path: path.clone(),
             stage: nested_stage,
