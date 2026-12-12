@@ -3,7 +3,11 @@
 //! that snapshot. After a crash an old index and a staged undo are identical.
 use super::*;
 use provenant_os::fs::FileHandle;
-use std::io::Write;
+use std::{
+    io::Write,
+    os::unix::fs::PermissionsExt,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 const LIMIT: u64 = 64 * 1024 * 1024;
 const INDEX_LOCK: &str = "index.lock";
@@ -29,6 +33,7 @@ impl IndexUpdate {
         };
         let directory = &update.directory;
         provenant_confinement::worktrees::check_git_operation_terminal(directory, None)?;
+        let metadata = directory.metadata_at(OsStr::new("index"), false)?;
         let original = directory.read_stable(OsStr::new("index"), LIMIT)?;
         let name = provenant_os::fs::temporary_name()?;
         let mut scratch = directory.create_new(&name)?;
@@ -36,9 +41,16 @@ impl IndexUpdate {
             scratch.write_all(&original)?;
             drop(scratch);
             drop(original);
+            let copied = std::fs::File::open(directory.current_path()?.join(&name))?;
+            copied.set_permissions(std::fs::Permissions::from_mode(metadata.mode & 0o7777))?;
+            copied.set_times(
+                std::fs::FileTimes::new().set_modified(system_time_from_ns(metadata.modified_ns)?),
+            )?;
             merge(
                 &directory.current_path()?.join(&name),
                 &[
+                    "-c",
+                    "core.splitIndex=false",
                     "read-tree",
                     "-i",
                     "-m",
@@ -49,6 +61,13 @@ impl IndexUpdate {
             update
                 .lock
                 .write_all(&directory.read_stable(&name, LIMIT)?)?;
+            update
+                .lock
+                .handoff_file()
+                .set_permissions(std::fs::Permissions::from_mode(metadata.mode & 0o7777))?;
+            update.lock.handoff_file().set_times(
+                std::fs::FileTimes::new().set_modified(system_time_from_ns(metadata.modified_ns)?),
+            )?;
             update.lock.sync()?;
             Ok(())
         })();
@@ -61,6 +80,25 @@ impl IndexUpdate {
         self.directory
             .publish_git_ref_lock(OsStr::new("index"), &self.lock)?;
         Ok(())
+    }
+}
+
+fn system_time_from_ns(nanoseconds: i128) -> Result<SystemTime> {
+    let magnitude = nanoseconds.unsigned_abs();
+    let duration = Duration::new(
+        (magnitude / 1_000_000_000)
+            .try_into()
+            .map_err(|_| RunError::Validation("index timestamp is out of range"))?,
+        (magnitude % 1_000_000_000) as u32,
+    );
+    if nanoseconds < 0 {
+        UNIX_EPOCH
+            .checked_sub(duration)
+            .ok_or(RunError::Validation("index timestamp is out of range"))
+    } else {
+        UNIX_EPOCH
+            .checked_add(duration)
+            .ok_or(RunError::Validation("index timestamp is out of range"))
     }
 }
 

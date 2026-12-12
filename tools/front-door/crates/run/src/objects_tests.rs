@@ -3350,6 +3350,117 @@ fn native_index_follows_publications_after_a_host_commit_and_reset() -> TestResu
 }
 
 #[test]
+fn native_index_prepare_disables_split_index_expiry() -> TestResult {
+    let mut fixture = Fixture::new("sha1")?;
+    let (_attempt, _) = fixture.overlay()?;
+    fixture.import()?;
+    let native = |args: &[&str]| git(&fixture.git, &fixture.home, &fixture.lane, None, args);
+    native(&["config", "core.splitIndex", "true"])?;
+    native(&["config", "splitIndex.sharedIndexExpire", "now"])?;
+    native(&["update-index", "--split-index"])?;
+    let index = fixture.worktree.repo().private_git_dir().join("index");
+    let shared = fixture.worktree.repo().private_git_dir();
+    assert!(fs::read(&index)?.starts_with(b"DIRC"));
+    assert!(fs::read_dir(shared)?.any(|entry| {
+        entry
+            .map(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("sharedindex.")
+            })
+            .unwrap_or(false)
+    }));
+
+    let (_, sync) = publish_indexed(&fixture, fixture.head, fixture.import_attempt)?;
+    assert_eq!(sync, super::IndexSync::Synced);
+    assert!(native(&["status", "--porcelain"])?.status.success());
+    assert!(native(&["ls-files", "--stage"])?.status.success());
+    Ok(())
+}
+
+#[test]
+fn native_index_advance_preserves_original_mtime() -> TestResult {
+    let mut fixture = Fixture::new("sha1")?;
+    let (_attempt, _) = fixture.overlay()?;
+    fixture.import()?;
+    let index = fixture.worktree.repo().private_git_dir().join("index");
+    let old = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    fs::File::open(&index)?.set_times(fs::FileTimes::new().set_modified(old))?;
+    let original = fs::metadata(&index)?;
+    let expected = (original.mtime(), original.mtime_nsec());
+    let (_, sync) = publish_indexed(&fixture, fixture.head, fixture.import_attempt)?;
+    assert_eq!(sync, super::IndexSync::Synced);
+    let installed = fs::metadata(index)?;
+    assert_eq!((installed.mtime(), installed.mtime_nsec()), expected);
+    Ok(())
+}
+
+#[test]
+fn native_index_advance_preserves_original_mode() -> TestResult {
+    let mut fixture = Fixture::new("sha1")?;
+    let (_attempt, _) = fixture.overlay()?;
+    fixture.import()?;
+    let index = fixture.worktree.repo().private_git_dir().join("index");
+    fs::set_permissions(&index, fs::Permissions::from_mode(0o640))?;
+    let (_, sync) = publish_indexed(&fixture, fixture.head, fixture.import_attempt)?;
+    assert_eq!(sync, super::IndexSync::Synced);
+    assert_eq!(fs::metadata(index)?.mode() & 0o7777, 0o640);
+    Ok(())
+}
+
+#[test]
+fn sparse_checkout_does_not_mark_absent_committed_files_uncommitted() -> TestResult {
+    let fixture = Fixture::new("sha1")?;
+    let native = |args: &[&str]| git(&fixture.git, &fixture.home, &fixture.lane, None, args);
+    native(&["reset", "--hard", &fixture.base.to_string()])?;
+    fs::create_dir_all(fixture.lane.join("inside"))?;
+    fs::create_dir_all(fixture.lane.join("outside"))?;
+    fs::write(fixture.lane.join("inside/visible"), "visible\n")?;
+    fs::write(fixture.lane.join("outside/hidden"), "hidden\n")?;
+    native(&["add", "inside/visible", "outside/hidden"])?;
+    native(&["commit", "-qm", "sparse checkout fixture"])?;
+    native(&["sparse-checkout", "init", "--cone"])?;
+    native(&["sparse-checkout", "set", "inside"])?;
+
+    let sparse = crate::writer::sparse_checkout_paths(&fixture.git, fixture.worktree.repo())?;
+    assert!(sparse.contains(b"outside/hidden".as_slice()));
+    assert!(!sparse.contains(b"inside/visible".as_slice()));
+
+    let index = fixture.root.join("fresh-index");
+    let run = |arguments: &[&str]| {
+        super::execute_bounded(
+            &fixture.git,
+            fixture.worktree.repo().private_git_dir(),
+            &fixture.lane,
+            &super::args(arguments),
+            None,
+            super::Execution {
+                index_file: Some(&index),
+                ..super::Execution::default()
+            },
+        )
+    };
+    run(&["read-tree", "HEAD"])?;
+    let status = run(&[
+        "--no-optional-locks",
+        "status",
+        "--porcelain",
+        "-z",
+        "--untracked-files=all",
+    ])?;
+    assert!(
+        status
+            .windows(b"outside/hidden".len())
+            .any(|part| part == b"outside/hidden")
+    );
+    let filtered =
+        crate::writer::filter_sparse_checkout_paths(vec![b"outside/hidden".to_vec()], &sparse);
+    assert!(filtered.is_empty());
+    Ok(())
+}
+
+#[test]
 // Spec: docs/specs/run.md#lane-git-and-import
 fn unreadable_native_index_is_an_advisory_result_and_is_left_alone() -> TestResult {
     let mut fixture = Fixture::new("sha1")?;
