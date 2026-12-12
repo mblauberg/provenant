@@ -110,7 +110,7 @@ The steps run in this fixed order and are shared by tick:
   - The incarnation is the common-dir device, inode and registration time.
   - Settlement, forge and graph scheduling all read this one classification.
 - **Retire.** `provenant retire graph:ID|project:ID` (`custody::SubjectKind` gains `Project`).
-  - A graph is archived to `<state>/graphs/<project>/retired/<id>-<ts>/` under the graph lock, then cleared. This changes `retire_unreadable`, which currently unlinks the checkpoint and marker.
+  - A graph's checkpoint, prompt blobs, event log and markers are deleted under the graph lock; its name reservation stays so the identity is never reused. `retire_unreadable` uses the same deletion path instead of archiving.
   - Its queue item, if any, is parked as `retired`, and its leases are released.
   - A project gets a `retired` disposition fence and is not unregistered. `provenant adopt project:PATH` restores it.
 - **#4105 and #4106 are repro-first.**

@@ -66,7 +66,7 @@
       "domains.adapter.capabilities.measurement_samples",
       "domains.adapter.capabilities.measurement_records",
       "providers.codex.clean_config",
-      "gc.graph_checkpoint_days",
+      "domains.fabric.graph.retention_days",
       "session.digest.scope",
       "domains.tick.tasks.settlement.budget_seconds",
       "domains.tick.tasks.settlement.enabled",
@@ -131,7 +131,6 @@
   "host_gc_settings": {
     "path": "gc",
     "settings": {
-      "graph_checkpoint_days": {"type": "int", "allowed": "1 to 3650 days", "default": "90", "effect": "Retain terminal graph checkpoints for at least this many days after their last save"},
       "discard_archive_retention": {"type": "duration", "allowed": "0 or whole seconds, minutes, hours, days or weeks", "default": "14d", "effect": "Retain explicit discard archives for at least this duration before GC sweep collection; 14 days provides a bounded recovery window for accidental discards without accumulating large archive stores"},
       "cargo_target_idle": {"type": "duration", "allowed": "0 or whole seconds, minutes, hours, days or weeks", "default": "30d", "effect": "Collect a managed Cargo target (target or target-lint in a legacy private lane cache or a shared cache) when nothing under it was written for this long, whatever lanes.cargo_cache_max allows; a target held by a Cargo lock or live lane is always kept. The value and source appear in GC output"},
       "schedule": {"type": "bool", "allowed": "true or false", "default": "true", "effect": "Run the daily scheduled sweep. false also skips admission collection; completion cleanup and landing cleanup still run"},
@@ -568,6 +567,7 @@
       "limits.concurrency": {"type": "int", "allowed": "0 or more", "default": "0", "effect": "Graph concurrency limit. Unset or zero uses host lane caps; the bundled configuration sets zero."},
       "launch_wait_seconds": {"type": "int", "allowed": "1 to 14400 seconds", "min": 1, "max": 14400, "default": "55", "effect": "General launch and read/wait allowance for a graph node."},
       "writer_provision_seconds": {"type": "int", "allowed": "1 to 14400 seconds", "min": 1, "max": 14400, "default": "120", "effect": "Independent allowance for provisioning each writer in a graph; also bounds how long a launch waits for a contended writer lock."},
+      "retention_days": {"type": "int", "allowed": "1 to 3650 days", "min": 1, "max": 3650, "default": "3", "effect": "Keep a settled graph journal and its derived files this many days after their last save. A live graph, or one a live lane still references, is never collected by age; unreadable graphs are collected too once they are this old."},
       "on_stop.<stop_cause>": {"type": "string", "allowed": "same_route, new_route, chair, or a step object", "default": "the stop table row", "effect": "Host default next step for one stop cause, resolved once at graph admission and sealed in the checkpoint. A node's own on_stop entry wins; a pinned cause ignores it and warns ON_STOP_PINNED_IGNORED."},
       "projects.{project}.on_stop.<stop_cause>": {"type": "string", "allowed": "same_route, new_route, chair, or a step object", "default": "the stop table row", "effect": "Project default next step for one stop cause, resolved once at graph admission and sealed in the checkpoint. A node's own on_stop entry wins; a pinned cause ignores it and warns ON_STOP_PINNED_IGNORED."}
     }

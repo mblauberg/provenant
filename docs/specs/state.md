@@ -376,6 +376,14 @@ the name reservation survives. Removal records keep subject, tip, subsumed or
 landed predicate and evidence source; shallow history, conflicted merge trees,
 an offline forge and rewritten default branches stay typed kept outcomes.
 
+Graph journals are collected after `domains.fabric.graph.retention_days`
+(default 3): a settled graph's checkpoint, prompt blobs, event log and markers
+go together, while a live graph or one a live lane references stays. An
+unreadable graph is collected at the same age. `provenant retire graph:ID`
+deletes a graph under its lock instead of archiving it, keeping the name
+reservation so an identity is never reused. Archive directories older releases
+left under `retired/` are collected at the same age.
+
 Scheduled collection runs daily from `provenant tick`, and the daily deadline
 advances only when a collection completes: launching a detached worker moves
 nothing. A worker that fails, cannot launch or is interrupted leaves the day due
@@ -389,7 +397,7 @@ writer does not round-trip fields it does not know.
 - Why: freeing space must not destroy evidence or a session in use, and one bad
   result must not block collection.
 - Owner: `crates/config/src/gc.rs`; `crates/confinement/src/worktrees.rs`;
-  `crates/run/src/retention.rs`
+  `crates/run/src/retention.rs`; `src/checkpoint_retention.rs`
 
 ## Release identity
 

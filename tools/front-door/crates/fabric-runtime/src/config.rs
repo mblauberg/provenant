@@ -308,6 +308,9 @@ pub struct GraphConfig {
     /// custody across its whole worktree setup, so the wait must cover a full
     /// provisioning rather than only the reader's shorter launch allowance.
     pub writer_provision_seconds: u64,
+    /// Days a settled graph journal and its derived files are kept. A live
+    /// graph, or one a live lane still references, is never collected by age.
+    pub retention_days: u64,
     pub limits: GraphLimits,
     pub budget: GraphBudget,
     /// Backoff for pending CI observations; node overrides take precedence.
@@ -341,6 +344,7 @@ impl Default for GraphConfig {
         Self {
             launch_wait_seconds: 55,
             writer_provision_seconds: 120,
+            retention_days: 3,
             limits: Default::default(),
             budget: Default::default(),
             ci_poll_backoff: Default::default(),
@@ -1010,6 +1014,7 @@ impl DomainConfig for FabricConfig {
                 self.graph.writer_provision_seconds,
                 14_400,
             ),
+            ("retention_days", self.graph.retention_days, 3_650),
         ] {
             if !(1..=maximum).contains(&seconds) {
                 reject(format!("graph.{key}"));
@@ -1086,6 +1091,7 @@ pub const FIELD_METADATA: &[FieldMetadata] = &[
     FieldMetadata::new("plan", "table"),
     FieldMetadata::int("graph.launch_wait_seconds", 1, 14_400),
     FieldMetadata::int("graph.writer_provision_seconds", 1, 14_400),
+    FieldMetadata::int("graph.retention_days", 1, 3_650),
     FieldMetadata::int("batch.max_parallel", 1, 64),
     FieldMetadata::enumeration("steer.delivery", &["queued", "now"]),
     FieldMetadata::int("queue.max_parallel", 1, 64),
@@ -1820,6 +1826,7 @@ mod tests {
         ));
         let defaults =
             provenant_config::load_with_domains(&roots, None::<&[u8]>, &sections).unwrap();
+        assert_eq!(defaults.domains.fabric.graph.retention_days, 3);
         assert!(matches!(
             defaults.origins["domains.fabric.graph.ci_poll_backoff.initial_seconds"],
             provenant_config::Origin::Compiled { .. }
@@ -1858,6 +1865,13 @@ mod tests {
             (
                 "schema_version = 1\n[domains.fabric.graph.budget.per_node]\nwall_time_seconds = 0\n",
                 "graph.budget.per_node.wall_time_seconds",
+                "rejected value: 0",
+                true,
+                "range",
+            ),
+            (
+                "schema_version = 1\n[domains.fabric.graph]\nretention_days = 0\n",
+                "graph.retention_days",
                 "rejected value: 0",
                 true,
                 "range",

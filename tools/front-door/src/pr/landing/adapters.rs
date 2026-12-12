@@ -1494,6 +1494,12 @@ impl Repo for GitRepo<'_> {
             ))),
         }
     }
+    fn commit_time(&mut self, commit: &str) -> Result<i64, LandingError> {
+        self.ensure(commit)?;
+        let text = self.ok(&["show", "-s", "--format=%ct", object_id(commit)?])?;
+        text.parse()
+            .map_err(|_| LandingError::Failed("git commit time is not a number".into()))
+    }
     fn changed_paths(&mut self, from: &str, to: &str) -> Result<Vec<String>, LandingError> {
         let (code, out, error) = self.exit(&[
             "diff",
@@ -1546,6 +1552,7 @@ impl ReviewRecordSource for ProvenantReviews {
         scope: &provenant_records::landing::ReviewScope,
         _number: u64,
         head: &str,
+        since_micros: i64,
     ) -> Result<Reviews, LandingError> {
         let Some(project) = scope.project else {
             return Ok(Reviews {
@@ -1556,8 +1563,13 @@ impl ReviewRecordSource for ProvenantReviews {
         let head = head
             .parse::<provenant_core::GitOid>()
             .map_err(|error| LandingError::Failed(error.to_string()))?;
-        let found = provenant_fabric_runtime::graph::landing_reviews(&self.root, project, head)
-            .map_err(|error| LandingError::Failed(format!("read review records: {error}")))?;
+        let found = provenant_fabric_runtime::graph::landing_reviews(
+            &self.root,
+            project,
+            head,
+            since_micros,
+        )
+        .map_err(|error| LandingError::Failed(format!("read review records: {error}")))?;
         Ok(Reviews {
             records: found
                 .reviews

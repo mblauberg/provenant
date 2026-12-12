@@ -254,7 +254,7 @@ retention_classes! {
         adapter: graph_checkpoints,
         eligibility: Declared,
         detail: "terminal checkpoint older than configured retention; stale open graphs are offered for stop",
-        settings: ["gc.graph_checkpoint_days", "gc.stale_graph_age"],
+        settings: ["domains.fabric.graph.retention_days", "gc.stale_graph_age"],
         triggers: FULL_GC
     },
     ManagedReleases => {
@@ -635,7 +635,6 @@ pub struct GcSettings {
     pub sweep_budget: String,
     /// Age after which a paused/pending graph with landed work is offered for stop.
     pub stale_graph_age: String,
-    pub graph_checkpoint_days: u64,
     pub discard_archive_retention: String,
     /// Age after which a private Cargo target no build has used is collected.
     pub cargo_target_idle: String,
@@ -668,7 +667,6 @@ impl Default for GcSettings {
             idle: "6h".into(),
             sweep_budget: "5m".into(),
             stale_graph_age: "1d".into(),
-            graph_checkpoint_days: 90,
             discard_archive_retention: "14d".into(),
             cargo_target_idle: "30d".into(),
             attempt_scratch_max: "2G".into(),
@@ -899,9 +897,6 @@ impl GcSettings {
             return Err("scratch_warning_share_range");
         }
         self.stale_graph_age_seconds()?;
-        if !(1..=3650).contains(&self.graph_checkpoint_days) {
-            return Err("graph_checkpoint_days_range");
-        }
         if let Some(size) = &self.free_floor {
             parse_cache_size(size)?;
         }

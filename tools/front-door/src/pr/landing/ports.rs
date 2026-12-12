@@ -63,7 +63,8 @@ pub struct Reviews {
 /// Provenant review settlements, read when configured as an approval source.
 /// This is the approval port beside [`Forge::approvals`].
 pub trait ReviewRecords {
-    fn reviews(&self, number: u64, head: &str) -> Result<Reviews, LandingError>;
+    /// `since_micros` is the earliest graph write that can cover `head`.
+    fn reviews(&self, number: u64, head: &str, since_micros: i64) -> Result<Reviews, LandingError>;
 }
 /// Read review evidence in the operation's saved project scope, independent of
 /// the invoking process's current configuration or project binding.
@@ -73,6 +74,7 @@ pub trait ReviewRecordSource {
         scope: &provenant_records::landing::ReviewScope,
         number: u64,
         head: &str,
+        since_micros: i64,
     ) -> Result<Reviews, LandingError>;
 }
 
@@ -81,8 +83,8 @@ pub struct ScopedReviews<'a> {
     pub scope: &'a provenant_records::landing::ReviewScope,
 }
 impl ReviewRecords for ScopedReviews<'_> {
-    fn reviews(&self, number: u64, head: &str) -> Result<Reviews, LandingError> {
-        self.source.reviews(self.scope, number, head)
+    fn reviews(&self, number: u64, head: &str, since_micros: i64) -> Result<Reviews, LandingError> {
+        self.source.reviews(self.scope, number, head, since_micros)
     }
 }
 
@@ -246,6 +248,9 @@ pub trait Repo {
     fn is_ancestor(&mut self, ancestor: &str, descendant: &str) -> Result<bool, LandingError>;
     /// Direct parents of one commit, in Git's recorded order.
     fn parents(&mut self, commit: &str) -> Result<Vec<String>, LandingError>;
+    /// Committer time of one commit, in seconds since the Unix epoch. Review
+    /// graphs last written before it cannot cover that commit.
+    fn commit_time(&mut self, commit: &str) -> Result<i64, LandingError>;
     fn tree_of(&mut self, commit: &str) -> Result<String, LandingError>;
     /// The paths that differ between two commits or trees, both names of a rename.
     fn changed_paths(&mut self, from: &str, to: &str) -> Result<Vec<String>, LandingError>;
@@ -299,6 +304,7 @@ mod tests {
             scope: &provenant_records::landing::ReviewScope,
             number: u64,
             head: &str,
+            _since_micros: i64,
         ) -> Result<Reviews, LandingError> {
             if scope != &self.0 || number != 42 || head != "pinned-head" {
                 return Ok(Reviews::default());
@@ -329,7 +335,7 @@ mod tests {
             source: &source,
             scope: &scope,
         };
-        let reviews = scoped.reviews(42, "pinned-head")?;
+        let reviews = scoped.reviews(42, "pinned-head", 0)?;
         assert_eq!(
             reviews.records,
             vec![ReviewRecord {
@@ -340,7 +346,7 @@ mod tests {
                 independent: true,
             }]
         );
-        assert!(scoped.reviews(42, "moved-head")?.records.is_empty());
+        assert!(scoped.reviews(42, "moved-head", 0)?.records.is_empty());
         Ok(())
     }
 }
