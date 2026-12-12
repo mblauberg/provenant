@@ -1004,8 +1004,16 @@ mod tests {
         assert!(roots.validate_extra_write(&grant).is_err());
         assert!(!roots.host_writes().contains(&grant));
 
+        // Losing the backlink leaves a registration Git cannot resolve to a
+        // checkout. It is reported and protected by name instead of refusing
+        // every launch on the host.
         std::fs::remove_file(registration.join("gitdir"))?;
-        assert!(inventory().is_err());
+        let roots = inventory()?;
+        let registration_grant = PathGrant {
+            path: registration,
+            scope: PathScope::Subtree,
+        };
+        assert!(roots.protected().contains(&registration_grant));
         Ok(())
     }
 

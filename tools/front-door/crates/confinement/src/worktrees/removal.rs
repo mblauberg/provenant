@@ -451,6 +451,113 @@ fn custody_command(error: provenant_records::CommandError) -> WorktreeError {
     WorktreeError::CustodyCommand(Box::new(error))
 }
 
+/// The branch slots a retirement holds while it checks and deletes one ref.
+/// Each held admission gate keeps a writer from acquiring the branch between
+/// the custody observation and the deletion, so the two are one step.
+#[must_use = "keep the branch custody held through the deletion"]
+pub struct BranchCustody {
+    _slots: Vec<(Directory, provenant_os::fs::LockGuard)>,
+    holder: Option<provenant_core::AttemptId>,
+}
+
+impl BranchCustody {
+    /// A writer observed under the held gates, if one acquired the branch
+    /// after the caller's earlier custody check.
+    pub fn holder(&self) -> Option<provenant_core::AttemptId> {
+        self.holder
+    }
+}
+
+/// Take the admission gate of every worktree slot registered on `reference`
+/// and read its lease again under the gate. A writer that acquires the branch
+/// after the caller's first observation is therefore either named here or
+/// blocked until the guard is dropped, never lost between check and deletion.
+/// Unreadable custody evidence keeps the previous advisory behaviour: it warns
+/// and proceeds, because retirement already reports why it retained a ref.
+pub fn lock_branch_custody(
+    project_state: &Directory,
+    reference: &GitRefName,
+    op: &str,
+) -> Result<BranchCustody, WorktreeError> {
+    let mut custody = BranchCustody {
+        _slots: Vec::new(),
+        holder: None,
+    };
+    if !reference.as_str().starts_with("refs/heads/") {
+        return Ok(custody);
+    }
+    let listing = match provenant_supervisor::custody::list_writer_reservations(project_state) {
+        Ok(listing) => listing,
+        Err(error) => {
+            warn(
+                Warning::new(
+                    CUSTODY_CHANGED,
+                    format!(
+                        "{op} proceeds for {reference}: writer custody could not be listed: {error}"
+                    ),
+                    detected_source(CUSTODY_CHANGED),
+                )
+                .subject(reference.as_str()),
+            );
+            return Ok(custody);
+        }
+    };
+    if !listing.issues.is_empty() {
+        warn(
+            Warning::new(
+                CUSTODY_CHANGED,
+                format!("{op} proceeds for {reference}: writer custody contains unreadable reservation evidence"),
+                detected_source(CUSTODY_CHANGED),
+            )
+            .subject(reference.as_str()),
+        );
+    }
+    for reservation in listing
+        .reservations
+        .iter()
+        .filter(|reservation| reservation.branch.as_deref() == Some(reference.as_str()))
+    {
+        let Some(slot_name) = reservation.custody_directory().and_then(Path::file_name) else {
+            if reservation.live != Some(false) {
+                custody.holder = Some(reservation.scope.attempt);
+                return Ok(custody);
+            }
+            continue;
+        };
+        let slot = match project_state.open_verified_directory(slot_name) {
+            Ok(slot) => slot,
+            Err(_) => {
+                if reservation.live != Some(false) {
+                    custody.holder = Some(reservation.scope.attempt);
+                    return Ok(custody);
+                }
+                continue;
+            }
+        };
+        let gate = match provenant_supervisor::custody::writer_admission_guard(&slot) {
+            Ok(gate) => gate,
+            // Someone is in admission right now: keep the branch rather than
+            // delete under an acquisition we cannot observe.
+            Err(_) => {
+                custody.holder = Some(reservation.scope.attempt);
+                return Ok(custody);
+            }
+        };
+        // Re-read under the gate: a writer that acquired after the caller's
+        // first observation is now visible, and no later one can slip in.
+        let local = provenant_supervisor::custody::list_writer_reservations_in_slot(&slot)
+            .unwrap_or_default();
+        if let Some(acquired) = local.reservations.iter().find(|held| {
+            held.branch.as_deref() == Some(reference.as_str()) && held.live != Some(false)
+        }) {
+            custody.holder = Some(acquired.scope.attempt);
+            return Ok(custody);
+        }
+        custody._slots.push((slot, gate));
+    }
+    Ok(custody)
+}
+
 // The absence and exclusive occupancy proof stays held until the prepared ref
 // transaction completes. A changed or newly created registration fails closed.
 struct StaleRegistration {

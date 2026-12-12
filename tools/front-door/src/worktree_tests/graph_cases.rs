@@ -61,18 +61,22 @@ fn finish_graph_command(mut pending: PendingGraphCommand, phase: &str) -> Result
     let status = exited?.ok_or("graph submission did not exit")?;
     let stdout = fs::read(&pending.stdout)?;
     let stderr = fs::read(&pending.stderr)?;
-    assert!(
-        status.success(),
-        "{phase}: stdout={} stderr={}",
-        String::from_utf8_lossy(&stdout),
-        String::from_utf8_lossy(&stderr)
-    );
     let mut records = serde_json::Deserializer::from_slice(&stdout)
         .into_iter::<Value>()
         .collect::<serde_json::Result<Vec<_>>>()?;
-    records
+    let last = records
         .pop()
-        .ok_or_else(|| "graph command emitted no JSON result".into())
+        .ok_or_else(|| "graph command emitted no JSON result".to_owned())?;
+    // An explicitly stopped graph settles as cancelled, which the run
+    // command reports as an unsuccessful exit. The JSON result, not the
+    // exit code, says the stop was the outcome rather than a crash.
+    assert!(
+        status.success() || last["status"] == "cancelled",
+        "{phase}: status={status:?} stdout={} stderr={}",
+        String::from_utf8_lossy(&stdout),
+        String::from_utf8_lossy(&stderr)
+    );
+    Ok(last)
 }
 
 /// A read-only node whose only route is unavailable is refused at preparation,
@@ -241,10 +245,22 @@ pub(super) fn graph_stop_cancels_live_delivery_fetch() -> Result {
         "graph preparation entered",
     )?;
     ok(&rig, &["stop", "preparation-first", "--json"])?;
-    ok(
+    // A stopped graph settles as `cancelled`, which `wait` deliberately
+    // reports as an unsuccessful settle. What this case bounds is that the
+    // held fetch was cancelled: the wait must return well inside the ceiling.
+    let waited = command(
         &rig,
         &["wait", "preparation-first", "--timeout", "20s", "--json"],
     )?;
+    let waited_value = json(&waited)?;
+    assert_eq!(
+        waited_value["data"]["timed_out"], false,
+        "{phase}: {waited_value}"
+    );
+    assert_eq!(
+        waited_value["data"]["targets"][0]["data"]["rows"][0]["state"], "cancelled",
+        "{phase}: {waited_value}"
+    );
     let first = finish_graph_command(first, phase)?;
     assert!(
         first["data"]["checkpoint"]["nodes"][0]["attempts"][0]["attempt_ref"].is_string(),

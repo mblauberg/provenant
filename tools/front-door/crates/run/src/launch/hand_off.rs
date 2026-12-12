@@ -395,6 +395,11 @@ impl RunStore {
             match prepare() {
                 Ok(context) => holder_context = context,
                 Err(error) => {
+                    // A forwarded stop aborts a Git read during delivery
+                    // preparation. That is a cancellation, not a refusal.
+                    if setup_cancel.is_cancelled() {
+                        local_or_withdraw!(Err::<(), _>(local("launch", &CANCELLED_BEFORE_LAUNCH)));
+                    }
                     local_or_withdraw!(Err::<(), _>(typed_local(&policy, "delivery", &error)));
                 }
             }
@@ -486,6 +491,11 @@ impl RunStore {
                 lease.withdraw_unlaunched().map_err(|release| {
                     HandOff::Protected(format!("Git setup: {error}; custody withdrawal: {release}"))
                 })?;
+                // A stop forwarded into the setup token aborts a fetch or other
+                // Git read. That is a cancellation, not a failed preparation.
+                if setup_cancel.is_cancelled() {
+                    return Err(local("launch", &CANCELLED_BEFORE_LAUNCH));
+                }
                 return Err(typed_preparation(&policy, "Git setup", &error));
             }
             // Create the host-derived data roots while occupancy is held, before
