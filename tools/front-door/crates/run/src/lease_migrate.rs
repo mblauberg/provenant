@@ -203,17 +203,13 @@ fn probe_database_write(path: &Path) -> Result<(), MigrationError> {
         .collect::<String>();
     db.execute_batch("BEGIN IMMEDIATE")
         .map_err(|error| MigrationError::new(format!("run database write lock: {error}")))?;
-    let id = format!("preflight-{suffix}");
-    let project = format!("preflight-{suffix}");
-    let graph = format!("preflight-{suffix}");
-    let operation = format!("preflight-{suffix}");
+    // The probe commits a real write without depending on any run table, so
+    // it holds for a fresh (empty) store as well as an old or current one.
+    let table = format!("preflight_probe_{suffix}");
     let write = (|| -> rusqlite::Result<()> {
-        db.execute(
-            "INSERT INTO attempts(id,project,graph,node,attempt,digest,actor,operation,number,operation_record,revision,terminal,record) \
-             VALUES (?1,?2,?3,'preflight',1,'preflight','preflight',?4,1,x'00',1,0,x'00')",
-            rusqlite::params![id, project, graph, operation],
-        )?;
-        db.execute("DELETE FROM attempts WHERE id=?1", [&id])?;
+        db.execute_batch(&format!(
+            "CREATE TABLE \"{table}\" (value INTEGER); DROP TABLE \"{table}\";"
+        ))?;
         db.execute_batch("COMMIT")
     })();
     if let Err(error) = write {
@@ -573,6 +569,26 @@ mod tests {
         assert_eq!(provenant_sqlite::stored_version(&db)?, 17);
         let attempts: i64 = db.query_row("SELECT count(*) FROM attempts", [], |row| row.get(0))?;
         assert_eq!(attempts, 0, "preflight left a run row behind");
+        Ok(())
+    }
+
+    #[test]
+    fn preflight_accepts_a_fresh_empty_run_database() -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        let state_root = std::fs::canonicalize(root.path())?;
+        let path = state_root.join("run.sqlite3");
+        std::fs::File::create(&path)?;
+
+        preflight_database(&state_root)?;
+
+        let db = provenant_sqlite::open_connection(&path, true)?;
+        assert_eq!(provenant_sqlite::stored_version(&db)?, 0);
+        let tables: i64 = db.query_row(
+            "SELECT count(*) FROM sqlite_schema WHERE type='table'",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(tables, 0, "preflight left a table in a fresh store");
         Ok(())
     }
 
