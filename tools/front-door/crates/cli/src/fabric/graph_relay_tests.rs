@@ -13,7 +13,7 @@ fn repository_review_floors_resolve_section_and_inline_tables()
     let document: provenant_fabric_runtime::graph::GraphDocument = serde_json::from_value(json!({
         "schema_version": 2,
         "graph_id": "project-review-floor",
-        "nodes": [{"id": "review", "use": "review-panel"}],
+        "nodes": [{"id": "review", "use": "review-panel", "access": "read_only"}],
         "review": {"shape": "quick"}
     }))?;
     let diff = ReviewDiffSelection::Captured(vec![provenant_run::ReviewDiffContext {

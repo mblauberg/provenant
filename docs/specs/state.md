@@ -258,41 +258,9 @@ Every production resolver builds its candidates and merges them with its own
 const; the const is the single declaration of order, and a candidate from a
 layer the family does not list is ignored and warned with its source.
 
-The run store's base-13-to-14 migration (`crates/run/src/migration_13_14.sql`)
-is the one rewrite for these renames. On a writable open it rewrites each stored
-attempt record: `route_policy` becomes `route`, a sandbox `restriction` or
-`platform` becomes a `constraint` beside the `host` layer and a `knob` becomes
-`host`, a resource fact's `configuration` becomes `host` and `shipped_default`
-becomes `default`, and a port binding's `builtin` becomes `default`. The
-`lane_ports` and `pacing_reserve` facts are exceptions: their origins are a
-`PortSettingSource` (`configuration`, `shipped_default`, `recorded_plan`) and a
-`PacingSettingSource` (`configuration`, `shipped_default`, `unresolved`), not
-`Layer`s, so those names stay byte-identical. The same migration moves v2.8.2
-flat usage buckets (`uncached_input`,
-`output_excluding_reasoning`, `cache_read`, `cache_write`, `cache_write_1h`,
-`reasoning`, including a retained session total) under `tokens` and maps the old
-free-form source to the typed `stream` source, preserving every stated number.
-A malformed row is skipped so it fails only its own decode; a row already in the
-new shape is left byte-identical. No decoder accepts a retired spelling.
-
-The run store's base-14-to-15 migration (`crates/run/src/migration_14_15.sql`)
-rewrites the retired empty local destination to JSON null in an attempt's
-stored delivery receipt and its integration. It leaves named remotes and
-already-current rows alone and skips malformed JSON. The terminal update trigger
-is restored in the migration transaction.
-
-The run store's base-15-to-16 migration (`crates/run/src/migration_15_16.sql`) is the one crossing
-for the settlement renames. On a writable open it renames `$.state.terminal_cause` to
-`$.state.cause`, rewriting the value `handoff_refused` to `launch_handoff_refused`, and renames
-`$.partial_signals` to `$.signals`, `$.terminal_evidence` to `$.terminal_basis`, and
-`$.settlement_reason` to `$.settlement_class`. Each walk is total and guarded by `json_valid`; a row
-already in the new shape stays byte-identical and a malformed row fails only its own decode. Because
-`AttemptState::Terminal` and `AttemptRecord` flatten `ExtraFields`, the migration test also asserts
-that no migrated row keeps an old key as an extra field. Other stores that persist one of these keys
-declare their own crossing in the same slice, and a versioned federation envelope is refused with a
-typed version error rather than decoded by an old peer.
-- Why: the wire spellings change once at one declared crossing, and no decoder keeps a retired key
-  alive.
+The run SQLite store accepts its current base schema and additive declarations.
+An earlier or unknown base is refused without rewriting its rows; use a fresh
+state root. Decoders do not accept retired spellings.
 
 The graph checkpoint moves from 2 to 3 through one declared step, `migrate_checkpoint_2_3`, which is
 the only v2 reader. It renames each node's `advance_error_code` to `advance_code` and `advance_error`

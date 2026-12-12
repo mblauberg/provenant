@@ -1757,7 +1757,7 @@ fn prepare_with_partial_account_estimates(
             .create(path)?;
     }
     let prompt = "exhausted account walk";
-    let task = run::TaskRequest {
+    let mut task = run::TaskRequest {
         context: None,
         extra: Default::default(),
         limit_extensions: Default::default(),
@@ -1785,6 +1785,8 @@ fn prepare_with_partial_account_estimates(
         delivery_id: None,
         access: Default::default(),
     };
+    // Verify cache grants on a sandboxed launch; native launches need no grants.
+    task.profile.knobs.insert("lanes.sandbox".into(), serde_json::json!("on"));
     let registry = Registry {
         roots: Some(&roots),
         home: Some(&home),
