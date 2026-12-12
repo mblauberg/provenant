@@ -8,6 +8,7 @@ fn verification_child_receives_the_verify_host_flag() {
         common: CommonArgs::default(),
         yes: false,
         from_source: None,
+        tag: None,
         hosts: String::new(),
         keep: false,
         verify: true,

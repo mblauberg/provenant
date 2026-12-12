@@ -11,7 +11,9 @@
 //! state path and the install proceeds; the id stays unrecorded so the next
 //! install retries the idempotent step.
 use provenant_config::PortEvidenceError;
-use provenant_os::fs::{Directory, FileKind, ForeignLock, FsError, LockMode, PublishMode};
+use provenant_os::fs::{
+    Directory, FileKind, ForeignLock, FsError, LockGuard, LockMode, PublishMode,
+};
 use provenant_records::migrate::{Migration, MigrationError, MigrationReport};
 use provenant_records::warning::{self, MIGRATION_STEP_FAILED, Warning};
 use provenant_records::{InstallReceipt, Limits};
@@ -851,13 +853,27 @@ fn held_store_locks(state_root: &Path) -> Vec<String> {
             let Ok(directory) = Directory::open_anchor(&attempt.path()) else {
                 continue;
             };
-            for name in ["writer.lock", "custody.lock", "settlement.lock"] {
+            for name in [
+                "launcher.lock",
+                "writer.lock",
+                "custody.lock",
+                "settlement.lock",
+            ] {
                 if matches!(
                     directory.try_flock_foreign(OsStr::new(name), LockMode::Exclusive),
                     Ok(ForeignLock::Held)
                 ) {
                     held.push(format!("{} {name}", attempt.file_name().to_string_lossy()));
                 }
+            }
+            let attempt_name = attempt.file_name();
+            if let Ok(evidence) = directory.open_verified_directory(&attempt_name)
+                && matches!(
+                    evidence.try_flock_foreign(OsStr::new("guardian.lock"), LockMode::Exclusive),
+                    Ok(ForeignLock::Held)
+                )
+            {
+                held.push(format!("{} guardian.lock", attempt_name.to_string_lossy()));
             }
         }
     }
@@ -894,20 +910,26 @@ fn held_store_locks(state_root: &Path) -> Vec<String> {
     held
 }
 
-/// A cut-over migrates nothing until the graph, queue and lease locks drain.
-/// A holder that outlives the window is named in `UPGRADE_NOT_QUIESCENT`, and
-/// every store step returns before touching a record.
-fn quiesce(state_root: &Path, seconds: u64) -> Result<(), MigrationError> {
+/// Close admission and guardian reopen before the last custody scan. A busy
+/// scan releases the open gate so existing guardians can reopen to finish.
+fn quiesce(state_root: &Path, seconds: u64) -> Result<LockGuard, MigrationError> {
     // An explicit real-time boundary: use the OS monotonic coordinate and its
     // bounded pause rather than sampling std time or sleeping directly.
     let deadline = provenant_os::sys::monotonic_now()
         .as_micros()
         .saturating_add(seconds.saturating_mul(1_000_000));
     loop {
-        let holders = held_store_locks(state_root);
-        if holders.is_empty() {
-            return Ok(());
-        }
+        let holders = match provenant_run::try_run_store_open_exclusion(state_root) {
+            Ok(guard) => {
+                let holders = held_store_locks(state_root);
+                if holders.is_empty() {
+                    return Ok(guard);
+                }
+                holders
+            }
+            Err(provenant_run::RunError::Contention) => vec!["run.sqlite3.lock".to_owned()],
+            Err(error) => return Err(MigrationError::new(error.to_string())),
+        };
         if provenant_os::sys::monotonic_now().as_micros() >= deadline {
             return Err(MigrationError::new(format!(
                 "UPGRADE_NOT_QUIESCENT: store locks are still held: {}",
@@ -1296,18 +1318,21 @@ pub(super) fn preflight_stores(state_root: &Path) -> Result<(), String> {
 pub(super) fn run(state_root: &Path) -> Result<Vec<String>, (&'static str, String)> {
     let pending =
         pending_cutovers(state_root).map_err(|error| ("UPGRADE_MIGRATION_FAILED", error))?;
-    if pending.iter().any(StoreCutover::needs_quiescence) {
-        quiesce(state_root, quiesce_seconds(state_root)).map_err(|error| {
-            let message = error.to_string();
-            let code = if message.contains("UPGRADE_NOT_QUIESCENT") {
-                "UPGRADE_NOT_QUIESCENT"
-            } else {
-                "UPGRADE_MIGRATION_FAILED"
-            };
-            (code, message)
-        })?;
-    }
     if !pending.is_empty() {
+        let _quiescence = pending
+            .iter()
+            .any(StoreCutover::needs_quiescence)
+            .then(|| quiesce(state_root, quiesce_seconds(state_root)))
+            .transpose()
+            .map_err(|error| {
+                let message = error.to_string();
+                let code = if message.contains("UPGRADE_NOT_QUIESCENT") {
+                    "UPGRADE_NOT_QUIESCENT"
+                } else {
+                    "UPGRADE_MIGRATION_FAILED"
+                };
+                (code, message)
+            })?;
         let mut applied = read_receipt(state_root)
             .map_err(|error| ("UPGRADE_MIGRATION_FAILED", error))?
             .map(|receipt| receipt.migrations)

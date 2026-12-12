@@ -250,7 +250,7 @@ Session-stream host reads carry their JSON lines as an ordered `stream` array in
 
 Issues: #4092 residue, #4099, #3775.
 
-- **Collapse.** The existing warning sink and the bounded renderer (`src/output.rs`, `crates/cli/src/render.rs`) collapse warnings by `(code, setting.key, message template)`. The line reads `warning [CODE] ×7: <first> (first: <subject>) — --full lists all`. JSON keeps up to 64 instances plus `warnings_omitted`. The key is `domains.cli.collapse_warnings` (H/L, default `on`).
+- **Collapse.** The existing warning sink and the bounded renderer (`src/output.rs`, `crates/cli/src/render.rs`) collapse warnings by `(code, setting.key, message template)`. The line reads `warning [CODE] ×7: <first> (first: <subject>) — --full lists all`. Each distinct next step remains visible. JSON keeps up to 64 instances plus `warnings_omitted`. The key is `domains.cli.collapse_warnings` (H/L, default `on`).
 - **Pool-selection warning.** `apply_route` (`graph/transitions.rs:141-176`) checks only identifier fields against `HOST_ID_BYTES`.
 - **Typed graph warnings.** `NodeProgress.warnings` becomes `Vec<Warning>`, which affects the model, journal, relay and renderers. Launch warnings retain their registered code and source; the graph-store transform migrates older strings (§3.10).
 - **Exits.** The existing table is unchanged (`Outcome::exit_code`):

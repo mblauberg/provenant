@@ -100,7 +100,7 @@ pub enum InstallError {
     ConfigFile(PathBuf),
     #[error("preview output failed")]
     Preview(#[source] std::io::Error),
-    #[error("release smoke check failed")]
+    #[error("release smoke check failed: {0}")]
     Smoke(#[source] std::io::Error),
     #[error("installation partially applied; resolve the failure and re-apply install")]
     Partial {

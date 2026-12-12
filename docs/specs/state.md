@@ -140,13 +140,15 @@ A change to stored values that a rename or a removed type makes unavoidable is
 declared once as a migration from the old base to the new one. A writable open
 runs every declared migration in order inside the same immediate transaction,
 then records the new base; a second open does not run it again. A read-only open
-of an older base refuses and names the writable open that migrates it. A binary
-that predates the new base refuses the store, so the migration is the one
-crossing and there is no compatibility path afterwards. Owners keep the SQL
-narrow: rewrite only the rows and fields the new types cannot read, and make
-every walk total for any valid JSON. A row whose stored bytes are not valid JSON
-is skipped by the rewrite and fails only its own decode, because one damaged row
-must not block every writable open. An additive optional attempt field such as
+of an older base refuses and reports the required migration. A binary that
+predates the new base refuses the store, so the migration is the one crossing
+and there is no compatibility path afterwards. When live processes from that
+older release may still hold the store, the migration belongs to an install
+cut-over that drains them before changing the base. Owners keep the SQL narrow:
+rewrite only the rows and fields the new types cannot read, and make every walk
+total for any valid JSON. A row whose stored bytes are not valid JSON is skipped
+by the rewrite and fails only its own decode, because one damaged row must not
+block every writable open. An additive optional attempt field such as
 `first_output_at` needs no base bump or migration: an older row decodes to `None`,
 which is the true value for a time nothing recorded.
 
@@ -156,7 +158,12 @@ preserving every attempt row. Its install cut-over also renames persisted
 `handoff.*` attempt artifacts to `declaration.*`. Install applies the candidate
 migration to an online snapshot of the run database and exercises the other
 store transforms against stored content before publication, then rechecks
-immediately before activation; run-store bases below 17 remain refused.
+immediately before activation; run-store bases below 17 remain refused. A
+schema-17 run store remains readable and writable until install applies the
+cut-over. Install acquires the writable run-store open lock before checking
+custody and retains it through migration. When custody is busy, install
+releases the gate so guardians can reopen the store to finish settlement.
+Ordinary opens leave the base unchanged.
 - Why: additive changes preserve stored state, while a single declared rewrite
   lets a vocabulary change reach existing rows without a permanent decoder
   shim.

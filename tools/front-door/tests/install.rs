@@ -34,7 +34,15 @@ fn staged(rig: &TestRig) -> Result<PathBuf> {
     staged_named(rig, "staged", b"synthetic release")
 }
 fn staged_named(rig: &TestRig, name: &str, identity: &[u8]) -> Result<PathBuf> {
-    staged_binary(rig, name, identity, None)
+    staged_binary(rig, name, identity, None, env!("CARGO_PKG_VERSION"))
+}
+fn staged_named_with_package_version(
+    rig: &TestRig,
+    name: &str,
+    identity: &[u8],
+    package_version: &str,
+) -> Result<PathBuf> {
+    staged_binary(rig, name, identity, None, package_version)
 }
 
 fn staged_binary(
@@ -42,6 +50,7 @@ fn staged_binary(
     name: &str,
     identity: &[u8],
     signed_binary: Option<&Path>,
+    package_version: &str,
 ) -> Result<PathBuf> {
     let stage = rig.root.join(name);
     fs::create_dir_all(stage.join("bin"))?;
@@ -76,7 +85,7 @@ fn staged_binary(
     let mut data = serde_json::to_value(&version)?;
     data.as_object_mut()
         .ok_or("version object")?
-        .insert("package_version".into(), env!("CARGO_PKG_VERSION").into());
+        .insert("package_version".into(), package_version.into());
     let version_json = serde_json::to_string(&CommandResult::new("version", Outcome::Ok, data))?;
     let help_json = serde_json::to_string(&CommandResult::new(
         "help",
@@ -153,7 +162,13 @@ fn tick_upgrade_keeps_stable_program_path_and_valid_signature() -> Result {
         ("first-signed", "/usr/bin/true"),
         ("next-signed", "/bin/echo"),
     ] {
-        let stage = staged_binary(&rig, name, name.as_bytes(), Some(Path::new(source)))?;
+        let stage = staged_binary(
+            &rig,
+            name,
+            name.as_bytes(),
+            Some(Path::new(source)),
+            env!("CARGO_PKG_VERSION"),
+        )?;
         let release = Release::read(&stage, env!("PROVENANT_TARGET_TRIPLE"))?;
         let manifest = release.manifest();
         let smoke = FixtureSmoke(VersionInfo {
@@ -416,6 +431,49 @@ fn check_install_source_failures_keep_the_typed_outcome() -> Result {
     }
     assert!(!rig.state.exists());
     rig.assert_v1_root_untouched()
+}
+
+#[test]
+fn install_source_accepts_candidate_package_version_bound_to_manifest() -> Result {
+    let rig = TestRig::new()?;
+    let candidate_version = format!("{}+candidate", env!("CARGO_PKG_VERSION"));
+    assert_ne!(candidate_version, env!("CARGO_PKG_VERSION"));
+    let stage = staged_named_with_package_version(
+        &rig,
+        "candidate-version",
+        b"candidate version bound by staged inventory",
+        &candidate_version,
+    )?;
+    let output = rig.execute_os(
+        Path::new(env!("CARGO_BIN_EXE_provenant")),
+        &args(&stage, false),
+        None,
+    )?;
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout.bytes)?;
+    assert_eq!(code(&output), 0, "{report}");
+    assert_eq!(report["status"], "ok", "{report}");
+    Ok(())
+}
+
+#[test]
+fn install_source_reports_the_smoke_check_cause() -> Result {
+    let rig = TestRig::new()?;
+    let stage = staged_named_with_package_version(&rig, "bad-smoke-envelope", b"bad envelope", "")?;
+    let output = rig.execute_os(
+        Path::new(env!("CARGO_BIN_EXE_provenant")),
+        &args(&stage, false),
+        None,
+    )?;
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout.bytes)?;
+    assert_ne!(code(&output), 0, "{report}");
+    assert!(
+        report["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("release version identity envelope differs")),
+        "{report}"
+    );
+    assert!(!rig.state.join("install/receipt.json").exists());
+    Ok(())
 }
 
 #[test]
@@ -1846,7 +1904,7 @@ impl UpgradeRig {
         fs::write(
             &ssh,
             format!(
-                "#!/bin/sh\nprintf '%s\n' \"$@\" > '{}'\ncat >/dev/null\ncase \"$*\" in *--preflight-only*) [ -z \"${{PROVENANT_TEST_PEER_REFUSE:-}}\" ] && exit 0 ;; esac\nexit 17\n",
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" >> '{}'\ncat >/dev/null\ncase \"$*\" in\n  *worker.example*)\n    case \"$*\" in\n      *--preflight-only*)\n        if [ -n \"${{PROVENANT_TEST_PEER_PREFLIGHT_OFFLINE:-}}\" ]; then printf '%s\\n' 'ssh: connect to host worker.example port 22: Connection timed out' >&2; exit 255; fi\n        if [ -n \"${{PROVENANT_TEST_PEER_REFUSE:-}}\" ]; then printf '%s\\n' 'remote upgrade preflight refused' >&2; exit 17; fi\n        exit 0 ;;\n      *)\n        if [ -n \"${{PROVENANT_TEST_PEER_DROP_DURING_APPLY:-}}\" ]; then printf '%s\\n' 'ssh: connect to host worker.example port 22: Connection timed out' >&2; exit 255; fi\n        exit 17 ;;\n    esac ;;\n  *worker2.example*)\n    if [ -n \"${{PROVENANT_TEST_SECOND_PEER_SUCCESS:-}}\" ]; then exit 0; fi\n    exit 17 ;;\nesac\nexit 17\n",
                 ssh_args.display()
             ),
         )?;
@@ -1928,6 +1986,19 @@ esac
 
     fn set_env(&mut self, key: &str, value: &str) {
         self.rig.env.push((key.into(), value.into()));
+    }
+
+    fn add_peer(&self, name: &str, destination: &str, host: provenant_core::HostId) -> Result<()> {
+        use std::io::Write as _;
+
+        let mut config = fs::OpenOptions::new()
+            .append(true)
+            .open(self.rig.state.join("config.toml"))?;
+        writeln!(
+            config,
+            "[domains.fabric.peers.{name}]\nhost='{host}'\ndestination='{destination}'"
+        )?;
+        Ok(())
     }
 
     /// Runs `provenant upgrade` and decodes its JSON report.
@@ -2109,6 +2180,91 @@ fn upgrade_peer_preflight_refusal_changes_nothing() -> Result {
     assert_eq!(snapshot(&rig.rig.state)?, before);
     assert!(rig.receipt_is_first_release()?);
     rig.assert_old_app_untouched();
+    Ok(())
+}
+
+#[test]
+fn upgrade_offline_peer_is_pending_while_local_install_succeeds() -> Result {
+    let mut rig = UpgradeRig::new()?;
+    rig.set_env("PROVENANT_TEST_PEER_PREFLIGHT_OFFLINE", "1");
+    let (outcome, report) = rig.upgrade(&["--host", "all"])?;
+
+    assert_eq!(code(&outcome), 0, "{report}");
+    let hosts = report["data"]["hosts"].as_array().ok_or("hosts")?;
+    assert_eq!(hosts[0]["host"], "local", "{report}");
+    assert_eq!(hosts[0]["success"], true, "{report}");
+    assert_eq!(hosts[1]["host"], "worker", "{report}");
+    assert_eq!(hosts[1]["success"], false, "{report}");
+    assert_eq!(hosts[1]["pending"], true, "{report}");
+    let warnings = report["warnings"].as_array().ok_or("warnings")?;
+    let warning = warnings
+        .iter()
+        .find(|warning| warning["code"] == "PEER_UNREACHABLE")
+        .ok_or("peer unreachable warning")?;
+    assert_eq!(
+        warning["next"][0]["argv"],
+        serde_json::json!([
+            "provenant",
+            "upgrade",
+            "--host",
+            "worker",
+            "--tag",
+            "v9.8.7"
+        ]),
+        "{report}"
+    );
+    assert!(!rig.receipt_is_first_release()?);
+    Ok(())
+}
+
+#[test]
+fn upgrade_continues_to_reachable_peers_after_one_drops_offline() -> Result {
+    let mut rig = UpgradeRig::new()?;
+    rig.add_peer(
+        "worker2",
+        "worker2.example",
+        provenant_core::HostId::from_bytes([2; 16]),
+    )?;
+    rig.set_env("PROVENANT_TEST_PEER_DROP_DURING_APPLY", "1");
+    rig.set_env("PROVENANT_TEST_SECOND_PEER_SUCCESS", "1");
+    let (outcome, report) = rig.upgrade(&["--host", "all", "--tag", "v9.8.7"])?;
+    assert!(!fs::read_to_string(&rig.curl_log)?.contains("/releases/latest"));
+
+    assert_eq!(code(&outcome), 0, "{report}");
+    let hosts = report["data"]["hosts"].as_array().ok_or("hosts")?;
+    assert_eq!(hosts.len(), 3, "{report}");
+    assert_eq!(hosts[0]["host"], "local", "{report}");
+    assert_eq!(hosts[0]["success"], true, "{report}");
+    assert_eq!(hosts[1]["host"], "worker", "{report}");
+    assert_eq!(hosts[1]["pending"], true, "{report}");
+    assert_eq!(hosts[2]["host"], "worker2", "{report}");
+    assert_eq!(hosts[2]["success"], true, "{report}");
+    let retry = report["warnings"]
+        .as_array()
+        .ok_or("warnings")?
+        .iter()
+        .find(|warning| warning["code"] == "PEER_UNREACHABLE")
+        .ok_or("peer unreachable warning")?;
+    assert_eq!(
+        retry["next"][0]["argv"],
+        serde_json::json!([
+            "provenant",
+            "upgrade",
+            "--host",
+            "worker",
+            "--tag",
+            "v9.8.7"
+        ])
+    );
+    let arguments = fs::read_to_string(&rig.ssh_args)?;
+    assert!(
+        arguments.split("-T\n").any(|call| {
+            call.lines().any(|argument| argument == "worker2.example")
+                && !call.trim_end().ends_with("--preflight-only </dev/null")
+        }),
+        "the reachable peer should receive an install command"
+    );
+    assert!(!rig.receipt_is_first_release()?);
     Ok(())
 }
 
@@ -3213,7 +3369,13 @@ fn failed_first_install_verification_leaves_v2_unpublished() -> Result {
     fs::set_permissions(&bad_binary, fs::Permissions::from_mode(0o755))?;
     // Package a coherent inventory whose executable then fails the real smoke
     // check. This exercises install's staged verification, not corrupt bytes.
-    let stage = staged_binary(&rig, "fails-verification", b"bad smoke", Some(&bad_binary))?;
+    let stage = staged_binary(
+        &rig,
+        "fails-verification",
+        b"bad smoke",
+        Some(&bad_binary),
+        env!("CARGO_PKG_VERSION"),
+    )?;
     let output = rig.execute_os(
         Path::new(env!("CARGO_BIN_EXE_provenant")),
         &args(&stage, false),

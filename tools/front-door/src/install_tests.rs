@@ -396,6 +396,7 @@ fn verify_execs_the_installed_binary() -> Result<(), Box<dyn std::error::Error>>
             common: Default::default(),
             yes: false,
             from_source: None,
+            tag: None,
             hosts: "all".into(),
             keep: false,
             verify: true,
@@ -480,6 +481,7 @@ fn verify_smoke_runs_outside_a_checkout_without_requiring_one()
             common: Default::default(),
             yes: false,
             from_source: None,
+            tag: None,
             hosts: "all".into(),
             keep: false,
             verify: true,
@@ -590,6 +592,7 @@ fn smoke_upgrade(host: Option<String>, set: Vec<String>) -> cli::Upgrade {
         common: Default::default(),
         yes: false,
         from_source: None,
+        tag: None,
         hosts: "all".into(),
         keep: false,
         verify: true,
@@ -1090,6 +1093,7 @@ fn smoke_preview_and_verify_share_writer_branch_and_base() -> Result<(), Box<dyn
         common: Default::default(),
         yes: false,
         from_source: None,
+        tag: None,
         hosts: "all".into(),
         keep: false,
         verify: true,
@@ -1340,6 +1344,7 @@ fn fixture_upgrade_host(host: &str, success: bool, output: &str) -> super::HostU
     super::HostUpgrade {
         host: host.into(),
         success,
+        pending: false,
         output: output.into(),
         phase: super::HostPhase::Upgrade,
         app: None,
@@ -1354,6 +1359,7 @@ fn fixture_smoke_host(success: bool, output: &str) -> super::HostUpgrade {
     super::HostUpgrade {
         host: "smoke".into(),
         success,
+        pending: false,
         output: output.into(),
         phase: super::HostPhase::Verify,
         app: None,
@@ -1445,6 +1451,85 @@ fn upgrade_refusal_names_each_failing_host_and_first_error_line() {
     assert!(!message.contains("Command failed"), "{message}");
     assert_eq!(message.matches("worker").count(), 1, "{message}");
     assert!(!message.contains("Some hosts failed"), "{message}");
+}
+
+#[test]
+fn unreachable_peer_is_pending_but_remote_preflight_refusals_still_fail() {
+    use provenant_os::exec::{CapturedStream, ExecOutcome, Termination};
+
+    let ssh_failure = |termination, stderr: &[u8]| ExecOutcome {
+        termination,
+        stdout: CapturedStream::default(),
+        stderr: CapturedStream {
+            bytes: stderr.to_vec(),
+            ..CapturedStream::default()
+        },
+        timed_out: false,
+        drain_truncated: false,
+        overflow_stopped: false,
+        cancelled: false,
+        elapsed_micros: 1,
+    };
+    assert!(super::upgrade_host::is_unreachable_ssh_outcome(
+        &ssh_failure(
+            Termination::Exit(255),
+            b"ssh: connect to host workshop port 22: Connection timed out\n",
+        )
+    ));
+    assert!(super::upgrade_host::is_unreachable_ssh_outcome(
+        &ssh_failure(
+            Termination::Exit(255),
+            b"ssh: Could not resolve hostname workshop\n",
+        )
+    ));
+    assert!(!super::upgrade_host::is_unreachable_ssh_outcome(
+        &ssh_failure(Termination::Exit(255), b"Permission denied (publickey)\n",)
+    ));
+    assert!(!super::upgrade_host::is_unreachable_ssh_outcome(
+        &ssh_failure(
+            Termination::Exit(1),
+            b"UPGRADE_PREFLIGHT: installed version is newer\n",
+        )
+    ));
+
+    let warning = super::UpgradeSelection::Source(Path::new("/tmp/source checkout"))
+        .unreachable_peer_warning("workshop", true);
+    assert_eq!(warning.code.as_ref(), "PEER_UNREACHABLE");
+    assert_eq!(warning.subject.as_deref(), Some("workshop"));
+    assert_eq!(
+        warning.next[0].argv,
+        [
+            "provenant",
+            "upgrade",
+            "--host",
+            "workshop",
+            "--from-source",
+            "/tmp/source checkout",
+            "--yes"
+        ]
+    );
+
+    let pending = super::HostUpgrade {
+        host: "workshop".into(),
+        success: false,
+        pending: true,
+        output: "ssh: Connection timed out\n".into(),
+        phase: super::HostPhase::Upgrade,
+        app: None,
+    };
+    let result = super::CommandResult::new(
+        "upgrade",
+        provenant_records::Outcome::Ok,
+        serde_json::json!({"hosts": [&pending]}),
+    );
+    assert_eq!(result.status, provenant_records::Outcome::Ok);
+    assert_eq!(result.data["hosts"][0]["pending"], serde_json::json!(true));
+    assert_eq!(result.data["hosts"][0]["success"], serde_json::json!(false));
+    let rendered = super::render_upgrade_hosts(&[pending], false);
+    assert!(
+        rendered.contains("workshop: pending - ssh: Connection timed out"),
+        "{rendered}"
+    );
 }
 
 #[test]
@@ -1803,6 +1888,7 @@ fn upgrade_host_selection_keeps_all_or_only_named_peers() {
         common: Default::default(),
         yes: false,
         from_source: None,
+        tag: None,
         hosts: "all".into(),
         keep: false,
         verify: false,

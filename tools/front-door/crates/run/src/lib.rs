@@ -120,7 +120,7 @@ pub use writer::{
     resolve_writer, resolve_writer_proposal, trusted_lane_toolchain_diagnostic,
 };
 
-pub use db::{ExecutionContext, Request, RunStore};
+pub use db::{ExecutionContext, Request, RunStore, try_run_store_open_exclusion};
 /// Current SQLite versions, shared with the installer's header-only reset check.
 pub const RUN_SCHEMA_VERSION: u32 = db::SCHEMA.version as u32;
 pub const ADMISSION_SCHEMA_VERSION: u32 = ledger::SCHEMA.version as u32;
@@ -233,7 +233,7 @@ impl From<provenant_sqlite::VersionError> for RunError {
         match error {
             provenant_sqlite::VersionError::Refused { found, .. } => Self::Version(found),
             provenant_sqlite::VersionError::MigrationRequired { .. } => {
-                Self::Validation("run store schema needs a writable open to migrate")
+                Self::Validation("run store schema requires an install cut-over")
             }
             provenant_sqlite::VersionError::Sqlite(error) => error.into(),
             provenant_sqlite::VersionError::MissingBaseTable { .. } => {

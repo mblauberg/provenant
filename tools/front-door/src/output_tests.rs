@@ -210,6 +210,52 @@ mod tests {
     }
 
     #[test]
+    // Spec: docs/specs/cli.md#warnings-are-typed-values
+    fn collapsed_peer_warnings_render_each_quoted_retry() {
+        let code = provenant_records::warning::PEER_UNREACHABLE;
+        let warning = |peer: &str| {
+            Warning::new(
+                code,
+                format!("peer {peer} is unreachable"),
+                provenant_records::warning::detected_source(code),
+            )
+            .subject(peer.to_owned())
+            .next_step(NextStep::from_args(
+                &[
+                    "provenant",
+                    "upgrade",
+                    "--host",
+                    peer,
+                    "--from-source",
+                    "/tmp/source checkout",
+                ],
+                "retry the upgrade",
+            ))
+        };
+        let warnings = [warning("worker1"), warning("worker2")];
+        let mut groups = provenant_cli::collapse_warnings(&warnings);
+        assert_eq!(groups.len(), 1);
+        let sink = CommandSink {
+            state: Mutex::new(SinkState {
+                json: false,
+                full: false,
+                warnings: Vec::new(),
+            }),
+        };
+        let mut stderr = Vec::new();
+        sink.display_collapsed(groups.remove(0), &mut stderr);
+        let human = String::from_utf8(stderr).expect("warning text");
+        for peer in ["worker1", "worker2"] {
+            assert!(
+                human.contains(&format!(
+                    "--host {peer} --from-source '/tmp/source checkout'"
+                )),
+                "{human}"
+            );
+        }
+    }
+
+    #[test]
     // Spec: docs/specs/cli.md#one-bounded-envelope-clipped-with-a-warning
     fn next_agrees_for_launch() {
         assert_next_agrees(
