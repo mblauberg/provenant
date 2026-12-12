@@ -1707,6 +1707,12 @@ impl Factory {
                     )
                     .map_err(graph_journal_error)?
                     .ok_or(FacadeError::NotFound)?;
+                    // A launch holds the journal while it prepares a writer,
+                    // which is exactly the work this stop targets. Reach its
+                    // attempts through their stop markers instead of waiting
+                    // for the journal; the launch forwards the marker into its
+                    // in-flight cancel token.
+                    self.cancel_live_attempts(&checkpoint, budget, cancel)?;
                     return Ok(cancellation_receipt(
                         graph_snapshot(checkpoint),
                         request_id.clone(),
@@ -2349,8 +2355,45 @@ impl Factory {
         }
     }
 
-    /// Cancel one live graph attempt. A missing checkpoint reference (a crash
-    /// between acceptance and the save) is recovered from the stable operation ID.
+    /// Ask the run owner to stop every live attempt in `checkpoint`. Used when
+    /// the graph journal is held by the advancing launch: the stop request is
+    /// already durable, and the attempt's stop marker is what the launch's
+    /// cancel watch forwards into its in-flight token.
+    fn cancel_live_attempts(
+        &self,
+        checkpoint: &provenant_fabric_runtime::graph::GraphCheckpoint,
+        budget: WaitBudget,
+        cancel: &CancelToken,
+    ) -> Result<(), FacadeError> {
+        let mut owner = BinaryRunOwner {
+            factory: self,
+            allow_remote: true,
+            actor: None,
+            chair: None,
+        };
+        let mut first_error = None;
+        for node in &checkpoint.nodes {
+            if node.detached_from_graph_cancel {
+                continue;
+            }
+            for attempt in &node.attempts {
+                if attempt.state == provenant_fabric_runtime::graph::AttemptState::Terminal
+                    && !self.remote_graph_attempt(attempt)
+                {
+                    continue;
+                }
+                // One unresolvable target must not strand the others.
+                if let Err(error) = self.cancel_graph_attempt(&mut owner, attempt, budget, cancel) {
+                    first_error.get_or_insert(error);
+                }
+            }
+        }
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+
     pub(crate) fn cancel_graph_attempt(
         &self,
         owner: &mut BinaryRunOwner<'_>,

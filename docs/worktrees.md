@@ -40,7 +40,10 @@ envelope. A query that matches nothing is refused with close matches. The same
 `path` and `base` are carried on `provenant status --json` lane rows.
 
 `provenant worktree remove` refuses only a dirty checkout or one a live writer
-holds. It records `{branch, tip, path, at}` in `<state>/worktrees/removed.jsonl`
+holds. Declared ignored output (`target/`, `node_modules/`, generated caches)
+is measured with the same limits removal uses, so it does not exhaust the
+preview budget and strand a merged worktree. It records
+`{branch, tip, path, at}` in `<state>/worktrees/removed.jsonl`
 (`provenant.worktree-removed.v1`) and prints the record. It deletes the local
 branch when it is merged into its base; an unmerged branch is kept and named.
 
@@ -62,7 +65,11 @@ Never delete a lock or
 reservation to bypass custody.
 
 Creation takes exclusive custody of its destination before checking the path,
-Git registration or branch, and repeats those checks under custody. State left
+Git registration or branch, and repeats those checks under custody. A
+registration Git cannot resolve, such as an interrupted `git worktree add`
+that left no `gitdir` backlink, is reported with a warning and stays protected
+by name; `git -C <common> worktree prune` clears it, and it no longer refuses
+every launch in the project. State left
 by a failed `git worktree add` is retained unless its identity can be
 attributed to that invocation; an earlier absence check alone does not
 authorise recursive cleanup. The [supervisor spec](specs/supervisor.md#worktrees)

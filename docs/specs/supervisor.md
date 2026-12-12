@@ -704,6 +704,10 @@ Pruning proves subsumption or landing from declared retained-ref,
 tree-equivalent, integration or forge evidence, and revalidates it at mutation.
 Reference deletion needs landed evidence and the expected old OID; worktree-only
 retirement preserves the branch, and retained-ref subsumption always chooses it.
+A branch retirement holds each branch slot's admission gate across its custody
+check and the deletion, and reads the lease again under it: a writer that
+acquired the branch meanwhile is named in a `CUSTODY_CHANGED` warning and the
+branch survives, while a later one waits for the deletion to finish.
 One retirement scope names the default branch from the fetched upstream,
 `origin/HEAD` or `main`, and every checked-out branch. No GC path retires or
 modifies the default branch: the scope protects local and remote ledger records

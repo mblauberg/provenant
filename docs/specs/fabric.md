@@ -503,9 +503,14 @@ the graph journal lock, bound to the graph plan and instance and naming the grap
 or one node subtree. A launch owner checks requests at graph and attempt binding
 boundaries and saves the cancellation fence before acknowledging and removing the
 request. A stop that finds the journal busy returns `cancellation_requested` with
-its request ID and pending acknowledgement; re-reading status enqueues nothing.
+its request ID and pending acknowledgement, after asking every attempt named by
+the last saved checkpoint to stop through its stop marker, which the launch
+forwards into its in-flight cancel token; re-reading status enqueues nothing.
 The owner keeps the accepted attempt receipt before applying cancellation, and a
-resume cannot clear a newly acknowledged stop in the same advance.
+resume cannot clear a newly acknowledged stop in the same advance. An advance
+that is already launching a node forwards a recorded request into that launch's
+cancel token, so a node still preparing (with no attempt record to stop) unwinds
+instead of waiting out its Git or provider timeout.
 - Why: a launch may hold the journal lock while preparing a writer, but stop must
   stay durable and available during that work.
 
