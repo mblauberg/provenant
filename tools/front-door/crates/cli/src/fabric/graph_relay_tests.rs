@@ -2,6 +2,47 @@
 
 use super::*;
 
+#[test]
+fn repository_review_floors_resolve_section_and_inline_tables()
+-> Result<(), Box<dyn std::error::Error>> {
+    let temp = tempfile::tempdir()?;
+    let checkout = temp.path();
+    let config_dir = checkout.join(".provenant");
+    std::fs::create_dir_all(&config_dir)?;
+    let review = provenant_routing::RoutingConfig::default().review;
+    let document: GraphDocument = serde_json::from_value(json!({
+        "schema_version": 2,
+        "graph_id": "project-review-floor",
+        "nodes": [{"id": "review", "use": "review-panel"}],
+        "review": {"shape": "quick"}
+    }))?;
+    let diff = ReviewDiffSelection::Captured(vec![provenant_run::ReviewDiffContext {
+        paths: vec!["credentials/token.json".into()],
+        numstat: Some("1\t0\tcredentials/token.json\0".into()),
+        tree: Some("tools/front-door/Cargo.toml".into()),
+    }]);
+    let configs = [
+        "[domains.routing.review.floors.project_boundary]\npaths = [\"credentials/**\"]\ntier = \"crucial\"\nhard = true\nlenses = [\"adversarial\"]\n",
+        "[domains.routing.review]\nfloors = { project_boundary = { paths = [\"credentials/**\"], tier = \"crucial\", hard = true, lenses = [\"adversarial\"] } }\n",
+    ];
+    for config in configs {
+        std::fs::write(config_dir.join("config.toml"), config)?;
+        let layered = with_repository_floors(&review, checkout)?;
+        let hard = layered.hard_path_floors(&["credentials/token.json".into()]);
+        assert_eq!(hard.classes, ["project_boundary"]);
+        assert_eq!(hard.tier.as_deref(), Some("crucial"));
+        assert_eq!(hard.lenses, ["adversarial"]);
+
+        let resolved = launch_resolvers_with(&layered, &document, diff.clone(), None, |_, _| {
+            Ok("fixture".into())
+        })?;
+        let floor: Value = serde_json::from_str(&resolved["review-coverage-floor"][0])?;
+        assert_eq!(floor["hard"], true);
+        assert_eq!(floor["required_lenses"], json!(["adversarial"]));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod wait_tests {
     use super::*;
@@ -2643,7 +2684,7 @@ mod panel_tests {
         assert!(floor["minimum"].as_u64().unwrap() < deep_reviewers as u64);
 
         // Only a floor the project declares hard refuses, and only its own
-        // lenses are required: the unknown class's lens is not.
+        // lenses are required. Unmatched paths add no generic floor.
         let mut project = review.clone();
         project.floors.insert(
             "project-boundary".into(),
@@ -2654,7 +2695,6 @@ mod panel_tests {
                 hard: true,
             },
         );
-        project.floors.get_mut("unknown").unwrap().lenses = vec!["tests".into()];
         let protected =
             launch_resolvers_with(&project, &document, boundary_diff(), None, |_, _| {
                 Ok("fixture".into())

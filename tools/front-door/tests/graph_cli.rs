@@ -2013,6 +2013,25 @@ fn explain_shows_the_resolved_review_lens_tier() -> Result {
 }
 
 #[test]
+fn explain_reads_project_review_floors_from_section_and_inline_tables() -> Result {
+    let rig = GraphProject::new()?;
+    rig.add_review_subject()?;
+    std::fs::create_dir_all(rig.project.join(".provenant"))?;
+    let configs = [
+        "[domains.routing.review.floors.project_boundary]\npaths = [\"subject.txt\"]\ntier = \"crucial\"\nhard = true\nlenses = [\"adversarial\"]\n",
+        "[domains.routing.review]\nfloors = { project_boundary = { paths = [\"subject.txt\"], tier = \"crucial\", hard = true, lenses = [\"adversarial\"] } }\n",
+    ];
+    for config in configs {
+        std::fs::write(rig.project.join(".provenant/config.toml"), config)?;
+        let (output, reply) = rig.run(&["run", "smoke", "--explain"])?;
+        assert!(output.status.success(), "{reply}; {output:?}");
+        let document = reply["data"]["document"].to_string();
+        assert!(document.contains("adversarial"), "{reply}");
+    }
+    Ok(())
+}
+
+#[test]
 fn review_shape_selects_the_expected_template_nodes() -> Result {
     fn ids(value: &Value, out: &mut Vec<String>) {
         match value {
