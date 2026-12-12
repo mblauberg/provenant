@@ -339,7 +339,7 @@ pub(crate) fn status_summary(rows: &[Value]) -> provenant_cli::Summary {
     provenant_cli::Summary::bounded(headline, summary_rows, omitted)
 }
 
-fn append_status_warnings(line: &mut String, row: &Value) {
+pub(super) fn append_status_warnings(line: &mut String, row: &Value) {
     if let Some(warnings) = row["warnings"].as_array() {
         for warning in warnings
             .iter()

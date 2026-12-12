@@ -57,8 +57,14 @@ pub(crate) struct Spec {
     safe: Option<Value>,
     #[serde(default)]
     pub(crate) host_only: bool,
+    /// Production-reader paths from the registry, read only by the
+    /// warn-only inventory test.
+    #[cfg_attr(not(test), allow(dead_code))]
     #[serde(default)]
     pub(crate) reader: Option<String>,
+    /// Registry wiring status (`wired`/`declared`), read only by the
+    /// warn-only inventory test.
+    #[cfg_attr(not(test), allow(dead_code))]
     #[serde(default)]
     pub(crate) status: Option<String>,
 }
@@ -1021,6 +1027,7 @@ mod deleted_key_catalogue_tests {
     /// Inventory only: reader metadata can lag wiring, so this reports the
     /// undeclared seam without turning it into a build or launch gate.
     #[test]
+    #[allow(clippy::print_stderr)]
     fn warn_only_lists_declared_knobs_without_a_production_reader() {
         let registry = registry().expect("knob registry");
         let repository = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../..");

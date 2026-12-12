@@ -284,9 +284,7 @@ pub fn explain_with_domains<T: serde::de::DeserializeOwned + Serialize>(
     let resolved = crate::loader::config_show(roots, sections)?;
     let allowed: &[Layer] = if host_only(registry, key) {
         AUTHORITY_LAYERS
-    } else if key.starts_with("policy.") {
-        &CANONICAL_ORDER
-    } else if domain_setting(registry, key).is_some() {
+    } else if key.starts_with("policy.") || domain_setting(registry, key).is_some() {
         &CANONICAL_ORDER
     } else if registry.knobs.contains_key(key) {
         crate::knobs::KNOB_PRECEDENCE.0

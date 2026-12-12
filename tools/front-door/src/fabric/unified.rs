@@ -19,7 +19,8 @@ use graph_wait::missing_graph_context;
 mod status;
 pub(crate) use self::status::{StateRank, graph_status_next, status_line, status_summary};
 use self::status::{
-    liveness_detail, mark_unreadable_attempt, plain, ranked_tally, row_model, whole_text,
+    append_status_warnings, liveness_detail, mark_unreadable_attempt, plain, ranked_tally,
+    row_model, whole_text,
 };
 #[cfg(test)]
 pub(crate) use graph_wait::read_status_rows;

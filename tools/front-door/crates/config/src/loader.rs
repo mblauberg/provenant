@@ -414,7 +414,7 @@ pub fn inspect_config<T: DeserializeOwned + Serialize>(
         Path::new("config.toml"),
         text.as_ref().map(String::as_bytes),
     );
-    let repository_layer = read_project_config_layer(&roots.checkout());
+    let repository_layer = read_project_config_layer(roots.checkout());
     let repository_bytes = match &repository_layer {
         Ok(Some(layer)) => Some(layer.bytes()),
         Ok(None) => None,
@@ -450,15 +450,13 @@ pub fn inspect_config<T: DeserializeOwned + Serialize>(
         Err(error) => return Err(error),
     };
     let mut findings = inspection.snapshot.warnings;
-    if repository_layer
-        .as_ref()
-        .ok()
-        .and_then(Option::as_ref)
-        .and_then(|layer| layer.get_path("knobs.lanes.read_source"))
-        .and_then(Item::as_str)
-        .as_deref()
-        == Some("checkout")
-    {
+    let repository_read_source = match &repository_layer {
+        Ok(Some(layer)) => layer
+            .get_path("knobs.lanes.read_source")
+            .and_then(toml_edit::Item::as_str),
+        _ => None,
+    };
+    if repository_read_source == Some("checkout") {
         let relative =
             provenant_core::RelativePath::parse(".provenant/config.toml").map_err(|source| {
                 ConfigError::PathEncoding {

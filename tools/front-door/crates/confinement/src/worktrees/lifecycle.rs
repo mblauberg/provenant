@@ -35,7 +35,7 @@ fn branch_behind_base_warning(
             origin: Some(format!("git base {base}")),
         })
         .next_step(provenant_records::command_result::NextStep::condition(
-            "merge the base into the branch before landing".to_owned(),
+            "merge the base into the branch before landing",
         )),
     );
     message
