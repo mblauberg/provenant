@@ -29,6 +29,28 @@ const REMOTE_WRITE: Duration = Duration::from_secs(60);
 /// Reason reported when the local retirement scope excludes a branch from GC.
 const EXCLUDED_REASON: &str = "excluded by gc retirement scope";
 
+#[cfg(test)]
+thread_local! {
+    /// Runs between the custody observation and the branch custody gate, so a
+    /// test can interleave a writer acquisition exactly where the race was.
+    static BEFORE_BRANCH_RETIREMENT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn set_before_branch_retirement(hook: impl FnOnce() + 'static) {
+    BEFORE_BRANCH_RETIREMENT.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+fn run_before_branch_retirement() {
+    #[cfg(test)]
+    BEFORE_BRANCH_RETIREMENT.with(|slot| {
+        if let Some(hook) = slot.borrow_mut().take() {
+            hook();
+        }
+    });
+}
+
 /// The policy one pass applies.
 #[derive(Clone, Copy)]
 pub(crate) struct Sweep<'a> {
@@ -1191,6 +1213,62 @@ fn remote_outcomes(
         )?;
         worktrees::validate_removal_evidence(context, tip, &evidence, &evidence_refs, cancel)
     };
+    if let Err(error) = eligible() {
+        return match update_reference_step(
+            retirement,
+            &retirement_record,
+            RetirementStepState::Refused {
+                reason: error.to_string(),
+            },
+        ) {
+            Ok(record) => vec![
+                out(ArtefactState::Retained)
+                    .with_reason(error.to_string())
+                    .with_head(tip)
+                    .with_removal(record.removal()),
+            ],
+            Err(update_error) => {
+                vec![out(ArtefactState::Failed).with_reason(update_error.to_string())]
+            }
+        };
+    }
+    // The custody check above and the remote deletion below are one step: hold
+    // each branch slot's admission gate across both, and read the lease again
+    // under it. A writer that acquired after the check is named and the branch
+    // survives; one that arrives later waits for the deletion to finish.
+    run_before_branch_retirement();
+    let custody = match worktrees::lock_branch_custody(
+        context.project_state,
+        &reference,
+        "remote branch delete",
+    ) {
+        Ok(custody) => custody,
+        Err(error) => {
+            return vec![
+                out(ArtefactState::Retained)
+                    .with_reason(format!("branch custody could not be held: {error}")),
+            ];
+        }
+    };
+    if let Some(holder) = custody.holder() {
+        warning::warn(
+            Warning::new(
+                provenant_records::warning::CUSTODY_CHANGED,
+                format!(
+                    "remote branch delete for {reference} skipped: writer {holder} acquired the branch"
+                ),
+                provenant_records::warning::detected_source(
+                    provenant_records::warning::CUSTODY_CHANGED,
+                ),
+            )
+            .subject(reference.as_str()),
+        );
+        return vec![
+            out(ArtefactState::Retained)
+                .with_reason(format!("writer {holder} acquired the branch"))
+                .with_head(tip),
+        ];
+    }
     if let Err(error) = eligible() {
         return match update_reference_step(
             retirement,
@@ -3029,6 +3107,112 @@ mod tests {
                 ));
                 Ok(())
             })?;
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    #[test]
+    // Spec: docs/specs/supervisor.md#pruning-and-gc-need-proof
+    fn a_writer_that_acquires_between_the_check_and_the_remote_delete_keeps_the_branch()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use provenant_records::custody::Scope;
+
+        let fixture = CleanupFixture::new()?;
+        fixture.with_context(|context, cancel| {
+            let ledger = RefLedger::for_context(context)?;
+            let record = record_old_ref(
+                context,
+                &ledger,
+                fixture.endpoint(),
+                "lane/old",
+                fixture.unlanded,
+                cancel,
+            )?;
+            let target = LandingTarget {
+                reference: Some(GitRefName::branch("main").unwrap()),
+                tip: fixture.landed,
+            };
+            // Interleave a writer acquisition after the caller's custody check
+            // and before the branch custody gate: the gate must see it.
+            let slot_path = context
+                .project_state
+                .current_path()?
+                .join("interleaved-writer");
+            std::fs::create_dir_all(&slot_path)?;
+            let holder: std::rc::Rc<
+                std::cell::RefCell<Option<provenant_supervisor::custody::CustodyLease>>,
+            > = Default::default();
+            let hook_holder = holder.clone();
+            set_before_branch_retirement(move || {
+                use provenant_core::Clock;
+                let slot = Directory::open_anchor(&slot_path).unwrap();
+                let clock = provenant_os::clock::SystemClock::new();
+                let scope = Scope {
+                    attempt: provenant_core::AttemptId::from_bytes([9; 16]),
+                    generation: 1,
+                };
+                let binding = provenant_supervisor::custody::WriterBinding::from_verified(
+                    &slot,
+                    &slot,
+                    "refs/heads/lane/old",
+                    GitOid::Sha1([0; 20]),
+                )
+                .unwrap();
+                let lease = provenant_supervisor::fixture::acquire_writer_with_binding(
+                    slot,
+                    scope,
+                    binding,
+                    provenant_core::WaitBudget::nonblocking(clock.mono_now()),
+                    &CancelToken::new(),
+                    &clock,
+                )
+                .unwrap();
+                *hook_holder.borrow_mut() = Some(lease);
+            });
+            let (outcomes, warnings) = provenant_records::warning::capture(|| {
+                fixture.with_retirement(context, cancel, &record, |retirement| {
+                    Ok(sweep_remote(
+                        context,
+                        &ledger,
+                        &record,
+                        Some(&target),
+                        &[],
+                        &remote_fixture_sweep(),
+                        retirement,
+                        cancel,
+                    ))
+                })
+            });
+            let outcomes = outcomes?;
+            let remote = outcomes
+                .iter()
+                .find(|outcome| outcome.artefact == Artefact::RemoteBranch)
+                .ok_or(worktrees::WorktreeError::InvalidRequest)?;
+            assert_eq!(remote.outcome, ArtefactState::Retained, "{remote:?}");
+            assert!(
+                remote.reason.as_deref().is_some_and(|reason| reason
+                    .contains(&provenant_core::AttemptId::from_bytes([9; 16]).to_string())),
+                "{remote:?}"
+            );
+            assert!(
+                warnings.iter().any(|warning| warning
+                    .message
+                    .contains(&provenant_core::AttemptId::from_bytes([9; 16]).to_string())),
+                "{warnings:?}"
+            );
+            assert_eq!(
+                remote_tip(
+                    context,
+                    "bound",
+                    fixture.remote.to_str().unwrap(),
+                    &GitRefName::branch("lane/old").unwrap()
+                )
+                .unwrap(),
+                Some(fixture.unlanded),
+                "the acquired branch survives"
+            );
+            drop(holder);
             Ok(())
         })?;
         Ok(())
