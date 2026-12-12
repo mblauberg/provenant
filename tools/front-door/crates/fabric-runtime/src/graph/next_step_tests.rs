@@ -529,12 +529,12 @@ fn transport_and_store_stops_follow_their_rows_through_the_graph() {
                 })
         });
         assert_eq!(
-            super::super::restart_continuation(&only_resume, node_id, 2),
+            super::restart_continuation(&only_resume, node_id, 2),
             Some(provenant_records::Continuation::Resume),
             "the recorded restart authorizes its immediate successor"
         );
         assert_eq!(
-            super::super::restart_continuation(&only_resume, node_id, 3),
+            super::restart_continuation(&only_resume, node_id, 3),
             None,
             "a later attempt must not inherit the stale Resume"
         );
