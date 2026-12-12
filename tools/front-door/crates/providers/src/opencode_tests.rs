@@ -1054,7 +1054,13 @@ fn read_only_search_runs_in_native_profile() -> Result<(), Box<dyn std::error::E
     let route = crate::tests::route("opencode", "fixture-model");
     let prompt = crate::Prompt::new("fixture".into());
     let mut input = crate::tests::fixture_input(&route, &plan, &prompt, &root, None);
-    input.host_var = &|name| std::env::var_os(name);
+    input.host_var = &|name| {
+        if name == provenant_core::consumer_env::SANDBOX {
+            Some("on".into())
+        } else {
+            std::env::var_os(name)
+        }
+    };
     let mut spec = prepare(
         &input,
         Access::ReadOnly,
