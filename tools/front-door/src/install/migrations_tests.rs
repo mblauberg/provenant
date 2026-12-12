@@ -1184,7 +1184,7 @@ leaf_source = "dispatch"
         std::fs::create_dir_all(&evidence)?;
         let lifetime = Directory::open_anchor(&evidence)?
             .try_lock(OsStr::new("guardian.lock"), LockMode::Exclusive)?;
-        let error = super::quiesce(&state, 0).expect_err("reader custody must drain");
+        let error = super::quiesce(&state, 0, std::time::Duration::ZERO).expect_err("reader custody must drain");
         assert!(error.to_string().contains("guardian.lock"), "{error}");
         // A reader may need to reopen after dropping custody. The unsuccessful
         // scan has released the gate so it can do that and finish.
