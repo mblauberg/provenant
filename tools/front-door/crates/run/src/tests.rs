@@ -1408,33 +1408,42 @@ fn missing_terminal_effects_names_the_observed_artifact() -> TestResult {
     let id = input.attempt_id;
     store.create(&input, &call)?;
     crate::dispatch_tests::seal_exit(&store, &exit())?;
-    let mut record = store.publish_terminal(id, 1, &publication(), &exit(), &call)?;
-    record.head = Some(provenant_core::GitOid::parse(&"a".repeat(40))?);
-    let mut receipts = record
-        .settlement_receipts
-        .clone()
-        .ok_or("settlement receipts")?;
-    receipts.git_import = EffectDisposition::Done;
-    store.db.execute(
-        "UPDATE attempts SET record=?1 WHERE id=?2",
-        rusqlite::params![db::bytes(&record)?, id.to_string()],
-    )?;
-    store.db.execute(
-        "UPDATE settlement_receipts SET record=?1 WHERE attempt=?2",
-        rusqlite::params![db::bytes(&receipts)?, id.to_string()],
-    )?;
     let attempt = store.attempt_dir(id, false)?;
     artifacts::seal(
         &attempt,
         "writer-terminal.json",
         &db::bytes(&writer::WriterTerminal {
             schema_version: 1,
-            head: provenant_core::GitOid::parse(&"b".repeat(40))?,
+            head: provenant_core::GitOid::parse(&"a".repeat(40))?,
             pushed_head: None,
             stop_work: None,
             warnings: Vec::new(),
         })?,
         RECORD_LIMIT,
+    )?;
+    let old = store.record(id, &call)?;
+    artifacts::seal(
+        &attempt,
+        "terminal-effects.json",
+        &db::bytes(&crate::store::TerminalEffects {
+            schema_version: 1,
+            scope: RunStore::scope(&old),
+            effects: vec![(SettlementEffect::GitImport, EffectDisposition::Done)],
+        })?,
+        RECORD_LIMIT,
+    )?;
+    let record = store.publish_terminal(id, 1, &publication(), &exit(), &call)?;
+    let attempt_path = attempt.current_path()?;
+    std::fs::remove_file(attempt_path.join("terminal-effects.json"))?;
+    std::fs::write(
+        attempt_path.join("writer-terminal.json"),
+        db::bytes(&writer::WriterTerminal {
+            schema_version: 1,
+            head: provenant_core::GitOid::parse(&"b".repeat(40))?,
+            pushed_head: None,
+            stop_work: None,
+            warnings: Vec::new(),
+        })?,
     )?;
     let message = store.record_observed(id, &call).unwrap_err().to_string();
     assert!(message.contains("terminal-effects.json"), "{message}");
