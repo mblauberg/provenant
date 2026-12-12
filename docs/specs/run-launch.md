@@ -32,7 +32,13 @@ observed liveness.
 
 Nested sharing is authorised by the owning guardian's host-sealed worktree incarnation and a
 kernel-observed caller relationship. A nested writer may share that exact checkout; independent
-work provisions its own. Admission pins the shared checkout's directory identity, rechecked at
+work provisions its own. A read-only parent holds no sealed writer checkout, so it may still
+launch a writer that provisions a new checkout from the graph's integration branch and base; a
+writer that names an existing checkout without that authority is refused. A writer-parent
+refusal names its failing check (`identity_invalid`, `inspection_failed`, `incarnation_changed`,
+`no_parent_authority`, `not_owner_worktree`, `parent_path_differs`, `provision_flag` or
+`writer_resolve`) and the supported next step.
+Admission pins the shared checkout's directory identity, rechecked at
 dispatch and after acquiring occupancy, so a removed and recreated path cannot inherit the grant.
 Nested provisioning records its creating graph and node in the checkout's private Git directory,
 and recovery never reclaims a checkout without that receipt. Shared launches observe the live
