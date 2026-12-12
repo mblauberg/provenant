@@ -572,7 +572,7 @@ grants = ["postgres"]
                         provenant_records::warning::detected_source(MIGRATION_STEP_FAILED),
                     )
                     .subject("fixture")
-                    .repair("retry"),
+                    .next_step(provenant_records::command_result::NextStep::condition("retry")),
                 );
             }
             Ok(report)

@@ -1478,10 +1478,10 @@ fn warn_mirror(
             projection.source.clone(),
         )
         .setting(setting_ref(projection))
-        .repair(format!(
+        .next_step(provenant_records::command_result::NextStep::condition(format!(
             "rerun this read after a writer commits to {}",
             snapshot.project_id
-        )),
+        ))),
     );
 }
 

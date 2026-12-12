@@ -393,6 +393,38 @@ fn port_config_unknown_root_and_nested_keys_warn_with_their_layer_source() {
 }
 
 #[test]
+fn repository_ports_file_declares_no_unknown_keys() {
+    // #4201: the repository ports file carries `verify.format` and the
+    // declared `generated` port; neither may warn as an unknown key.
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let repo = manifest.ancestors().nth(4).unwrap();
+    let host = tempfile::tempdir().unwrap();
+    let mut warnings = Vec::new();
+    let table = PortTable::read_for_inspection_with(Some(repo), host.path(), |_, warning| {
+        warnings.push((warning.source.clone(), warning.key.clone()))
+    })
+    .unwrap();
+    let unknown: Vec<_> = warnings
+        .iter()
+        .filter(|(_, key)| !key.starts_with("verify.tiers"))
+        .collect();
+    assert!(unknown.is_empty(), "unknown keys in repository ports: {unknown:?}");
+    let names: Vec<&str> = table
+        .generated
+        .entries
+        .iter()
+        .map(|entry| entry.name.as_str())
+        .collect();
+    assert_eq!(names, ["swift-fixtures", "insta-snapshots", "reference"]);
+    match &table.verify.format {
+        Some(VerifyFormat::Command(command)) => {
+            assert_eq!(command.argv, ["cargo", "fmt"]);
+        }
+        other => panic!("repository verify.format must declare cargo fmt, got {other:?}"),
+    }
+}
+
+#[test]
 fn partial_overlay_deep_merges_fields_and_keeps_lower_sources() {
     let temp = tempfile::tempdir().unwrap();
     let host = temp.path().join("host");

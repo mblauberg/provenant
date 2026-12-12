@@ -698,9 +698,9 @@ impl BriefPreamble {
                      provenant_records::warning::detected_source(PORT_STATIC_CHECK_INVALID))
                     .subject(subject.clone())
                     .source(source.clone())
-                    .repair(format!(
+                    .next_step(provenant_records::command_result::NextStep::condition(format!(
                         "give {subject} a non-empty argv, a relative cwd and a positive timeout_seconds, or remove it"
-                    )),
+                    ))),
                 );
             }
         }

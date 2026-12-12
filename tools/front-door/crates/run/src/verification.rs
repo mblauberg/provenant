@@ -150,11 +150,11 @@ fn brief_override_warning(brief: VerificationScope, knob: VerificationScope, lay
             layer,
             origin: format!("{}#{KNOB}", layer.as_str()),
         })
-        .repair(format!(
+        .next_step(provenant_records::command_result::NextStep::condition(format!(
             "remove the brief line to use {KNOB}={} from {}",
             knob.as_str(),
             layer.as_str()
-        )),
+        ))),
     );
 }
 

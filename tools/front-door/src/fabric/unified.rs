@@ -86,7 +86,7 @@ pub(crate) fn superseded_notice(
             format!("graph `{name}` was superseded by `{newest}` (different input); reading the older graph"),
          provenant_records::warning::detected_source(provenant_records::warning::NAME_ALIAS_USED))
         .subject(name)
-        .repair(format!("provenant {verb} {newest}")),
+        .next_step(provenant_records::command_result::NextStep::from_command(&format!("provenant {verb} {newest}"), "")),
     );
     provenant_records::command_result::NextStep::from_args(
         &["provenant", verb, newest],
@@ -1701,32 +1701,11 @@ pub(crate) fn command_fail(
         .downcast_ref::<FacadeError>()
         .is_some_and(|error| matches!(error, FacadeError::Timeout))
     {
-        return crate::fail(
-            name,
-            provenant_records::Outcome::Timeout,
-            "TIMEOUT",
-            "the invocation deadline expired while reading graph state",
-            "retry with a longer --timeout",
-            globals,
-        );
+        return crate::fail(name, provenant_records::Outcome::Timeout, "TIMEOUT", "the invocation deadline expired while reading graph state", provenant_records::command_result::NextStep::condition("retry with a longer --timeout"), globals);
     }
     match command_target_fault(error, None) {
-        Some((outcome, code, message)) => crate::fail(
-            name,
-            outcome,
-            code,
-            &message,
-            "use a valid, unambiguous target in the owning project and rerun the command",
-            globals,
-        ),
-        None => crate::fail(
-            name,
-            provenant_records::Outcome::Error,
-            "graph_target",
-            &error.to_string(),
-            "check the reported graph read error and rerun the command",
-            globals,
-        ),
+        Some((outcome, code, message)) => crate::fail(name, outcome, code, &message, provenant_records::command_result::NextStep::condition("use a valid, unambiguous target in the owning project and rerun the command"), globals),
+        None => crate::fail(name, provenant_records::Outcome::Error, "graph_target", &error.to_string(), provenant_records::command_result::NextStep::condition("check the reported graph read error and rerun the command"), globals),
     }
 }
 
@@ -2389,9 +2368,9 @@ fn settled_steer_result(
                  provenant_records::warning::detected_source(provenant_records::warning::STEER_TARGET_SETTLED))
                 .subject(target.clone())
                 .source(source)
-                .repair(format!(
+                .next_step(provenant_records::command_result::NextStep::condition(format!(
                     "set lanes.steer_settled=queue or run `provenant retry {follow_up} --brief-file FILE`"
-                )),
+                ))),
             );
             Ok(SteerResult::SettledWarned(serde_json::json!({
                 "queued": false,
@@ -2856,38 +2835,10 @@ pub(crate) fn unified_graph_steer(
             "steering ignored; the target has settled\n",
             false,
         ),
-        Ok(SteerResult::Refused(message)) => crate::fail(
-            "steer",
-            provenant_records::Outcome::Refused,
-            "steer_target_refused",
-            message,
-            "amend the brief and retry with `provenant steer <target> --brief-file FILE`",
-            globals,
-        ),
-        Ok(SteerResult::NoTurn) => crate::fail(
-            "steer",
-            provenant_records::Outcome::Refused,
-            "steer_no_turn",
-            "the attempt has no graph continuation turn for steering",
-            "start a new graph round with the instruction in its brief",
-            globals,
-        ),
-        Ok(SteerResult::SessionUnavailable(message)) => crate::fail(
-            "steer",
-            provenant_records::Outcome::Refused,
-            "steer_session_unavailable",
-            &message,
-            "start a new round on the same worktree with `provenant run implement --worktree WORKTREE --brief-file FILE`",
-            globals,
-        ),
-        Ok(SteerResult::CompleteRefused { message, repair }) => crate::fail(
-            "steer",
-            provenant_records::Outcome::Refused,
-            "steer_graph_complete",
-            &message,
-            &repair,
-            globals,
-        ),
+        Ok(SteerResult::Refused(message)) => crate::fail("steer", provenant_records::Outcome::Refused, "steer_target_refused", message, provenant_records::command_result::NextStep::condition("amend the brief and retry with `provenant steer <target> --brief-file FILE`"), globals),
+        Ok(SteerResult::NoTurn) => crate::fail("steer", provenant_records::Outcome::Refused, "steer_no_turn", "the attempt has no graph continuation turn for steering", provenant_records::command_result::NextStep::condition("start a new graph round with the instruction in its brief"), globals),
+        Ok(SteerResult::SessionUnavailable(message)) => crate::fail("steer", provenant_records::Outcome::Refused, "steer_session_unavailable", &message, provenant_records::command_result::NextStep::condition("start a new round on the same worktree with `provenant run implement --worktree WORKTREE --brief-file FILE`"), globals),
+        Ok(SteerResult::CompleteRefused { message, repair }) => crate::fail("steer", provenant_records::Outcome::Refused, "steer_graph_complete", &message, provenant_records::command_result::NextStep::condition(&repair), globals),
         Ok(SteerResult::Unsupported(receipt)) => {
             let error = provenant_cli::steer::unsupported_control_error(&receipt);
             let human = error.message.clone();
@@ -3151,7 +3102,7 @@ fn collect_graph_listing(
                     "stranded work was only partly surveyed within this command's allowance",
                     provenant_records::warning::detected_source(STRANDED_WORK_PARTIAL),
                 )
-                .repair("provenant worktree list"),
+                .next_step(provenant_records::command_result::NextStep::from_command("provenant worktree list", "")),
             );
         }
         let budget = invocation_wait_budget(&factory.clock, deadline, 55)?;
@@ -4597,12 +4548,7 @@ fn output_fail(
     message: &str,
 ) -> provenant_cli::run::Reply {
     let mut result = provenant_records::CommandResult::new("output", outcome, json!({}));
-    result.error = Some(provenant_records::CommandError::new(
-        code,
-        message,
-        None,
-        "use a valid, unambiguous target and rerun `provenant output`",
-    ));
+    result.error = Some(provenant_records::CommandError::new(code, message, None, vec![provenant_records::command_result::NextStep::condition("use a valid, unambiguous target and rerun `provenant output`")]));
     provenant_cli::run::Reply {
         result,
         human: String::new(),

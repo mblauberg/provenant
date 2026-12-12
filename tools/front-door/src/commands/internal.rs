@@ -86,14 +86,7 @@ fn run(inv: &Call) -> Result<Outcome, CommandError> {
             })();
             match result {
                 Ok(()) => 0,
-                Err(error) => crate::fail(
-                    inv.leaf,
-                    Outcome::Error,
-                    "SETTLEMENT",
-                    &error,
-                    "rerun `provenant reconcile` to finish settlement",
-                    globals,
-                ),
+                Err(error) => crate::fail(inv.leaf, Outcome::Error, "SETTLEMENT", &error, provenant_records::command_result::NextStep::condition("rerun `provenant reconcile` to finish settlement"), globals),
             }
         }
         Command::Internal(provenant_cli::Internal::LaneCleanup { request }) => {
@@ -103,14 +96,7 @@ fn run(inv: &Call) -> Result<Outcome, CommandError> {
                 crate::gc_support::state_volume_free_bytes,
             ) {
                 Ok(()) => 0,
-                Err(error) => crate::fail(
-                    inv.leaf,
-                    Outcome::Error,
-                    "LANE_CLEANUP",
-                    &error.to_string(),
-                    "rerun lane cleanup after the writer releases custody",
-                    globals,
-                ),
+                Err(error) => crate::fail(inv.leaf, Outcome::Error, "LANE_CLEANUP", &error.to_string(), provenant_records::command_result::NextStep::condition("rerun lane cleanup after the writer releases custody"), globals),
             }
         }
         Command::Internal(provenant_cli::Internal::TickGc) => {
@@ -145,23 +131,9 @@ fn run(inv: &Call) -> Result<Outcome, CommandError> {
                     &resolved.project,
                 ) {
                     Ok(()) => 0,
-                    Err(error) => crate::fail(
-                        inv.leaf,
-                        Outcome::Error,
-                        "PROVIDER_UPDATE",
-                        &error,
-                        "rerun `provenant tick` after the reported cause is resolved",
-                        globals,
-                    ),
+                    Err(error) => crate::fail(inv.leaf, Outcome::Error, "PROVIDER_UPDATE", &error, provenant_records::command_result::NextStep::condition("rerun `provenant tick` after the reported cause is resolved"), globals),
                 },
-                Err(error) => crate::fail(
-                    inv.leaf,
-                    Outcome::Error,
-                    "ROOT",
-                    &error.to_string(),
-                    crate::REPAIR_ROOT,
-                    globals,
-                ),
+                Err(error) => crate::fail(inv.leaf, Outcome::Error, "ROOT", &error.to_string(), provenant_records::command_result::NextStep::condition(crate::REPAIR_ROOT), globals),
             }
         }
         _ => return crate::commands::mismatched(),

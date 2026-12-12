@@ -93,7 +93,6 @@
       "domains.review.accept_below",
       "domains.review.evidence_retries",
       "domains.review.lens_retry",
-      "domains.review.acceptance",
       "routing.pin",
       "domains.cli.timeouts.status",
       "domains.cli.timeouts.output",
@@ -1574,40 +1573,38 @@
       "type": "enum",
       "values": ["delta", "full"],
       "default": "delta",
-      "status": "declared",
+      "status": "wired",
+      "reader": "tools/front-door/crates/cli/src/fabric/context.rs, tools/front-door/crates/fabric-runtime/src/graph/schedule.rs",
       "effect": "Review later rounds against the changed head and unresolved findings, or the full head."
     },
     "domains.review.adjudicator_route": {
       "type": "string",
       "default": "principal",
-      "status": "declared",
+      "status": "wired",
+      "reader": "tools/front-door/crates/cli/src/fabric/context.rs, tools/front-door/crates/fabric-runtime/src/graph/schedule.rs",
       "effect": "Route used for one adjudication lane when reviewers split on the same head."
     },
     "domains.review.accept_below": {
       "type": "enum",
       "values": ["off", "nit", "low", "medium", "high", "blocking"],
       "default": "high",
-      "status": "declared",
+      "status": "wired",
+      "reader": "tools/front-door/crates/cli/src/fabric/context.rs, tools/front-door/crates/fabric-runtime/src/graph/transitions.rs",
       "effect": "Exclusive severity ceiling for open findings after exact-head CI and review requirements pass; off accepts no open finding."
     },
     "domains.review.evidence_retries": {
       "type": "int",
       "default": 2,
-      "status": "declared",
+      "status": "wired",
+      "reader": "tools/front-door/crates/cli/src/fabric/context.rs, tools/front-door/crates/fabric-runtime/src/graph/schedule.rs",
       "effect": "Retries for missing or malformed review evidence on the same route and head."
     },
     "domains.review.lens_retry": {
       "type": "int",
       "default": 1,
-      "status": "declared",
+      "status": "wired",
+      "reader": "tools/front-door/crates/cli/src/fabric/context.rs, tools/front-door/crates/fabric-runtime/src/graph/schedule.rs",
       "effect": "Retries for an unavailable review lens on a later eligible route."
-    },
-    "domains.review.acceptance": {
-      "type": "enum",
-      "values": ["review", "ci"],
-      "default": "review",
-      "status": "declared",
-      "effect": "Evidence required for delivery acceptance."
     },
     "routing.pin": {
       "type": "enum",

@@ -351,7 +351,7 @@ fn report_warnings(roots: &Roots) {
                 ),
             )
             .subject(warning.path.display().to_string())
-            .repair("choose a state root outside the advisory location or pass --state-dir PATH")
+            .next_step(provenant_records::command_result::NextStep::condition("choose a state root outside the advisory location or pass --state-dir PATH"))
             .once_per_change(),
         );
     }

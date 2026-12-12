@@ -1217,12 +1217,7 @@ fn mixed_releases_refuse_before_dispatch_and_project_transient() {
         assert_eq!(error.code(), PEER_UPGRADE_PENDING);
         assert_eq!(peer.1.load(Ordering::SeqCst), 1);
         let projected = facade::FacadeError::from(&error);
-        let command_error = provenant_records::CommandError::new(
-            projected.code(),
-            projected.to_string(),
-            None,
-            projected.diagnostic().next.unwrap(),
-        );
+        let command_error = provenant_records::CommandError::new(projected.code(), projected.to_string(), None, vec![provenant_records::command_result::NextStep::condition(projected.diagnostic().next.unwrap())]);
         assert!(matches!(
             command_error.class,
             provenant_records::command_result::ErrorClass::Transient { .. }

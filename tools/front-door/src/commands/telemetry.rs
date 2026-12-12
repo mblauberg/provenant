@@ -127,12 +127,7 @@ fn run(inv: &Call) -> Result<Outcome, CommandError> {
                         }
                         Err(message) => {
                             reply.result.status = Outcome::Invalid;
-                            reply.result.error = Some(provenant_records::CommandError::new(
-                                "EXPERIMENT_REPORT",
-                                message,
-                                None,
-                                "use a non-empty experiment id without ':' and rerun `provenant telemetry experiments show`",
-                            ));
+                            reply.result.error = Some(provenant_records::CommandError::new("EXPERIMENT_REPORT", message, None, vec![provenant_records::command_result::NextStep::condition("use a non-empty experiment id without ':' and rerun `provenant telemetry experiments show`")]));
                         }
                     }
                 }

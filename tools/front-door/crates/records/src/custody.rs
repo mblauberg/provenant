@@ -331,14 +331,9 @@ pub fn admit_writer(
     let refusal = || {
         let holder = observation.lease.holder;
         let holder_text = holder.to_string();
-        CommandError::new(
-            WORKTREE_SHARING_REFUSED,
-            format!(
+        CommandError::new(WORKTREE_SHARING_REFUSED, format!(
                 "{WORKTREE_SHARING_REFUSED}: {tree} is held by live attempt {holder}; wait for the holder or launch with --destination new"
-            ),
-            Some(&holder_text),
-            format!("provenant wait {holder}"),
-        )
+            ), Some(&holder_text), vec![crate::command_result::NextStep::from_command(&format!("provenant wait {holder}"), "")])
         .with_class(ErrorClass::Configured)
         .with_setting(setting.clone())
     };
@@ -397,16 +392,11 @@ pub fn guard_destructive(
         let holder = holder
             .map(|attempt| attempt.to_string())
             .unwrap_or_default();
-        Err(crate::command_result::CommandError::new(
-            "DESTROYS_LIVE_WORK",
-            format!("{op} on {subject} would destroy work held by a live lane"),
-            Some(&holder),
-            if holder.is_empty() {
+        Err(crate::command_result::CommandError::new("DESTROYS_LIVE_WORK", format!("{op} on {subject} would destroy work held by a live lane"), Some(&holder), vec![crate::command_result::NextStep::condition(if holder.is_empty() {
                 "identify and wait for the holder".to_owned()
             } else {
                 format!("provenant wait {holder}")
-            },
-        )
+            })])
         .with_class(crate::command_result::ErrorClass::Boundary(
             crate::policy::Boundary::OtherWork,
         )))

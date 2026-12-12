@@ -114,12 +114,7 @@ fn fake_wake_handover_and_error_render_share_the_contract() -> Result<(), Box<dy
         },
     )
     .setting(setting.clone());
-    let error = CommandError::new(
-        "WORKTREE_SHARING_REFUSED",
-        "Worktree is held",
-        None,
-        "provenant wait lane-1",
-    )
+    let error = CommandError::new("WORKTREE_SHARING_REFUSED", "Worktree is held", None, vec![provenant_records::command_result::NextStep::from_command("provenant wait lane-1", "")])
     .with_class(ErrorClass::Configured)
     .with_setting(setting);
     let mut result = CommandResult::new("run", Outcome::Error, ());

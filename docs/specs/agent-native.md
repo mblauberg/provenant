@@ -200,8 +200,10 @@ pub struct CommandError { pub code, pub message, pub cause: Option<String>, pub 
 ```
 
 - **`repair` is deleted** from both `CommandError` and `Warning`, and `next` replaces it.
-  - The signature of `CommandError::new(code, message, cause, repair)` is kept, so the 49 call sites do not change. Its `repair` string becomes `NextStep::from_text`: argv when it parses as a `provenant …` command, otherwise a condition.
-  - `Warning::repair()` stays as a builder that pushes to `next`.
+  - `CommandError::new(code, message, cause, next)` takes only typed `Vec<NextStep>`: a `provenant …` command is built with `NextStep::from_args`/`from_command`, any other repair is `NextStep::condition(text)`. There is no string-to-step parsing (`NextStep::from_text` is deleted); every caller names the form it means.
+  - `Warning::next_step(step)` is the builder that pushes one typed step to `next`; there is no `Warning::repair(string)`.
+  - The ci-patch command has no second error type: its failures are `CommandError` values built by the module's `patch_operation`/`patch_configured` helpers.
+  - One forge-quota code exists, `FORGE_QUOTA_EXHAUSTED`, classed `Transient{retry_at}` on every path (review subject, CI observer, run-service projection, peer retry).
 - **`CommandResult.next`** is the one list rendered. On error it holds `error.next` followed by the command's own distinct steps; an identical step appears once.
 - **Builders.** `CommandError::with_subject`, `with_setting` and `with_class` are added. `class` defaults to `Operation`.
 - **Tests.** A catalogue test requires `setting` for every `Configured` error and every `none`-row warning, and requires a non-empty `next` on every error.
@@ -608,7 +610,7 @@ shape = "single|panel"; lenses = [{ lens = "NAME", route = "ROLE|TIER" }]; disti
 | `[policy]` | P1 key |
 |---|---|
 | `accept_below` | `domains.review.accept_below` |
-| `acceptance` | `domains.review.acceptance` (`review|ci`) |
+| `acceptance` | `[policy].acceptance` (`review|ci`, template-local; no knob) |
 | `generated_patch` | `domains.ci.generated_patch` |
 | `conflict_strategy` | `domains.fabric.queue.conflict_strategy` |
 | `rerun_cancelled` | `domains.fabric.queue.rerun_cancelled` |
@@ -785,8 +787,8 @@ on = { merged = "done", moved = "conflict", not_authorised = "park:authority" }
 ```
 
 Two defaults close known gaps in the template:
-- `review_shape = "off"` together with `acceptance = "review"` is a compile error that names `review`, its `on_skip` and `domains.review.acceptance`.
-- `format` with no `format` port runs `clean` and warns `HYGIENE_NO_FORMATTER`. Provenant's own `config/ports.json` gains `format: {argv: ["cargo", "fmt"], cwd: "tools/front-door"}`.
+- `review_shape = "off"` together with `acceptance = "review"` is a compile error that names `review`, its `on_skip` and `[policy].acceptance`.
+- `format` with no `format` port runs `clean` and warns `HYGIENE_NO_FORMATTER`. Provenant's own `config/ports.json` declares the formatter once, as `verify.format: {argv: ["cargo", "fmt"], cwd: "."}` (the verify workspace joins the cwd).
 
 `deliver.batch`:
 ```toml

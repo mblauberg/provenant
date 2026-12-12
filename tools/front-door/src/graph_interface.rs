@@ -546,15 +546,10 @@ fn invoke(
             let repair = projection.next.clone().unwrap_or_else(|| {
                 "correct the reported graph input, then rerun the graph command".to_owned()
             });
-            let mut error = provenant_records::CommandError::new(
-                projection.code.clone(),
-                projection
+            let mut error = provenant_records::CommandError::new(projection.code.clone(), projection
                     .detail
                     .clone()
-                    .unwrap_or_else(|| "graph input could not be processed".into()),
-                None,
-                &repair,
-            );
+                    .unwrap_or_else(|| "graph input could not be processed".into()), None, vec![provenant_records::command_result::NextStep::condition(&repair)]);
             error.set_diagnostic(Some(projection.as_ref().into()));
             result.error = Some(error);
             return crate::emit(&result, globals, "", false);
@@ -701,28 +696,18 @@ fn invoke(
                     .as_array()
                     .and_then(|rows| rows.iter().find(|row| row["status"] == "refused"))
             {
-                result.error = Some(provenant_records::CommandError::new(
-                    refusal["code"].as_str().unwrap_or("preparation_refused"),
-                    refusal["reason"]
+                result.error = Some(provenant_records::CommandError::new(refusal["code"].as_str().unwrap_or("preparation_refused"), refusal["reason"]
                         .as_str()
-                        .unwrap_or("source admission refused"),
-                    None,
-                    "correct the reported source admission refusal and rerun `provenant run`",
-                ));
+                        .unwrap_or("source admission refused"), None, vec![provenant_records::command_result::NextStep::condition("correct the reported source admission refusal and rerun `provenant run`")]));
             }
             if command == "run"
                 && !replayed
                 && let Some(node) = launch_error_node(&result.data, result.status)
             {
-                result.error = Some(provenant_records::CommandError::new(
-                    node["advance_owner_code"]
+                result.error = Some(provenant_records::CommandError::new(node["advance_owner_code"]
                         .as_str()
                         .or_else(|| node["advance_code"].as_str())
-                        .unwrap_or("launch_failed"),
-                    node["advance_note"].as_str().unwrap_or("launch failed"),
-                    None,
-                    "correct the reported launch failure and rerun `provenant run`",
-                ));
+                        .unwrap_or("launch_failed"), node["advance_note"].as_str().unwrap_or("launch failed"), None, vec![provenant_records::command_result::NextStep::condition("correct the reported launch failure and rerun `provenant run`")]));
             }
             let summary = if command == "templates" {
                 templates_summary(&result.data, input.get("name").and_then(Value::as_str))
@@ -771,15 +756,10 @@ fn invoke(
             let cause = facade
                 .and_then(|error| error.cause())
                 .map_or_else(|| error.to_string(), str::to_owned);
-            let mut error = provenant_records::CommandError::new(
-                projection.code.as_str(),
-                projection
+            let mut error = provenant_records::CommandError::new(projection.code.as_str(), projection
                     .detail
                     .clone()
-                    .unwrap_or_else(|| "graph input could not be processed".into()),
-                Some(cause.as_str()),
-                &repair,
-            );
+                    .unwrap_or_else(|| "graph input could not be processed".into()), Some(cause.as_str()), vec![provenant_records::command_result::NextStep::condition(&repair)]);
             error.set_diagnostic(Some((&projection).into()));
             result.error = Some(error);
             crate::emit(&result, globals, "", false)
@@ -1092,15 +1072,10 @@ fn smoke_lifecycle(
                 if settings.unverified == provenant_cli::smoke::Unverified::Fail {
                     let mut result =
                         CommandResult::new("run", Outcome::Failed, serde_json::Value::Null);
-                    result.error = Some(provenant_records::CommandError::new(
-                        cause.code().0,
-                        format!(
+                    result.error = Some(provenant_records::CommandError::new(cause.code().0, format!(
                             "{text}\nsource: {}",
                             origin.describe(provenant_cli::smoke::UNVERIFIED_KEY)
-                        ),
-                        None,
-                        cause.remedy(),
-                    ));
+                        ), None, vec![provenant_records::command_result::NextStep::condition(cause.remedy())]));
                     return crate::emit(&result, globals, "", false);
                 }
                 crate::emit(
@@ -1113,23 +1088,13 @@ fn smoke_lifecycle(
             crate::smoke::SmokeVerdict::Failed { .. } => {
                 let mut result =
                     CommandResult::new("run", Outcome::Failed, serde_json::Value::Null);
-                result.error = Some(provenant_records::CommandError::new(
-                    "SMOKE_FAILED",
-                    outcome.text(),
-                    None,
-                    "inspect the reported smoke failure, then rerun `provenant run smoke`",
-                ));
+                result.error = Some(provenant_records::CommandError::new("SMOKE_FAILED", outcome.text(), None, vec![provenant_records::command_result::NextStep::condition("inspect the reported smoke failure, then rerun `provenant run smoke`")]));
                 crate::emit(&result, globals, "", false)
             }
         },
         Err(error) => {
             let mut result = CommandResult::new("run", Outcome::Failed, serde_json::Value::Null);
-            result.error = Some(provenant_records::CommandError::new(
-                "SMOKE_FAILED",
-                &error,
-                None,
-                "inspect the reported smoke failure, then rerun `provenant run smoke`",
-            ));
+            result.error = Some(provenant_records::CommandError::new("SMOKE_FAILED", &error, None, vec![provenant_records::command_result::NextStep::condition("inspect the reported smoke failure, then rerun `provenant run smoke`")]));
             crate::emit(&result, globals, "", false)
         }
     }
@@ -1137,12 +1102,7 @@ fn smoke_lifecycle(
 
 fn cli_input_error_emit(command: &str, detail: &str, globals: &Globals) -> u8 {
     let mut result = CommandResult::new(command, Outcome::Invalid, serde_json::Value::Null);
-    result.error = Some(provenant_records::CommandError::new(
-        "INVALID",
-        detail,
-        None,
-        "resolve the reported input error and retry",
-    ));
+    result.error = Some(provenant_records::CommandError::new("INVALID", detail, None, vec![provenant_records::command_result::NextStep::condition("resolve the reported input error and retry")]));
     crate::emit(&result, globals, "", false)
 }
 

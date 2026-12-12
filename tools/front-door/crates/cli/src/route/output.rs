@@ -391,7 +391,7 @@ pub fn run(
                     };
                     next.to_owned()
                 });
-            let mut command_error = CommandError::new(code, error.to_string(), None, repair);
+            let mut command_error = CommandError::new(code, error.to_string(), None, vec![provenant_records::command_result::NextStep::condition(repair)]);
             command_error.set_diagnostic(diagnostic);
             result.error = Some(command_error);
             result

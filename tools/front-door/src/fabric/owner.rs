@@ -778,7 +778,7 @@ impl BoundGraphOwner<'_> {
                         provenant_records::warning::REFUSAL_NOTICE_UNDELIVERED,
                     ),
                 )
-                .repair("run `provenant reconcile`"),
+                .next_step(provenant_records::command_result::NextStep::condition("run `provenant reconcile`")),
             );
         }
     }

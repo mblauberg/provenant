@@ -129,7 +129,7 @@ impl SettingExplanation {
                     layer: candidate.layer,
                     origin: candidate.origin.clone(),
                 })
-                .repair(format!("set {key} from a layer this family declares")),
+                .next_step(provenant_records::command_result::NextStep::condition(format!("set {key} from a layer this family declares"))),
             );
         }
         Self {

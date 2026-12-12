@@ -166,7 +166,7 @@ pub fn read(state: &Path, project: &str, dispatch: &BTreeMap<String, Strength>) 
                 provenant_records::warning::detected_source(CONFIG_UNAVAILABLE),
             )
             .subject("policy settings")
-            .repair("correct the host policy configuration")
+            .next_step(provenant_records::command_result::NextStep::condition("correct the host policy configuration"))
             .once_per_change(),
         );
     })

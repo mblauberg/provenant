@@ -615,7 +615,7 @@ pub fn run(
                 },
             );
             let mut result = CommandResult::new(&command, status, Value::Null);
-            let mut command_error = CommandError::new(code, message, None, repair);
+            let mut command_error = CommandError::new(code, message, None, vec![provenant_records::command_result::NextStep::condition(repair)]);
             command_error.set_diagnostic(diagnostic);
             result.error = Some(command_error);
             result

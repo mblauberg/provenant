@@ -196,14 +196,7 @@ pub(crate) fn route(params: RouteParams<'_>) -> u8 {
 
     loop {
         if cancel.is_cancelled() {
-            let status = crate::fail(
-                "events",
-                Outcome::Cancelled,
-                "CANCELLED",
-                "event delivery was cancelled",
-                "rerun `provenant events` to resume from the consumer cursor",
-                globals,
-            );
+            let status = crate::fail("events", Outcome::Cancelled, "CANCELLED", "event delivery was cancelled", provenant_records::command_result::NextStep::condition("rerun `provenant events` to resume from the consumer cursor"), globals);
             return worst_exit.max(status);
         }
 
@@ -454,14 +447,7 @@ pub(crate) fn route(params: RouteParams<'_>) -> u8 {
                 ) {
                     Ok(()) => {}
                     Err(error) => {
-                        let status = crate::fail(
-                            "events",
-                            Outcome::Error,
-                            "EVENTS_ACK",
-                            &error,
-                            "rerun `provenant events --consumer NAME` to redeliver this page",
-                            globals,
-                        );
+                        let status = crate::fail("events", Outcome::Error, "EVENTS_ACK", &error, provenant_records::command_result::NextStep::condition("rerun `provenant events --consumer NAME` to redeliver this page"), globals);
                         return worst_exit.max(status);
                     }
                 }
@@ -481,14 +467,7 @@ pub(crate) fn route(params: RouteParams<'_>) -> u8 {
             && !has_failure
             && let Err(error) = wait_for_next(clock, budget, cancel)
         {
-            let status = crate::fail(
-                "events",
-                Outcome::Error,
-                "EVENTS_WAIT",
-                &error,
-                "check the monotonic clock and try again",
-                globals,
-            );
+            let status = crate::fail("events", Outcome::Error, "EVENTS_WAIT", &error, provenant_records::command_result::NextStep::condition("check the monotonic clock and try again"), globals);
             return worst_exit.max(status);
         }
     }

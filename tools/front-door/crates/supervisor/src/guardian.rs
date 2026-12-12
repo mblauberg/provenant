@@ -2812,10 +2812,10 @@ impl Driver<'_> {
                             ),
                         )
                         .subject(format!("attempt {}", self.reservation.scope.attempt))
-                        .repair(format!(
+                        .next_step(provenant_records::command_result::NextStep::condition(format!(
                             "Run `provenant reconcile {}` to record the failure by hand.",
                             self.reservation.scope.attempt
-                        )),
+                        ))),
                     );
                 }
                 return false;
@@ -2844,10 +2844,10 @@ impl Driver<'_> {
                     provenant_records::warning::detected_source(TERMINAL_PUBLICATION_INCOMPLETE),
                 )
                 .subject(format!("attempt {}", self.reservation.scope.attempt))
-                .repair(format!(
+                .next_step(provenant_records::command_result::NextStep::condition(format!(
                     "Run `provenant reconcile {}` to settle the retained reservation.",
                     self.reservation.scope.attempt
-                )),
+                ))),
             );
         }
         Ok(())

@@ -9,12 +9,7 @@ use provenant_records::{CommandError, CommandResult, Outcome};
 fn a_refusal_renders_its_repair_and_never_a_help_fallback() -> Result {
     let repair = "run `provenant check config --json` and correct the accounts configuration";
     let mut result = CommandResult::new("quota show", Outcome::Error, ());
-    result.error = Some(CommandError::new(
-        "QUOTA_CONFIG",
-        "invalid quota accounts configuration",
-        None,
-        repair,
-    ));
+    result.error = Some(CommandError::new("QUOTA_CONFIG", "invalid quota accounts configuration", None, vec![provenant_records::command_result::NextStep::condition(repair)]));
     let next = result
         .error
         .as_ref()

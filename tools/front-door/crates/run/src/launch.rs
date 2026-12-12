@@ -143,12 +143,7 @@ fn cas_mismatch(stderr: &str) -> bool {
 }
 
 fn retry_error(retries: u32, detail: &str) -> CommandError {
-    CommandError::new(
-        "INDEX_LOCK_RETRY_EXHAUSTED",
-        format!("commit could not complete after {retries} index-lock/compare-and-swap retries"),
-        Some(detail),
-        "provenant wait the holder, then retry the launch",
-    )
+    CommandError::new("INDEX_LOCK_RETRY_EXHAUSTED", format!("commit could not complete after {retries} index-lock/compare-and-swap retries"), Some(detail), vec![provenant_records::command_result::NextStep::from_command("provenant wait the holder, then retry the launch", "")])
     .with_class(ErrorClass::Transient { retry_at: None })
 }
 
@@ -182,25 +177,10 @@ pub fn commit_own_paths(
     };
     let to_error = |error: CommitOwnError| -> CommandError {
         match error {
-            CommitOwnError::GitUnavailable => CommandError::new(
-                "GIT_UNAVAILABLE",
-                "git executable unavailable",
-                None,
-                "install git, then retry the launch",
-            ),
-            CommitOwnError::TimedOut { operation } => CommandError::new(
-                "COMMIT_TIMEOUT",
-                format!("git {operation} timed out"),
-                None,
-                "retry with a longer --timeout",
-            )
+            CommitOwnError::GitUnavailable => CommandError::new("GIT_UNAVAILABLE", "git executable unavailable", None, vec![provenant_records::command_result::NextStep::condition("install git, then retry the launch")]),
+            CommitOwnError::TimedOut { operation } => CommandError::new("COMMIT_TIMEOUT", format!("git {operation} timed out"), None, vec![provenant_records::command_result::NextStep::condition("retry with a longer --timeout")])
             .with_class(ErrorClass::Transient { retry_at: None }),
-            other => CommandError::new(
-                "COMMIT_OWN_FAILED",
-                "could not commit the lane's own paths",
-                Some(other.to_string().as_str()),
-                "inspect the worktree, then retry the launch",
-            ),
+            other => CommandError::new("COMMIT_OWN_FAILED", "could not commit the lane's own paths", Some(other.to_string().as_str()), vec![provenant_records::command_result::NextStep::condition("inspect the worktree, then retry the launch")]),
         }
     };
     let (path_strings, pathspecs, patch) = match input {
@@ -242,12 +222,7 @@ pub fn commit_own_paths(
                 })
                 .collect::<std::result::Result<Vec<_>, _>>();
             let path_strings = path_strings.map_err(|detail| {
-                CommandError::new(
-                    "COMMIT_OWN_PATH_INVALID",
-                    "could not commit the lane's own paths",
-                    Some(detail.as_str()),
-                    "inspect the requested paths, then retry the launch",
-                )
+                CommandError::new("COMMIT_OWN_PATH_INVALID", "could not commit the lane's own paths", Some(detail.as_str()), vec![provenant_records::command_result::NextStep::condition("inspect the requested paths, then retry the launch")])
             })?;
             let pathspecs = path_strings
                 .iter()
@@ -281,12 +256,7 @@ pub fn commit_own_paths(
                 })
                 .collect::<std::result::Result<Vec<_>, _>>()
                 .map_err(|detail| {
-                    CommandError::new(
-                        "COMMIT_OWN_PATH_INVALID",
-                        "could not commit the lane's own paths",
-                        Some(detail.as_str()),
-                        "inspect the requested paths, then retry the launch",
-                    )
+                    CommandError::new("COMMIT_OWN_PATH_INVALID", "could not commit the lane's own paths", Some(detail.as_str()), vec![provenant_records::command_result::NextStep::condition("inspect the requested paths, then retry the launch")])
                 })?;
             (path_strings, Vec::new(), Some(bytes))
         }
@@ -302,12 +272,7 @@ pub fn commit_own_paths(
     let mut attempt = 0_u32;
     loop {
         if cancel.is_cancelled() {
-            return Err(CommandError::new(
-                "LAUNCH_CANCELLED",
-                "commit cancelled before completion",
-                None,
-                "relaunch the lane",
-            )
+            return Err(CommandError::new("LAUNCH_CANCELLED", "commit cancelled before completion", None, vec![provenant_records::command_result::NextStep::condition("relaunch the lane")])
             .with_class(ErrorClass::Transient { retry_at: None }));
         }
         let tag = format!(

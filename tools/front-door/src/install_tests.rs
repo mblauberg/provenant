@@ -1420,23 +1420,13 @@ fn refusal_reports_the_innermost_error_from_a_verify_envelope() {
         "run",
         provenant_records::Outcome::Error,
         serde_json::json!({"graph": "smoke"}),
-        Some(provenant_records::CommandError::new(
-            "SMOKE_FAILED",
-            "review gate returned VERDICT: FAIL",
-            None,
-            "fix the review gate",
-        )),
+        Some(provenant_records::CommandError::new("SMOKE_FAILED", "review gate returned VERDICT: FAIL", None, vec![provenant_records::command_result::NextStep::condition("fix the review gate")])),
     );
     let outer = envelope(
         "upgrade",
         provenant_records::Outcome::Error,
         serde_json::json!({"verify": "installed"}),
-        Some(provenant_records::CommandError::new(
-            "UPGRADE_VERIFY",
-            format!("graph child failed: {child}"),
-            None,
-            "resolve the child failure",
-        )),
+        Some(provenant_records::CommandError::new("UPGRADE_VERIFY", format!("graph child failed: {child}"), None, vec![provenant_records::command_result::NextStep::condition("resolve the child failure")])),
     );
     let report = format!("Command failed (Exit(1)): {outer}\n");
     let hosts = vec![fixture_smoke_host(false, &report)];
@@ -1482,12 +1472,7 @@ fn verify_failure_names_the_smoke_graph_root_cause_and_next_command() {
         serde_json::json!({
             "checkpoint": {"graph_id": graph, "nodes": [dependant, cause]}
         }),
-        Some(provenant_records::CommandError::new(
-            "upstream_blocked",
-            "blocked by task--read (Blocked)",
-            None,
-            "unblock the reported node",
-        )),
+        Some(provenant_records::CommandError::new("upstream_blocked", "blocked by task--read (Blocked)", None, vec![provenant_records::command_result::NextStep::condition("unblock the reported node")])),
     );
     let report = format!("Command failed (Exit(1)): {child}\n");
     let summary = super::report::smoke_failure_summary(&report)
@@ -1529,12 +1514,7 @@ fn verify_failure_names_the_smoke_graph_root_cause_and_next_command() {
         "upgrade",
         provenant_records::Outcome::Error,
         serde_json::json!({"verify": "installed"}),
-        Some(provenant_records::CommandError::new(
-            "confinement_refused",
-            summary.clone(),
-            None,
-            "resolve the reported smoke cause",
-        )),
+        Some(provenant_records::CommandError::new("confinement_refused", summary.clone(), None, vec![provenant_records::command_result::NextStep::condition("resolve the reported smoke cause")])),
     );
     let parent = vec![fixture_smoke_host(false, &child_refusal)];
     let parent_message = super::failed_hosts_message(&parent);
@@ -1565,12 +1545,7 @@ fn refusal_bounds_each_reason_and_omits_success_detail() {
         "upgrade",
         provenant_records::Outcome::Error,
         serde_json::json!({"verify": "installed"}),
-        Some(provenant_records::CommandError::new(
-            "SMOKE_FAILED",
-            long,
-            None,
-            "fix the smoke failure",
-        )),
+        Some(provenant_records::CommandError::new("SMOKE_FAILED", long, None, vec![provenant_records::command_result::NextStep::condition("fix the smoke failure")])),
     );
     let hosts = vec![
         fixture_upgrade_host("local", true, "install created 3 changes\n"),

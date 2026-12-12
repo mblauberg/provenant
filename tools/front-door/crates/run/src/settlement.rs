@@ -4059,7 +4059,7 @@ fn warn_abandon_stale_registration(
             ),
          provenant_records::warning::detected_source(ABANDON_STALE_WORKTREE_REGISTRATION))
         .subject(format!("attempt {attempt}"))
-        .repair(repair),
+        .next_step(provenant_records::command_result::NextStep::condition(repair)),
     );
 }
 

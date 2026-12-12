@@ -123,7 +123,7 @@ fn warn_project_config(warnings: &[provenant_records::InputWarning]) {
                 provenant_records::warning::detected_source(CONFIG_KEY_IGNORED),
             )
             .subject(format!("{}: {}", warning.source, warning.key))
-            .repair("remove the unknown key from the project configuration")
+            .next_step(provenant_records::command_result::NextStep::condition("remove the unknown key from the project configuration"))
             .once_per_change(),
         );
     }

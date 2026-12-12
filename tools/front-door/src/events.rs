@@ -10,14 +10,7 @@ use std::{io::Write, time::Duration};
 pub(crate) fn run(from: i64, follow: bool, consumer: Option<&str>, globals: &Globals) -> u8 {
     match stream(from, follow, consumer, globals) {
         Ok(()) => 0,
-        Err(error) => crate::fail(
-            "events",
-            Outcome::Error,
-            "EVENTS",
-            &error.to_string(),
-            "check the reported event store or watcher error, then rerun `provenant events`",
-            globals,
-        ),
+        Err(error) => crate::fail("events", Outcome::Error, "EVENTS", &error.to_string(), provenant_records::command_result::NextStep::condition("check the reported event store or watcher error, then rerun `provenant events`"), globals),
     }
 }
 

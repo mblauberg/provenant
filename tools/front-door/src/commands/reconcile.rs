@@ -38,12 +38,7 @@ fn run(inv: &Call) -> Result<Outcome, CommandError> {
                     reply.result.data["refusal_notice_recovery_pending"] = serde_json::json!(true);
                     if reply.result.error.is_none() {
                         reply.result.status = provenant_records::Outcome::Failed;
-                        reply.result.error = Some(provenant_records::CommandError::new(
-                            "RECONCILE_INCOMPLETE",
-                            message,
-                            None,
-                            "rerun `provenant reconcile`",
-                        ));
+                        reply.result.error = Some(provenant_records::CommandError::new("RECONCILE_INCOMPLETE", message, None, vec![provenant_records::command_result::NextStep::condition("rerun `provenant reconcile`")]));
                     }
                 }
             }

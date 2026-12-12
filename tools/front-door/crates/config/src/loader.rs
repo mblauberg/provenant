@@ -139,7 +139,7 @@ fn config_warning(path: &Path, finding: &Finding) -> provenant_records::Warning 
         provenant_records::warning::detected_source(code),
     )
     .subject(format!("{}:{}", path.display(), finding.line))
-    .repair("run `provenant check config --json` and correct the reported setting")
+    .next_step(provenant_records::command_result::NextStep::condition("run `provenant check config --json` and correct the reported setting"))
     .once_per_change()
 }
 
@@ -163,7 +163,10 @@ pub(crate) fn warn_unknown_input_once(
             provenant_records::warning::detected_source(CONFIG_KEY_IGNORED),
         )
         .subject(format!("{}: {}", warning.source, warning.key))
-        .repair("remove the unknown key from the host configuration")
+        .next_step(provenant_records::command_result::NextStep::condition(format!(
+            "remove the unknown key {} from {}",
+            warning.key, warning.source
+        )))
         .once_per_change(),
     );
     true

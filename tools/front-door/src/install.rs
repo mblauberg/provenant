@@ -536,7 +536,7 @@ fn install_error_result(command: &str, error: &InstallError) -> CommandResult<In
                 "resolve the reported install failure and rerun the install command".to_owned()
             }
         });
-    let mut failure = CommandError::new(code, error.to_string(), None, repair);
+    let mut failure = CommandError::new(code, error.to_string(), None, vec![provenant_records::command_result::NextStep::condition(repair)]);
     failure.set_diagnostic(diagnostic);
     result.error = Some(failure);
     result
@@ -546,7 +546,7 @@ const HOME_REPAIR: &str =
 
 fn home_error_result(command: &str, message: &str) -> CommandResult<()> {
     let mut result = CommandResult::new(command, Outcome::Invalid, ());
-    result.error = Some(CommandError::new("HOME", message, None, HOME_REPAIR));
+    result.error = Some(CommandError::new("HOME", message, None, vec![provenant_records::command_result::NextStep::condition(HOME_REPAIR)]));
     result
 }
 
@@ -557,22 +557,8 @@ pub(super) fn home_error(command: &str, message: &str, globals: &cli::Globals) -
 fn edge_error(command: &str, error: EdgeError, globals: &cli::Globals) -> u8 {
     match error {
         EdgeError::Install(error) => install_error(command, &error, globals),
-        EdgeError::Root(error) => super::fail(
-            command,
-            Outcome::Invalid,
-            "INSTALL_ROOT",
-            &error.to_string(),
-            crate::REPAIR_ROOT,
-            globals,
-        ),
-        EdgeError::Peer(error) => super::fail(
-            command,
-            Outcome::Error,
-            "PEER_AGENT",
-            &error.to_string(),
-            "resolve the reported peer agent error, then rerun the command",
-            globals,
-        ),
+        EdgeError::Root(error) => super::fail(command, Outcome::Invalid, "INSTALL_ROOT", &error.to_string(), provenant_records::command_result::NextStep::condition(crate::REPAIR_ROOT), globals),
+        EdgeError::Peer(error) => super::fail(command, Outcome::Error, "PEER_AGENT", &error.to_string(), provenant_records::command_result::NextStep::condition("resolve the reported peer agent error, then rerun the command"), globals),
         EdgeError::Home => home_error(command, "HOME must be an absolute directory", globals),
     }
 }
@@ -672,7 +658,7 @@ fn output_install_with(
                         "install target already matches the recorded receipt; no files were written",
                         provenant_records::warning::detected_source(UPGRADE_ALREADY_INSTALLED),
                     )
-                    .repair("provenant upgrade --verify"),
+                    .next_step(provenant_records::command_result::NextStep::from_command("provenant upgrade --verify", "")),
                 );
             }
             let (mut links, mut hooks) = (0, 0);
@@ -1241,14 +1227,7 @@ impl Refused {
         match self {
             Self::Edge(error) => edge_error(command, error, globals),
             Self::Install(error) => install_error(command, &error, globals),
-            Self::Fail(status, code, message) => super::fail(
-                command,
-                status,
-                code,
-                &message,
-                "correct the reported condition and rerun the command",
-                globals,
-            ),
+            Self::Fail(status, code, message) => super::fail(command, status, code, &message, provenant_records::command_result::NextStep::condition("correct the reported condition and rerun the command"), globals),
         }
     }
     fn message(&self) -> String {
@@ -2167,14 +2146,7 @@ pub(super) fn run_sync(
                     ));
                 }
                 Err(message) => {
-                    return super::fail(
-                        "accounts sync",
-                        Outcome::Invalid,
-                        "SYNC_ADOPT",
-                        &message,
-                        "resolve the reported adopt error and rerun `provenant accounts sync --adopt <account>`",
-                        globals,
-                    );
+                    return super::fail("accounts sync", Outcome::Invalid, "SYNC_ADOPT", &message, provenant_records::command_result::NextStep::condition("resolve the reported adopt error and rerun `provenant accounts sync --adopt <account>`"), globals);
                 }
             }
         }
@@ -2187,14 +2159,7 @@ pub(super) fn run_sync(
                 }
             }
             Err(message) => {
-                return super::fail(
-                    "accounts sync",
-                    Outcome::Error,
-                    "SYNC_PRUNE",
-                    &message,
-                    "resolve the reported prune error and rerun `provenant accounts sync`",
-                    globals,
-                );
+                return super::fail("accounts sync", Outcome::Error, "SYNC_PRUNE", &message, provenant_records::command_result::NextStep::condition("resolve the reported prune error and rerun `provenant accounts sync`"), globals);
             }
         }
     }
@@ -2208,14 +2173,7 @@ pub(super) fn run_sync(
             None,
             globals,
         ),
-        Ok(None) => super::fail(
-            "accounts sync",
-            Outcome::Invalid,
-            "SYNC_RECEIPT",
-            "No install receipt; run install first",
-            "run `provenant install` first, then rerun `provenant accounts sync`",
-            globals,
-        ),
+        Ok(None) => super::fail("accounts sync", Outcome::Invalid, "SYNC_RECEIPT", "No install receipt; run install first", provenant_records::command_result::NextStep::condition("run `provenant install` first, then rerun `provenant accounts sync`"), globals),
         Err(refused) => refused.emit("accounts sync", globals),
     }
 }
@@ -2478,14 +2436,7 @@ fn run_verify_only(
                 ),
                 None => innermost_error_text(&report),
             };
-            super::fail(
-                "upgrade",
-                Outcome::Error,
-                &code,
-                &message,
-                "resolve the reported smoke cause, then rerun `provenant upgrade --verify`",
-                globals,
-            )
+            super::fail("upgrade", Outcome::Error, &code, &message, provenant_records::command_result::NextStep::condition("resolve the reported smoke cause, then rerun `provenant upgrade --verify`"), globals)
         }
     }
 }
@@ -2542,7 +2493,7 @@ fn retain_smoke(project: &Path, graph: &str, keep: bool) -> Result<(), String> {
             provenant_records::warning::detected_source(SMOKE_GRAPH_RETAINED),
         )
         .subject(graph.to_owned())
-        .repair(format!("provenant retire graph:{graph}")),
+        .next_step(provenant_records::command_result::NextStep::from_command(&format!("provenant retire graph:{graph}"), "")),
     );
     Ok(())
 }
@@ -2692,12 +2643,7 @@ fn failed_upgrade_result(hosts: Vec<HostUpgrade>) -> CommandResult<serde_json::V
         Outcome::Error,
         serde_json::json!({"hosts": hosts}),
     );
-    result.error = Some(CommandError::new(
-        "UPGRADE_FAILED",
-        message,
-        None,
-        "run `provenant upgrade --verify --json` for the full per-host detail, resolve the failing host, then rerun `provenant upgrade`",
-    ));
+    result.error = Some(CommandError::new("UPGRADE_FAILED", message, None, vec![provenant_records::command_result::NextStep::condition("run `provenant upgrade --verify --json` for the full per-host detail, resolve the failing host, then rerun `provenant upgrade`")]));
     result
 }
 
@@ -2823,14 +2769,7 @@ pub(super) fn run_upgrade(
         let runner = match runner_for_verify(&targets) {
             Ok(runner) => runner,
             Err(error) => {
-                return super::fail(
-                    "upgrade",
-                    Outcome::Error,
-                    "UPGRADE_VERIFY",
-                    &error,
-                    "configure a valid verify runner, then rerun `provenant upgrade --dry-run`",
-                    globals,
-                );
+                return super::fail("upgrade", Outcome::Error, "UPGRADE_VERIFY", &error, provenant_records::command_result::NextStep::condition("configure a valid verify runner, then rerun `provenant upgrade --dry-run`"), globals);
             }
         };
         let program = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("provenant"));
@@ -2859,27 +2798,13 @@ pub(super) fn run_upgrade(
                     false,
                 )
             }
-            Err(error) => super::fail(
-                "upgrade",
-                Outcome::Error,
-                "UPGRADE_VERIFY",
-                &error,
-                "fix the reported smoke preview failure, then rerun `provenant upgrade --dry-run`",
-                globals,
-            ),
+            Err(error) => super::fail("upgrade", Outcome::Error, "UPGRADE_VERIFY", &error, provenant_records::command_result::NextStep::condition("fix the reported smoke preview failure, then rerun `provenant upgrade --dry-run`"), globals),
         };
     }
     match read_install_receipt(&targets) {
         Ok(Some(_)) => {}
         Ok(None) => {
-            return super::fail(
-                "upgrade",
-                Outcome::Invalid,
-                "UPGRADE_RECEIPT",
-                "No install receipt; run install first",
-                "run `provenant install` first, then rerun `provenant upgrade`",
-                globals,
-            );
+            return super::fail("upgrade", Outcome::Invalid, "UPGRADE_RECEIPT", "No install receipt; run install first", provenant_records::command_result::NextStep::condition("run `provenant install` first, then rerun `provenant upgrade`"), globals);
         }
         Err(error) => return install_error("upgrade", &error, globals),
     }
@@ -3119,14 +3044,7 @@ pub(super) fn run_upgrade(
         Ok(results)
     })();
     match upgraded {
-        Err(message) => super::fail(
-            "upgrade",
-            Outcome::Error,
-            "UPGRADE_FAILED",
-            &message,
-            "inspect the reported failure, resolve it, then rerun `provenant upgrade`",
-            globals,
-        ),
+        Err(message) => super::fail("upgrade", Outcome::Error, "UPGRADE_FAILED", &message, provenant_records::command_result::NextStep::condition("inspect the reported failure, resolve it, then rerun `provenant upgrade`"), globals),
         Ok(mut hosts) => {
             if args.verify && hosts.iter().all(|host| host.success) {
                 let verified = runner_for_verify(&targets).and_then(|runner| {
@@ -3203,14 +3121,7 @@ pub(super) fn run_uninstall(args: cli::Uninstall, globals: &cli::Globals) -> u8 
     let context = match context(&targets.roots, &clock, &cancel) {
         Ok(context) => context,
         Err(error) => {
-            return super::fail(
-                "uninstall",
-                Outcome::Error,
-                "WAIT_BUDGET",
-                &error,
-                "wait for the running operation to release its lease, then rerun `provenant uninstall`",
-                globals,
-            );
+            return super::fail("uninstall", Outcome::Error, "WAIT_BUDGET", &error, provenant_records::command_result::NextStep::condition("wait for the running operation to release its lease, then rerun `provenant uninstall`"), globals);
         }
     };
     let mut reporter = PreviewReporter {

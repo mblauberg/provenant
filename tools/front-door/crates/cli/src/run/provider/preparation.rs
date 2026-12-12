@@ -4420,7 +4420,7 @@ pub(super) fn prepare_candidates_inner(
                             provenant_records::warning::ACCOUNT_READINESS_STALE,
                         ),
                     )
-                    .repair(diagnostic.next.as_deref().unwrap_or("re-probe the account")),
+                    .next_step(provenant_records::command_result::NextStep::condition(diagnostic.next.as_deref().unwrap_or("re-probe the account"))),
                 );
             }
         }

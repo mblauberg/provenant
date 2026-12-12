@@ -703,14 +703,7 @@ pub fn command(globals: &Globals, subject: Subject, release: bool) -> u8 {
             &format!("{leaf} {subject}\n"),
             false,
         ),
-        Err(error) => fail(
-            leaf,
-            Outcome::Error,
-            "CUSTODY",
-            &error.to_string(),
-            "resolve the reported custody condition, then rerun the command",
-            globals,
-        ),
+        Err(error) => fail(leaf, Outcome::Error, "CUSTODY", &error.to_string(), provenant_records::command_result::NextStep::condition("resolve the reported custody condition, then rerun the command"), globals),
     }
 }
 // The bounded read-only store boundary uses a real I/O deadline.
@@ -723,14 +716,7 @@ pub fn status(args: &Status, globals: &Globals) -> u8 {
             let status: CustodyStatus = match serde_json::from_value(result.data.clone()) {
                 Ok(status) => status,
                 Err(error) => {
-                    return fail(
-                        "status",
-                        Outcome::Error,
-                        "CUSTODY",
-                        &error.to_string(),
-                        "resolve the reported custody condition, then rerun `provenant status`",
-                        globals,
-                    );
+                    return fail("status", Outcome::Error, "CUSTODY", &error.to_string(), provenant_records::command_result::NextStep::condition("resolve the reported custody condition, then rerun `provenant status`"), globals);
                 }
             };
             let mut lines = status
@@ -773,14 +759,7 @@ pub fn status(args: &Status, globals: &Globals) -> u8 {
             }
             emit(&result, globals, &format!("{}\n", lines.join("\n")), true)
         }
-        Err(error) => fail(
-            "status",
-            Outcome::Error,
-            "CUSTODY",
-            &error.to_string(),
-            "resolve the reported custody condition, then rerun `provenant status`",
-            globals,
-        ),
+        Err(error) => fail("status", Outcome::Error, "CUSTODY", &error.to_string(), provenant_records::command_result::NextStep::condition("resolve the reported custody condition, then rerun `provenant status`"), globals),
     }
 }
 
@@ -792,14 +771,7 @@ fn status_custody_stream(args: &Status, globals: &Globals) -> u8 {
     let result = status_data_with_stream(args, globals, None, Some(&mut emit));
     match result {
         Ok(_) => 0,
-        Err(error) => fail(
-            "status",
-            Outcome::Error,
-            "CUSTODY",
-            &error.to_string(),
-            "resolve the reported custody condition, then rerun `provenant status`",
-            globals,
-        ),
+        Err(error) => fail("status", Outcome::Error, "CUSTODY", &error.to_string(), provenant_records::command_result::NextStep::condition("resolve the reported custody condition, then rerun `provenant status`"), globals),
     }
 }
 

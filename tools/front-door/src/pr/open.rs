@@ -251,14 +251,7 @@ pub(super) fn run(command: PrOpen, globals: &Globals) -> u8 {
     ) {
         Ok(resolved) => resolved,
         Err(error) => {
-            return fail(
-                LEAF,
-                Outcome::Invalid,
-                "PR",
-                &error.to_string(),
-                crate::REPAIR_ROOT,
-                globals,
-            );
+            return fail(LEAF, Outcome::Invalid, "PR", &error.to_string(), provenant_records::command_result::NextStep::condition(crate::REPAIR_ROOT), globals);
         }
     };
     let project = resolved.project.clone();
@@ -266,14 +259,7 @@ pub(super) fn run(command: PrOpen, globals: &Globals) -> u8 {
         Ok(plan) => plan,
         Err(error) => {
             let code = code_of(error.as_ref(), "PR");
-            return fail(
-                LEAF,
-                Outcome::Invalid,
-                code,
-                &error.to_string(),
-                "correct the reported pull request plan error and rerun `provenant pr open`",
-                globals,
-            );
+            return fail(LEAF, Outcome::Invalid, code, &error.to_string(), provenant_records::command_result::NextStep::condition("correct the reported pull request plan error and rerun `provenant pr open`"), globals);
         }
     };
     let mut data = json!({
@@ -357,14 +343,7 @@ pub(super) fn run(command: PrOpen, globals: &Globals) -> u8 {
                 false,
             )
         }
-        Err(error) => fail(
-            LEAF,
-            Outcome::Error,
-            "PR",
-            &error.to_string(),
-            "resolve the reported pull request error and rerun `provenant pr open`",
-            globals,
-        ),
+        Err(error) => fail(LEAF, Outcome::Error, "PR", &error.to_string(), provenant_records::command_result::NextStep::condition("resolve the reported pull request error and rerun `provenant pr open`"), globals),
     }
 }
 

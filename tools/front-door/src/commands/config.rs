@@ -202,14 +202,7 @@ fn explain(key: &str, globals: &provenant_cli::Globals) -> Result<Outcome, Comma
                 true,
             )
         }
-        Err(error) => crate::fail(
-            "config explain",
-            Outcome::Invalid,
-            "CONFIG_UNKNOWN_KEY",
-            &error.to_string(),
-            "run `provenant config schema --all` and use a declared key",
-            globals,
-        ),
+        Err(error) => crate::fail("config explain", Outcome::Invalid, "CONFIG_UNKNOWN_KEY", &error.to_string(), provenant_records::command_result::NextStep::condition("run `provenant config schema --all` and use a declared key"), globals),
     };
     crate::commands::rendered(status)
 }

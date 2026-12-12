@@ -22,13 +22,6 @@ pub fn run(root: Option<u32>, globals: &Globals) -> u8 {
                 true,
             )
         }
-        Err(error) => crate::fail(
-            "process-tree",
-            Outcome::Unavailable,
-            "PROCESS_TREE_UNAVAILABLE",
-            &error.to_string(),
-            "run inside a supervised process with the process-tree snapshot environment set",
-            globals,
-        ),
+        Err(error) => crate::fail("process-tree", Outcome::Unavailable, "PROCESS_TREE_UNAVAILABLE", &error.to_string(), provenant_records::command_result::NextStep::condition("run inside a supervised process with the process-tree snapshot environment set"), globals),
     }
 }

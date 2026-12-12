@@ -49,14 +49,7 @@ pub fn hosts(globals: &provenant_cli::Globals, workers: &'static dyn WorkerObser
                 true,
             )
         }
-        Err(error) => crate::fail(
-            "hosts",
-            provenant_records::Outcome::Error,
-            "io",
-            &error.to_string(),
-            crate::REPAIR_IO,
-            globals,
-        ),
+        Err(error) => crate::fail("hosts", provenant_records::Outcome::Error, "io", &error.to_string(), provenant_records::command_result::NextStep::condition(crate::REPAIR_IO), globals),
     }
 }
 fn peer_read_only(action: &PeerAction) -> bool {

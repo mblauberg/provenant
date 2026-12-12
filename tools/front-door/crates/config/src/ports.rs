@@ -288,6 +288,45 @@ impl From<&CiObservationPort> for Port {
     }
 }
 
+/// One generated-artefact generator the repository declares for
+/// `scripts/check-generated`: the argv that regenerates its outputs, the
+/// directory it runs in, the output globs it owns, and whether drift in
+/// those outputs is tracked as a patch.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GeneratedGenerator {
+    pub name: String,
+    pub generate: Vec<String>,
+    #[serde(default = "default_generated_cwd")]
+    pub cwd: PathBuf,
+    #[serde(default)]
+    pub outputs: Vec<String>,
+    #[serde(default)]
+    pub tracked: bool,
+}
+
+fn default_generated_cwd() -> PathBuf {
+    PathBuf::from(".")
+}
+
+impl GeneratedGenerator {
+    pub fn is_valid(&self) -> bool {
+        !self.name.is_empty()
+            && self.generate.first().is_some_and(|program| !program.is_empty())
+            && relative(&self.cwd, true)
+    }
+}
+
+/// The declared registry of generated-artefact generators. The schema owns
+/// this port so `config/ports.json` validates through the same table as
+/// every other port; `scripts/check-generated` reads `entries`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct GeneratedPort {
+    pub source: Layer,
+    pub backend: PortBackend,
+    #[serde(default)]
+    pub entries: Vec<GeneratedGenerator>,
+}
+
 /// The one declaration of the Git context every forge operation shares.
 ///
 /// An empty `remote`, `default_branch` or `protected` means "detect":
@@ -1289,6 +1328,20 @@ impl PortEntry for CiObservationPort {
         self.backend.valid()
     }
 }
+impl PortEntry for GeneratedPort {
+    fn source(&self) -> Layer {
+        self.source
+    }
+    fn set_source(&mut self, source: Layer) {
+        self.source = source;
+    }
+    fn backend_kind(&self) -> PortBackendKind {
+        self.backend.kind()
+    }
+    fn valid(&self) -> bool {
+        self.backend.valid() && self.entries.iter().all(GeneratedGenerator::is_valid)
+    }
+}
 impl PortEntry for GitPort {
     fn source(&self) -> Layer {
         self.source
@@ -1523,6 +1576,7 @@ declare_ports! {
     release: Port,
     admission: Port,
     build: BuildPort,
+    generated: GeneratedPort,
 }
 
 /// One choice `provenant init` made for a project's port table, with the exact
@@ -1696,9 +1750,9 @@ fn warn_malformed_port_file(path: &Path, error: &io::Error) {
             provenant_records::warning::detected_source(CONFIG_MALFORMED),
         )
         .subject(file)
-        .repair(format!(
+        .next_step(provenant_records::command_result::NextStep::condition(format!(
             "correct the declaration in {path:?}, then rerun the command"
-        ))
+        )))
         .once_per_change(),
     );
 }
@@ -1940,9 +1994,9 @@ fn apply_layer(
                     ),
                  provenant_records::warning::detected_source(CONFIG_MALFORMED))
                 .subject(file.clone())
-                .repair(format!(
+                .next_step(provenant_records::command_result::NextStep::condition(format!(
                     "set \"schema_version\": {PORTS_SCHEMA_VERSION} in {file}"
-                ))
+                )))
                 .once_per_change(),
             );
             object.insert(

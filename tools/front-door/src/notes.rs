@@ -122,13 +122,6 @@ pub fn run(command: Notes, globals: &Globals) -> u8 {
     })();
     match result {
         Ok(status) => status,
-        Err(e) => crate::fail(
-            "notes",
-            Outcome::Error,
-            "notes_error",
-            &e.to_string(),
-            "resolve the reported notes error, then rerun `provenant notes`",
-            globals,
-        ),
+        Err(e) => crate::fail("notes", Outcome::Error, "notes_error", &e.to_string(), provenant_records::command_result::NextStep::condition("resolve the reported notes error, then rerun `provenant notes`"), globals),
     }
 }

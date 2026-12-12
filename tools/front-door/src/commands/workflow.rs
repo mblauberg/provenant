@@ -94,14 +94,7 @@ fn run(inv: &Call) -> Result<Outcome, CommandError> {
                         crate::roots::RootError::SessionProjectMissing => Outcome::Refused,
                         _ => Outcome::Error,
                     };
-                    crate::fail(
-                        inv.leaf,
-                        outcome,
-                        error.code(),
-                        &error.to_string(),
-                        crate::REPAIR_ROOT,
-                        globals,
-                    )
+                    crate::fail(inv.leaf, outcome, error.code(), &error.to_string(), provenant_records::command_result::NextStep::condition(crate::REPAIR_ROOT), globals)
                 }
             }
         }

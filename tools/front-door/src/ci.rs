@@ -42,24 +42,10 @@ pub(crate) fn run(
                     provenant_cli::ci::FailureTarget::Pr { numbers: combined }
                 }
                 (false, Some(provenant_cli::ci::FailureTarget::Run { .. })) => {
-                    return fail(
-                        "ci failures",
-                        Outcome::Error,
-                        "CI_FAILURES",
-                        "cannot specify both --pr and a run subcommand",
-                        "drop either --pr or the run subcommand and retry",
-                        globals,
-                    );
+                    return fail("ci failures", Outcome::Error, "CI_FAILURES", "cannot specify both --pr and a run subcommand", provenant_records::command_result::NextStep::condition("drop either --pr or the run subcommand and retry"), globals);
                 }
                 (true, None) => {
-                    return fail(
-                        "ci failures",
-                        Outcome::Error,
-                        "CI_FAILURES",
-                        "provide pull request numbers (`pr <N>...` or `--pr <N>`) or an Actions run id (`run <ID>`)",
-                        "rerun with `pr <N>...` or `run <ID>`",
-                        globals,
-                    );
+                    return fail("ci failures", Outcome::Error, "CI_FAILURES", "provide pull request numbers (`pr <N>...` or `--pr <N>`) or an Actions run id (`run <ID>`)", provenant_records::command_result::NextStep::condition("rerun with `pr <N>...` or `run <ID>`"), globals);
                 }
             };
             match target {
@@ -1405,14 +1391,7 @@ fn emit(leaf: &str, result: Result<Report, Box<dyn std::error::Error>>, globals:
                 Some(&summary),
             )
         }
-        Err(error) => fail(
-            leaf,
-            Outcome::Error,
-            "CI_FAILURES",
-            &error.to_string(),
-            "check the reported forge read error and credentials, then rerun `provenant ci failures`",
-            globals,
-        ),
+        Err(error) => fail(leaf, Outcome::Error, "CI_FAILURES", &error.to_string(), provenant_records::command_result::NextStep::condition("check the reported forge read error and credentials, then rerun `provenant ci failures`"), globals),
     }
 }
 
@@ -1472,14 +1451,7 @@ fn emit_reports(
                 Some(&summary),
             )
         }
-        Err(error) => fail(
-            leaf,
-            Outcome::Error,
-            "CI_FAILURES",
-            &error.to_string(),
-            "check the reported forge read error and credentials, then rerun `provenant ci failures`",
-            globals,
-        ),
+        Err(error) => fail(leaf, Outcome::Error, "CI_FAILURES", &error.to_string(), provenant_records::command_result::NextStep::condition("check the reported forge read error and credentials, then rerun `provenant ci failures`"), globals),
     }
 }
 

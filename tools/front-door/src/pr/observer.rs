@@ -88,15 +88,10 @@ pub(crate) fn forge_quota_error(
     pr: Option<u64>,
     cause: Option<&str>,
 ) -> CommandError {
-    let mut error = CommandError::new(
-        "FORGE_QUOTA_EXHAUSTED",
-        format!("forge rate limit; retry after {reset}"),
-        cause,
-        format!(
+    let mut error = CommandError::new("FORGE_QUOTA_EXHAUSTED", format!("forge rate limit; retry after {reset}"), cause, vec![provenant_records::command_result::NextStep::condition(format!(
             "wait until Unix timestamp {} ({reset}), then retry the head observation",
             reset.as_second()
-        ),
-    );
+        ))]);
     error = error
         .with_class(ErrorClass::Transient {
             retry_at: Some(reset),

@@ -84,14 +84,7 @@ fn run(inv: &Call) -> Result<Outcome, CommandError> {
                     crate::overflow::publish(result, globals)
                 })
             }
-            Err(error) => crate::fail(
-                inv.leaf,
-                Outcome::Error,
-                "ROOT",
-                &error.to_string(),
-                crate::REPAIR_ROOT,
-                globals,
-            ),
+            Err(error) => crate::fail(inv.leaf, Outcome::Error, "ROOT", &error.to_string(), provenant_records::command_result::NextStep::condition(crate::REPAIR_ROOT), globals),
         },
         _ => return crate::commands::mismatched(),
     };

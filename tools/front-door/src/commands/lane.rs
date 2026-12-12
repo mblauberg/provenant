@@ -64,12 +64,7 @@ fn parse_sharing(mode: &str) -> Option<Sharing> {
 }
 
 fn failure(code: &str, message: impl Into<String>, cause: Option<String>) -> CommandError {
-    CommandError::new(
-        code,
-        message,
-        cause.as_deref(),
-        "rerun from a registered lane worktree",
-    )
+    CommandError::new(code, message, cause.as_deref(), vec![provenant_records::command_result::NextStep::condition("rerun from a registered lane worktree")])
     .with_setting(provenant_records::command_result::SettingRef {
         key: WORKTREE_SHARING_KEY.to_owned(),
         value: cause.unwrap_or_default(),
@@ -83,12 +78,7 @@ fn failure(code: &str, message: impl Into<String>, cause: Option<String>) -> Com
 /// preserved from an existing lease so custody is never changed here.
 fn share(inv: &Call, mode: &str) -> Result<Outcome, CommandError> {
     let sharing = parse_sharing(mode).ok_or_else(|| {
-        CommandError::new(
-            "INVALID_INPUT",
-            format!("unknown sharing mode {mode:?}; expected allow, warn or refuse"),
-            None,
-            "provenant lane share allow|warn|refuse",
-        )
+        CommandError::new("INVALID_INPUT", format!("unknown sharing mode {mode:?}; expected allow, warn or refuse"), None, vec![provenant_records::command_result::NextStep::from_command("provenant lane share allow|warn|refuse", "")])
     })?;
     if !provenant_cli::fabric::in_lane() {
         return Err(failure(

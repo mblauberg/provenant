@@ -380,7 +380,7 @@ impl Policy {
                     )
                     .subject(code.as_str())
                     .source(source)
-                    .repair("use a rule code from the compiled policy table"),
+                    .next_step(crate::command_result::NextStep::condition("use a rule code from the compiled policy table")),
                 );
                 continue;
             };
@@ -397,9 +397,9 @@ impl Policy {
                     .subject(code.as_str())
                     .source(source.clone())
                     .setting(setting_ref(&key, *strength, &source))
-                    .repair(format!(
+                    .next_step(crate::command_result::NextStep::condition(format!(
                         "remove policy.{code}; only none-row checks are configurable"
-                    )),
+                    ))),
                 );
                 continue;
             }
@@ -427,7 +427,7 @@ impl Policy {
                     )
                     .subject(code.as_str())
                     .source(source)
-                    .repair(format!("use one of: {supported}")),
+                    .next_step(crate::command_result::NextStep::condition(format!("use one of: {supported}"))),
                 );
                 continue;
             }

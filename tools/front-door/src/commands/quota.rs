@@ -72,23 +72,9 @@ fn run(inv: &Call) -> Result<Outcome, CommandError> {
                         }
                         result
                     }
-                    Err(_) => crate::fail(
-                        inv.leaf,
-                        Outcome::Invalid,
-                        "QUOTA_CONFIG",
-                        "invalid quota accounts configuration",
-                        "run `provenant check config --json` and correct the accounts configuration",
-                        globals,
-                    ),
+                    Err(_) => crate::fail(inv.leaf, Outcome::Invalid, "QUOTA_CONFIG", "invalid quota accounts configuration", provenant_records::command_result::NextStep::condition("run `provenant check config --json` and correct the accounts configuration"), globals),
                 },
-                Err(error) => crate::fail(
-                    inv.leaf,
-                    Outcome::Error,
-                    "ROOT",
-                    &error.to_string(),
-                    crate::REPAIR_ROOT,
-                    globals,
-                ),
+                Err(error) => crate::fail(inv.leaf, Outcome::Error, "ROOT", &error.to_string(), provenant_records::command_result::NextStep::condition(crate::REPAIR_ROOT), globals),
             }
         }
         _ => return crate::commands::mismatched(),

@@ -372,28 +372,14 @@ fn run_inspection(name: &str, check: Inspectable, globals: &Globals) -> u8 {
                 &human,
                 true,
             ),
-            Err(_) => fail(
-                name,
-                Outcome::Error,
-                "ENCODE",
-                "cannot encode check findings",
-                "rerun the check with `--json` and report the encoding failure if it persists",
-                globals,
-            ),
+            Err(_) => fail(name, Outcome::Error, "ENCODE", "cannot encode check findings", provenant_records::command_result::NextStep::condition("rerun the check with `--json` and report the encoding failure if it persists"), globals),
         },
         Err(Error::Install(error)) => crate::install::install_error(name, &error, globals),
-        Err(error) => fail(
-            name,
-            error.outcome(),
-            if error.outcome() == Outcome::Invalid {
+        Err(error) => fail(name, error.outcome(), if error.outcome() == Outcome::Invalid {
                 "INVALID"
             } else {
                 "EVIDENCE"
-            },
-            &error.to_string(),
-            "correct the reported evidence or config condition and rerun the check",
-            globals,
-        ),
+            }, &error.to_string(), provenant_records::command_result::NextStep::condition("correct the reported evidence or config condition and rerun the check"), globals),
     }
 }
 #[derive(serde::Serialize)]

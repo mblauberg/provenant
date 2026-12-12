@@ -539,10 +539,9 @@ impl Warning {
         self
     }
 
-    /// Add one command or condition that addresses this warning.
-    pub fn repair(mut self, repair: impl Into<String>) -> Self {
-        let repair: String = repair.into();
-        self.next.push(NextStep::from_text(&repair));
+    /// Add one typed command or condition that addresses this warning.
+    pub fn next_step(mut self, step: NextStep) -> Self {
+        self.next.push(step);
         self
     }
 

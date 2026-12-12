@@ -52,28 +52,14 @@ pub fn run(tier: Option<&str>, commit: Option<&str>, affected: bool, globals: &G
     ) {
         Ok(resolved) => resolved,
         Err(error) => {
-            return fail(
-                COMMAND,
-                Outcome::Invalid,
-                "ROOT",
-                &error.to_string(),
-                crate::REPAIR_ROOT,
-                globals,
-            );
+            return fail(COMMAND, Outcome::Invalid, "ROOT", &error.to_string(), provenant_records::command_result::NextStep::condition(crate::REPAIR_ROOT), globals);
         }
     };
     let project = resolved.project;
     let ports = match PortTable::read_for(Some(&project), resolved.roots.state.as_path()) {
         Ok(ports) => ports,
         Err(error) => {
-            return fail(
-                COMMAND,
-                Outcome::Invalid,
-                "PORT_CONFIG",
-                &format!("cannot read verify port: {error}"),
-                crate::REPAIR_CONFIG,
-                globals,
-            );
+            return fail(COMMAND, Outcome::Invalid, "PORT_CONFIG", &format!("cannot read verify port: {error}"), provenant_records::command_result::NextStep::condition(crate::REPAIR_CONFIG), globals);
         }
     };
     let full_after = ports.verify_affected_full_after_duration();
@@ -92,26 +78,12 @@ pub fn run(tier: Option<&str>, commit: Option<&str>, affected: bool, globals: &G
     let declaration = ports.verify.clone();
     let tier = tier.unwrap_or(&declaration.default_tier).to_owned();
     if !declaration.tiers.contains_key(&tier) {
-        return fail(
-            COMMAND,
-            Outcome::Invalid,
-            "VERIFY_TIER",
-            &format!("verify tier {tier:?} is not declared by the effective verify port"),
-            "declare that tier in the verify port config, then rerun `provenant verify --tier <tier>`",
-            globals,
-        );
+        return fail(COMMAND, Outcome::Invalid, "VERIFY_TIER", &format!("verify tier {tier:?} is not declared by the effective verify port"), provenant_records::command_result::NextStep::condition("declare that tier in the verify port config, then rerun `provenant verify --tier <tier>`"), globals);
     }
     let effective_config = match serde_json::to_string(&declaration) {
         Ok(config) => OsString::from(config),
         Err(error) => {
-            return fail(
-                COMMAND,
-                Outcome::Error,
-                "PORT_CONFIG",
-                &format!("cannot encode effective verify config for the verify engine: {error}"),
-                crate::REPAIR_CONFIG,
-                globals,
-            );
+            return fail(COMMAND, Outcome::Error, "PORT_CONFIG", &format!("cannot encode effective verify config for the verify engine: {error}"), provenant_records::command_result::NextStep::condition(crate::REPAIR_CONFIG), globals);
         }
     };
     let stored_command_digest = provenant_config::dispatch_port_backend(
@@ -125,41 +97,20 @@ pub fn run(tier: Option<&str>, commit: Option<&str>, affected: bool, globals: &G
     let context = match context {
         Ok(context) => context,
         Err(error) => {
-            return fail(
-                COMMAND,
-                Outcome::Invalid,
-                "PORT_CONFIG",
-                &error,
-                crate::REPAIR_CONFIG,
-                globals,
-            );
+            return fail(COMMAND, Outcome::Invalid, "PORT_CONFIG", &error, provenant_records::command_result::NextStep::condition(crate::REPAIR_CONFIG), globals);
         }
     };
     let git = match context.git.clone() {
         Some(git) => git,
         None => {
-            return fail(
-                COMMAND,
-                Outcome::Unavailable,
-                "VERIFY_ENGINE_UNAVAILABLE",
-                "Git binding unavailable",
-                "bind a Git checkout for this project, then rerun `provenant verify`",
-                globals,
-            );
+            return fail(COMMAND, Outcome::Unavailable, "VERIFY_ENGINE_UNAVAILABLE", "Git binding unavailable", provenant_records::command_result::NextStep::condition("bind a Git checkout for this project, then rerun `provenant verify`"), globals);
         }
     };
     let commit = match commit {
         Some(rev) => match resolve_bound_commit(&git, &context.worktree, rev) {
             Some(commit) => Some(commit),
             None => {
-                return fail(
-                    COMMAND,
-                    Outcome::Invalid,
-                    "VERIFY_COMMIT",
-                    "cannot resolve verify commit",
-                    "pass a valid commit with `--commit <rev>`, then rerun `provenant verify`",
-                    globals,
-                );
+                return fail(COMMAND, Outcome::Invalid, "VERIFY_COMMIT", "cannot resolve verify commit", provenant_records::command_result::NextStep::condition("pass a valid commit with `--commit <rev>`, then rerun `provenant verify`"), globals);
             }
         },
         None => None,
@@ -226,14 +177,7 @@ pub fn run(tier: Option<&str>, commit: Option<&str>, affected: bool, globals: &G
         match transfer() {
             Ok(store) => Some(store),
             Err(error) => {
-                return fail(
-                    COMMAND,
-                    Outcome::Unavailable,
-                    "VERIFY_ENGINE_UNAVAILABLE",
-                    &error,
-                    "check the reported object transfer error and rerun `provenant verify`",
-                    globals,
-                );
+                return fail(COMMAND, Outcome::Unavailable, "VERIFY_ENGINE_UNAVAILABLE", &error, provenant_records::command_result::NextStep::condition("check the reported object transfer error and rerun `provenant verify`"), globals);
             }
         }
     } else {
@@ -254,14 +198,7 @@ pub fn run(tier: Option<&str>, commit: Option<&str>, affected: bool, globals: &G
         Some(commit) => match DetachedCheckout::new(checkout_project, &ports, commit, "verify") {
             Ok(checkout) => Some(checkout),
             Err(error) => {
-                return fail(
-                    COMMAND,
-                    Outcome::Unavailable,
-                    "VERIFY_ENGINE_UNAVAILABLE",
-                    &error,
-                    "check the reported checkout error and rerun `provenant verify`",
-                    globals,
-                );
+                return fail(COMMAND, Outcome::Unavailable, "VERIFY_ENGINE_UNAVAILABLE", &error, provenant_records::command_result::NextStep::condition("check the reported checkout error and rerun `provenant verify`"), globals);
             }
         },
         None => None,
@@ -280,14 +217,7 @@ pub fn run(tier: Option<&str>, commit: Option<&str>, affected: bool, globals: &G
         provenant_config::PortBackend::Builtin => {
             let script = resolved.assets.join("scripts/verify-tier");
             if !script.is_file() {
-                return fail(
-                    COMMAND,
-                    Outcome::Unavailable,
-                    "VERIFY_ENGINE_UNAVAILABLE",
-                    "the builtin verify tier engine is not present in the selected product assets",
-                    "run `provenant install` to restore the product assets, then rerun `provenant verify`",
-                    globals,
-                );
+                return fail(COMMAND, Outcome::Unavailable, "VERIFY_ENGINE_UNAVAILABLE", "the builtin verify tier engine is not present in the selected product assets", provenant_records::command_result::NextStep::condition("run `provenant install` to restore the product assets, then rerun `provenant verify`"), globals);
             }
             (
                 "builtin",
@@ -499,14 +429,7 @@ pub fn run(tier: Option<&str>, commit: Option<&str>, affected: bool, globals: &G
             (execution, None)
         }
         Err(error) if backend == "builtin" => {
-            return fail(
-                COMMAND,
-                Outcome::Unavailable,
-                "VERIFY_ENGINE_UNAVAILABLE",
-                &error.to_string(),
-                "check the reported verify engine error and rerun `provenant verify`",
-                globals,
-            );
+            return fail(COMMAND, Outcome::Unavailable, "VERIFY_ENGINE_UNAVAILABLE", &error.to_string(), provenant_records::command_result::NextStep::condition("check the reported verify engine error and rerun `provenant verify`"), globals);
         }
         Err(_) => (PortCommandExecution::failed(&command), None),
     };
@@ -865,12 +788,7 @@ fn render(
     };
     let mut result = CommandResult::new(COMMAND, status, report);
     if let Some((code, message)) = error {
-        result.error = Some(CommandError::new(
-            code,
-            message,
-            None,
-            "check the reported verify output or engine error and rerun `provenant verify`",
-        ));
+        result.error = Some(CommandError::new(code, message, None, vec![provenant_records::command_result::NextStep::condition("check the reported verify output or engine error and rerun `provenant verify`")]));
     }
     emit(&result, globals, &message, false)
 }
