@@ -195,7 +195,7 @@ fn distinct_member_verdicts_run_one_adjudicator_and_supply_the_gate_verdict() {
             3,
             "only the two lenses and one adjudicator run"
         );
-        assert_eq!(owner.calls[2].1.adapter.as_deref(), Some("senior"));
+        assert_eq!(owner.calls[2].1.alias.as_deref(), Some("senior"));
         assert!(
             owner
                 .prompts

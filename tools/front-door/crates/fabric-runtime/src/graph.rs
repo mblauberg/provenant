@@ -3335,7 +3335,10 @@ fn advance_inner<R: AttemptOwner, J: GraphJournal>(
             let mut checkpoint =
                 transitions::initial_checkpoint(document, &plan, plan_digest, bases, instance_id);
             checkpoint.on_stop_defaults = on_stop_defaults;
-            checkpoint.review_policy = Some(review_policy);
+            // Seal the admitted policy, not the owner's base: admission has
+            // already applied the document's launch-layer review override
+            // with its source, and later rounds read this checkpoint.
+            checkpoint.review_policy = Some(admitted.review_policy.clone());
             if let Some(submission) = document.submission_patch.as_ref() {
                 let library = template::TemplateLibrary::bundled();
                 let resolvers = Default::default();

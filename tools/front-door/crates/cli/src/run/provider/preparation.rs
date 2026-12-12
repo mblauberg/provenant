@@ -5121,7 +5121,8 @@ pub(super) fn prepare_candidates_inner(
                         .map(PathBuf::from)
                 })
                 .flatten();
-        let mut brief = run::BriefPreamble::read(state_root, project_root, launch_preamble.as_deref());
+        let mut brief =
+            run::BriefPreamble::read(state_root, project_root, launch_preamble.as_deref());
         let role = if writer.is_some() {
             run::BriefRole::Writer
         } else if matches!(&task.route, run::RequestedRoute::Review { .. }) {

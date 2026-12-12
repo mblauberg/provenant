@@ -352,7 +352,12 @@ fn apply_review_field<T>(
     origin: &str,
     field: &str,
 ) {
-    if layer_rank(layer) >= layer_rank(target.source.layer) {
+    // A route-scoped setting is the most specific layer for the lane that
+    // actually runs, so it wins over the inherited (including launch-layer
+    // document) value it sits on.
+    if layer == provenant_records::Layer::Route
+        || layer_rank(layer) >= layer_rank(target.source.layer)
+    {
         *target = provenant_records::Sourced {
             value,
             source: provenant_records::Source {
