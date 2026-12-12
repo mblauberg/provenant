@@ -719,6 +719,16 @@ fn session_inventory_page(
     deadline: provenant_core::Deadline,
     out: &mut dyn FnMut(&str) -> Result<(), Fail>,
 ) -> Result<(Value, String), Fail> {
+    if !(1..=run::LANE_PAGE_MAX).contains(&limit) {
+        return Err(Fail::new(
+            Status::Invalid,
+            ErrorKind::Invalid,
+            format!(
+                "--limit must be between 1 and {}; use --cursor to read the next page",
+                run::LANE_PAGE_MAX
+            ),
+        ));
+    }
     let clock = SystemClock::new();
     let open_budget = status_stream_budget(deadline, clock.mono_now())?;
     let cancel = CancelToken::new();
@@ -764,9 +774,13 @@ fn session_inventory_page(
             }
         let event = match entry {
             None => json!({"total": total, "next": next}),
+            Some(run::LaneStreamEntry::Unreadable(cursor, id, key, error)) => json!({
+                "cursor": cursor,
+                "lane": {"key": key, "attempt_id": id, "state": "unreadable", "reason": error.to_string()}
+            }),
             // The settled digest filters non-terminal rows. Advance its cursor
             // without opening host evidence or delaying later settled rows.
-            Some((cursor, lane)) if all && !matches!(lane.state, run::AttemptState::Terminal { .. }) => {
+            Some(run::LaneStreamEntry::Lane(cursor, lane)) if all && !matches!(lane.state, run::AttemptState::Terminal { .. }) => {
                 let projected = project_lane_with_census(
                     lane,
                     &[],
@@ -782,7 +796,7 @@ fn session_inventory_page(
                     "delivery": lane.delivery,
                 }})
             }
-            Some((cursor, lane)) => {
+            Some(run::LaneStreamEntry::Lane(cursor, lane)) => {
                 if !matches!(lane.state, run::AttemptState::Terminal { .. }) && census.is_none() {
                     census = Some(provenant_supervisor::census::ProcessObserver::census(
                         &provenant_supervisor::census::SystemProcessObserver,

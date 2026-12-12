@@ -334,6 +334,8 @@ fn inventory_page_sql(all: bool, newest_first: bool, has_cursor: bool) -> String
     }
 }
 const UNSEEN_TARGET: &str = " AND (?5 IS NULL OR terminal=0 OR EXISTS(SELECT 1 FROM events WHERE attempt=attempts.id AND sequence>?5))";
+/// Largest attempt inventory page; callers can continue with its cursor.
+pub const LANE_PAGE_MAX: u64 = 100;
 #[derive(Clone, Debug)]
 pub struct LaneQuery {
     /// Exact selections include terminal lanes. Without them the page holds
@@ -354,6 +356,11 @@ pub struct LaneQuery {
 pub struct LanePage {
     pub lanes: Vec<AttemptRecord>,
     pub next: Option<u64>,
+}
+/// One inventory row, including a record that could not be decoded.
+pub enum LaneStreamEntry<'a> {
+    Lane(u64, &'a AttemptRecord),
+    Unreadable(u64, AttemptId, provenant_records::WorkKey, &'a RunError),
 }
 /// How a record read treats the sealed process checkpoint. The mode is chosen
 /// explicitly by the caller: mutations and recovery need a durable read, views
@@ -935,7 +942,16 @@ impl RunStore {
         if let Some(hook) = AFTER_ATTEMPT_ROW.with(|hook| hook.borrow_mut().take()) {
             hook();
         }
-        let mut record: AttemptRecord = crate::db::decode_attempt(&raw)?;
+        let record_context = || {
+            (
+                self.context.state_root.as_path().join("run.sqlite3"),
+                format!("attempts.record for {id}"),
+            )
+        };
+        let mut record: AttemptRecord = crate::db::decode_attempt(&raw).map_err(|error| {
+            let (path, record_type) = record_context();
+            error.with_record_context(path, record_type)
+        })?;
         let index_key =
             provenant_records::WorkKey::new(self.context.project_id, key.0, key.1, key.2)
                 .map_err(|_| RunError::Validation("attempt work key"))?;
@@ -970,7 +986,12 @@ impl RunStore {
             {
                 return Err(RunError::Conflict);
             }
-            record.settlement_receipts = Some(crate::db::decode_column(&raw)?);
+            record.settlement_receipts = Some(crate::db::decode_column(&raw).map_err(|error| {
+                error.with_record_context(
+                    self.context.state_root.as_path().join("run.sqlite3"),
+                    format!("settlement_receipts.record for {id}"),
+                )
+            })?);
         }
         // Outcome-only terminal decisions are immutable. Once the deferred
         // Git import finishes, the writer terminal artifact supplies the
@@ -1408,7 +1429,19 @@ impl RunStore {
         call: &Request<'_>,
         report: impl FnMut(usize, Option<(u64, &AttemptRecord)>, Option<u64>),
     ) -> Result<LanePage> {
-        self.lanes_streaming_inner(query, call, || None, report)
+        let mut report = report;
+        self.lanes_streaming_inner(
+            query,
+            call,
+            || None,
+            |total, entry, next| match entry {
+                None => report(total, None, next),
+                Some(LaneStreamEntry::Lane(cursor, lane)) => {
+                    report(total, Some((cursor, lane)), next);
+                }
+                Some(LaneStreamEntry::Unreadable(..)) => {}
+            },
+        )
     }
 
     /// Stream lanes while refreshing the caller's remaining lock budget
@@ -1418,7 +1451,7 @@ impl RunStore {
         query: &LaneQuery,
         call: &Request<'_>,
         mut remaining: impl FnMut() -> std::time::Duration,
-        report: impl FnMut(usize, Option<(u64, &AttemptRecord)>, Option<u64>),
+        report: impl FnMut(usize, Option<LaneStreamEntry<'_>>, Option<u64>),
     ) -> Result<LanePage> {
         self.lanes_streaming_inner(query, call, || Some(remaining()), report)
     }
@@ -1428,9 +1461,9 @@ impl RunStore {
         query: &LaneQuery,
         call: &Request<'_>,
         mut remaining: impl FnMut() -> Option<std::time::Duration>,
-        mut report: impl FnMut(usize, Option<(u64, &AttemptRecord)>, Option<u64>),
+        mut report: impl FnMut(usize, Option<LaneStreamEntry<'_>>, Option<u64>),
     ) -> Result<LanePage> {
-        if !(1..=100).contains(&query.limit) || query.targets.len() > 100 {
+        if !(1..=LANE_PAGE_MAX).contains(&query.limit) || query.targets.len() > 100 {
             return Err(RunError::Validation("lane page bounds"));
         }
         let set_budget = |remaining: &mut dyn FnMut() -> Option<std::time::Duration>,
@@ -1508,25 +1541,59 @@ impl RunStore {
             report(total, None, next);
         }
         let mut lanes = Vec::with_capacity(total);
+        let mut unreadable = None;
         for (sequence, id) in rows {
             let lock_budget = set_budget(&mut remaining, call, &self.db)?;
             let id = AttemptId::parse(&id).map_err(|_| RunError::Validation("attempt index ID"))?;
             let lane = if let Some(timeout) = lock_budget {
-                provenant_sqlite::with_busy_timeout(timeout, || self.record_observed(id, call))?
+                provenant_sqlite::with_busy_timeout(timeout, || self.record_observed(id, call))
             } else {
-                self.record_observed(id, call)?
+                self.record_observed(id, call)
             };
             let cursor =
                 u64::try_from(sequence).map_err(|_| RunError::Validation("attempt sequence"))?;
+            let lane = match lane {
+                Ok(lane) => lane,
+                Err(error)
+                    if matches!(
+                        ErrorKind::from(&error),
+                        ErrorKind::StateCorrupt | ErrorKind::UpgradeRequired
+                    ) =>
+                {
+                    let (graph, node, attempt): AttemptIndexKey = self.db.query_row(
+                        "SELECT graph,node,attempt FROM attempts WHERE id=?1 AND project=?2",
+                        params![id.to_string(), project],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    )?;
+                    let key = provenant_records::WorkKey::new(
+                        self.context.project_id,
+                        graph,
+                        node,
+                        attempt,
+                    )
+                    .map_err(|_| RunError::Validation("attempt work key"))?;
+                    report(
+                        total,
+                        Some(LaneStreamEntry::Unreadable(cursor, id, key, &error)),
+                        next,
+                    );
+                    unreadable.get_or_insert(error);
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
             let report_budget = set_budget(&mut remaining, call, &self.db)?;
             if let Some(timeout) = report_budget {
                 provenant_sqlite::with_busy_timeout(timeout, || {
-                    report(total, Some((cursor, &lane)), next)
+                    report(total, Some(LaneStreamEntry::Lane(cursor, &lane)), next)
                 });
             } else {
-                report(total, Some((cursor, &lane)), next);
+                report(total, Some(LaneStreamEntry::Lane(cursor, &lane)), next);
             }
             lanes.push(lane);
+        }
+        if let Some(error) = unreadable {
+            return Err(error);
         }
         Ok(LanePage { lanes, next })
     }

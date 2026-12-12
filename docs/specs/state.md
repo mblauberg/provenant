@@ -98,6 +98,17 @@ to classify a corrupt record as settled.
   another's review evidence or flood every tick with an unresolvable retry.
 - Owner: `crates/fabric-runtime/src/graph/journal.rs`, `src/pr/landing/adapters.rs`
 
+### Attempt inventory reads
+
+An attempt record that cannot be decoded identifies its SQLite database and
+attempt ID in the diagnostic. Attempt and settlement rows are read in one
+snapshot so a concurrent terminal publication cannot mix their revisions. A
+session inventory stream reports an unreadable row and continues the page,
+then returns an error so callers can recognise the partial inventory.
+- Why: an inventory failure must identify the record, and concurrent publication
+  must not make a valid attempt look corrupt.
+- Owner: `crates/run/src/reader.rs`
+
 `GraphDocument.subject` is additive: the host writes the admitted `PinnedSubject`
 at admission and overwrites any caller-supplied value, and its serialisation is
 skipped when absent so older execution digests stay byte-identical. A document

@@ -3063,19 +3063,22 @@ fn collect_graph_listing(
                 Ok(Some(checkpoint)) => {
                     use provenant_fabric_runtime::graph::{GraphOutcome, GraphStatus};
                     let run = graph_snapshot(checkpoint);
-                    let target = GraphTarget {
-                        graph: name.clone(),
-                        node: None,
-                        attempt: None,
-                    };
-                    let rows = status_rows(&run, &target);
                     let settled =
                         matches!(run.status, GraphStatus::Complete | GraphStatus::Cancelled);
-                    let needs_events = command.all
-                        || globals.full
-                        || !settled
-                        || projection_has_live_attempt(&rows);
-                    projections.insert(name.clone(), rows);
+                    let possible_live = run.checkpoint.nodes.iter().any(|node| {
+                        node.recorded_attempts().any(|attempt| {
+                            attempt.attempt_ref.is_some() && attempt.state != AttemptState::Terminal
+                        })
+                    });
+                    let needs_events = command.all || globals.full || !settled || possible_live;
+                    if needs_events {
+                        let target = GraphTarget {
+                            graph: name.clone(),
+                            node: None,
+                            attempt: None,
+                        };
+                        projections.insert(name.clone(), status_rows(&run, &target));
+                    }
                     // A complete graph reads as how it ended.
                     let state = match run.outcome.filter(|_| run.status == GraphStatus::Complete) {
                         Some(outcome) => json!(outcome),
@@ -3621,7 +3624,9 @@ fn listing_summary(
     now_micros: i64,
 ) -> provenant_cli::Summary {
     let tally = ranked_tally(listing.rows.iter().map(listed_state));
-    let mut headline = if tally.is_empty() {
+    let mut headline = if tally.is_empty() && !listing.omitted.is_empty() {
+        "graph history".to_owned()
+    } else if tally.is_empty() {
         "no graphs".to_string()
     } else {
         tally
@@ -3678,6 +3683,9 @@ fn listing_summary(
     provenant_cli::Summary {
         lines: std::iter::once(headline)
             .chain(summary_rows)
+            .chain(listing.omitted.iter().map(|(state, count)| {
+                format!("{count} {state} graph(s) not shown; use --all to list them")
+            }))
             .chain(admission_lines(listing, now_micros))
             .chain(summary_lines(&listing.stranded_work))
             .collect(),

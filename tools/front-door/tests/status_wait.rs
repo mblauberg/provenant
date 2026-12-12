@@ -365,6 +365,124 @@ fn a_settled_graph_ends_the_wait_and_no_work_is_nothing_to_wait_for() -> Result 
 }
 
 #[test]
+#[ignore = "manual status performance fixture"]
+#[allow(
+    clippy::disallowed_methods,
+    clippy::print_stderr,
+    reason = "manual timing fixture reports durations"
+)]
+fn status_many_settled_graphs_timing() -> Result {
+    use provenant_fabric_runtime::graph::{
+        GraphCheckpoint, GraphDocument, GraphExecution, GraphJournal,
+    };
+    let rig = TestRig::new()?;
+    let (state, project) = graph_identity(&rig)?;
+    let clock = provenant_os::clock::SystemClock::new();
+    let cancel = provenant_core::CancelToken::new();
+    for i in 0..450 {
+        let graph = format!("timing-{i:04}");
+        let document: GraphDocument = serde_json::from_value(json!({
+            "schema_version": support::GRAPH_DOCUMENT_SCHEMA_VERSION, "graph_id": graph,
+            "nodes": [{"id":"gate","kind":"gate","access":"read_only","condition":{"type":"budget"}}]
+        }))?;
+        let mut checkpoint: GraphCheckpoint = serde_json::from_value(json!({
+            "schema_version":support::GRAPH_CHECKPOINT_SCHEMA_VERSION,"graph_id":graph,
+            "plan_digest":format!("sha256:{}", "f".repeat(64)),
+            "nodes":[{"id":"gate","state":"succeeded","attempts":[]}]
+        }))?;
+        let mut journal = graph_journal(&graph, &state, project, &clock, &cancel)?;
+        journal.bind(GraphExecution {
+            peer_origin_context: None,
+            peer_submission_digest: None,
+            requester_path: None,
+            extra: Default::default(),
+            bases: None,
+            directory: rig.project.clone(),
+            document,
+        })?;
+        journal.prepare_fixture_checkpoint(&mut checkpoint)?;
+        journal.save(&checkpoint)?;
+    }
+    let start = std::time::Instant::now();
+    for i in 0..450 {
+        let graph = format!("timing-{i:04}");
+        assert!(
+            provenant_fabric_runtime::graph::FileJournal::read_status_checkpoint(
+                &state, project, &graph
+            )?
+            .is_some()
+        );
+    }
+    eprintln!("450 validated checkpoint reads: {:?}", start.elapsed());
+    for args in [&["status"][..], &["status", "timing-0000", "--json"][..]] {
+        let start = std::time::Instant::now();
+        let output = fixture_cli(&rig, args)?;
+        let elapsed = start.elapsed();
+        assert!(output.status.success(), "{output:?}");
+        assert!(
+            !String::from_utf8_lossy(&output.stdout).contains("RESULT_TOO_LARGE")
+                && !String::from_utf8_lossy(&output.stderr).contains("RESULT_TOO_LARGE"),
+            "{output:?}"
+        );
+        eprintln!(
+            "{args:?}: {elapsed:?}, {} output bytes",
+            output.stdout.len()
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn default_status_folds_settled_and_unreadable_graphs() -> Result {
+    let rig = TestRig::new()?;
+    for graph in ["settled-one", "settled-two", "broken"] {
+        seed_graph(&rig, graph)?;
+    }
+    for graph in ["settled-one", "settled-two"] {
+        set_node_states(
+            &rig,
+            graph,
+            &[
+                ("fast", "succeeded"),
+                ("slow", "succeeded"),
+                ("blocked", "succeeded"),
+                ("skipped", "succeeded"),
+            ],
+        )?;
+    }
+    let (state, project) = graph_identity(&rig)?;
+    std::fs::write(
+        state
+            .as_path()
+            .join("fabric/graphs")
+            .join(project.to_string())
+            .join("graph-broken.json"),
+        b"invalid checkpoint",
+    )?;
+    let status = rig.command(&["status", "--json"])?;
+    assert_eq!(code(&status), 0, "{status:?}");
+    let data = envelope(&status)?;
+    assert_eq!(data["data"]["omitted"]["succeeded"], 2);
+    assert_eq!(data["data"]["omitted"]["unreadable"], 1);
+    assert_eq!(data["data"]["graphs"].as_array().map(Vec::len), Some(0));
+    let human = fixture_cli(&rig, &["status"])?;
+    assert!(human.status.success(), "{human:?}");
+    let text = String::from_utf8_lossy(&human.stdout);
+    assert!(text.contains("2 succeeded"), "{text}");
+    assert!(text.contains("1 unreadable"), "{text}");
+    assert!(text.contains("--all"), "{text}");
+    let full = rig.command(&["status", "--all", "--json"])?;
+    assert_eq!(code(&full), 0, "{full:?}");
+    let full = envelope(&full)?;
+    assert!(
+        full["data"]["graphs"]
+            .as_array()
+            .is_some_and(|graphs| graphs.iter().any(|graph| graph["name"] == "broken"))
+    );
+    Ok(())
+}
+
+#[test]
 fn status_omissions_are_counted_per_state_and_paged() -> Result {
     let rig = TestRig::new()?;
     for (graph, terminal_state) in [

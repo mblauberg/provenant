@@ -323,6 +323,8 @@ lane's children through the owner relay.
 
 Status lists all active graph work and counts omitted settled work by outcome;
 unreadable graphs are counted together, with details available through `--all`.
+A session inventory stream accepts a `--limit` from 1 to 100 and reports a
+usage error before opening the store for other values; `--cursor` continues it.
 A settled
 graph with a live attempt is still listed. The headline leads with the live-lane
 count (`live_lanes` in JSON). One state vocabulary serves the summary, rows and

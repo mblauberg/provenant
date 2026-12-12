@@ -1397,6 +1397,32 @@ fn review_required_identity_mismatch_keeps_the_writers_head() -> TestResult {
 }
 
 #[test]
+fn unreadable_attempt_inventory_identifies_the_record() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let context = context(temp.path())?;
+    let clock = clock();
+    let cancel = CancelToken::new();
+    let call = call(&clock, &cancel);
+    let store = RunStore::open(&context, &call)?;
+    let prepared = input();
+    store.create(&prepared, &call)?;
+    store.db.execute(
+        "UPDATE attempts SET record=?1 WHERE id=?2",
+        rusqlite::params![b"invalid".as_slice(), prepared.attempt_id.to_string()],
+    )?;
+    let error = store
+        .record_observed(prepared.attempt_id, &call)
+        .unwrap_err();
+    let message = error.to_string();
+    assert!(message.contains("run.sqlite3"), "{message}");
+    assert!(
+        message.contains(&prepared.attempt_id.to_string()),
+        "{message}"
+    );
+    Ok(())
+}
+
+#[test]
 fn record_read_is_one_snapshot_across_a_concurrent_terminal_publication() -> TestResult {
     let (new_clock, new_call, new_input) = (clock, call, input);
     let temp = tempfile::tempdir()?;
