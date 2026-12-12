@@ -16,10 +16,12 @@ fn quota_tick_idle_timer_cpu_with_fake_model_listing_provider()
         std::fs::create_dir(&fake_bin)?;
         std::fs::set_permissions(&fake_bin, std::fs::Permissions::from_mode(0o700))?;
         let fake_codex = fake_bin.join("codex");
-        std::fs::write(
-            &fake_codex,
-            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$MODEL_LIST_LOG\"\nprintf '%s\\n' '{\"models\":[{\"slug\":\"gpt-6.2-sol\",\"supported_reasoning_levels\":[{\"effort\":\"high\"}]}]}'\n",
-        )?;
+        let provider_script = if std::env::var_os("PROVENANT_PROFILE_REAL_CODEX").is_some() {
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$MODEL_LIST_LOG\"\nexec \"$PROVENANT_PROFILE_REAL_CODEX\" \"$@\"\n"
+        } else {
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$MODEL_LIST_LOG\"\nprintf '%s\\n' '{\"models\":[{\"slug\":\"gpt-6.2-sol\",\"supported_reasoning_levels\":[{\"effort\":\"high\"}]}]}'\n"
+        };
+        std::fs::write(&fake_codex, provider_script)?;
         std::fs::set_permissions(&fake_codex, std::fs::Permissions::from_mode(0o700))?;
         let log = temp.path().join("model-list.log");
         let path = format!("{}:/usr/bin:/bin", fake_bin.display());
