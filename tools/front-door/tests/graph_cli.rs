@@ -861,23 +861,21 @@ fn corrupt_graph_listing_gives_a_working_retirement_command() -> Result {
     let (output, listing) = rig.run(&["status"])?;
     assert!(output.status.success(), "{listing}");
     let rows = listing["data"]["graphs"].as_array().ok_or("graphs")?;
-    let bad = rows
+    assert!(!rows.iter().any(|row| row["name"] == "broken"));
+    assert_eq!(listing["data"]["omitted"]["unreadable"], 1);
+    // Unreadable graphs are counted in the compact overview. Inspect records
+    // individually with --all before using their suggested retirement action.
+    let (output, full) = rig.run(&["status", "--all"])?;
+    assert!(output.status.success(), "{full}");
+    let full_rows = full["data"]["graphs"].as_array().ok_or("full graphs")?;
+    let bad = full_rows
         .iter()
         .find(|row| row["name"] == "broken")
         .ok_or("broken row")?;
     assert_eq!(bad["state"], "unreadable");
-    // #3530 counts settled graphs in the default listing; --full shows them.
-    assert!(!rows.iter().any(|row| row["name"] == "healthy"));
-    let (output, full) = rig.run(&["status", "--full"])?;
-    assert!(output.status.success(), "{full}");
-    assert!(
-        full["data"]["graphs"]
-            .as_array()
-            .ok_or("full graphs")?
-            .iter()
-            .any(|row| row["name"] == "healthy")
-    );
+    assert!(full_rows.iter().any(|row| row["name"] == "healthy"));
     assert!(!listing.to_string().contains("PRIVATE_CONTENT_SENTINEL"));
+    assert!(!full.to_string().contains("PRIVATE_CONTENT_SENTINEL"));
     // Spec: docs/specs/cli.md#warnings-are-typed-values -- under the v2 envelope
     // typed warnings legitimately carry paths in their subject. The corrupt
     // record must not echo a host path into the command's data.
@@ -902,7 +900,7 @@ fn corrupt_graph_listing_gives_a_working_retirement_command() -> Result {
     let command = words.strip_prefix(&["provenant"]).ok_or("next command")?;
     let (output, stopped) = rig.run(command)?;
     assert!(output.status.success(), "{stopped}");
-    let (_, after) = rig.run(&["status", "--full"])?;
+    let (_, after) = rig.run(&["status", "--all"])?;
     let rows = after["data"]["graphs"]
         .as_array()
         .ok_or("graphs after stop")?;

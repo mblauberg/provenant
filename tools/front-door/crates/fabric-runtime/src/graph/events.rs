@@ -731,11 +731,22 @@ mod tests {
         drop(journal);
         let before = FileJournal::read_events(&root, project, "g-test").unwrap();
         assert!(!before.is_empty());
+        struct NoReferences;
+        impl super::GraphAttemptReferenceProof for NoReferences {
+            fn validate_unresolved(&self) -> Result<(), String> {
+                Ok(())
+            }
+
+            fn has_live_or_unresolved_attempt(&self, _graph: &str) -> Result<bool, String> {
+                Ok(false)
+            }
+        }
         assert_eq!(
             FileJournal::collect_terminal(
                 &root,
                 project,
                 i128::MAX,
+                &NoReferences,
                 &provenant_core::SweepControl {
                     cancel: cancel.clone(),
                     ..Default::default()

@@ -445,18 +445,16 @@ pub enum GraphRouteSelector<'a> {
 }
 
 impl GraphRoute {
-    /// Whether an attempt launched on `self`, as the plan now expands it, may carry
-    /// `launched`. The sealed effective review policy is a host annotation added
-    /// when a replanned preview is resolved; a plan route that does not carry one
-    /// matches the launched route without it.
+    /// Whether `launched` names the route in `self`. The effective review
+    /// policy is a host annotation and does not identify a route; resolution may
+    /// add or remove it as a graph moves between candidate and persisted forms.
     #[must_use]
     pub fn launched_as(&self, launched: &Self) -> bool {
-        self == launched
-            || (self.effective_review_policy.is_none()
-                && Self {
-                    effective_review_policy: None,
-                    ..launched.clone()
-                } == *self)
+        let without_policy = |route: &Self| Self {
+            effective_review_policy: None,
+            ..route.clone()
+        };
+        without_policy(self) == without_policy(launched)
     }
 
     pub fn selector(&self) -> GraphRouteSelector<'_> {

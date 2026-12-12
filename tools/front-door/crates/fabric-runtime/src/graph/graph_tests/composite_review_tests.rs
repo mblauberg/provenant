@@ -195,7 +195,7 @@ fn distinct_member_verdicts_run_one_adjudicator_and_supply_the_gate_verdict() {
             3,
             "only the two lenses and one adjudicator run"
         );
-        assert_eq!(owner.calls[2].1.adapter.as_deref(), Some("senior"));
+        assert_eq!(owner.calls[2].1.alias.as_deref(), Some("senior"));
         assert!(
             owner
                 .prompts
@@ -506,16 +506,23 @@ fn separate_review_chains_on_the_same_head_get_separate_adjudicators() {
     // Each gate consumes its own chain's adjudicator verdict.
     let document: GraphDocument = serde_json::from_value(serde_json::json!({
         "schema_version": 1, "graph_id": "two-review-chains-same-head",
-        "review_policy": {"adjudicator_route": "fixture"}, "nodes": [
+        "nodes": [
             panel("first", None), gate("first-gate", "first", "VERDICT: PASS"),
             panel("second", Some("first-gate")), gate("second-gate", "second", "VERDICT: FAIL")
         ]
     })).unwrap();
+    let mut project_policy = ReviewPolicy::default();
+    project_policy.adjudicator_route.value = "fixture".into();
+    project_policy.adjudicator_route.source = provenant_records::Source {
+        layer: provenant_records::Layer::Project,
+        origin: Some(".provenant/config.toml".into()),
+    };
     let mut owner = FakeOwner {
         observations: ["FAIL", "PASS", "PASS", "FAIL", "PASS", "FAIL"]
             .into_iter()
             .map(|verdict| terminal_with_result(GraphAttemptOutcome::Succeeded, &answer(verdict)))
             .collect(),
+        resolved_review_policy: Some(project_policy),
         ..Default::default()
     };
     let run = advance(&document, &mut owner, &mut MemoryJournal::default()).unwrap();

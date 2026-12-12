@@ -674,6 +674,12 @@
         "default": [],
         "effect": "Read-and-execute directory subtrees relative to the primary checkout. Entries escaping that checkout, missing, protected, credential or writable targets are ignored with a warning naming the configuration key."
       },
+      "projects.{project}.cache_env.{name}": {
+        "type": "string",
+        "allowed": "absolute path to an existing cache directory",
+        "default": "unset",
+        "effect": "Export this project cache directory to every lane with a scoped read, write and execution grant. Paths that fail credential, protected-data, host-index or executable-overlap checks are omitted with a warning."
+      },
       "projects.{project}.user_skills": {"type": "enum", "default": "host user_skills", "effect": "Override host user skill discovery for this project."}
     }
   },

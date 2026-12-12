@@ -1903,7 +1903,7 @@ mod tests {
         fs::create_dir_all(&project).unwrap();
         fs::write(
             state.join("config.toml"),
-            "[knobs.domains.cli.timeouts]\nci = 45\n",
+            "schema_version = 1\n[knobs.domains.cli.timeouts]\nci = 45\n",
         )
         .unwrap();
         let parse = |timeout: Option<&str>| {
@@ -1913,14 +1913,11 @@ mod tests {
                 OsString::from("--project"),
                 project.as_os_str().to_owned(),
             ];
+            args.extend([OsString::from("ci"), OsString::from("patch")]);
             if let Some(timeout) = timeout {
                 args.extend([OsString::from("--timeout"), OsString::from(timeout)]);
             }
-            args.extend(
-                ["ci", "patch", "run", "123"]
-                    .into_iter()
-                    .map(OsString::from),
-            );
+            args.extend([OsString::from("run"), OsString::from("123")]);
             match provenant_cli::parse(args) {
                 provenant_cli::ParseOutcome::Invocation(invocation) => invocation,
                 other => panic!("expected ci patch invocation, got {other:?}"),

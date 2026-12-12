@@ -1848,6 +1848,13 @@ mod tests {
                 "type",
             ),
             (
+                "schema_version = 1\n[domains.fabric.graph.budget.per_graph]\ntokens = 'private-sentinel'\n",
+                "graph.budget.per_graph.tokens",
+                "private-sentinel",
+                false,
+                "type",
+            ),
+            (
                 "schema_version = 1\n[domains.fabric.graph.budget]\nunknown_usage = 'bad'\n",
                 "graph.budget.unknown_usage",
                 "bad",
@@ -1869,18 +1876,11 @@ mod tests {
                 true,
                 "range",
             ),
-            (
-                "schema_version = 1\n[domains.fabric.graph]\nretention_days = 0\n",
-                "graph.retention_days",
-                "rejected value: 0",
-                true,
-                "range",
-            ),
         ] {
             let error =
                 provenant_config::load_with_domains(&roots, Some(text.as_bytes()), &sections)
                     .err()
-                    .unwrap();
+                    .unwrap_or_else(|| panic!("expected {rule} error for {key}: {text}"));
             let provenant_config::ConfigError::Domain { source, .. } = &error else {
                 panic!("unexpected refusal: {error:?}");
             };
@@ -1902,6 +1902,18 @@ mod tests {
             config.domains.fabric.graph.budget.per_graph.tokens,
             Some(1000)
         );
+        let malformed_retention = provenant_config::load_with_domains(
+            &roots,
+            Some(&b"schema_version=1\n[domains.fabric.graph]\nretention_days=0\n"[..]),
+            &sections,
+        )
+        .unwrap();
+        assert_eq!(malformed_retention.domains.fabric.graph.retention_days, 3);
+        assert!(malformed_retention.warnings.iter().any(|warning| {
+            warning
+                .message
+                .starts_with("domains.fabric.graph.retention_days:")
+        }));
         assert!(
             config.warnings[0]
                 .message

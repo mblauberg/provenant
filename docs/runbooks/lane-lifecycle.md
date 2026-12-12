@@ -25,6 +25,9 @@ A refusal names its cause and repair. These rules sit behind them.
 - `write_scope` path claims are advisory: they warn the owning lane about
   overlaps and refuse nothing. Commit only owned paths with
   `git commit -- <owned paths>`; Git serialises commits through `index.lock`.
+  In shared worktrees, settlement excludes a sibling's path only while its
+  reservation and stable private view prove the path committed and clean;
+  otherwise it remains uncommitted work.
   For a shared child with `--commit own`, the observer leaves ambiguous edits
   for the parent and emits `OWN_COMMIT_AMBIGUOUS`. A path claim alone does not
   establish which writer made an edit.

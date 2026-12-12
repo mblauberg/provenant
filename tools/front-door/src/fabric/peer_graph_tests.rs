@@ -1277,16 +1277,32 @@ fn peer_hosted_lane_collection_keeps_origin_reference_until_release() -> TestRes
         "{advanced:?}"
     );
     assert_eq!(
-        FileJournal::collect_terminal(
-            &factory.context.roots.state,
-            factory.context.identity.project,
-            i128::MAX,
-            &provenant_core::SweepControl {
-                cancel: cancel.clone(),
-                ..Default::default()
-            },
-            &factory.clock
-        )?
+        {
+            struct NoReferences;
+            impl provenant_fabric_runtime::graph::GraphAttemptReferenceProof for NoReferences {
+                fn validate_unresolved(&self) -> std::result::Result<(), String> {
+                    Ok(())
+                }
+
+                fn has_live_or_unresolved_attempt(
+                    &self,
+                    _graph: &str,
+                ) -> std::result::Result<bool, String> {
+                    Ok(false)
+                }
+            }
+            FileJournal::collect_terminal(
+                &factory.context.roots.state,
+                factory.context.identity.project,
+                i128::MAX,
+                &NoReferences,
+                &provenant_core::SweepControl {
+                    cancel: cancel.clone(),
+                    ..Default::default()
+                },
+                &factory.clock,
+            )?
+        }
         .removed,
         0
     );

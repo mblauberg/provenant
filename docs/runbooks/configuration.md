@@ -366,5 +366,7 @@ Lanes use `provenant admit build --lock-only -- <COMMAND> [ARGS...]` to run a
 build in their own worktree under the same host cap. The lock-only path waits
 while all slots are busy; if admission is unavailable it warns and runs the
 command. A nested call inside an admitted command passes through on the
-inherited lease.
+inherited lease. Each lane's provider process and pinned Provenant launcher
+receive the resolved host build settings and admission state path; provider
+commands can use the same lock-only form to share the cap.
 `provenant status` shows holders, waiters, wait times and classes.

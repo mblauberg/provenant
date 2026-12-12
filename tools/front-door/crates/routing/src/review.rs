@@ -1813,8 +1813,10 @@ mod tests {
         assert_eq!(docs.slots.len(), 1);
         let mut equal_count = review.clone();
         equal_count.shapes.get_mut("standard").unwrap().reviewers[0].count = 1;
+        let mut risk_request = request.clone();
+        risk_request.risk_tier = Some("substantial".into());
         let panel = equal_count
-            .resolve_panel(&request, None, &["src/widget.rs".into()], false)
+            .resolve_panel(&risk_request, None, &["src/widget.rs".into()], false)
             .unwrap();
         assert_eq!(panel.shape, "standard");
         assert!(panel.frame && panel.verifiers > 0);

@@ -1051,6 +1051,16 @@ impl LaneRuntime<'_> {
                 error,
             )
         })?;
+        let admission_environment: Vec<_> = pinned
+            .iter()
+            .filter(|(key, _)| {
+                matches!(
+                    *key,
+                    consumer_env::ADMISSION_SLOT_STATE | "PROVENANT_ADMISSION_CONFIG"
+                )
+            })
+            .map(|(key, value)| ((*key).into(), value.as_str().into()))
+            .collect();
         let mut script = String::from("#!/bin/sh\n");
         for (key, value) in pinned {
             if value.chars().any(char::is_control) {
@@ -1123,6 +1133,10 @@ impl LaneRuntime<'_> {
             ),
             (RUN_STATE_DIRECTORY_ENV.into(), self.state.into()),
         ]);
+        env.retain(|(key, _)| {
+            key != consumer_env::ADMISSION_SLOT_STATE && key != "PROVENANT_ADMISSION_CONFIG"
+        });
+        env.extend(admission_environment);
         Ok(())
     }
 

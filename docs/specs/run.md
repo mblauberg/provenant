@@ -155,7 +155,9 @@ and `host_waiters` combine registered and standalone markers across projects.
 Status and wait reasons name the holding project and lane. A stale registration
 after a crash does not imply occupancy; a registration failure warns and the
 host job proceeds. Registration grants no write to host state or other lanes'
-records.
+records. Each lane's provider environment and pinned Provenant launcher carry
+the resolved host build admission settings and state path, so provider-spawned
+build commands can join the same cap with `provenant admit build --lock-only`.
 - Why: the chair can widen what the integrated check covers, and one host cap
   bounds all compilation.
 

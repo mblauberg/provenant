@@ -3286,10 +3286,11 @@ fn advance_inner<R: AttemptOwner, J: GraphJournal>(
     let stored = journal
         .load(&document.graph_id)
         .map_err(GraphError::Journal)?;
+    let requested_review_policy = owner.review_policy();
     let resolved_review_policy = stored
         .as_ref()
         .map(GraphCheckpoint::review_policy)
-        .unwrap_or_else(|| owner.review_policy());
+        .unwrap_or_else(|| requested_review_policy.clone());
     let (base, _) = if stored.is_some() {
         validate_replay_plan(document, &unbounded)
             .map_err(|error| GraphError::Invalid(error.to_string()))?
@@ -3301,7 +3302,7 @@ fn advance_inner<R: AttemptOwner, J: GraphJournal>(
             if candidate.source != *document
                 || candidate.checkpoint != stored
                 || candidate.extensions != extensions
-                || candidate.requested_review_policy != resolved_review_policy
+                || candidate.requested_review_policy != requested_review_policy
             {
                 return Err(GraphError::Invalid(
                     "admitted candidate does not match the execution state".into(),

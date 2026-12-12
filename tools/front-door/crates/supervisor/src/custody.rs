@@ -24,6 +24,8 @@ mod capture;
 mod indexes;
 mod launch_failure;
 pub use launch_failure::{LaunchFailure, LaunchPhase};
+#[path = "custody_writer_base.rs"]
+mod writer_base;
 mod writer_release;
 pub use indexes::{
     RecordedAttemptIndex, attempt_index_retired, recorded_attempt_indexes, register_attempt_index,

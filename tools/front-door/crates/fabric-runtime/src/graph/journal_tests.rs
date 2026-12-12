@@ -7,162 +7,43 @@ use provenant_os::{
 use std::{convert::Infallible, ffi::OsStr, os::unix::fs::PermissionsExt};
 struct Owner;
 
-fn seed_live_run_attempt(
-    root: &StateRoot,
-    project: ProjectId,
-    graph_id: &str,
-    clock: &dyn Clock,
-    cancel: &CancelToken,
-) {
-    seed_run_attempt_with_index_graph(root, project, graph_id, graph_id, false, clock, cancel);
+#[derive(Default)]
+struct TestGraphReferences {
+    graphs: Vec<String>,
+    retain_all: bool,
+    validation_error: Option<String>,
 }
 
-fn seed_live_run_attempt_with_index_graph(
-    root: &StateRoot,
-    project: ProjectId,
-    record_graph: &str,
-    indexed_graph: &str,
-    clock: &dyn Clock,
-    cancel: &CancelToken,
-) {
-    seed_run_attempt_with_index_graph(
-        root,
-        project,
-        record_graph,
-        indexed_graph,
-        false,
-        clock,
-        cancel,
-    );
-}
-
-fn seed_terminal_pending_run_attempt_with_index_graph(
-    root: &StateRoot,
-    project: ProjectId,
-    record_graph: &str,
-    indexed_graph: &str,
-    clock: &dyn Clock,
-    cancel: &CancelToken,
-) {
-    seed_run_attempt_with_index_graph(
-        root,
-        project,
-        record_graph,
-        indexed_graph,
-        true,
-        clock,
-        cancel,
-    );
-}
-
-fn seed_run_attempt_with_index_graph(
-    root: &StateRoot,
-    project: ProjectId,
-    record_graph: &str,
-    indexed_graph: &str,
-    terminal_pending: bool,
-    clock: &dyn Clock,
-    cancel: &CancelToken,
-) {
-    std::fs::create_dir_all(root.as_path()).unwrap();
-    std::fs::set_permissions(root.as_path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-    let context = provenant_run::ExecutionContext {
-        state_root: root.clone(),
-        project_id: project,
-        actor_id: provenant_core::ActorId::from_bytes([0; 16]),
-        read_prompts: false,
-    };
-    let request = provenant_run::Request { clock, cancel };
-    let store = provenant_run::RunStore::open(&context, &request).unwrap();
-    let prompt = "graph collection reference";
-    let prepared = provenant_run::PreparedRun {
-        attempt_id: provenant_core::AttemptId::from_bytes([0x11; 16]),
-        operation_id: provenant_core::OperationId::parse(&format!("gc-seed-{record_graph}"))
-            .unwrap(),
-        created_at: provenant_core::WallTime::from_micros(1).unwrap(),
-        prompt: prompt.into(),
-        request: provenant_run::CanonicalRequest {
-            extra: Default::default(),
-            chair: None,
-            fresh_continuation: None,
-            schema_version: 1,
-            task: provenant_run::TaskRequest {
-                context: Some(provenant_records::run::WorkContext {
-                    graph_id: Some(record_graph.into()),
-                    node_id: Some("node".into()),
-                    attempt: Some(1),
-                    ..Default::default()
-                }),
-                extra: Default::default(),
-                limit_extensions: Default::default(),
-                build_heavy: false,
-                title: None,
-                base: None,
-                fixture: None,
-                head: None,
-                source_head: None,
-                base_ref: None,
-                writer: None,
-                profile: Default::default(),
-                prompt_digest: provenant_records::CanonicalV1::file_digest(prompt.as_bytes()),
-                route: provenant_run::RequestedRoute::Model {
-                    required_family: None,
-                    extra: Default::default(),
-                    provider: "fixture".into(),
-                    model: "fixture/model".into(),
-                    effort: Some("high".into()),
-                },
-                account: None,
-                authority_digest: provenant_core::Digest::from_bytes([5; 32]),
-                provider_timeout_seconds: 3600,
-                delivery_id: None,
-                deliver: None,
-                access: Default::default(),
-            },
-            parent: None,
-            lane_depth: Some(1),
-            parent_attempt: None,
-        },
-    };
-    let mut attempt_record = store.create(&prepared, &request).unwrap();
-    drop(store);
-
-    if indexed_graph != record_graph {
-        let database = rusqlite::Connection::open(root.as_path().join("run.sqlite3")).unwrap();
-        if terminal_pending {
-            let reason = "terminal custody remains pending";
-            attempt_record.state = provenant_run::AttemptState::Terminal {
-                extra: Default::default(),
-                cause: None,
-                terminal_note: None,
-                stop: None,
-                outcome: provenant_run::Outcome::Lost,
-                exit_code: None,
-                finished_at: provenant_core::WallTime::from_micros(2).unwrap(),
-                reason: Some(reason.into()),
-            };
-            attempt_record.terminal_basis = Some(provenant_run::TerminalBasis::Lost {
-                reason: reason.into(),
-            });
-            attempt_record.custody_pending = Some(true);
-            let record = provenant_records::CanonicalV1::bytes(&attempt_record)
-                .unwrap()
-                .as_bytes()
-                .to_vec();
-            database
-                .execute(
-                    "UPDATE attempts SET graph=?1,terminal=1,record=?2 WHERE id=?3",
-                    rusqlite::params![indexed_graph, record, prepared.attempt_id.to_string()],
-                )
-                .unwrap();
-        } else {
-            database
-                .execute(
-                    "UPDATE attempts SET graph=?1 WHERE id=?2",
-                    rusqlite::params![indexed_graph, prepared.attempt_id.to_string()],
-                )
-                .unwrap();
+impl TestGraphReferences {
+    fn for_graph(graph: &str) -> Self {
+        Self {
+            graphs: vec![graph.to_owned()],
+            ..Default::default()
         }
+    }
+
+    fn unproven() -> Self {
+        Self {
+            retain_all: true,
+            ..Default::default()
+        }
+    }
+
+    fn invalid(detail: &str) -> Self {
+        Self {
+            validation_error: Some(detail.to_owned()),
+            ..Default::default()
+        }
+    }
+}
+
+impl GraphAttemptReferenceProof for TestGraphReferences {
+    fn validate_unresolved(&self) -> Result<(), String> {
+        self.validation_error.clone().map_or(Ok(()), Err)
+    }
+
+    fn has_live_or_unresolved_attempt(&self, graph: &str) -> Result<bool, String> {
+        Ok(self.retain_all || self.graphs.iter().any(|candidate| candidate == graph))
     }
 }
 
@@ -173,10 +54,29 @@ fn collect_terminal(
     cancel: &CancelToken,
     clock: &dyn Clock,
 ) -> Result<usize, JournalError> {
+    collect_terminal_with(
+        root,
+        project,
+        before_ns,
+        cancel,
+        clock,
+        &TestGraphReferences::default(),
+    )
+}
+
+fn collect_terminal_with(
+    root: &StateRoot,
+    project: ProjectId,
+    before_ns: i128,
+    cancel: &CancelToken,
+    clock: &dyn Clock,
+    references: &dyn GraphAttemptReferenceProof,
+) -> Result<usize, JournalError> {
     FileJournal::collect_terminal(
         root,
         project,
         before_ns,
+        references,
         &provenant_core::SweepControl {
             cancel: cancel.clone(),
             ..Default::default()
@@ -1597,6 +1497,7 @@ fn orphan_prompt_cleanup_resumes_from_the_saved_directory_cookie() {
         &root,
         project,
         i128::MAX,
+        &TestGraphReferences::default(),
         &provenant_core::SweepControl {
             start_at: Some(&candidate_root),
             detail: Some(&detail),
@@ -1615,6 +1516,7 @@ fn orphan_prompt_cleanup_resumes_from_the_saved_directory_cookie() {
         &root,
         project,
         i128::MAX,
+        &TestGraphReferences::default(),
         &provenant_core::SweepControl {
             start_at: Some(&candidate),
             detail: Some(&continuation),
@@ -2264,10 +2166,10 @@ fn checkpoint_collection_keeps_an_old_unreadable_graph_named_by_a_live_attempt()
     std::fs::write(&events, b"event\n").unwrap();
     std::fs::write(&unreadable, b"quarantined").unwrap();
     std::fs::write(directory.join("graph-g-live.reserved"), b"1").unwrap();
-    seed_live_run_attempt(&root, project, "g-live", &clock, &cancel);
+    let references = TestGraphReferences::for_graph("g-live");
 
     assert_eq!(
-        collect_terminal(&root, project, i128::MAX, &cancel, &clock).unwrap(),
+        collect_terminal_with(&root, project, i128::MAX, &cancel, &clock, &references,).unwrap(),
         0
     );
     assert!(
@@ -2317,16 +2219,9 @@ fn checkpoint_collection_refuses_live_attempt_with_mismatched_graph_index() {
     let prompt = directory.join(format!("graph-g-live.prompt-{}", "a".repeat(64)));
     std::fs::write(&prompt, b"prompt").unwrap();
     std::fs::write(directory.join("graph-g-live.reserved"), b"1").unwrap();
-    seed_live_run_attempt_with_index_graph(
-        &root,
-        project,
-        "g-live",
-        "g-indexed-elsewhere",
-        &clock,
-        &cancel,
-    );
+    let references = TestGraphReferences::invalid("attempt index identity");
 
-    let error = collect_terminal(&root, project, i128::MAX, &cancel, &clock)
+    let error = collect_terminal_with(&root, project, i128::MAX, &cancel, &clock, &references)
         .expect_err("a mismatched live reference cannot prove collection safe");
     assert!(
         error.to_string().contains("attempt index identity"),
@@ -2372,16 +2267,9 @@ fn checkpoint_collection_refuses_custody_pending_mismatch_in_terminal_attempt() 
     let prompt = directory.join(format!("graph-g-live.prompt-{}", "a".repeat(64)));
     std::fs::write(&prompt, b"prompt").unwrap();
     std::fs::write(directory.join("graph-g-live.reserved"), b"1").unwrap();
-    seed_terminal_pending_run_attempt_with_index_graph(
-        &root,
-        project,
-        "g-live",
-        "g-indexed-elsewhere",
-        &clock,
-        &cancel,
-    );
+    let references = TestGraphReferences::invalid("attempt index identity");
 
-    let error = collect_terminal(&root, project, i128::MAX, &cancel, &clock)
+    let error = collect_terminal_with(&root, project, i128::MAX, &cancel, &clock, &references)
         .expect_err("a custody-pending attempt cannot be hidden by its graph index");
     assert!(
         error.to_string().contains("attempt index identity"),
@@ -2427,19 +2315,9 @@ fn checkpoint_collection_refuses_live_attempt_with_mismatched_project_index() {
     let prompt = directory.join(format!("graph-g-live.prompt-{}", "a".repeat(64)));
     std::fs::write(&prompt, b"prompt").unwrap();
     std::fs::write(directory.join("graph-g-live.reserved"), b"1").unwrap();
-    seed_live_run_attempt(&root, project, "g-live", &clock, &cancel);
-    let database = rusqlite::Connection::open(root.as_path().join("run.sqlite3")).unwrap();
-    database
-        .execute(
-            "UPDATE attempts SET project=?1 WHERE id=?2",
-            rusqlite::params![
-                ProjectId::from_bytes([2; 16]).to_string(),
-                provenant_core::AttemptId::from_bytes([0x11; 16]).to_string()
-            ],
-        )
-        .unwrap();
+    let references = TestGraphReferences::invalid("attempt index identity");
 
-    let error = collect_terminal(&root, project, i128::MAX, &cancel, &clock)
+    let error = collect_terminal_with(&root, project, i128::MAX, &cancel, &clock, &references)
         .expect_err("a record naming this project cannot be hidden by the project index");
     assert!(
         error.to_string().contains("attempt index identity"),
@@ -2637,10 +2515,10 @@ fn checkpoint_collection_keeps_orphan_artifacts_named_by_a_live_attempt() {
     std::fs::write(&prompt, b"prompt").unwrap();
     std::fs::write(&events, b"event\n").unwrap();
     std::fs::write(directory.join("graph-g-live.reserved"), b"1").unwrap();
-    seed_live_run_attempt(&root, project, "g-live", &clock, &cancel);
+    let references = TestGraphReferences::for_graph("g-live");
 
     assert_eq!(
-        collect_terminal(&root, project, i128::MAX, &cancel, &clock).unwrap(),
+        collect_terminal_with(&root, project, i128::MAX, &cancel, &clock, &references,).unwrap(),
         0
     );
     assert!(
@@ -2673,11 +2551,11 @@ fn checkpoint_collection_refuses_when_the_run_store_cannot_prove_references() {
     std::fs::write(&checkpoint, b"not a checkpoint").unwrap();
     std::fs::create_dir_all(root.as_path()).unwrap();
     std::fs::set_permissions(root.as_path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-    let run_store = root.as_path().join("run.sqlite3");
-    std::fs::write(&run_store, b"not a run store").unwrap();
-    std::fs::set_permissions(&run_store, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let references = TestGraphReferences::invalid("run store unreadable");
 
-    assert!(collect_terminal(&root, project, i128::MAX, &cancel, &clock).is_err());
+    assert!(
+        collect_terminal_with(&root, project, i128::MAX, &cancel, &clock, &references,).is_err()
+    );
     assert!(
         checkpoint.exists(),
         "unknown custody keeps every graph file"
@@ -2717,11 +2595,11 @@ fn checkpoint_collection_deletes_old_unreferenced_archives_and_keeps_live_refere
         .unwrap()
         .set_times(std::fs::FileTimes::new().set_modified(epoch))
         .unwrap();
-    seed_live_run_attempt(&root, project, "g-live", &clock, &cancel);
+    let references = TestGraphReferences::for_graph("g-live");
 
     let cutoff_ns = (i128::from(clock.wall_now().unwrap().as_micros()) - 86_400_000_000) * 1_000;
     assert_eq!(
-        collect_terminal(&root, project, cutoff_ns, &cancel, &clock).unwrap(),
+        collect_terminal_with(&root, project, cutoff_ns, &cancel, &clock, &references,).unwrap(),
         1
     );
     assert!(!old.exists(), "an old unreferenced archive is deleted");
@@ -5133,6 +5011,14 @@ fn checkpoint_collection_keeps_graphs_when_attempts_outlive_the_run_database() {
     .unwrap();
 
     let now_ns = i128::from(clock.wall_now().unwrap().as_micros()) * 1_000;
-    collect_terminal(&root, project, now_ns, &cancel, &clock).unwrap();
+    collect_terminal_with(
+        &root,
+        project,
+        now_ns,
+        &cancel,
+        &clock,
+        &TestGraphReferences::unproven(),
+    )
+    .unwrap();
     assert!(checkpoint.exists(), "unproven references keep the graph");
 }

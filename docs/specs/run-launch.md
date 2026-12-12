@@ -43,7 +43,10 @@ dispatch and after acquiring occupancy, so a removed and recreated path cannot i
 Nested provisioning records its creating graph and node in the checkout's private Git directory,
 and recovery never reclaims a checkout without that receipt. Shared launches observe the live
 branch and never advance the parent's checkout. `write_scope` paths are advisory claims: an
-overlap in one worktree warns the owning lane and refuses nothing.
+overlap in one worktree warns the owning lane and refuses nothing. At settlement, a path another
+writer committed is excluded from the current writer's uncommitted list only when its reservation
+and stable private view prove the path is in that sibling's committed diff and clean in the shared
+worktree. Missing, unreadable or changing evidence leaves the path uncommitted.
 - Why: sharing worktree files must never share staged ownership.
 
 Each attempt owns its Git index, HEAD, refs, objects, configuration and credentials;

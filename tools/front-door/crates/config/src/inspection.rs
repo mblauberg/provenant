@@ -673,8 +673,8 @@ mod explanation_tests {
         let host_project = crate::host_project_dir(roots.state.as_path(), &project).unwrap();
         std::fs::create_dir_all(&host_project).unwrap();
 
-        let host_file = roots.state.as_path().join(crate::PORTS_CONFIG);
-        let bound_file = host_project.join(crate::PORTS_CONFIG);
+        let host_file = roots.state.as_path().join("ports.json");
+        let bound_file = host_project.join("ports.json");
         let project_file = project.join(crate::PORTS_CONFIG);
         let write = |path: &Path, value: &str| {
             std::fs::write(

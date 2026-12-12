@@ -377,26 +377,21 @@ fn abandon_requires_non_live_presence_free_lease_and_free_worktree() -> TestResu
 /// A checkout already removed from disk loses nothing uncommitted, but
 /// abandonment releases it only once its recorded head is on a remote.
 #[test]
-#[allow(clippy::disallowed_methods)] // The test builds its Git fixture directly.
 fn a_removed_worktree_releases_only_a_recorded_head_on_a_remote() -> TestResult {
     // Spec: docs/specs/supervisor.md#explicit-abandonment
+    let test = provenant_os::fixture::exact_test_path(
+        module_path!(),
+        "a_removed_worktree_releases_only_a_recorded_head_on_a_remote",
+    );
+    if provenant_os::fixture::reexec_with_clean_git(&test)? {
+        return Ok(());
+    }
     use provenant_confinement::worktrees::Occupancy;
     let temp = tempfile::tempdir()?;
     let checkout = temp.path().join("checkout");
     std::fs::create_dir_all(&checkout)?;
-    let git = provenant_os::git::git_executable().ok_or("git executable")?;
     let run_git = |args: &[&str]| -> TestResult {
-        let output = std::process::Command::new(&git)
-            .args(args)
-            .current_dir(&checkout)
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_SYSTEM", "/dev/null")
-            .output()?;
-        assert!(
-            output.status.success(),
-            "{args:?}: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        provenant_os::fixture::run_git(&checkout, args)?;
         Ok(())
     };
     run_git(&["init", "-q"])?;
@@ -405,12 +400,14 @@ fn a_removed_worktree_releases_only_a_recorded_head_on_a_remote() -> TestResult 
     std::fs::write(checkout.join("work.txt"), "work")?;
     run_git(&["add", "work.txt"])?;
     run_git(&["commit", "-q", "-m", "work"])?;
-    let output = std::process::Command::new(&git)
-        .args(["rev-parse", "HEAD"])
-        .current_dir(&checkout)
-        .output()?;
-    assert!(output.status.success());
-    let head = GitOid::parse(String::from_utf8(output.stdout)?.trim()).map_err(|_| "head oid")?;
+    let head = GitOid::parse(
+        String::from_utf8(provenant_os::fixture::run_git(
+            &checkout,
+            &["rev-parse", "HEAD"],
+        )?)?
+        .trim(),
+    )
+    .map_err(|_| "head oid")?;
     let head_text = head.to_string();
     let attempt = Directory::open_anchor(temp.path())?;
     crate::artifacts::seal(

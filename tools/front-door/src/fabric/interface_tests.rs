@@ -872,6 +872,10 @@ fn stop_reports_pending_acknowledgement_without_the_graph_lock() -> Result {
     checkpoint.nodes[0].state = provenant_fabric_runtime::graph::NodeState::Running;
     checkpoint.nodes[0].attempts[0].state = provenant_fabric_runtime::graph::AttemptState::Running;
     checkpoint.nodes[0].attempts[0].outcome = None;
+    // This fixture has no configured remote peer. The graph lock itself is
+    // enough to leave the durable request pending; don't invent a remote
+    // owner whose cancellation cannot be delivered by this fixture.
+    checkpoint.nodes[0].attempts[0].attempt_ref = None;
     let execution: GraphDocument =
         serde_json::from_value(fixture["execution"]["document"].clone())?;
     let mut journal = FileJournal::open(
@@ -5053,18 +5057,38 @@ fn graph_stats_counts_each_attempt_once_without_composite_totals() -> Result {
         );
     }
     assert_eq!(
-        FileJournal::collect_terminal(
-            &factory.context.roots.state,
-            factory.context.identity.project,
-            i128::MAX,
-            &provenant_core::SweepControl {
-                cancel: cancel.clone(),
-                ..Default::default()
-            },
-            &factory.clock
-        )?
+        {
+            struct UnresolvedAttemptReference;
+            impl provenant_fabric_runtime::graph::GraphAttemptReferenceProof
+                for UnresolvedAttemptReference
+            {
+                fn validate_unresolved(&self) -> std::result::Result<(), String> {
+                    Ok(())
+                }
+
+                fn has_live_or_unresolved_attempt(
+                    &self,
+                    _graph: &str,
+                ) -> std::result::Result<bool, String> {
+                    // The fixture's `host/attempt` detail is deliberately
+                    // absent, so collection must retain the graph as unproven.
+                    Ok(true)
+                }
+            }
+            FileJournal::collect_terminal(
+                &factory.context.roots.state,
+                factory.context.identity.project,
+                i128::MAX,
+                &UnresolvedAttemptReference,
+                &provenant_core::SweepControl {
+                    cancel: cancel.clone(),
+                    ..Default::default()
+                },
+                &factory.clock,
+            )?
+        }
         .removed,
-        1
+        0
     );
     let retained = factory.graph_document(
         json!({"op":"status","id":id,"stats":true,"by":"tier"}),

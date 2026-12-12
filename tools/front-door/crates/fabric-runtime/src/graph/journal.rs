@@ -1,9 +1,11 @@
 use super::*;
 
+mod landing_reviews;
 mod migration;
 mod names;
 mod observations;
 mod status_summary;
+pub use landing_reviews::{LandingReviews, landing_reviews};
 #[cfg(test)]
 pub(super) use migration::migrate_checkpoint_bytes;
 pub use migration::{GRAPH_STORE_CUTOVER_ID, migrate, migrate_store, preflight_store};
@@ -127,8 +129,8 @@ pub enum JournalError {
     Decode(#[from] DecodeError),
     #[error("checkpoint file read failed")]
     Io(#[from] std::io::Error),
-    #[error("run-store graph reference proof unavailable: {detail}")]
-    RunStoreReferenceProof { detail: String },
+    #[error("graph attempt reference proof unavailable: {detail}")]
+    AttemptReferenceProof { detail: String },
     #[error("unsupported graph checkpoint envelope")]
     BadEnvelope,
     #[error("graph checkpoint digest does not match its contents")]
@@ -195,7 +197,7 @@ impl JournalError {
             Self::Canonical(_) => "canonical",
             Self::Decode(_) => "decode",
             Self::Io(_) => "io",
-            Self::RunStoreReferenceProof { .. } => "run_store_reference_proof",
+            Self::AttemptReferenceProof { .. } => "attempt_reference_proof",
             Self::BadEnvelope => "bad_envelope",
             Self::BadDigest => "bad_digest",
             Self::InvalidTopology => "invalid_topology",
@@ -223,64 +225,17 @@ pub struct GraphCollectionReport {
     pub continuation: Option<String>,
 }
 
-struct GraphAttemptReferences<'a> {
-    store: Option<provenant_run::RunStore>,
-    request: provenant_run::Request<'a>,
-    unproven: bool,
+/// Proof source used by graph collection to check run-attempt references.
+/// Implementations validate unresolved index/record identity before collection
+/// and answer each graph query against current store state.
+pub trait GraphAttemptReferenceProof {
+    fn validate_unresolved(&self) -> Result<(), String>;
+
+    fn has_live_or_unresolved_attempt(&self, graph: &str) -> Result<bool, String>;
 }
 
-impl<'a> GraphAttemptReferences<'a> {
-    fn open(
-        root: &StateRoot,
-        project: ProjectId,
-        cancel: &'a provenant_core::CancelToken,
-        clock: &'a dyn Clock,
-    ) -> Result<Self, JournalError> {
-        let request = provenant_run::Request { clock, cancel };
-        let context = provenant_run::ExecutionContext {
-            state_root: root.clone(),
-            project_id: project,
-            actor_id: provenant_core::ActorId::from_bytes([0; 16]),
-            read_prompts: false,
-        };
-        let store = provenant_run::RunStore::open_disk_read_only(&context, &request)
-            .map_err(run_reference_error)?;
-        if let Some(store) = &store {
-            // Audit unresolved index/record identities across projects once
-            // per collection pass. Candidate lookups below remain fresh per
-            // graph while locked, so this does not cache liveness decisions.
-            store
-                .validate_unresolved_graph_references(&request)
-                .map_err(run_reference_error)?;
-        }
-        // Without a run database, retained attempt records are the only
-        // evidence left; any of them withholds the proof that nothing refers
-        // to a graph, so collection keeps every graph.
-        let unproven = store.is_none()
-            && std::fs::read_dir(root.as_path().join("attempts"))
-                .map(|mut entries| entries.next().is_some())
-                .unwrap_or(false);
-        Ok(Self {
-            store,
-            request,
-            unproven,
-        })
-    }
-
-    fn has_live_or_unresolved_attempt(&self, graph: &str) -> Result<bool, JournalError> {
-        if self.unproven {
-            return Ok(true);
-        }
-        self.store.as_ref().map_or(Ok(false), |store| {
-            store
-                .graph_has_live_or_unresolved_attempt(graph, &self.request)
-                .map_err(run_reference_error)
-        })
-    }
-}
-
-fn run_reference_error(error: impl std::fmt::Display) -> JournalError {
-    JournalError::RunStoreReferenceProof {
+fn reference_proof_error(error: impl std::fmt::Display) -> JournalError {
+    JournalError::AttemptReferenceProof {
         detail: error.to_string(),
     }
 }
@@ -940,6 +895,7 @@ impl FileJournal {
         root: &StateRoot,
         project: ProjectId,
         before_ns: i128,
+        references: &dyn GraphAttemptReferenceProof,
         control: &provenant_core::SweepControl<'_>,
         clock: &dyn Clock,
     ) -> Result<GraphCollectionReport, JournalError> {
@@ -949,7 +905,9 @@ impl FileJournal {
             Err(error) if error.is_not_found() => return Ok(report),
             Err(error) => return Err(error.into()),
         };
-        let references = GraphAttemptReferences::open(root, project, &control.cancel, clock)?;
+        references
+            .validate_unresolved()
+            .map_err(reference_proof_error)?;
         let cursor = GraphCollectionCursor::parse(control.detail);
         if cursor.as_ref().is_some_and(|cursor| {
             matches!(
@@ -962,13 +920,7 @@ impl FileJournal {
                     | "pending-prompts"
             )
         }) {
-            return Self::collect_unreferenced_artifacts(
-                root,
-                project,
-                &references,
-                control,
-                clock,
-            );
+            return Self::collect_unreferenced_artifacts(root, project, references, control, clock);
         }
         if let Some(cursor) = cursor
             .as_ref()
@@ -985,7 +937,7 @@ impl FileJournal {
                 &directory,
                 id,
                 &candidate,
-                &references,
+                references,
                 control,
                 clock,
                 cursor
@@ -1065,12 +1017,7 @@ impl FileJournal {
                     };
                     if metadata.modified_ns < before_ns {
                         let removed = Self::collect_unreadable(
-                            &directory,
-                            id,
-                            before_ns,
-                            &references,
-                            control,
-                            clock,
+                            &directory, id, before_ns, references, control, clock,
                         )?;
                         report.removed = report.removed.saturating_add(usize::from(removed));
                     }
@@ -1083,7 +1030,9 @@ impl FileJournal {
             };
             if stored.execution.document.peer_origin_work_key.is_some()
                 || peer_origin_unreleased(&journal.directory, id)?
-                || references.has_live_or_unresolved_attempt(id)?
+                || references
+                    .has_live_or_unresolved_attempt(id)
+                    .map_err(reference_proof_error)?
             {
                 continue;
             }
@@ -1237,7 +1186,7 @@ impl FileJournal {
         let orphan = Self::collect_unreferenced_artifacts(
             root,
             project,
-            &references,
+            references,
             &orphan_control,
             clock,
         )?;
@@ -1254,7 +1203,7 @@ impl FileJournal {
         let retired = Self::collect_retired_archives(
             &directory,
             before_ns,
-            &references,
+            references,
             control,
             retired_resume,
         )?;
@@ -1279,7 +1228,7 @@ impl FileJournal {
         directory: &Directory,
         graph_id: &str,
         before_ns: i128,
-        references: &GraphAttemptReferences<'_>,
+        references: &dyn GraphAttemptReferenceProof,
         control: &provenant_core::SweepControl<'_>,
         clock: &dyn Clock,
     ) -> Result<bool, JournalError> {
@@ -1310,7 +1259,9 @@ impl FileJournal {
             _ => return Ok(false),
         }
         if peer_origin_unreleased(directory, graph_id)?
-            || references.has_live_or_unresolved_attempt(graph_id)?
+            || references
+                .has_live_or_unresolved_attempt(graph_id)
+                .map_err(reference_proof_error)?
         {
             return Ok(false);
         }
@@ -1328,7 +1279,7 @@ impl FileJournal {
     fn collect_retired_archives(
         directory: &Directory,
         before_ns: i128,
-        references: &GraphAttemptReferences<'_>,
+        references: &dyn GraphAttemptReferenceProof,
         control: &provenant_core::SweepControl<'_>,
         resume: Option<(provenant_os::fs::DirectoryPosition, GraphDirectoryStamp)>,
     ) -> Result<RetiredCollection, JournalError> {
@@ -1399,7 +1350,7 @@ impl FileJournal {
     fn collect_unreferenced_artifacts(
         root: &StateRoot,
         project: ProjectId,
-        references: &GraphAttemptReferences<'_>,
+        references: &dyn GraphAttemptReferenceProof,
         control: &provenant_core::SweepControl<'_>,
         clock: &dyn Clock,
     ) -> Result<GraphCollectionReport, JournalError> {
@@ -1624,7 +1575,7 @@ impl FileJournal {
         directory: &Directory,
         id: &str,
         candidate: &std::path::Path,
-        references: &GraphAttemptReferences<'_>,
+        references: &dyn GraphAttemptReferenceProof,
         control: &provenant_core::SweepControl<'_>,
         clock: &dyn Clock,
         prompt_resume: Option<provenant_os::fs::DirectoryPosition>,
@@ -1655,7 +1606,9 @@ impl FileJournal {
             Err(error) => return Err(error),
         };
         if peer_origin_unreleased(&journal.directory, id)?
-            || references.has_live_or_unresolved_attempt(id)?
+            || references
+                .has_live_or_unresolved_attempt(id)
+                .map_err(reference_proof_error)?
         {
             return Ok(result);
         }
@@ -2247,7 +2200,7 @@ fn orphan_artifact_id(entry: &OsStr) -> Option<&str> {
 
 fn retired_archive_has_live_references(
     directory: &Directory,
-    references: &GraphAttemptReferences<'_>,
+    references: &dyn GraphAttemptReferenceProof,
 ) -> Result<bool, JournalError> {
     for entry in directory.entries()? {
         let entry = entry?;
@@ -2269,7 +2222,9 @@ fn retired_archive_has_live_references(
             return Ok(true);
         };
         if peer_origin_unreleased(directory, graph_id)?
-            || references.has_live_or_unresolved_attempt(graph_id)?
+            || references
+                .has_live_or_unresolved_attempt(graph_id)
+                .map_err(reference_proof_error)?
         {
             return Ok(true);
         }
@@ -2946,57 +2901,6 @@ pub(super) struct StoredCheckpoint {
     pub(super) digest: String,
     pub(super) checkpoint: GraphCheckpoint,
     pub(super) execution: GraphExecution,
-}
-
-/// Review settlements and graph-specific sources that could not be read.
-#[derive(Debug, Default)]
-pub struct LandingReviews {
-    pub reviews: Vec<ReviewSettlement>,
-    pub unusable: Vec<String>,
-}
-
-/// Read typed Provenant review settlements covering exactly `head`.
-/// The graph settlement writes this projection; the query never reads verdict prose.
-/// `since_micros` is the earliest write that could have reviewed `head` (the
-/// head commit time), so settled graphs last written before it are never read
-/// or reported.
-pub fn landing_reviews(
-    root: &StateRoot,
-    project: ProjectId,
-    head: provenant_core::GitOid,
-    since_micros: i64,
-) -> Result<LandingReviews, JournalError> {
-    let mut result = LandingReviews::default();
-    let ids = match FileJournal::graph_ids_modified_since(root, project, since_micros) {
-        Ok(ids) => ids,
-        Err(error) => {
-            result.unusable.push(format!(
-                "project {project}: cannot enumerate graph review sources: {error}"
-            ));
-            return Ok(result);
-        }
-    };
-    for id in ids {
-        let checkpoint = match FileJournal::read_checkpoint(root, project, &id) {
-            Ok(Some(checkpoint)) => checkpoint,
-            Ok(None) => continue,
-            Err(error) => {
-                result.unusable.push(error.for_graph(&id).to_string());
-                continue;
-            }
-        };
-        for node in &checkpoint.nodes {
-            if node.state == NodeState::Succeeded
-                && let Some(review) = node
-                    .review_settlement
-                    .as_ref()
-                    .filter(|review| review.head == head)
-            {
-                result.reviews.push(review.clone());
-            }
-        }
-    }
-    Ok(result)
 }
 
 pub(super) fn open_or_create(directory: &Directory, name: &OsStr) -> Result<Directory, FsError> {
