@@ -1125,8 +1125,7 @@ impl RunStore {
             crate::done_exit::WARNING_FILE,
         ] {
             if let Ok(attempt) = self.attempt_dir(id, false)
-                && let Some(raw) =
-                    crate::artifacts::read_sealed_observed(&attempt, name, RECORD_LIMIT)?
+                && let Some(raw) = reader_artifacts::read(&attempt, name, "attempt warning", false)?
             {
                 let warning: String = provenant_records::decode_stored_record(
                     raw.as_slice(),
@@ -1549,10 +1548,11 @@ impl RunStore {
             let lane = match lane {
                 Ok(lane) => lane,
                 Err(error)
-                    if matches!(
-                        ErrorKind::from(&error),
-                        ErrorKind::StateCorrupt | ErrorKind::UpgradeRequired
-                    ) =>
+                    if matches!(&error, RunError::StoredRecordRead { .. })
+                        || matches!(
+                            ErrorKind::from(&error),
+                            ErrorKind::StateCorrupt | ErrorKind::UpgradeRequired
+                        ) =>
                 {
                     let (graph, node, attempt): AttemptIndexKey = self.db.query_row(
                         "SELECT graph,node,attempt FROM attempts WHERE id=?1 AND project=?2",

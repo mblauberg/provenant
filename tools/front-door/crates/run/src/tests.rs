@@ -1397,6 +1397,30 @@ fn review_required_identity_mismatch_keeps_the_writers_head() -> TestResult {
 }
 
 #[test]
+fn unreadable_warning_artifact_names_its_record() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let context = context(temp.path())?;
+    let clock = clock();
+    let cancel = CancelToken::new();
+    let call = call(&clock, &cancel);
+    let store = RunStore::open(&context, &call)?;
+    let input = input();
+    let id = input.attempt_id;
+    store.create(&input, &call)?;
+    let attempt = store.attempt_dir(id, false)?;
+    artifacts::seal(
+        &attempt,
+        "stall-warning.json",
+        &vec![b'x'; RECORD_LIMIT as usize + 1],
+        RECORD_LIMIT + 1,
+    )?;
+    let message = store.record_observed(id, &call).unwrap_err().to_string();
+    assert!(message.contains("stall-warning.json"), "{message}");
+    assert!(message.contains("attempt warning"), "{message}");
+    Ok(())
+}
+
+#[test]
 fn unreadable_budget_artifacts_name_their_record() -> TestResult {
     for (file, record_type) in [
         (AttemptFile::BudgetOverrun, "BudgetOverrun"),
@@ -1431,6 +1455,8 @@ fn oversized_inventory_artifact_names_its_path() -> TestResult {
     let input = input();
     let id = input.attempt_id;
     store.create(&input, &call)?;
+    let good = keyed_input(20, "good-inventory", "good-graph", "node", 1);
+    store.create(&good, &call)?;
     let attempt = store.attempt_dir(id, false)?;
     let name = AttemptFile::BudgetOverrun.name();
     artifacts::seal(
@@ -1442,6 +1468,31 @@ fn oversized_inventory_artifact_names_its_path() -> TestResult {
     let message = store.record_observed(id, &call).unwrap_err().to_string();
     assert!(message.contains(name), "{message}");
     assert!(message.contains("BudgetOverrun"), "{message}");
+    let query = LaneQuery {
+        targets: Vec::new(),
+        all: true,
+        limit: 10,
+        after: 0,
+        newest_first: false,
+        owner: None,
+        unseen_after: None,
+    };
+    let mut seen_bad = false;
+    let mut seen_good = false;
+    let result = store.lanes_streaming_with_budget(
+        &query,
+        &call,
+        || Duration::from_secs(30),
+        |_, entry, _| match entry {
+            Some(LaneStreamEntry::Unreadable(_, attempt, _, _)) if attempt == id => seen_bad = true,
+            Some(LaneStreamEntry::Lane(_, lane)) if lane.attempt_id == good.attempt_id => {
+                seen_good = true
+            }
+            _ => {}
+        },
+    );
+    assert!(result.is_err());
+    assert!(seen_bad && seen_good, "bad={seen_bad} good={seen_good}");
     Ok(())
 }
 

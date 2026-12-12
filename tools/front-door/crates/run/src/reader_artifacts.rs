@@ -10,7 +10,10 @@ pub(super) fn read(
     record_type: &str,
     durable: bool,
 ) -> Result<Option<Vec<u8>>> {
-    let path = attempt.current_path()?.join(name);
+    let path = attempt
+        .current_path()
+        .unwrap_or_else(|_| attempt.anchored_path())
+        .join(name);
     let result = if durable {
         artifacts::read_sealed(attempt, name, RECORD_LIMIT)
     } else {
@@ -25,6 +28,9 @@ pub(super) fn decode<T: DeserializeOwned>(
     record_type: &str,
     bytes: &[u8],
 ) -> Result<T> {
-    let path = attempt.current_path()?.join(name);
+    let path = attempt
+        .current_path()
+        .unwrap_or_else(|_| attempt.anchored_path())
+        .join(name);
     db::decode(bytes).map_err(|error| error.with_record_context(path, record_type))
 }
