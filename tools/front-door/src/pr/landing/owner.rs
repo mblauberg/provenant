@@ -1061,9 +1061,10 @@ mod tests {
             scope: &provenant_records::landing::ReviewScope,
             number: u64,
             head: &str,
+            since_micros: i64,
         ) -> Result<super::super::ports::Reviews, LandingError> {
             self.seen.borrow_mut().push(scope.clone());
-            super::super::ports::ReviewRecords::reviews(&self.records, number, head)
+            super::super::ports::ReviewRecords::reviews(&self.records, number, head, since_micros)
         }
     }
 

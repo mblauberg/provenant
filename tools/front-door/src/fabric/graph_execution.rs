@@ -2865,7 +2865,7 @@ mod tests {
         assert!(run.advance_note.is_none(), "{:?}", run.advance_note);
         let rebound = FileJournal::execution(&roots.state, project, "g-test")?.unwrap();
         assert_eq!(rebound.document, execution.document);
-        let landed = landing_reviews(&roots.state, project, head)?;
+        let landed = landing_reviews(&roots.state, project, head, 0)?;
         assert_eq!(landed.reviews, vec![review]);
         assert!(landed.unusable.is_empty());
         assert_eq!(std::fs::read(&path)?, stored);

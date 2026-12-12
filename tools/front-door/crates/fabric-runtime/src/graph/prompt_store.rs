@@ -147,37 +147,7 @@ pub(super) fn rehydrate<'a>(
         .map_err(|_| JournalError::BadEnvelope)
 }
 
-/// Copy and verify every prompt blob for a graph into its retirement archive.
-/// The caller holds the graph journal lock for the whole operation.
-pub(super) fn archive(
-    directory: &Directory,
-    archive: &Directory,
-    id: &str,
-) -> Result<(), JournalError> {
-    let prefix = prefix(id);
-    for entry in directory.entries()? {
-        let name = entry?;
-        let Some(digest) = name.to_str().and_then(|name| name.strip_prefix(&prefix)) else {
-            continue;
-        };
-        if digest.len() != 64 || !digest.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-            continue;
-        }
-        let text = read_text(directory, id, digest)?;
-        archive
-            .atomic_write(
-                &name,
-                ".graph-retired-prompt.",
-                text.as_bytes(),
-                PublishMode::NoReplace,
-            )?
-            .require_durable()
-            .map_err(JournalError::DurabilityUnconfirmed)?;
-    }
-    archive.sync().map_err(JournalError::DurabilityUnconfirmed)
-}
-
-/// Remove a graph's prompt blobs after their archive copy is durable.
+/// Remove a graph's prompt blobs. The caller holds the graph journal lock.
 pub(super) fn remove(directory: &Directory, id: &str) -> Result<(), JournalError> {
     let prefix = prefix(id);
     let mut removed = false;

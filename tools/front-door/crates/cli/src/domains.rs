@@ -1338,7 +1338,7 @@ mod tests {
             (idle.kind, idle.min, idle.max, &idle.default),
             ("string", None, None, &json!("6h"))
         );
-        let graph_retention = field("gc.graph_checkpoint_days");
+        let graph_retention = field("domains.fabric.graph.retention_days");
         assert_eq!(graph_retention.source, provenant_config::Layer::Default);
         assert_eq!(
             (
@@ -1347,7 +1347,7 @@ mod tests {
                 graph_retention.max,
                 &graph_retention.default
             ),
-            ("int", Some(1), Some(3650), &json!(90))
+            ("int", Some(1), Some(3650), &json!(3))
         );
         assert!(
             schema.fields.iter().any(

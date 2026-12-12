@@ -150,6 +150,13 @@ trigger; `provenant tick` takes the same path.
 - A paused or pending graph older than `gc.stale_graph_age` whose branch has
   merged or whose PR is closed warns with its age and evidence. `gc --apply`
   stops it through the path `provenant stop` uses.
+- A settled graph journal is collected after
+  `domains.fabric.graph.retention_days` (default 3). Its checkpoint, prompt
+  blobs, event log, pending and unreadable markers and advance note go
+  together. A graph that is live, or one a live lane still references, is
+  never touched, and an unreadable graph is collected at the same age. Archive
+  directories left under `retired/` by older releases are collected at the
+  same age too.
 - After a merge, background cleanup removes only that branch's worktree and
   attempt scratch. At lane launch and at settlement, free space on the state
   volume below `gc.free_floor` starts one bounded best-effort sweep; no daemon
@@ -228,7 +235,8 @@ with the failure's age and next retry. A sweep that stopped at its budget ends
 as `partial` and counts as progress. Read the tick logs when a sweep fails.
 
 Port command receipts and graph checkpoints have their own classes. A
-collected graph name stays reserved so its identity is never reused, and an
+collected graph name stays reserved so its identity is never reused. A graph
+past its retention age is collected even when its checkpoint is unreadable; an
 unreadable receipt is reported and kept. An undecodable attempt record is likewise preserved under
 `quarantine/`; once supervisor evidence proves its owner quiescent, reconcile reclaims the writer
 lease with a typed warning naming the source, and neither collection nor release deletes the

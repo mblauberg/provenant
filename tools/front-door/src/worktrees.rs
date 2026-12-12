@@ -876,6 +876,54 @@ fn gc_known_reclaimed_bytes(data: &GcData) -> u64 {
     .fold(0_u64, u64::saturating_add)
 }
 
+/// Only the retention leaf this sweep needs; other graph settings belong to
+/// their own readers, so an unrelated key never refuses collection.
+#[derive(serde::Deserialize)]
+struct GraphRetention {
+    #[serde(default = "default_graph_retention_days")]
+    retention_days: u64,
+}
+
+fn default_graph_retention_days() -> u64 {
+    provenant_fabric_runtime::config::GraphConfig::default().retention_days
+}
+
+impl Default for GraphRetention {
+    fn default() -> Self {
+        Self {
+            retention_days: default_graph_retention_days(),
+        }
+    }
+}
+
+fn graph_retention_days(state: &Path) -> u64 {
+    let fallback = GraphRetention::default().retention_days;
+    match provenant_config::read_domain::<GraphRetention>(state, "fabric.graph") {
+        Ok(settings) if (1..=3650).contains(&settings.retention_days) => settings.retention_days,
+        Ok(settings) => {
+            warn(Warning::new(
+                provenant_records::warning::CONFIG_KEY_IGNORED,
+                format!(
+                    "domains.fabric.graph.retention_days: {} is outside 1..=3650; using {fallback} days",
+                    settings.retention_days
+                ),
+                detected_source(provenant_records::warning::CONFIG_KEY_IGNORED),
+            ));
+            fallback
+        }
+        Err(error) => {
+            warn(Warning::new(
+                provenant_records::warning::CONFIG_KEY_IGNORED,
+                format!(
+                    "domains.fabric.graph.retention_days: cannot read graph retention ({error}); using {fallback} days"
+                ),
+                detected_source(provenant_records::warning::CONFIG_KEY_IGNORED),
+            ));
+            fallback
+        }
+    }
+}
+
 fn gc_retention_bytes(data: &GcData) -> Vec<provenant_config::RetentionBytes> {
     provenant_config::RETENTION_CLASSES
         .iter()
@@ -5060,6 +5108,7 @@ impl provenant_config::RetentionCollector for GcAdapters<'_> {
         if self.stop_at_resume()? {
             return Ok(());
         }
+        let retention_days = graph_retention_days(self.roots.state.as_path());
         let projects = self.project_ids.to_vec();
         let resume_detail = self.resume_detail().map(str::to_owned);
         let resuming_collection = resume_detail.as_deref().is_some_and(|detail| {
@@ -5102,7 +5151,7 @@ impl provenant_config::RetentionCollector for GcAdapters<'_> {
             crate::checkpoint_retention::collect(
                 &self.roots.state,
                 projects.iter().copied(),
-                self.config.gc.graph_checkpoint_days,
+                retention_days,
                 self.command.dry_run,
                 &SystemClock,
                 &control,
