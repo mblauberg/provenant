@@ -158,7 +158,8 @@ from the diff between the merge base and the subject and passes both to
 `ReviewConfig::resolve_panel`. Configured path floors can raise the shape and
 add lenses; explicit request fields and layered review configuration keep their
 precedence. Bundled floors are repository-neutral, never select the deep shape
-and warn on coverage shortfalls. A floor with `hard = true` refuses a shortfall.
+and warn on coverage shortfalls. Unmatched paths have no extra floor. A project
+floor with `hard = true` refuses a shortfall.
 Runtime confinement is independent of review floors. Empty-diff size metadata
 proceeds with size unknown; incomplete path or size metadata applies the
 configured unreadable-path floors and warns in reviewer guidance.

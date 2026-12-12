@@ -21,7 +21,7 @@ min_monthly_allowance_usd = 60
 [pools]
 [pacing]
 [pacing_reserve]
-# Path classes are owner-configurable. Unknown paths use the unknown class.
+# Path classes are owner-configurable. Unmatched paths get no extra floor.
 # The bundled floors are repo-neutral: they may add a lens or raise a panel to
 # the standard shape, never to deep, and a shortfall against them only warns.
 # A project declares its own boundaries as further floors, and `hard = true` on
@@ -33,11 +33,6 @@ min_monthly_allowance_usd = 60
 paths = ["docs/**", "**/*.md"]
 tier = "routine"
 lenses = []
-[review.floors.unknown]
-# A path no class names gets one correctness reviewer, not a guess.
-paths = []
-tier = "substantial"
-lenses = ["correctness-spec"]
 [review.floors.security]
 # Credentials and secrets: they must never cross hosts or
 # reach prompts, receipts or output, and a leak cannot be recalled.
