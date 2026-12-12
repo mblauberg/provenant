@@ -1596,6 +1596,20 @@ fn anchor_mismatch_at_refusal_names_path_and_stage() {
         Some("VALIDATION_VALIDATE_PROFILE_SPEC_IMPL_CREDENTIALS_2")
     );
     assert!(!refusal.policy_code.as_deref().unwrap().contains(&display));
+
+    // A boundary reached through a configuration origin keeps the same path
+    // and stage. `anchor_at` stages arrive wrapped this way.
+    let nested_stage = "mandatory path resolution";
+    let wrapped = PermissionError::ConfigOrigin {
+        path: home.join(".config/provenant/config.toml"),
+        source: Box::new(PermissionError::AnchorMismatchAt {
+            path: path.clone(),
+            stage: nested_stage,
+        }),
+    };
+    let skipped = PlanCheckError::Permission(wrapped).skipped("r");
+    assert!(skipped.detail.contains(&display), "{}", skipped.detail);
+    assert!(skipped.detail.contains(nested_stage), "{}", skipped.detail);
 }
 
 #[cfg(test)]
