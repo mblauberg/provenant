@@ -167,3 +167,5 @@ commits into the lane's own repository (the workspace policy gate enforces it).
 The [verifier](../../scripts/verify-nextest) also clears the calling lane's
 `PROVENANT_GIT` executable override before tests; fixtures that need a selected
 executable set it explicitly.
+
+Verification instructions in a lane brief override the generated verification guidance, including when the brief does not use a `Verification scope:` line.

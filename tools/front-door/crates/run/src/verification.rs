@@ -1,7 +1,6 @@
 //! Verification guidance in a writer preamble (`lanes.verification`). Lanes
-//! format only; the paragraph names what the chair's integrated check and CI
-//! will run. Advisory: the preamble names its source. A brief line overrides
-//! the knob.
+//! guidance names its source; brief instructions take precedence. A scope line
+//! selects a different configured guidance tier.
 use provenant_records::{
     Layer,
     command_result::SettingRef,

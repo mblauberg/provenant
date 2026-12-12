@@ -51,7 +51,8 @@ repository formatter and declared pre-commit hooks. A `named` verification scope
 lets the brief's named tests and generators run serially on the warm cache under
 the build-slot cap. Git hooks are part of
 commit and push. Build admission and shared caches remain subject to host
-policy.
+policy. Verification instructions in the brief override generated guidance,
+including guidance from `verify.lane`.
 
 ## Publication order
 

@@ -69,10 +69,7 @@ impl WriterCheck {
     }
 }
 
-pub(super) fn writer_refused(
-    check: WriterCheck,
-    message: impl Into<String>,
-) -> ServiceError {
+pub(super) fn writer_refused(check: WriterCheck, message: impl Into<String>) -> ServiceError {
     let message = message.into();
     ServiceError::Cli {
         code: "writer_parent_required".into(),

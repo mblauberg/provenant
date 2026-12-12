@@ -882,7 +882,7 @@ pub fn lane_preamble_with(
                     )
                 })
                 .unwrap_or_default();
-            let verification = match (&extras.verification, &extras.brief) {
+            let mut verification = match (&extras.verification, &extras.brief) {
                 (Some(_), Some(brief)) if !brief.lane_checks.is_empty() => {
                     brief.lane_verification_paragraph()
                 }
@@ -890,6 +890,7 @@ pub fn lane_preamble_with(
                 (None, Some(brief)) => brief.lane_verification_paragraph(),
                 (None, None) => BriefPreamble::default().lane_verification_paragraph(),
             };
+            verification.push_str("Instructions in the brief override this guidance.\n");
             let location = extras
                 .location
                 .as_ref()
@@ -951,6 +952,7 @@ mod tests {
             Some(handoff),
         );
         assert!(writer.contains("repository's formatter"));
+        assert!(writer.contains("Instructions in the brief override this guidance"));
         assert!(writer.contains("source: default"));
         assert!(writer.contains("Git hooks are part of commit and push"));
         assert!(!writer.contains("Cargo target"));
@@ -1200,6 +1202,7 @@ mod tests {
             assert!(writer.contains(&check.tier), "{writer}");
         }
         assert!(writer.contains(".provenant/ports.json#verify.lane"));
+        assert!(writer.contains("Instructions in the brief override this guidance"));
         assert!(!writer.contains("Verification: format only."), "{writer}");
         assert!(!writer.contains("do not compile"));
     }
