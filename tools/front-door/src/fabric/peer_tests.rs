@@ -98,6 +98,75 @@ mod host_aggregate_tests {
 mod console_tree_tests;
 
 #[cfg(test)]
+mod peer_settlement_projection_tests {
+    use super::super::owner::peer_root_settled_attempt;
+
+    fn subtree(status: &str, attempts: serde_json::Value) -> provenant_records::run::PeerGraphSubtree {
+        serde_json::from_value(serde_json::json!({
+            "status": status,
+            "outcome": "succeeded",
+            "next_node": null,
+            "checkpoint": {
+                "schema_version": 1,
+                "graph_id": "peer-graph",
+                "plan_digest": "digest",
+                "cancelled": false,
+                "nodes": [{
+                    "id": "root",
+                    "state": "succeeded",
+                    "worktree": null,
+                    "attempts": attempts,
+                }],
+            },
+        }))
+        .expect("peer subtree fixture")
+    }
+
+    fn attempt(attempt: u32, id: char, state: &str, outcome: &str) -> serde_json::Value {
+        serde_json::json!({
+            "launched": true,
+            "key": {"graph_id": "peer-graph", "node_id": "root", "route_index": 0, "attempt": attempt},
+            "route": {},
+            "state": state,
+            "attempt_ref": format!("studio/{}", id.to_string().repeat(32)),
+            "outcome": outcome,
+            "launch_actor": "chair",
+        })
+    }
+
+    /// A drained receiver graph owns its root's retries: the origin settles on
+    /// the root's latest terminal attempt, not the first attempt it submitted.
+    #[test]
+    fn a_drained_subtree_settles_on_the_root_latest_terminal_attempt() {
+        let drained = subtree(
+            "complete",
+            serde_json::json!([
+                attempt(2, 'b', "terminal", "succeeded"),
+                attempt(1, 'a', "terminal", "usage_limited"),
+            ]),
+        );
+        let (target, reference) = peer_root_settled_attempt(&drained, "root").expect("settled");
+        assert_eq!(reference, format!("studio/{}", "b".repeat(32)));
+        assert_eq!(target.attempt.to_string(), "b".repeat(32));
+        assert_eq!(target.host, Some("studio".parse().expect("host")));
+    }
+
+    #[test]
+    fn an_unfinished_subtree_has_no_settled_root_attempt() {
+        let running = subtree(
+            "pending",
+            serde_json::json!([attempt(1, 'a', "running", "succeeded")]),
+        );
+        assert!(peer_root_settled_attempt(&running, "root").is_none());
+        let no_terminal = subtree(
+            "complete",
+            serde_json::json!([attempt(1, 'a', "running", "succeeded")]),
+        );
+        assert!(peer_root_settled_attempt(&no_terminal, "root").is_none());
+    }
+}
+
+#[cfg(test)]
 mod peer_project_root_tests {
 
     #[test]

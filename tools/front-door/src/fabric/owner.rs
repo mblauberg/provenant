@@ -1963,7 +1963,8 @@ impl BoundGraphOwner<'_> {
                 StartedAttempt::Refused(observation) => return Ok(observation),
             }
         };
-        let attempt = match owner.snapshot(target.clone(), self.budget, self.cancel) {
+        let (mut target, mut reference) = (target, reference);
+        let mut attempt = match owner.snapshot(target.clone(), self.budget, self.cancel) {
             Ok(attempt) => attempt,
             // The receipt is the launch's acknowledgement. When the first
             // read of the new attempt fails (a driver slice spent on a slow
@@ -1997,18 +1998,34 @@ impl BoundGraphOwner<'_> {
         }
         // A remote parent is one origin node until its receiver-owned graph
         // has drained, including children that outlive the provider process.
-        if remote_target
-            && attempt.peer.peer_subtree.as_ref().is_some_and(|subtree| {
-                matches!(
-                    subtree.status,
-                    provenant_records::graph::GraphStatus::Pending
-                        | provenant_records::graph::GraphStatus::Paused
-                )
-            })
-        {
-            return Ok(AttemptObservation::Pending {
-                attempt_ref: reference,
-            });
+        if remote_target && let Some(subtree) = &attempt.peer.peer_subtree {
+            if matches!(
+                subtree.status,
+                provenant_records::graph::GraphStatus::Pending
+                    | provenant_records::graph::GraphStatus::Paused
+            ) {
+                return Ok(AttemptObservation::Pending {
+                    attempt_ref: reference,
+                });
+            }
+            // The receipt target is the attempt this origin submitted, but the
+            // receiver's graph owns stop retries and quota redraws for its root.
+            // Once it drains, the root's latest settled attempt is the outcome;
+            // settling on the first attempt would restart finished work (#4185).
+            if let Some((settled_target, settled_reference)) =
+                peer_root_settled_attempt(subtree, &key.node_id)
+                && reference.as_deref() != Some(settled_reference.as_str())
+            {
+                let settled = owner.snapshot(settled_target.clone(), self.budget, self.cancel)?;
+                if settled.key.node() != key.node_id
+                    || !super::peer::peer_origin_matches(&settled.peer, &expected_origin)
+                {
+                    return Err(FacadeError::StateCorrupt);
+                }
+                attempt = settled;
+                target = settled_target;
+                reference = Some(settled_reference);
+            }
         }
         self.observe_terminal(
             &mut owner,
@@ -3877,6 +3894,42 @@ enum StartedAttempt {
     },
     /// Refused before launch; this is the node's observation.
     Refused(provenant_fabric_runtime::graph::AttemptObservation),
+}
+
+/// The root attempt a drained peer subtree settled, as the target and
+/// reference to observe. The receipt target is the attempt the origin
+/// submitted; the receiver's graph may have retried that root, so its latest
+/// terminal attempt is the one that carries the outcome.
+pub(super) fn peer_root_settled_attempt(
+    subtree: &provenant_records::run::PeerGraphSubtree,
+    root_node: &str,
+) -> Option<(AttemptTarget, String)> {
+    if matches!(
+        subtree.status,
+        provenant_records::graph::GraphStatus::Pending
+            | provenant_records::graph::GraphStatus::Paused
+    ) {
+        return None;
+    }
+    let node = subtree
+        .checkpoint
+        .nodes
+        .iter()
+        .find(|node| node.id == root_node)?;
+    let attempt = node.attempts.iter().rev().find(|attempt| {
+        attempt.state == provenant_fabric_runtime::graph::AttemptState::Terminal
+            && attempt.attempt_ref.is_some()
+    })?;
+    let reference = attempt.attempt_ref.clone()?;
+    let (host, attempt_id) = reference.split_once('/')?;
+    Some((
+        AttemptTarget {
+            extra: Default::default(),
+            host: Some(host.parse().ok()?),
+            attempt: attempt_id.parse().ok()?,
+        },
+        reference,
+    ))
 }
 
 /// The graph outcome of a settled attempt under its node's deadline. A budget
