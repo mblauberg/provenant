@@ -1525,7 +1525,7 @@ fn run(inv: provenant_cli::Invocation, process: &dyn Process) -> u8 {
     // verbs retain the explicit warning and local behavior.
     if let Some(common) = common
         && matches!(&common.target, provenant_cli::HostSelection::All)
-        && !host_all_routed(&invocation.command)
+        && !host_all_routed(invocation.command)
     {
         provenant_records::warning::warn(
             provenant_records::warning::Warning::new(
