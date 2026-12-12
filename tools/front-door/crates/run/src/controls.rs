@@ -3979,12 +3979,11 @@ impl RunStore {
                     // stays the same lane: carry the account the predecessor
                     // actually used so its authentication environment is not
                     // lost to a default-account redraw (#4156).
-                    account: task.account.clone().or_else(|| {
-                        prior
-                            .applied_route
-                            .as_ref()
-                            .and_then(|route| route.account_key.clone())
-                    }),
+                    account: prior
+                        .applied_route
+                        .as_ref()
+                        .and_then(|route| route.account_key.clone())
+                        .or_else(|| task.account.clone()),
                     authority_digest: prior.authority_digest,
                     writer: writer
                         .map(|(writer, _)| writer.clone())

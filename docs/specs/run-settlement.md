@@ -606,6 +606,9 @@ reading as failed.
 
 A context handoff stops with a typed cause and a fresh graph continuation can receive the
 handoff. A dirty budget boundary takes precedence, and handoff is deferred during budget wrap-up.
+A fresh continuation is still the same lane: it inherits the predecessor's applied account, so a
+new provider session is not redrawn to a default account and does not lose its authentication
+environment.
 - Why: a continuation needs the prior work and a reliable reason for stopping.
 
 Provider identity conflicts and incomplete evidence from delimiter-complete frames, capture loss,
