@@ -35,30 +35,25 @@ fn configured(factory: &Factory) -> Result<CarryMode, FacadeError> {
         .unwrap_or("tracked")
         .to_owned();
     let project = &factory.context.project_root;
-    let mut files = Vec::new();
-    if let Some(dir) =
-        provenant_config::host_project_dir(factory.context.roots.state.as_path(), project)
+    let config_layers =
+        provenant_config::read_config_layers(factory.context.roots.state.as_path(), Some(project));
+    if let Some(issue) = config_layers
+        .issues()
+        .iter()
+        .find(|issue| matches!(issue.layer, Layer::HostProject | Layer::Project))
     {
-        files.push(dir.join("config.toml"));
+        return Err(FacadeError::io(format!(
+            "read {}: {}",
+            issue.path.display(),
+            issue.reason
+        )));
     }
-    files.push(project.join(".provenant/config.toml"));
-    for path in files {
-        let text = match std::fs::read_to_string(&path) {
-            Ok(text) => text,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(FacadeError::io(format!("read {}: {error}", path.display()))),
-        };
-        let doc = text
-            .parse::<toml_edit::DocumentMut>()
-            .map_err(|error| FacadeError::io(format!("read {}: {error}", path.display())))?;
-        if let Some(knobs) = doc.get("knobs").and_then(toml_edit::Item::as_table_like)
-            && let Some(item) = knobs.get("lanes.carry_uncommitted").or_else(|| {
-                knobs
-                    .get("lanes")?
-                    .as_table_like()?
-                    .get("carry_uncommitted")
-            })
-        {
+    for layer in config_layers
+        .layers()
+        .iter()
+        .filter(|layer| matches!(layer.source.layer, Layer::HostProject | Layer::Project))
+    {
+        if let Some(item) = layer.get_path("knobs.lanes.carry_uncommitted") {
             value = item
                 .as_str()
                 .ok_or_else(|| FacadeError::io("invalid carry setting"))?

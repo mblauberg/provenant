@@ -112,7 +112,9 @@ fn warn_fetch(error: &Error) {
                 provenant_records::warning::FORGE_CONTEXT_UNRESOLVED,
             ),
         )
-        .repair(error.repair()),
+        .next_step(provenant_records::command_result::NextStep::condition(
+            error.repair(),
+        )),
         _ => Warning::new(
             provenant_records::warning::REMOTE_FETCH_FAILED,
             format!("{error}; using the current integration resolution"),
@@ -245,7 +247,12 @@ impl Error {
             Self::Worktree(WorktreeError::WorktreeExists { reason, .. }) => Some(reason.as_str()),
             _ => None,
         };
-        crate::command_error(code, &self.local_message(), cause, self.repair())
+        crate::command_error(
+            code,
+            &self.local_message(),
+            cause,
+            provenant_records::command_result::NextStep::condition(self.repair()),
+        )
     }
 }
 
@@ -375,7 +382,9 @@ pub fn run(command: Worktree, globals: &Globals, workers: &dyn WorkerObserver) -
                 Outcome::Error,
                 "ENCODE",
                 "cannot encode worktree result",
-                "rerun the worktree command with `--json`, or report the encoding failure if it persists",
+                provenant_records::command_result::NextStep::condition(
+                    "rerun the worktree command with `--json`, or report the encoding failure if it persists",
+                ),
                 globals,
             ),
         },
@@ -1146,7 +1155,9 @@ fn gc_failure<'a>(data: &'a GcData, message: &str, detailed: bool) -> CommandRes
         "GC",
         format!("{message}\n{}{GC_REPAIR}", gc_data_summary(data)),
         None,
-        GC_REPAIR,
+        vec![provenant_records::command_result::NextStep::condition(
+            GC_REPAIR,
+        )],
     ));
     result
 }
@@ -1304,7 +1315,12 @@ fn gc_peer_failure(
     let message = message.into();
     let mut result = CommandResult::new("gc", status, serde_json::Value::Null);
     result.error = Some(provenant_records::CommandError::new(
-        "GC", message, None, GC_REPAIR,
+        "GC",
+        message,
+        None,
+        vec![provenant_records::command_result::NextStep::condition(
+            GC_REPAIR,
+        )],
     ));
     result
 }
@@ -1387,7 +1403,9 @@ pub fn run_gc(command: Gc, globals: &Globals, workers: &dyn WorkerObserver) -> u
                 Outcome::Refused,
                 "GC",
                 "targeted scratch collection requires --apply and excludes --dry-run",
-                "pass --apply and drop --dry-run",
+                provenant_records::command_result::NextStep::condition(
+                    "pass --apply and drop --dry-run",
+                ),
                 globals,
             );
         }
@@ -1420,9 +1438,14 @@ pub fn run_gc(command: Gc, globals: &Globals, workers: &dyn WorkerObserver) -> u
                 globals.json,
             ) {
                 Ok(result) => emit(&result, globals, "", command.dry_run),
-                Err(error) => {
-                    crate::fail_with_repair("gc", Outcome::Error, "GC", &error, GC_REPAIR, globals)
-                }
+                Err(error) => crate::fail_with_repair(
+                    "gc",
+                    Outcome::Error,
+                    "GC",
+                    &error,
+                    provenant_records::command_result::NextStep::condition(GC_REPAIR),
+                    globals,
+                ),
             }
         }
         Err(error) => crate::fail_with_repair(
@@ -1430,7 +1453,7 @@ pub fn run_gc(command: Gc, globals: &Globals, workers: &dyn WorkerObserver) -> u
             error.outcome(),
             "GC",
             &error.local_message(),
-            GC_REPAIR,
+            provenant_records::command_result::NextStep::condition(GC_REPAIR),
             globals,
         ),
     }
@@ -1463,7 +1486,7 @@ fn run_gc_hosts(
                         Outcome::Error,
                         "GC",
                         &error.to_string(),
-                        GC_REPAIR,
+                        provenant_records::command_result::NextStep::condition(GC_REPAIR),
                         globals,
                     );
                 }
@@ -1475,7 +1498,7 @@ fn run_gc_hosts(
                 Outcome::Error,
                 "GC",
                 &error.to_string(),
-                GC_REPAIR,
+                provenant_records::command_result::NextStep::condition(GC_REPAIR),
                 globals,
             );
         }
@@ -1492,7 +1515,7 @@ fn run_gc_hosts(
                 Outcome::Error,
                 "GC",
                 &error.to_string(),
-                GC_REPAIR,
+                provenant_records::command_result::NextStep::condition(GC_REPAIR),
                 globals,
             );
         }
@@ -1509,7 +1532,9 @@ fn run_gc_hosts(
                 Outcome::Invalid,
                 "HOST",
                 &error,
-                "check the configured peer host name",
+                provenant_records::command_result::NextStep::condition(
+                    "check the configured peer host name",
+                ),
                 globals,
             );
         }
@@ -1525,7 +1550,7 @@ fn run_gc_hosts(
                 Outcome::Invalid,
                 "TIMEOUT",
                 &error.to_string(),
-                "pass a shorter --timeout",
+                provenant_records::command_result::NextStep::condition("pass a shorter --timeout"),
                 globals,
             );
         }
@@ -1538,7 +1563,7 @@ fn run_gc_hosts(
                 Outcome::Error,
                 "PEER",
                 &error.to_string(),
-                GC_REPAIR,
+                provenant_records::command_result::NextStep::condition(GC_REPAIR),
                 globals,
             );
         }

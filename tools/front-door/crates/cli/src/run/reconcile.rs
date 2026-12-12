@@ -72,7 +72,9 @@ pub(super) fn reconcile_reply(outcome: Result<(Value, String), Fail>, fenced: bo
             "RECONCILE_INCOMPLETE",
             out.human.trim().to_owned(),
             None,
-            "Inspect the reported custody or settlement reason, then rerun `provenant reconcile NAME`.",
+            vec![provenant_records::command_result::NextStep::condition(
+                "Inspect the reported custody or settlement reason, then rerun `provenant reconcile NAME`.",
+            )],
         ));
     }
     out

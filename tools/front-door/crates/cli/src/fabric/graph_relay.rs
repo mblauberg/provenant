@@ -1692,38 +1692,34 @@ pub fn launch_resolvers_at_roots(
 /// The host review configuration with the checkout's own floors layered over
 /// it, from `[domains.routing.review.floors]` in `.provenant/config.toml`.
 fn with_repository_floors(
+    state: &std::path::Path,
     review: &provenant_routing::ReviewConfig,
     checkout: &std::path::Path,
 ) -> Result<provenant_routing::ReviewConfig, String> {
-    let Some(text) = provenant_config::read_declaration(checkout).map_err(|e| e.to_string())?
+    let configs = provenant_config::read_config_layers(state, Some(checkout));
+    if let Some(issue) = configs
+        .issues()
+        .iter()
+        .find(|issue| issue.layer == provenant_records::Layer::Project)
+    {
+        return Err(format!("{}: {}", issue.path.display(), issue.reason));
+    }
+    let Some(layer) = configs
+        .layers()
+        .iter()
+        .find(|layer| layer.source.layer == provenant_records::Layer::Project)
     else {
         return Ok(review.clone());
     };
-    let config: toml_edit::DocumentMut = text
-        .parse::<toml_edit::DocumentMut>()
-        .map_err(|e| e.to_string())?;
-    #[derive(serde::Deserialize, Default)]
-    #[serde(default)]
-    struct ProjectConfig {
-        domains: ProjectDomains,
-    }
-    #[derive(serde::Deserialize, Default)]
-    #[serde(default)]
-    struct ProjectDomains {
-        routing: ProjectRouting,
-    }
-    #[derive(serde::Deserialize, Default)]
-    #[serde(default)]
-    struct ProjectRouting {
-        review: ProjectReview,
-    }
-    #[derive(serde::Deserialize, Default)]
-    #[serde(default)]
-    struct ProjectReview {
-        floors: Option<std::collections::BTreeMap<String, provenant_routing::ReviewFloor>>,
-    }
-    let project: ProjectConfig = toml_edit::de::from_document(config).map_err(|e| e.to_string())?;
-    let floors = project.domains.routing.review.floors;
+    let floors = layer
+        .get_path("domains.routing.review.floors")
+        .map(|value| {
+            toml_edit::de::from_str::<
+                std::collections::BTreeMap<String, provenant_routing::ReviewFloor>,
+            >(&value.to_string())
+            .map_err(|e| e.to_string())
+        })
+        .transpose()?;
     match floors {
         Some(floors) => review.with_project_floors(floors),
         None => Ok(review.clone()),
@@ -1738,7 +1734,7 @@ fn launch_resolvers_at_roots_with_selection(
     pinned_diff: ReviewDiffSelection,
 ) -> Result<std::collections::BTreeMap<String, Vec<String>>, String> {
     let exclude = document.exclude.clone();
-    let review = &with_repository_floors(review, cwd)?;
+    let review = &with_repository_floors(roots.state.as_path(), review, cwd)?;
     // Review panel tiers lower with the same effective catalogue the host
     // uses at submit, so a discovered model is never treated as uncatalogued.
     let catalogue = crate::route::effective_catalogue(roots).ok();

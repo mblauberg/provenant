@@ -4,7 +4,10 @@ use provenant_cli::brief::{BriefSource, read_brief, select_brief_source};
 use provenant_cli::{Edit, Globals, GraphRunArgs, Templates};
 use provenant_confinement::worktrees::WorkerObserver;
 use provenant_core::{CancelToken, Clock, WaitBudget};
-use provenant_fabric_runtime::graph::root_cause::is_upstream_blocked;
+use provenant_fabric_runtime::graph::{
+    root_cause::is_upstream_blocked,
+    template::{Layer, Template, TemplateLibrary},
+};
 use provenant_records::{
     CommandResult, Outcome,
     lane_contract::{ContextInputs, LaunchMode},
@@ -18,6 +21,20 @@ use std::path::{Path, PathBuf};
 fn document(path: &Path) -> Result<Value, Box<provenant_records::diagnostic::Diagnostic>> {
     let text = std::fs::read_to_string(path).map_err(|_| file_input_error(path))?;
     decode(&text).map_err(|_| cli_input_error("graph document is invalid"))
+}
+fn run_document_file(path: &Path) -> Result<Value, Box<provenant_records::diagnostic::Diagnostic>> {
+    let text = std::fs::read_to_string(path).map_err(|_| file_input_error(path))?;
+    if text.trim().is_empty() {
+        return Err(file_error("--file", path, "document is empty"));
+    }
+    match decode(&text) {
+        Ok(value) if value.as_object().is_some_and(|object| !object.is_empty()) => Ok(value),
+        _ => Err(file_error(
+            "--file",
+            path,
+            "not a graph document; use --brief-file for a brief",
+        )),
+    }
 }
 fn decode(text: &str) -> Result<Value, String> {
     serde_json::from_str(text)
@@ -167,10 +184,53 @@ fn knob_string(globals: &Globals, key: &str) -> Option<String> {
     .and_then(|sourced| sourced.value.as_str().map(str::to_owned))
 }
 
-/// Resolve inline versus handle launch. An explicit `--wait` or `--no-wait`
-/// wins, then the `lanes.launch.mode` knob, then the template's shape: a leaf
-/// runs inline, a composite or queue returns a handle.
-fn launch_mode(wait: bool, no_wait: bool, knob: Option<&str>, composite: bool) -> LaunchMode {
+/// Resolve the template using the same layered directories as graph admission.
+fn run_template(globals: &Globals, name: &str, inline: Option<&Value>) -> Option<Template> {
+    let resolved = crate::roots::resolve(
+        globals,
+        crate::roots::Workspace::Project,
+        crate::roots::Product::Optional,
+    )
+    .ok()?;
+    let config = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| resolved.home.join(".config"));
+    if !config.is_absolute() {
+        return None;
+    }
+    let mut library = TemplateLibrary::bundled();
+    library
+        .load_dir(Layer::Host, &config.join("provenant/templates"))
+        .ok()?;
+    library
+        .load_dir(
+            Layer::Project,
+            &resolved
+                .roots
+                .checkout()
+                .join(provenant_config::repository_files::TEMPLATES),
+        )
+        .ok()?;
+    if let Some(templates) = inline
+        .and_then(|document| document.get("templates"))
+        .filter(|value| !value.is_null())
+    {
+        let templates: std::collections::BTreeMap<String, Template> =
+            serde_json::from_value(templates.clone()).ok()?;
+        library = library.with(Layer::Launch, &templates).ok()?;
+    }
+    library.resolve(name).ok()
+}
+
+/// Resolve inline versus handle launch. Explicit flags win, then the layered
+/// setting, then template metadata, then the template's declared shape.
+fn launch_mode(
+    wait: bool,
+    no_wait: bool,
+    knob: Option<&str>,
+    metadata: Option<LaunchMode>,
+    composite: bool,
+) -> LaunchMode {
     if wait {
         return LaunchMode::Inline;
     }
@@ -180,24 +240,17 @@ fn launch_mode(wait: bool, no_wait: bool, knob: Option<&str>, composite: bool) -
     match knob {
         Some("inline") => LaunchMode::Inline,
         Some("handle") => LaunchMode::Handle,
-        _ if composite => LaunchMode::Handle,
-        _ => LaunchMode::Inline,
+        _ => metadata.unwrap_or(if composite {
+            LaunchMode::Handle
+        } else {
+            LaunchMode::Inline
+        }),
     }
 }
 
-/// A queue or composite template returns a handle; a leaf runs inline. The
-/// shape is read from the flags and the graph document at this edge, before
-/// the host compiles the template.
-fn is_composite(template: Option<&str>, over: &[String], document_nodes: usize) -> bool {
-    !over.is_empty()
-        || document_nodes > 1
-        || template.is_some_and(|name| {
-            matches!(name, "deliver" | "deliver.batch" | "batch")
-                || name.starts_with("queue")
-                || name.ends_with("-swarm")
-                || name == "review-panel"
-                || name == "review-shape"
-        })
+/// A declared composite, fan-out or multi-node document returns a handle by default.
+fn is_composite(over: &[String], document_nodes: usize, template_composite: bool) -> bool {
+    !over.is_empty() || document_nodes > 1 || template_composite
 }
 
 /// Append opt-in context to a brief, cutting the whole result at `limit`
@@ -553,7 +606,9 @@ fn invoke(
                     .clone()
                     .unwrap_or_else(|| "graph input could not be processed".into()),
                 None,
-                &repair,
+                vec![provenant_records::command_result::NextStep::condition(
+                    &repair,
+                )],
             );
             error.set_diagnostic(Some(projection.as_ref().into()));
             result.error = Some(error);
@@ -707,7 +762,9 @@ fn invoke(
                         .as_str()
                         .unwrap_or("source admission refused"),
                     None,
-                    "correct the reported source admission refusal and rerun `provenant run`",
+                    vec![provenant_records::command_result::NextStep::condition(
+                        "correct the reported source admission refusal and rerun `provenant run`",
+                    )],
                 ));
             }
             if command == "run"
@@ -721,7 +778,9 @@ fn invoke(
                         .unwrap_or("launch_failed"),
                     node["advance_note"].as_str().unwrap_or("launch failed"),
                     None,
-                    "correct the reported launch failure and rerun `provenant run`",
+                    vec![provenant_records::command_result::NextStep::condition(
+                        "correct the reported launch failure and rerun `provenant run`",
+                    )],
                 ));
             }
             let summary = if command == "templates" {
@@ -778,7 +837,9 @@ fn invoke(
                     .clone()
                     .unwrap_or_else(|| "graph input could not be processed".into()),
                 Some(cause.as_str()),
-                &repair,
+                vec![provenant_records::command_result::NextStep::condition(
+                    &repair,
+                )],
             );
             error.set_diagnostic(Some((&projection).into()));
             result.error = Some(error);
@@ -1099,7 +1160,9 @@ fn smoke_lifecycle(
                             origin.describe(provenant_cli::smoke::UNVERIFIED_KEY)
                         ),
                         None,
-                        cause.remedy(),
+                        vec![provenant_records::command_result::NextStep::condition(
+                            cause.remedy(),
+                        )],
                     ));
                     return crate::emit(&result, globals, "", false);
                 }
@@ -1117,7 +1180,9 @@ fn smoke_lifecycle(
                     "SMOKE_FAILED",
                     outcome.text(),
                     None,
-                    "inspect the reported smoke failure, then rerun `provenant run smoke`",
+                    vec![provenant_records::command_result::NextStep::condition(
+                        "inspect the reported smoke failure, then rerun `provenant run smoke`",
+                    )],
                 ));
                 crate::emit(&result, globals, "", false)
             }
@@ -1128,7 +1193,9 @@ fn smoke_lifecycle(
                 "SMOKE_FAILED",
                 &error,
                 None,
-                "inspect the reported smoke failure, then rerun `provenant run smoke`",
+                vec![provenant_records::command_result::NextStep::condition(
+                    "inspect the reported smoke failure, then rerun `provenant run smoke`",
+                )],
             ));
             crate::emit(&result, globals, "", false)
         }
@@ -1141,7 +1208,9 @@ fn cli_input_error_emit(command: &str, detail: &str, globals: &Globals) -> u8 {
         "INVALID",
         detail,
         None,
-        "resolve the reported input error and retry",
+        vec![provenant_records::command_result::NextStep::condition(
+            "resolve the reported input error and retry",
+        )],
     ));
     crate::emit(&result, globals, "", false)
 }
@@ -1192,10 +1261,6 @@ fn bare_model_detail(model: &str, error: &BareModelError) -> String {
     }
 }
 
-fn implementation_template(name: &str) -> bool {
-    name == "implement" || name.starts_with("implement.")
-}
-
 fn run_input(
     request: GraphRunArgs,
     catalogue: &provenant_routing::Catalogue,
@@ -1216,9 +1281,25 @@ fn run_input(
         let no_wait = request.no_wait;
         let timeout_seconds = request.common.timeout_seconds();
         let plan = request.plan;
-        let implementation = request.template.as_deref().is_some_and(|name| {
-            implementation_template(name) || name == "deliver" || name == "batch"
+        let document_file = request.file.as_deref().map(run_document_file).transpose()?;
+        let document_template = document_file.as_ref().and_then(|document| {
+            document
+                .get("use")
+                .or_else(|| document.get("template"))
+                .and_then(Value::as_str)
+                .or_else(|| {
+                    let nodes = document.get("nodes")?.as_array()?;
+                    (nodes.len() == 1)
+                        .then(|| nodes[0].get("use").and_then(Value::as_str))
+                        .flatten()
+                })
         });
+        let template_name = request.template.as_deref().or(document_template);
+        let template =
+            template_name.and_then(|name| run_template(globals, name, document_file.as_ref()));
+        let implementation = template
+            .as_ref()
+            .is_some_and(Template::is_implementation_template);
         let sandbox = request.sandbox_override();
         let brief_source = select_brief_source([
             request.brief.map(BriefSource::Text),
@@ -1356,26 +1437,11 @@ fn run_input(
             notes: note_names,
         })
         .unwrap_or_default();
-        if let Some(path) = request.file {
-            let text = std::fs::read_to_string(&path).map_err(|_| file_input_error(&path))?;
-            if text.trim().is_empty() {
-                return Err(file_error("--file", &path, "document is empty"));
-            }
-            match decode(&text) {
-                Ok(value) if value.as_object().is_some_and(|object| !object.is_empty()) => {
-                    input["document"] = value;
-                }
-                _ => {
-                    return Err(file_error(
-                        "--file",
-                        &path,
-                        "not a graph document; use --brief-file for a brief",
-                    ));
-                }
-            }
+        if let Some(document) = document_file {
+            input["document"] = document;
         }
-        // Launch mode comes from explicit flags, then the knob, then the
-        // template's shape. A composite or queue returns a handle, so its
+        // Launch mode comes from explicit flags, then the knob, then template
+        // metadata and shape. Composites return a handle by default, so their
         // launch does not block the caller for the whole lane.
         let over: Vec<String> = input["over"].as_array().map_or_else(Vec::new, |rows| {
             rows.iter()
@@ -1386,14 +1452,15 @@ fn run_input(
         let composite = !over.is_empty()
             || input["over"].is_string()
             || is_composite(
-                input["template"].as_str(),
                 &over,
                 input["document"]["nodes"].as_array().map_or(0, Vec::len),
+                template.as_ref().is_some_and(Template::is_composite),
             );
         let mode = launch_mode(
             wait,
             no_wait,
             knob_string(globals, "lanes.launch.mode").as_deref(),
+            template.as_ref().and_then(|template| template.mode),
             composite,
         );
         input["launch_mode"] = serde_json::to_value(mode).unwrap_or_default();

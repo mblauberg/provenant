@@ -20,6 +20,51 @@ fn node_pr_opt_in_resolves_with_launch_source() {
 }
 
 #[test]
+fn template_pr_metadata_resolves_with_template_source() {
+    let temp = tempfile::tempdir().unwrap();
+    let roots = provenant_test_support::test_roots(temp.path())
+        .unwrap()
+        .resolve(&provenant_test_support::IdentityPathResolver)
+        .unwrap();
+    let mut library = TemplateLibrary::new();
+    library
+        .insert_toml(
+            Layer::Default,
+            "writer",
+            "brief = 'Make the requested change'\ntier = 'junior'\naccess = 'worktree_write'\n",
+        )
+        .unwrap();
+    library
+        .insert_toml(
+            Layer::Project,
+            "pipeline",
+            "pr_policy = 'never'\nnodes = [{ id = 'writer', use = 'writer' }]\n",
+        )
+        .unwrap();
+    let expanded = Compiler::new(&library)
+        .lower(&serde_json::json!({"id":"root", "use":"pipeline"}))
+        .unwrap();
+    let spec: AttemptSpec =
+        serde_json::from_value(expanded["composite"]["nodes"][0]["attempt"].clone()).unwrap();
+    assert!(!spec.is_empty());
+    let peer_spec = spec.peer_bound();
+    assert_eq!(peer_spec.template_pr_policy, spec.template_pr_policy);
+    assert!(
+        !spec
+            .lane_knobs()
+            .iter()
+            .any(|knob| knob.starts_with("lanes.pr="))
+    );
+    let profile = provenant_config::read(&roots)
+        .unwrap()
+        .dispatch_profile_with_template(&peer_spec.lane_knobs(), peer_spec.template_pr_policy)
+        .unwrap();
+    let policy = provenant_config::ResolvedPrPolicy::resolve(&profile);
+    assert_eq!(policy.receipt()["value"], "never");
+    assert_eq!(policy.receipt()["source"], "template");
+}
+
+#[test]
 fn launch_flags_seal_their_settings_at_the_launch_layer()
 -> Result<(), Box<dyn std::error::Error>> {
     let temp = tempfile::tempdir()?;

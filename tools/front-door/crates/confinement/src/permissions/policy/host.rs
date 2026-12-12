@@ -285,7 +285,7 @@ impl InventorySummary {
                     CREDENTIAL_INVENTORY_INCOMPLETE,
                     format!("credential symlink inventory incomplete: {}", details.join(" | ")),
                  provenant_records::warning::detected_source(CREDENTIAL_INVENTORY_INCOMPLETE))
-                .repair("repair the reported links or move credentials into their configured home stores")
+                .next_step(provenant_records::command_result::NextStep::condition("repair the reported links or move credentials into their configured home stores"))
                 .once_per_change(),
             );
         }

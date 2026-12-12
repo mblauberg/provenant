@@ -127,7 +127,9 @@ pub fn run(command: Notes, globals: &Globals) -> u8 {
             Outcome::Error,
             "notes_error",
             &e.to_string(),
-            "resolve the reported notes error, then rerun `provenant notes`",
+            provenant_records::command_result::NextStep::condition(
+                "resolve the reported notes error, then rerun `provenant notes`",
+            ),
             globals,
         ),
     }

@@ -103,7 +103,9 @@ fn run(inv: &Call) -> Result<Outcome, CommandError> {
                     Outcome::Error,
                     "RETIRE",
                     &error.to_string(),
-                    "resolve the reported condition, then rerun the command",
+                    provenant_records::command_result::NextStep::condition(
+                        "resolve the reported condition, then rerun the command",
+                    ),
                     globals,
                 ),
             }

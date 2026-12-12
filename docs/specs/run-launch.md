@@ -491,8 +491,13 @@ entry is filtered, copied or rewritten.
 ### Lane pull requests
 
 `lanes.pr` resolves to `never`, `draft` or `allowed` (the default), and every
-effective value names the layer that set it. The deliver template sets `never`
-so the chair owns publication after settlement. Host, launch and node settings may override it.
+effective value names the layer that set it. A template can declare
+`pr_policy = "never"|"draft"|"allowed"`; it supplies the default for writer
+nodes expanded from that template. `deliver` declares `never` so the chair owns
+publication after settlement. A node's `attempt.pr` and a launch's
+`--set attempt.pr=VALUE` take precedence. Host, launch and node settings may
+also override it; the sealed receipt reports `template` when the template value
+wins.
 Set `attempt.pr = "draft"` or `"allowed"` on a graph node, or pass
 `--set attempt.pr=draft` at launch; the node override is reported as the launch
 source and takes precedence over the host setting.

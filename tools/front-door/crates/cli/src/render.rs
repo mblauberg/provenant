@@ -319,7 +319,7 @@ pub fn report_warning(command: &str, path: &str) -> Warning {
         ),
         provenant_records::warning::detected_source(RESULT_TOO_LARGE),
     )
-    .repair("narrow it with --since and --until, or read the private report")
+    .next_step(provenant_records::command_result::NextStep::condition("narrow it with --since and --until, or read the private report"))
 }
 
 /// The subject of a human error, in `graph/node#attempt on host` order. Only
@@ -1156,7 +1156,9 @@ mod tests {
             "WORKTREE",
             "doctor: worktree state could not be read (exit 1)",
             Some(cause),
-            "run `provenant worktree doctor`",
+            vec![provenant_records::command_result::NextStep::condition(
+                "run `provenant worktree doctor`",
+            )],
         ));
         let human_mode = || RenderMode::Human {
             text: "",
@@ -1209,7 +1211,9 @@ mod tests {
             "WORKTREE",
             "doctor: worktree state could not be read",
             Some(cause.as_str()),
-            "run `provenant worktree doctor`",
+            vec![provenant_records::command_result::NextStep::condition(
+                "run `provenant worktree doctor`",
+            )],
         ));
         let mut compact = Vec::new();
         render(
@@ -1275,7 +1279,9 @@ mod tests {
             "WORKTREE",
             "build failed",
             Some(cause.as_str()),
-            "run `provenant worktree doctor`",
+            vec![provenant_records::command_result::NextStep::condition(
+                "run `provenant worktree doctor`",
+            )],
         ));
         let mut human = Vec::new();
         render(
@@ -1561,7 +1567,10 @@ mod tests {
             "PEER_PROJECT_UNLOCATABLE",
             "project is outside the peer's home",
             None,
-            "provenant run task --brief b",
+            vec![provenant_records::command_result::NextStep::from_command(
+                "provenant run task --brief b",
+                "",
+            )],
         )
         .with_subject(subject)
         .with_setting(setting);
@@ -1698,7 +1707,12 @@ pub fn render_or_publish<T: Serialize>(
                         CommandResult::new(&result.command, Outcome::Error, Overflow { artifact });
                     failure.warnings = result.warnings.clone();
                     failure.error = Some(provenant_records::CommandError::new(
-                        code, message, None, repair,
+                        code,
+                        message,
+                        None,
+                        vec![provenant_records::command_result::NextStep::condition(
+                            repair,
+                        )],
                     ));
                     // Human transport includes the pointer using the same typed
                     // path record, escaped as JSON; JSON carries it in data.
@@ -1775,9 +1789,7 @@ pub fn render_or_publish<T: Serialize>(
                                 result.command
                             ),
                          provenant_records::warning::detected_source(RESULT_TOO_LARGE))
-                        .repair(
-                            "Read the published artifact named in data.artifact for the full result; request a smaller page.",
-                        );
+                        .next_step(provenant_records::command_result::NextStep::condition("Read the published artifact named in data.artifact for the full result; request a smaller page."));
                         // An edge that already wrote a private report named its
                         // path in the cap warning; do not add a second one.
                         let has_cap_warning = paged
@@ -1807,7 +1819,9 @@ pub fn render_or_publish<T: Serialize>(
                             "IO",
                             "cannot publish oversized result; the recorded operation must not be repeated",
                             None,
-                            "Inspect the artifact publication error, correct the output path or permissions, then rerun the command.",
+                            vec![provenant_records::command_result::NextStep::condition(
+                                "Inspect the artifact publication error, correct the output path or permissions, then rerun the command.",
+                            )],
                         ));
                         let human = "provenant: IO: cannot publish oversized result; the recorded operation must not be repeated\n";
                         let fallback_mode = match mode {
@@ -1845,7 +1859,9 @@ mod overflow_tests {
             "REFUSED",
             "both lanes refused",
             None,
-            "Resolve both lane rejection reasons, then rerun `provenant run`.",
+            vec![provenant_records::command_result::NextStep::condition(
+                "Resolve both lane rejection reasons, then rerun `provenant run`.",
+            )],
         ));
         let receipt = "run run-id\nworktree /fixture/lane (branch)\nfirst rejected: disk floor\nsecond rejected: preparation refused\n";
         let mut output = Vec::new();

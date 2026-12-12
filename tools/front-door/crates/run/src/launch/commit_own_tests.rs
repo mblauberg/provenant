@@ -69,7 +69,9 @@ impl Fixture {
                 "EXECUTOR",
                 "executor unavailable",
                 None,
-                e.to_string(),
+                vec![provenant_records::command_result::NextStep::condition(
+                    e.to_string(),
+                )],
             ))
         })?;
         let cancel = CancelToken::new();

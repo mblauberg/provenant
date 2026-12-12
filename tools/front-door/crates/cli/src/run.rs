@@ -294,7 +294,9 @@ fn command_error(fail: &Fail) -> CommandError {
         fail.kind.code(),
         fail.message.clone(),
         cause.as_deref(),
-        repair,
+        vec![provenant_records::command_result::NextStep::condition(
+            repair,
+        )],
     );
     error.set_diagnostic(fail.projection.as_deref().map(Into::into));
     error
@@ -2573,7 +2575,9 @@ fn report_config_notices(events: &[ProviderEvent], stderr: &[u8], scan_stderr: b
                     },
                 )
                 .subject(source)
-                .repair("Fix the key or use providers.codex.clean_config."),
+                .next_step(provenant_records::command_result::NextStep::condition(
+                    "Fix the key or use providers.codex.clean_config.",
+                )),
             );
         }
     };

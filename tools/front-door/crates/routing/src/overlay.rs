@@ -171,18 +171,8 @@ pub(crate) fn apply(
     catalogue.overlay_warnings = warnings;
     let mut changed = false;
     for layer in layers {
-        let document: toml_edit::DocumentMut = match layer.text.parse() {
-            Ok(document) => document,
-            Err(error) => {
-                catalogue.overlay_warnings.push(OverlayWarning::new(
-                    layer.source,
-                    "catalogue",
-                    format!("invalid TOML: {error}"),
-                ));
-                continue;
-            }
-        };
-        let Some(table) = document
+        let Some(table) = layer
+            .document
             .get("catalogue")
             .and_then(toml_edit::Item::as_table)
         else {
@@ -341,7 +331,7 @@ pub(crate) fn apply(
         use sha2::{Digest as _, Sha256};
         let contents: Vec<_> = layers
             .iter()
-            .map(|layer| (layer.source.as_str(), layer.text.as_str()))
+            .map(|layer| (layer.source.as_str(), layer.document.to_string()))
             .collect();
         let bytes =
             serde_json::to_vec(&(catalogue.revision.as_str(), contents)).unwrap_or_default();
@@ -466,6 +456,18 @@ fn apply_pool_member(catalogue: &mut Catalogue, entry: PoolMemberOverlay, source
 mod tests {
     use super::*;
 
+    fn overlay_layer(
+        source: Layer,
+        path: &str,
+        text: String,
+    ) -> Result<OverlayLayer, toml_edit::TomlError> {
+        Ok(OverlayLayer {
+            source,
+            path: path.into(),
+            document: text.parse()?,
+        })
+    }
+
     #[test]
     fn an_overlay_of_an_existing_model_keeps_its_bundled_policy_rules()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -477,14 +479,14 @@ mod tests {
             .ok_or("the bundled catalogue carries a model with policy rules")?;
         let (model, rules) = (entry.model.clone(), entry.policy_rules.len());
         let efforts = format!("{:?}", entry.efforts).replace('"', "'");
-        let layer = provenant_config::OverlayLayer {
-            source: Layer::Host,
-            path: "state/config.toml".into(),
-            text: format!(
+        let layer = overlay_layer(
+            Layer::Host,
+            "state/config.toml",
+            format!(
                 "[[catalogue.models]]\nmodel = '{}'\nefforts = {efforts}\nevidence_ref = 'owner fact'\nfamily = 'overlay-family'\n",
                 model.as_str()
             ),
-        };
+        )?;
         let effective = bundled.with_overlays(&[layer], Vec::new());
         assert!(effective.overlay_warnings().is_empty());
         let after = effective
@@ -510,14 +512,14 @@ mod tests {
             })
             .ok_or("the bundled catalogue carries a pool")?;
         let efforts = format!("{:?}", member.efforts).replace('"', "'");
-        let layer = provenant_config::OverlayLayer {
-            source: Layer::Host,
-            path: "state/config.toml".into(),
-            text: format!(
+        let layer = overlay_layer(
+            Layer::Host,
+            "state/config.toml",
+            format!(
                 "[[catalogue.pool_members]]\npool = '{pool}'\nmodel = '{}'\nweight = 1\nefforts = {efforts}\n",
                 member.model.as_str()
             ),
-        };
+        )?;
         let effective = bundled.with_overlays(&[layer], Vec::new());
         assert!(effective.overlay_warnings().is_empty());
         let key = format!("{pool}/{}", member.model.as_str());

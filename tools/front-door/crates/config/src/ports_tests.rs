@@ -324,8 +324,8 @@ fn port_config_unknown_root_and_nested_keys_warn_with_their_layer_source() {
     .unwrap();
 
     let mut warnings = Vec::new();
-    let table = PortTable::read_for_inspection_with(Some(&project), &host, |_, warning| {
-        warnings.push((warning.source.clone(), warning.key.clone()))
+    let table = PortTable::read_for_inspection_with(Some(&project), &host, |_, layer, warning| {
+        warnings.push((warning.source.clone(), warning.key.clone(), layer.as_str()))
     })
     .unwrap();
     assert_eq!(table.verify.backend, PortBackend::None);
@@ -343,10 +343,14 @@ fn port_config_unknown_root_and_nested_keys_warn_with_their_layer_source() {
             .into_iter()
             .collect::<std::collections::BTreeSet<_>>(),
         std::collections::BTreeSet::from([
-            (host_source.clone(), "future_port".to_owned()),
-            (host_source.clone(), "build_admission".to_owned()),
-            (host_source.clone(), "verify.future_nested".to_owned()),
-            (project_source, "naming.future_nested".to_owned()),
+            (host_source.clone(), "future_port".to_owned(), "host"),
+            (host_source.clone(), "build_admission".to_owned(), "host"),
+            (
+                host_source.clone(),
+                "verify.future_nested".to_owned(),
+                "host"
+            ),
+            (project_source, "naming.future_nested".to_owned(), "project"),
         ])
     );
 
@@ -365,7 +369,7 @@ fn port_config_unknown_root_and_nested_keys_warn_with_their_layer_source() {
     let table = PortTable::read_layers(
         Some(&project),
         Some(&host),
-        |_, _| {},
+        |_, _, _| {},
         |path, error| malformed_warnings.push((path.to_path_buf(), error.to_string())),
     )
     .unwrap();
@@ -390,6 +394,80 @@ fn port_config_unknown_root_and_nested_keys_warn_with_their_layer_source() {
     assert!(message.contains("ports.json"), "{message}");
     assert!(message.contains("verify"), "{message}");
     assert!(!message.contains("Git configuration"), "{message}");
+}
+
+#[test]
+fn repository_ports_file_declares_no_unknown_keys() {
+    // #4201: the repository ports file carries `verify.format` and the
+    // declared `generated` port; neither may warn as an unknown key.
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let repo = manifest.ancestors().nth(4).unwrap();
+    let host = tempfile::tempdir().unwrap();
+    let mut warnings = Vec::new();
+    let table =
+        PortTable::read_for_inspection_with(Some(repo), host.path(), |_, layer, warning| {
+            warnings.push((warning.source.clone(), warning.key.clone(), layer.as_str()))
+        })
+        .unwrap();
+    assert!(
+        warnings.is_empty(),
+        "unknown keys in repository ports: {warnings:?}"
+    );
+    let names: Vec<&str> = table
+        .generated
+        .entries
+        .iter()
+        .map(|entry| entry.name.as_str())
+        .collect();
+    assert_eq!(names, ["swift-fixtures", "insta-snapshots", "reference"]);
+    match &table.verify.format {
+        Some(VerifyFormat::Command(command)) => {
+            assert_eq!(command.argv, ["cargo", "fmt"]);
+        }
+        other => panic!("repository verify.format must declare cargo fmt, got {other:?}"),
+    }
+}
+
+#[test]
+fn unknown_port_repair_names_project_or_host_layer() {
+    let temp = tempfile::tempdir().unwrap();
+    let host = temp.path().join("host");
+    let project = temp.path().join("project");
+    std::fs::create_dir_all(&host).unwrap();
+    std::fs::create_dir_all(project.join(".provenant")).unwrap();
+    std::fs::write(
+        host.join("ports.json"),
+        r#"{"schema_version":3,"host_typo":{}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        project.join(PORTS_CONFIG),
+        r#"{"schema_version":3,"project_typo":{}}"#,
+    )
+    .unwrap();
+
+    let (result, warnings) = capture(|| PortTable::read_for_inspection(Some(&project), &host));
+    result.unwrap();
+    let host_warning = warnings
+        .iter()
+        .find(|warning| warning.message.contains("host_typo"))
+        .unwrap();
+    assert!(
+        host_warning.next[0].why.contains("from the host layer"),
+        "{}",
+        host_warning.next[0].why
+    );
+    let project_warning = warnings
+        .iter()
+        .find(|warning| warning.message.contains("project_typo"))
+        .unwrap();
+    assert!(
+        project_warning.next[0]
+            .why
+            .contains("from the project layer"),
+        "{}",
+        project_warning.next[0].why
+    );
 }
 
 #[test]
@@ -461,7 +539,7 @@ fn invalid_tier_command_warns_and_falls_back() {
         let table = PortTable::read_layers(
             Some(root.path()),
             None,
-            |_, _| {},
+            |_, _, _| {},
             |file, error| {
                 warnings.push((file.to_owned(), error.to_string()));
             },
@@ -576,7 +654,7 @@ fn tier_command_string_and_table_forms_decode_equal() {
     let table = PortTable::read_layers(
         Some(root.path()),
         None,
-        |_, _| {},
+        |_, _, _| {},
         |file, error| warnings.push((file.to_owned(), error.to_string())),
     )
     .unwrap();
@@ -652,7 +730,7 @@ fn unterminated_tier_command_string_warns_and_falls_back() {
         let table = PortTable::read_layers(
             Some(root.path()),
             None,
-            |_, _| {},
+            |_, _, _| {},
             |file, error| warnings.push((file.to_owned(), error.to_string())),
         )
         .unwrap();
@@ -696,7 +774,7 @@ fn malformed_command_drops_only_its_tier_from_each_layer() {
             let table = PortTable::read_layers(
                 Some(root.path()),
                 Some(state.path()),
-                |_, _| {},
+                |_, _, _| {},
                 |file, error| warnings.push((file.to_owned(), error.to_string())),
             )
             .unwrap();
@@ -742,7 +820,7 @@ fn detected_selection_respects_stack_mix() {
         let table = PortTable::read_layers(
             Some(root.path()),
             None,
-            |_, _| {},
+            |_, _, _| {},
             |_, error| panic!("{error}"),
         )
         .unwrap();

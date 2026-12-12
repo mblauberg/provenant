@@ -112,7 +112,9 @@ pub fn run(command: Cloud, globals: &Globals) -> u8 {
                     Outcome::Error,
                     code,
                     &error.to_string(),
-                    "check the reported cloud error and connection, then rerun the cloud command",
+                    provenant_records::command_result::NextStep::condition(
+                        "check the reported cloud error and connection, then rerun the cloud command",
+                    ),
                     globals,
                 )
             }

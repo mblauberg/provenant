@@ -91,10 +91,12 @@ pub(crate) fn forge_quota_error(
         "FORGE_QUOTA_EXHAUSTED",
         format!("forge rate limit; retry after {reset}"),
         cause,
-        format!(
-            "wait until Unix timestamp {} ({reset}), then retry the head observation",
-            reset.as_second()
-        ),
+        vec![provenant_records::command_result::NextStep::condition(
+            format!(
+                "wait until Unix timestamp {} ({reset}), then retry the head observation",
+                reset.as_second()
+            ),
+        )],
     );
     error = error
         .with_class(ErrorClass::Transient {

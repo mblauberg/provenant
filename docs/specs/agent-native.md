@@ -202,8 +202,10 @@ pub struct CommandError { pub code, pub message, pub cause: Option<String>, pub 
 ```
 
 - **`repair` is deleted** from both `CommandError` and `Warning`, and `next` replaces it.
-  - The signature of `CommandError::new(code, message, cause, repair)` is kept, so the 49 call sites do not change. Its `repair` string becomes `NextStep::from_text`: argv when it parses as a `provenant …` command, otherwise a condition.
-  - `Warning::repair()` stays as a builder that pushes to `next`.
+  - `CommandError::new(code, message, cause, next)` takes only typed `Vec<NextStep>`: a `provenant …` command is built with `NextStep::from_args`/`from_command`, any other repair is `NextStep::condition(text)`. There is no string-to-step parsing (`NextStep::from_text` is deleted); every caller names the form it means.
+  - `Warning::next_step(step)` is the builder that pushes one typed step to `next`; there is no `Warning::repair(string)`.
+  - The ci-patch command has no second error type: its failures are `CommandError` values built by the module's `patch_operation`/`patch_configured` helpers.
+  - One forge-quota code exists, `FORGE_QUOTA_EXHAUSTED`, classed `Transient{retry_at}` on every path (review subject, CI observer, run-service projection, peer retry).
 - **`CommandResult.next`** is the one list rendered. On error it holds `error.next` followed by the command's own distinct steps; an identical step appears once.
 - **Builders.** `CommandError::with_subject`, `with_setting` and `with_class` are added. `class` defaults to `Operation`.
 - **Tests.** A catalogue test requires `setting` for every `Configured` error and every `none`-row warning, and requires a non-empty `next` on every error.
@@ -269,7 +271,12 @@ Issues: #4092 residue, #4099, #3775.
 
 ### 3.6 CI-produced patches for generated artefacts
 
-- **Registry.** `config/ports.json` (`.provenant/ports.json` links to it) gains `generated: [{name, generate: [argv], cwd, outputs: [globs], tracked: bool}]`.
+- **Registry.** Generated artefacts use the layered `generated` port in
+  `config/ports.json` (`.provenant/ports.json` can declare the same port):
+  `generated: {source, backend, entries: [{name, generate: [argv], cwd, outputs: [globs], tracked: bool}]}`.
+  `entries` is the registry consumed by `scripts/check-generated`; the port
+  wrapper is declared by the config schema so repository declarations do not
+  warn as unknown keys on launch.
   - `swift-fixtures` and insta snapshots are `tracked = true`.
   - `reference` is `tracked = false`: it is render-only, so its job keeps rendering and uploading `contract-reference` and never produces a patch.
 - **Drift.** `scripts/check-generated` runs every tracked generator. It captures their output with a scratch index (`GIT_INDEX_FILE`, `git add -A -- <outputs>`, `git diff --cached --binary HEAD`), which includes additions, modifications and removals, and never touches the real index. A failed generator is recorded and the others still run. `generate-swift-fixtures` already collects every mismatch; it now also reports added and removed fixtures.
@@ -306,9 +313,14 @@ An unresolved finding whose existing blocking class is set blocks acceptance reg
 | `domains.review.adjudicator_route` | T/H/P/R/L | `principal` | Distinct member verdicts on one head, including approval beside inconclusive, or contradictory blocking findings, get one `review.adjudicate` lane keyed by (review-chain item, head). It uses no round. |
 | `domains.review.accept_below` | T/H/P/L | `high` | Accept when CI is green on the exact head, no blocking-class finding is open, and every open finding is below this severity. The lower findings are posted. |
 | `domains.review.evidence_retries` | T/H/P/L | 2 | Missing or malformed evidence re-runs the same lens on the same route. It never leads to repair. |
-| `domains.review.lens_retry` | T/H/P/R | 1 | A lens that ends `blocked_environment` or `model_unavailable` reruns on the next eligible route, then becomes `Unavailable`. |
+| `domains.review.lens_retry` | T/H/P/R/L | 1 | A lens that ends `blocked_environment` or `model_unavailable` reruns on the next eligible route, then becomes `Unavailable`. A launch value supplies the fallback budget; a route value can still override it for that route. |
 | `min_successful` (panel) | T | lenses − 1, at least 1 | Reduce over the completed lenses and post with `coverage_gaps`. An invariant with no completed lens is uncovered, which makes the round `INCONCLUSIVE`. |
 | `routing.pin` | H/P/R/L | `family` | Fallback on `model_unavailable` stays within the tier, the family, or nothing (`exact`), and records `fallback{from,to,cause}`. Only `exact` refuses. |
+
+The config resolver seals these review settings and their sources in the graph
+checkpoint at admission. Later rounds apply that policy while reading and
+updating the chain's finding ledger, so a replay keeps the admitted convergence
+rules even if the host or project settings change.
 
 When a later panel for the same review-chain item and head settles with a split
 after its adjudicator has succeeded, continue that same adjudicator node with
@@ -534,11 +546,16 @@ These are two separate defaults, and neither implies the other.
 
 | Key | Scope | Default | Values |
 |---|---|---|---|
-| `lanes.launch.mode` | T/H/P/L | from the template's shape: a leaf is `inline`, a composite or queue is `handle`. A template field `launch_mode` overrides. | `--wait` / `--no-wait` |
+| `lanes.launch.mode` | H | `template`: use template `mode`, otherwise shape (leaf `inline`, composite `handle`). | `inline|handle`; `--wait` / `--no-wait` |
 | `lanes.read_source` | H/P/R/L | `live`, changed from `auto` | `live|default_branch|auto|<REF>`. `--source` takes the same values, renamed from `upstream|local`. |
 | `lanes.destination.write` | H/P/L | `auto` (the table above) | `auto|parent|new` |
 | `lanes.worktree.sharing` | H/P/L/O | `warn` (§3.11) | `allow|warn|refuse` |
 | `lanes.carry_uncommitted` | H/P/L | `tracked` | `off|tracked|all` |
+
+For launch mode, `--wait`/`--no-wait` wins, then `lanes.launch.mode`, then the
+template's `mode`, then its shape. A template `pr_policy` fills the
+policy for its writer nodes; host config and explicit node or launch values
+override that default, and the receipt names the winning layer.
 
 - **`--isolated`** sets `lanes.access=isolated`, `lanes.sandbox=on`, `policy.default=refuse`, `read_source=<HEAD sha>`, `destination=new` and `worktree.sharing=refuse`. Each of these can still be set on its own.
 - **`--detached`** keeps its meaning.
@@ -610,7 +627,7 @@ shape = "single|panel"; lenses = [{ lens = "NAME", route = "ROLE|TIER" }]; disti
 | `[policy]` | P1 key |
 |---|---|
 | `accept_below` | `domains.review.accept_below` |
-| `acceptance` | `domains.review.acceptance` (`review|ci`) |
+| `acceptance` | `[policy].acceptance` (`review|ci`, template-local; no knob) |
 | `generated_patch` | `domains.ci.generated_patch` |
 | `conflict_strategy` | `domains.fabric.queue.conflict_strategy` |
 | `rerun_cancelled` | `domains.fabric.queue.rerun_cancelled` |
@@ -787,8 +804,8 @@ on = { merged = "done", moved = "conflict", not_authorised = "park:authority" }
 ```
 
 Two defaults close known gaps in the template:
-- `review_shape = "off"` together with `acceptance = "review"` is a compile error that names `review`, its `on_skip` and `domains.review.acceptance`.
-- `format` with no `format` port runs `clean` and warns `HYGIENE_NO_FORMATTER`. Provenant's own `config/ports.json` gains `format: {argv: ["cargo", "fmt"], cwd: "tools/front-door"}`.
+- `review_shape = "off"` together with `acceptance = "review"` is a compile error that names `review`, its `on_skip` and `[policy].acceptance`.
+- `format` with no `format` port runs `clean` and warns `HYGIENE_NO_FORMATTER`. Provenant's own `config/ports.json` declares the formatter once, as `verify.format: {argv: ["cargo", "fmt"], cwd: "."}` (the verify workspace joins the cwd).
 
 `deliver.batch`:
 ```toml

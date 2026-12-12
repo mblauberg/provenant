@@ -930,7 +930,7 @@ pub(crate) fn doctor(
             error.outcome,
             error.code,
             &error.message,
-            error.repair(),
+            provenant_records::command_result::NextStep::condition(error.repair()),
             globals,
         ),
     }

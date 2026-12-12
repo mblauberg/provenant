@@ -3227,21 +3227,37 @@ fn writer_base_knob_resolves_the_sole_remote_and_launch_base_wins() -> Result {
 }
 
 #[test]
-fn writer_base_value_reads_both_toml_shapes() {
-    assert_eq!(
-        super::super::source_policy::writer_base_value("[knobs]\n'lanes.writer_base'='checkout'\n"),
-        Some("checkout".to_owned())
-    );
-    assert_eq!(
-        super::super::source_policy::writer_base_value(
-            "[knobs.lanes]\nwriter_base='refs/heads/topic'\n"
+fn writer_base_value_reads_both_toml_shapes() -> Result {
+    let temp = tempfile::tempdir()?;
+    let state = temp.path().join("state");
+    std::fs::create_dir(&state)?;
+    let config = state.join("config.toml");
+    for (text, expected) in [
+        (
+            "schema_version=1\n[knobs]\n'lanes.writer_base'='checkout'\n",
+            "checkout",
         ),
-        Some("refs/heads/topic".to_owned())
-    );
-    assert_eq!(
-        super::super::source_policy::writer_base_value("[knobs]\nlanes.read_source='auto'\n"),
-        None
-    );
+        (
+            "schema_version=1\n[knobs.lanes]\nwriter_base='refs/heads/topic'\n",
+            "refs/heads/topic",
+        ),
+    ] {
+        std::fs::write(&config, text)?;
+        let layers = provenant_config::read_config_layers(&state, None);
+        let layer = layers.layers().first().ok_or("host config layer")?;
+        assert_eq!(
+            super::super::source_policy::writer_base_value(layer).as_deref(),
+            Some(expected)
+        );
+    }
+    std::fs::write(
+        &config,
+        "schema_version=1\n[knobs]\nlanes.read_source='auto'\n",
+    )?;
+    let layers = provenant_config::read_config_layers(&state, None);
+    let layer = layers.layers().first().ok_or("host config layer")?;
+    assert_eq!(super::super::source_policy::writer_base_value(layer), None);
+    Ok(())
 }
 
 /// An explicit `default_branch` pins the fetched default, not the current

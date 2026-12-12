@@ -23,10 +23,17 @@ mod tests {
     fn run_input_fixture(
         request: GraphRunArgs,
     ) -> Result<Value, Box<provenant_records::diagnostic::Diagnostic>> {
+        run_input_fixture_with(request, Globals::default())
+    }
+
+    fn run_input_fixture_with(
+        request: GraphRunArgs,
+        globals: Globals,
+    ) -> Result<Value, Box<provenant_records::diagnostic::Diagnostic>> {
         run_input(
             request,
             &provenant_routing::Catalogue::bundled().unwrap(),
-            &Globals::default(),
+            &globals,
         )
     }
 
@@ -190,13 +197,17 @@ mod tests {
         let mut request = run_request();
         request.set.extend([
             "domains.review.later_rounds='full'".into(),
+            "domains.review.adjudicator_route='senior'".into(),
             "domains.review.accept_below='blocking'".into(),
             "domains.review.evidence_retries=3".into(),
+            "domains.review.lens_retry=2".into(),
         ]);
         let input = run_input_fixture(request).unwrap();
         assert_eq!(input["review_policy"]["later_rounds"], "full");
+        assert_eq!(input["review_policy"]["adjudicator_route"], "senior");
         assert_eq!(input["review_policy"]["accept_below"], "blocking");
         assert_eq!(input["review_policy"]["evidence_retries"], 3);
+        assert_eq!(input["review_policy"]["lens_retry"], 2);
         assert!(input["set"].as_object().unwrap().is_empty());
     }
 
@@ -703,26 +714,90 @@ mod tests {
 
     #[test]
     fn launch_mode_from_template_shape() {
-        // A leaf is inline, a composite or queue is a handle, and an explicit
-        // flag beats both the shape and the knob.
-        assert_eq!(launch_mode(false, false, None, false), LaunchMode::Inline);
-        assert_eq!(launch_mode(false, false, None, true), LaunchMode::Handle);
+        // Shape supplies the default; metadata and settings can override it,
+        // while explicit wait flags take precedence over both.
         assert_eq!(
-            launch_mode(false, false, Some("handle"), false),
-            LaunchMode::Handle
-        );
-        assert_eq!(
-            launch_mode(false, false, Some("inline"), true),
+            launch_mode(false, false, None, None, false),
             LaunchMode::Inline
         );
         assert_eq!(
-            launch_mode(true, false, Some("handle"), true),
+            launch_mode(false, false, None, None, true),
+            LaunchMode::Handle
+        );
+        assert_eq!(
+            launch_mode(false, false, Some("handle"), None, false),
+            LaunchMode::Handle
+        );
+        assert_eq!(
+            launch_mode(false, false, Some("inline"), None, true),
             LaunchMode::Inline
         );
         assert_eq!(
-            launch_mode(false, true, Some("inline"), false),
+            launch_mode(false, false, None, Some(LaunchMode::Inline), true),
+            LaunchMode::Inline
+        );
+        assert_eq!(
+            launch_mode(false, false, None, Some(LaunchMode::Handle), false),
             LaunchMode::Handle
         );
+        assert_eq!(
+            launch_mode(true, false, Some("handle"), Some(LaunchMode::Handle), true),
+            LaunchMode::Inline
+        );
+        assert_eq!(
+            launch_mode(false, true, Some("inline"), Some(LaunchMode::Inline), false),
+            LaunchMode::Handle
+        );
+    }
+
+    #[test]
+    fn custom_template_shape_resolves_from_explicit_project_subdirectory()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let templates = directory.path().join(".provenant/templates");
+        std::fs::create_dir_all(&templates)?;
+        provenant_os::fixture::run_git(directory.path(), &["init", "-q"])?;
+        let subdirectory = directory.path().join("src/nested");
+        std::fs::create_dir_all(&subdirectory)?;
+        std::fs::write(
+            templates.join("named-pipeline.toml"),
+            "nodes = [{ id = 'only', use = 'task' }]\n",
+        )?;
+        let mut request = run_request();
+        request.template = Some("named-pipeline".into());
+        let globals = Globals {
+            project: Some(subdirectory),
+            ..Default::default()
+        };
+        let input = run_input_fixture_with(request, globals)?;
+        assert_eq!(input["launch_mode"], "handle");
+        Ok(())
+    }
+
+    #[test]
+    fn file_template_metadata_sets_run_launch_mode() -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        provenant_os::fixture::run_git(directory.path(), &["init", "-q"])?;
+        let path = directory.path().join("pipeline.json");
+        std::fs::write(
+            &path,
+            serde_json::to_vec(&json!({
+                "use":"pipeline",
+                "templates":{"pipeline":{
+                    "mode":"handle",
+                    "brief":"Inspect the supplied subject"
+                }}
+            }))?,
+        )?;
+        let mut request = run_request();
+        request.file = Some(path);
+        let globals = Globals {
+            project: Some(directory.path().to_owned()),
+            ..Default::default()
+        };
+        let input = run_input_fixture_with(request, globals)?;
+        assert_eq!(input["launch_mode"], "handle");
+        Ok(())
     }
 
     #[test]

@@ -17,7 +17,6 @@ use std::{
     ffi::OsStr,
     path::{Path, PathBuf},
 };
-use toml_edit::Item;
 
 /// A handoff was accepted with an advisory parse notice.
 /// Spec: docs/specs/cli.md#warnings-are-typed-values
@@ -398,7 +397,7 @@ pub struct BriefStaticCheck {
 /// every lane's prompt through [`PreambleExtras`].
 #[derive(Clone, Debug, Default)]
 pub struct BriefPreamble {
-    /// Layers in Host, Project, Launch order. Every present layer is kept: the
+    /// Layers in Host, HostProject, Project, Launch order. Every present layer is kept: the
     /// family concatenates rather than choosing a winner.
     pub layers: Vec<BriefLayer>,
     pub lane_checks: Vec<provenant_config::ports::VerifyLaneCheck>,
@@ -411,27 +410,6 @@ pub struct BriefPreamble {
 pub const BRIEF_PREAMBLE_KNOB: &str = "lanes.brief_preamble";
 const ROLE_HEADER_OPEN: &str = "<!-- provenant-roles:";
 const ROLE_HEADER_CLOSE: &str = "-->";
-
-/// Read `lanes.brief_preamble` from one config document, accepting both the
-/// quoted dotted key and the nested `[knobs.lanes]` form.
-fn brief_preamble_knob(text: &str) -> Option<String> {
-    let document = text.parse::<toml_edit::DocumentMut>().ok()?;
-    let knobs = document.get("knobs")?.as_table_like()?;
-    if let Some(path) = knobs
-        .get(BRIEF_PREAMBLE_KNOB)
-        .and_then(Item::as_value)
-        .and_then(|value| value.as_str())
-    {
-        return Some(path.to_owned());
-    }
-    knobs
-        .get("lanes")
-        .and_then(Item::as_table_like)?
-        .get("brief_preamble")
-        .and_then(Item::as_value)
-        .and_then(|value| value.as_str())
-        .map(str::to_owned)
-}
 
 /// The roles declared in a first-line header. An unrecognised role warns and
 /// is ignored; a file with no header applies to every role.
@@ -479,12 +457,12 @@ fn without_role_header(text: &str) -> &str {
 }
 
 impl BriefPreamble {
-    /// Read the three layers in Host, Project, Launch order. The host layer's
-    /// path comes from `<state>/config.toml`, the project layer's from
-    /// `<project>/.provenant/config.toml`, and the launch layer's from
-    /// `--preamble-file`. A missing or unreadable file warns through the typed
+    /// Read the configured Host, HostProject and Project layers, then the
+    /// `--preamble-file` launch layer. Config settings come from the canonical
+    /// layered resolver; preamble content comes from the path each setting
+    /// selects. A missing or unreadable file warns through the typed
     /// sink and is skipped; the other layers still reach the preamble.
-    pub fn read(host_config: Option<&Path>, project: Option<&Path>, launch: Option<&Path>) -> Self {
+    pub fn read(state: &Path, project: Option<&Path>, launch: Option<&Path>) -> Self {
         let mut layers = Vec::new();
         let mut add = |layer: Layer, path: &Path| {
             let origin = path.display().to_string();
@@ -510,18 +488,24 @@ impl BriefPreamble {
                 ),
             }
         };
-        if let Some(config) = host_config
-            && let Ok(text) = std::fs::read_to_string(config)
-            && let Some(name) = brief_preamble_knob(&text)
-        {
-            add(Layer::Host, Path::new(name.as_str()));
-        }
-        if let Some(project) = project
-            && let Ok(text) =
-                std::fs::read_to_string(project.join(".provenant").join("config.toml"))
-            && let Some(name) = brief_preamble_knob(&text)
-        {
-            add(Layer::Project, &project.join(name));
+        let configs = provenant_config::read_config_layers(state, project);
+        let knob = format!("knobs.{BRIEF_PREAMBLE_KNOB}");
+        for config_layer in configs.layers() {
+            let Some(name) = config_layer
+                .get_path(&knob)
+                .and_then(toml_edit::Item::as_str)
+            else {
+                continue;
+            };
+            let path = if config_layer.source.layer == Layer::Project {
+                project.map_or_else(
+                    || Path::new(name).to_path_buf(),
+                    |project| project.join(name),
+                )
+            } else {
+                Path::new(name).to_path_buf()
+            };
+            add(config_layer.source.layer, &path);
         }
         if let Some(path) = launch {
             add(Layer::Launch, path);
@@ -709,9 +693,9 @@ impl BriefPreamble {
                      provenant_records::warning::detected_source(PORT_STATIC_CHECK_INVALID))
                     .subject(subject.clone())
                     .source(source.clone())
-                    .repair(format!(
+                    .next_step(provenant_records::command_result::NextStep::condition(format!(
                         "give {subject} a non-empty argv, a relative cwd and a positive timeout_seconds, or remove it"
-                    )),
+                    ))),
                 );
             }
         }
@@ -1509,9 +1493,8 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let host_file = temp.path().join("host.md");
         std::fs::write(&host_file, "Host rule.\n").unwrap();
-        let host_config = temp.path().join("config.toml");
         std::fs::write(
-            &host_config,
+            temp.path().join("config.toml"),
             format!(
                 "schema_version=1\n[knobs]\nlanes.brief_preamble = {:?}\n",
                 host_file.display().to_string()
@@ -1532,7 +1515,7 @@ mod tests {
         std::fs::write(&launch, "Launch rule.\n").unwrap();
 
         let (brief, warnings) = provenant_records::warning::capture(|| {
-            BriefPreamble::read(Some(&host_config), Some(&project), Some(&launch))
+            BriefPreamble::read(temp.path(), Some(&project), Some(&launch))
         });
         assert_eq!(brief.layers.len(), 2, "{brief:?}");
         assert_eq!(brief.layers[0].source.layer, Layer::Host);
