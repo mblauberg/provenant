@@ -1246,6 +1246,7 @@ mod tests {
             }
         ));
         let schedule = registry.claim_queue("queue-3972", now, budget, &cancel, &factory.clock)?;
+        assert_eq!(schedule.launch.len(), 1, "one item is claimed");
         let item = &schedule.launch[0].1;
         let prepared = super::super::interface::launch_input(&item_request("queue-3972", item)?)?;
         let digest = super::super::interface::submission_digest(&prepared, None, None)?;
@@ -1297,6 +1298,20 @@ mod tests {
             launch_item(&factory, &registry, "queue-3972", &item, budget, &cancel)?,
             QueueLaunchDisposition::Observed
         ));
+        // A reader wake uses the real queue selection after the same interruption.
+        // Repeated selection must reuse the graph rather than start a second one.
+        for _ in 0..2 {
+            assert_eq!(
+                super::super::wake_queue::select(
+                    &factory,
+                    "queue-3972",
+                    &identity.item,
+                    budget,
+                    &cancel,
+                )?,
+                Some(item.graph_id.clone())
+            );
+        }
         let mut journal = FileJournal::open(
             &roots.state,
             project,
@@ -1306,6 +1321,11 @@ mod tests {
             &factory.clock,
         )?;
         let mut checkpoint = journal.load(&item.graph_id)?.unwrap();
+        assert_eq!(
+            checkpoint, first.checkpoint,
+            "recovery must not advance or replace the graph"
+        );
+        assert_eq!(writer.starts, 1, "recovery must not start another writer");
         checkpoint.set_pause(
             provenant_records::pause::PauseCause::StructuralLimit,
             "waiting for chair",
