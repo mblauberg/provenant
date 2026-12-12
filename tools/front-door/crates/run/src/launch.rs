@@ -3070,16 +3070,21 @@ impl RunStore {
                         };
                         // The terminal cause retains the independent failure,
                         // but cancellation must not authorise route fallback.
-                        let cancelled = self.attempt_dir(id, false).is_ok_and(|attempt| {
-                            crate::store::cancel_requested(&attempt, Self::scope(&record))
-                        });
-                        let (outcome, reason) = if cancelled {
+                        // A forwarded graph stop cancels the caller's token
+                        // before the attempt's stop marker is published, so
+                        // either witness is a cancellation, never a refusal.
+                        let cancelled = call.cancel.is_cancelled()
+                            || self.attempt_dir(id, false).is_ok_and(|attempt| {
+                                crate::store::cancel_requested(&attempt, Self::scope(&record))
+                            });
+                        let (outcome, reason, cause) = if cancelled {
                             (
                                 Outcome::Cancelled,
                                 format!("cancelled before launch; {reason}"),
+                                None,
                             )
                         } else {
-                            (Outcome::Rejected, reason.clone())
+                            (Outcome::Rejected, reason.clone(), cause)
                         };
                         let (preparation_failure, preparation_note) =
                             handoff_preparation(&error, &reason);
