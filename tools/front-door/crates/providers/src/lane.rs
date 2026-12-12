@@ -1253,8 +1253,9 @@ fn claude_shell(env: &[(OsString, OsString)]) -> Vec<u8> {
 /// credentials or identity. Git acts on the checkout when its physical working
 /// directory (moved by any leading `-C`) lies inside the worktree and the
 /// nearest `.git` entry walking up from there is the worktree's own marker.
-/// Repository-creating and transport commands name their own targets, so they
-/// never bind. The leading global options are Git's own list (`git help git`);
+/// Checkout discovery uses the native registration and clears inherited lane
+/// selectors. Repository-creating and transport commands name their own targets,
+/// so they never bind. The leading global options are Git's own list (`git help git`);
 /// an option the parser does not know, or a missing value, means it cannot
 /// tell where the subcommand starts, so it does not bind.
 fn bound_exports(bound: &BoundGit) -> Result<String, ProviderError> {
@@ -1278,6 +1279,21 @@ fn bound_exports(bound: &BoundGit) -> Result<String, ProviderError> {
     Ok(format!(
         concat!(
             "lane_worktree={}\n",
+            "lane_git_checkout_discovery() {{\n",
+            "  case \"$1\" in\n",
+            "    worktree) [ \"${{2:-}}\" = list ] ;;\n",
+            "    rev-parse)\n",
+            "      shift\n",
+            "      [ \"$#\" -gt 0 ] || return 1\n",
+            "      for lane_arg do\n",
+            "        case \"$lane_arg\" in\n",
+            "          --git-dir|--absolute-git-dir|--git-common-dir|--show-toplevel|--path-format=absolute|--path-format=relative) ;;\n",
+            "          *) return 1 ;;\n",
+            "        esac\n",
+            "      done ;;\n",
+            "    *) return 1 ;;\n",
+            "  esac\n",
+            "}}\n",
             "lane_git_bound() {{\n",
             "  lane_d=$(pwd -P) || return 1\n",
             "  while [ \"$#\" -gt 0 ]; do\n",
@@ -1299,13 +1315,20 @@ fn bound_exports(bound: &BoundGit) -> Result<String, ProviderError> {
             "    if [ -e \"$lane_d/.git\" ] || [ -L \"$lane_d/.git\" ]; then return 1; fi\n",
             "    lane_d=${{lane_d%/*}}\n",
             "  done\n",
+            "  if lane_git_checkout_discovery \"$@\"; then\n",
+            "    unset {}\n",
+            "    return 1\n",
+            "  fi\n",
             "}}\n",
             "if lane_git_bound \"$@\"; then\n",
             "  unset {}\n",
             "{}",
             "fi\n",
         ),
-        worktree, others, exports,
+        worktree,
+        UNBOUND.join(" "),
+        others,
+        exports,
     ))
 }
 

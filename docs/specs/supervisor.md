@@ -467,15 +467,18 @@ points at the view's object store, so a tool borrowing it finds every object its
 refs name. A lane can write to that file in its own scratch, so the scratch proof
 compares its bytes before it frees a view. The repository's refs, config,
 alternates, hooks and admin metadata stay read-only to lanes. The host imports
-verified objects and moves the branch by compare-and-swap ([launch custody](run-launch.md#admission-and-custody)). The
-lane Git wrapper binds commands that implicitly target its worktree; commands
-with an explicit repository selector, other repositories and transport endpoints
-pass through unchanged. The bound private Git directory is a registration below
-the attempt's private common directory (`worktrees/lane`), with its backlink and
-head, so `--git-dir` differs from `--git-common-dir` and `git worktree list`
-resolves the lane checkout. Tooling that clears `GIT_*` and re-enters through the
-shim still sees an ordinary registered linked worktree; refs, objects and the
-index stay in the attempt's private store. The wrapper unsets `LEFTHOOK` and
+verified objects and moves the branch by compare-and-swap
+([launch custody](run-launch.md#admission-and-custody)). The lane Git wrapper
+binds commands that implicitly target its worktree. The private registration
+(`worktrees/lane`) holds the lane's HEAD and per-worktree operation state.
+Pure checkout-location queries (`rev-parse` for the Git directory, common
+directory or worktree root) and `git worktree list` use the native checkout
+registration. A tool that clears `GIT_*` can derive the primary from the common
+directory and find the lane in the primary's worktree list. Revision lookups,
+other repository operations and queries mixing checkout paths with revision
+lookups use the private view. Commands with explicit repository selectors,
+commands in other repositories and transport endpoints keep their normal Git
+selection. The wrapper unsets `LEFTHOOK` and
 warns then refuses `--no-verify` and `core.hooksPath` overrides before
 forwarding; a trailing value-taking option still reaches Git instead of
 aborting the wrapper. An adapter without a shell prefix gets a shell-startup

@@ -903,7 +903,8 @@ fn writer_preparation_steps(
 if [ "${IDENTITY_PROBE:-}" = writer ]; then
   [ "$PROVENANT_PRIMARY_CHECKOUT" = "$EXPECTED_PRIMARY" ] || exit 10
   [ "$PROVENANT_WORKTREE_GITDIR" = "$EXPECTED_ADMIN" ] || exit 11
-  [ "$(git rev-parse --git-common-dir)" = "$EXPECTED_PRIVATE" ] || exit 12
+  [ "$(git rev-parse --git-path index)" = "$EXPECTED_PRIVATE/index" ] || exit 12
+  [ "$(git rev-parse --path-format=absolute --git-common-dir)" = "$EXPECTED_PRIMARY/.git" ] || exit 18
   ! /usr/bin/touch "$PROVENANT_WORKTREE_GITDIR/identity-probe" || exit 13
 elif [ "${IDENTITY_PROBE:-}" = reader ]; then
   [ "$PROVENANT_PRIMARY_CHECKOUT" = "$EXPECTED_PRIMARY" ] || exit 14

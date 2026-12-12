@@ -575,6 +575,7 @@ fn prepared_private_git_read_only_keeps_fetch_state_private()
     exercise_prepared_private_git(Access::ReadOnly)
 }
 
+// Spec: docs/specs/supervisor.md#shared-git-metadata-is-read-only
 #[test]
 fn prepared_private_git_writer_supports_commit_fetch_merge_and_push()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -852,28 +853,47 @@ fn exercise_prepared_private_git(access: Access) -> Result<(), Box<dyn std::erro
             );
             output.stdout
         };
-        // A consumer that scrubs GIT_* gets the shape of a registered linked
-        // worktree from the shim: git-dir is the private registration, the
-        // common dir is the attempt's private store, and both name the lane.
-        let git_dir = lane_git(&["rev-parse".as_ref(), "--git-dir".as_ref()]);
-        let common_dir = lane_git(&["rev-parse".as_ref(), "--git-common-dir".as_ref()]);
-        assert_ne!(
-            git_dir, common_dir,
-            "{id}: the private gitdir collapsed into the common dir"
-        );
-        assert_eq!(
-            PathBuf::from(std::str::from_utf8(&common_dir)?.trim()),
-            lane_git_common,
-            "{id}: the common dir must still be the private store"
-        );
-        let listing = lane_git(&["worktree".as_ref(), "list".as_ref()]);
-        let listing = std::str::from_utf8(&listing)?;
+        // Resolve exactly as a child tool with its Git environment cleared.
+        // Check the native registration and its primary from the wrapper.
+        let discovery = Command::new("/bin/sh")
+            .args([
+                "-ec",
+                r#"
+common=$(git -C "$PWD" rev-parse --path-format=absolute --git-common-dir)
+primary=${common%/*}
+printf 'derived primary: %s\n' "$primary" >&2
+test "$(git -C "$primary" rev-parse --path-format=absolute --git-common-dir)" = "$common"
+test "$(git -C "$primary" rev-parse --show-toplevel)" = "$primary"
+gitdir=$(git rev-parse --path-format=absolute --git-dir)
+test "${gitdir%/*}" = "$common/worktrees"
+test "$(git -C "$PWD" rev-parse --show-toplevel)" = "$PWD"
+git -C "$primary" worktree list --porcelain -z
+"#,
+            ])
+            .current_dir(&linked)
+            .env_clear()
+            .envs(
+                spec.env
+                    .iter()
+                    .filter(|(key, _)| !key.as_encoded_bytes().starts_with(b"GIT_"))
+                    .cloned(),
+            )
+            .output()?;
         assert!(
-            listing
-                .lines()
-                .any(|line| line.starts_with(&format!("{} ", linked.display()))),
-            "{id}: lane checkout missing from worktree list: {listing}"
+            discovery.status.success(),
+            "{id}: {}",
+            String::from_utf8_lossy(&discovery.stderr)
         );
+        let listing: Vec<_> = std::str::from_utf8(&discovery.stdout)?.split('\0').collect();
+        assert!(listing.contains(&format!("worktree {}", repo.display()).as_str()));
+        assert!(listing.contains(&format!("worktree {}", linked.display()).as_str()));
+        let list_args = &[
+            "worktree".as_ref(),
+            "list".as_ref(),
+            "--porcelain".as_ref(),
+            "-z".as_ref(),
+        ];
+        assert_eq!(lane_git(list_args), host_git(&repo, list_args));
         let bound_head = host_git(&linked, &["rev-parse".as_ref(), "HEAD".as_ref()]);
         assert_eq!(
             lane_git(&["rev-parse".as_ref(), "HEAD".as_ref()]),
@@ -1053,6 +1073,10 @@ fn exercise_prepared_private_git(access: Access) -> Result<(), Box<dyn std::erro
             let relative = PathBuf::from(&head[..2]).join(&head[2..]);
             assert!(lane_git_objects.join(&relative).is_file(), "{id}");
             assert!(!repo.join(".git/objects").join(&relative).exists(), "{id}");
+            assert_eq!(
+                lane_git(&["rev-parse".as_ref(), "--git-common-dir".as_ref(), "HEAD".as_ref()]),
+                format!("{}\n{head}\n", lane_git_common.display()).as_bytes()
+            );
             lane_git(&["cat-file".as_ref(), "-e".as_ref(), "HEAD^{commit}".as_ref()]);
             assert_eq!(
                 lane_git(&["log".as_ref(), "-1".as_ref(), "--format=%H".as_ref()]),
