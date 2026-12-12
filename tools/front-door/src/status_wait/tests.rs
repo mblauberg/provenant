@@ -1,57 +1,5 @@
 //! Unit tests for the status-wait engine, kept beside it so the production
 //! file stays within its line ceiling.
-#[test]
-fn pr_journal_display_fields_degrade_without_unavailable() {
-    for value in [
-        None,
-        Some(serde_json::Value::Null),
-        Some(serde_json::json!([])),
-    ] {
-        let mut status = serde_json::json!({"number":7,"state":"OPEN","head":"abc",
-                "checks_total":1,"checks_failed":0,"checks_pending":0,"review":"APPROVED"});
-        if let Some(value) = value {
-            status["failing_checks"] = value;
-        }
-        let reading = event_reading(7, false, serde_json::json!({"status":status}));
-        assert_eq!(reading.settle, super::Settle::Succeeded);
-        assert!(!reading.line.contains("unavailable"));
-    }
-    for field in [
-        "draft",
-        "checks_passed",
-        "checks_total",
-        "failing_checks",
-        "pending_checks",
-        "merge",
-    ] {
-        let mut status = serde_json::json!({"number":7,"state":"OPEN","head":"abc"});
-        status[field] = serde_json::json!({"invalid":true});
-        let reading = event_reading(7, false, serde_json::json!({"status":status}));
-        assert!(!reading.line.contains("unavailable"), "{field}");
-        assert!(reading.line.contains("warning"), "{field}");
-        assert_eq!(reading.settle, super::Settle::Pending, "{field}");
-    }
-    // These fields affect the verdict. Malformed values fail closed as an
-    // unavailable, still-pending observation instead of defaulting to a
-    // successful or terminal classification.
-    for field in ["checks_failed", "checks_pending", "review", "error"] {
-        let mut status = serde_json::json!({"number":7,"state":"OPEN","head":"abc"});
-        status[field] = serde_json::json!({"invalid":true});
-        let reading = event_reading(7, false, serde_json::json!({"status":status}));
-        assert_eq!(reading.settle, super::Settle::Pending, "{field}");
-        assert!(reading.line.contains("unavailable"), "{field}");
-    }
-    for field in ["number", "state", "head"] {
-        let mut status = serde_json::json!({"number":7,"state":"OPEN","head":"abc"});
-        status.as_object_mut().unwrap().remove(field);
-        assert!(
-            event_reading(7, false, serde_json::json!({"status":status}))
-                .line
-                .contains("unavailable")
-        );
-    }
-}
-
 use super::*;
 #[allow(unused_imports)] // Also compiled by the harness=false worktree driver.
 use provenant_core::Clock as _;
@@ -65,26 +13,6 @@ fn graph_wait_worker_spawn_failure_preserves_the_cause() {
             .to_string()
             .contains("cannot spawn graph wait worker: thread limit")
     );
-}
-
-/// Render an event detail with a pinned-no-head subject, the same shape a
-/// direct reading has before the forge reports a head.
-fn event_reading(number: u64, complete: bool, detail: Value) -> Reading {
-    let mut subject = None;
-    let mut pinned_head_seen = false;
-    reading_pr_event(
-        &mut subject,
-        &mut pinned_head_seen,
-        &PrSample {
-            number,
-            repository: &Ok("owner/repo".into()),
-            policy: SubjectPolicy::Pinned,
-            policy_source: &super::test_policy_source(),
-            now: WallTime::UNIX_EPOCH,
-        },
-        complete,
-        detail,
-    )
 }
 
 fn oid(text: &str) -> GitOid {
@@ -876,19 +804,24 @@ fn a_silent_attempt_ends_the_wait_without_claiming_settlement() {
 }
 
 #[test]
-fn pr_journal_obeys_the_selected_completion_policy() {
-    let status = json!({
-        "number": 7, "state": "OPEN", "head": "head", "draft": false,
-        "merge": "clean", "review": "unknown", "error": null,
-        "checks_passed": 0, "checks_total": 2,
-        "checks_failed": 1, "checks_pending": 1
-    });
-    let event = json!({"status": status});
+fn a_pr_reading_obeys_the_selected_completion_policy() {
+    let line = || {
+        serde_json::from_value(json!({
+            "number": 7, "state": "OPEN", "head": "head", "draft": false,
+            "merge": "clean", "review": "unknown", "error": null,
+            "checks_passed": 0, "checks_total": 2,
+            "checks_failed": 1, "checks_pending": 1
+        }))
+        .expect("fixture PR line")
+    };
     assert_eq!(
-        event_reading(7, false, event.clone()).settle,
+        pr_reading("#7", &None, &None, line(), false, false).settle,
         Settle::Unsuccessful
     );
-    assert_eq!(event_reading(7, true, event).settle, Settle::Pending);
+    assert_eq!(
+        pr_reading("#7", &None, &None, line(), true, false).settle,
+        Settle::Pending
+    );
 }
 
 fn settled_pr_reading(head: &str, passed: bool, workflows: Option<bool>) -> Reading {
@@ -958,7 +891,6 @@ fn the_grace_period_is_bounded_and_restarts_for_a_new_head() {
             .settle,
         Settle::Pending
     );
-    assert!(!grace.is_due());
     let left = grace.due_in().expect("a held reading has a deadline");
     assert!(left > Duration::from_secs(3000), "{left:?}");
     // Age the head: the period has run out, so the reading settles.

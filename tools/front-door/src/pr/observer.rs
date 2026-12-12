@@ -20,7 +20,6 @@ use provenant_config::ports::Request;
 use provenant_config::{Forge, ForgePort};
 use provenant_core::GitOid;
 use provenant_records::command_result::{CommandError, ErrorClass, Subject};
-pub(crate) mod journal;
 mod port;
 mod retry;
 use provenant_os::fs::{Directory, LockMode, PublishMode};
@@ -1219,6 +1218,7 @@ impl<F: Forge, C: Clock> Observer<F, C> {
             })
             .map(Ok)
             .unwrap_or_else(|| self.required_head_checks(base, request, max_age));
+        let mut policy_unavailable: Option<String> = None;
         let required_policy = match required_policy {
             Ok(required) => required,
             Err(ObserveError::RateLimited { reset }) => {
@@ -1228,7 +1228,27 @@ impl<F: Forge, C: Clock> Observer<F, C> {
                     "forge rate limit; required policy held",
                 );
             }
-            Err(error) => return HeadReading::pending(expected, error.to_string()),
+            Err(error) => {
+                // An unreadable policy cannot settle a verdict, but it must
+                // not hide the checks either: keep observing them so the
+                // reading reports the stall instead of looking like no CI ran.
+                provenant_records::warning::warn(
+                    provenant_records::warning::Warning::new(
+                        provenant_records::warning::PR_OBSERVATION_UNAVAILABLE,
+                        format!(
+                            "required check policy unavailable for #{number} in {}: {error}; observing reported checks and staying pending",
+                            self.repository
+                        ),
+                        provenant_records::warning::detected_source(
+                            provenant_records::warning::PR_OBSERVATION_UNAVAILABLE,
+                        ),
+                    )
+                    .subject(format!("{}#{number}", self.repository))
+                    .once_per_change(),
+                );
+                policy_unavailable = Some(error.to_string());
+                Vec::new()
+            }
         };
         let observed = match self.checks(&expected.to_string(), max_age, request) {
             Ok(checks) => checks,
@@ -1251,8 +1271,11 @@ impl<F: Forge, C: Clock> Observer<F, C> {
             })
             .cloned()
             .collect();
-        let review_only_policy = !required_policy.is_empty() && ci_required.is_empty();
-        let completion_checks: Vec<&Check> = if review_only_policy {
+        // With no required CI identity to bind to (a readable empty policy,
+        // or every declared context a review gate), the observed non-gate
+        // checks are the whole verdict. Requiring a non-empty policy here
+        // left such a head pending forever after every check concluded.
+        let completion_checks: Vec<&Check> = if ci_required.is_empty() {
             observed
                 .iter()
                 .filter(|check| !is_review_gate(&check.name))
@@ -1292,11 +1315,11 @@ impl<F: Forge, C: Clock> Observer<F, C> {
                     check.name == need.name && need.app.is_none_or(|app| check.app == Some(app))
                 })
             }))
-            || (review_only_policy && !completion_checks.is_empty());
+            || (ci_required.is_empty() && !completion_checks.is_empty());
         let settled = !completion_checks
             .iter()
             .any(|check| matches!(check.bucket.as_str(), "pending" | "queued" | "in_progress"));
-        let complete = head_agrees && covered && settled;
+        let complete = head_agrees && covered && settled && policy_unavailable.is_none();
         let pending_reason = if complete {
             None
         } else if !head_agrees {
@@ -1305,8 +1328,10 @@ impl<F: Forge, C: Clock> Observer<F, C> {
             } else {
                 format!("pull head {current_head:?} is not the expected {expected}")
             })
-        } else if required_policy.is_empty() {
-            Some("no required checks from branch protection or a ruleset".into())
+        } else if let Some(reason) = &policy_unavailable {
+            Some(format!("required check policy unavailable: {reason}"))
+        } else if ci_required.is_empty() && completion_checks.is_empty() {
+            Some("no checks reported for this head".into())
         } else if !covered {
             Some("a required check has no observation for this head".into())
         } else {

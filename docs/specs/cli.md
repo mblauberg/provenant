@@ -620,11 +620,16 @@ worktree links are read without following them through the host filesystem.
 ## CI observations
 
 One reader owns check state for a pull request or a candidate:
-`src/pr/observer.rs`. It reads the event journal when a current observation is
-available and the forge through the resolved `ForgeContext` otherwise, and it
-owns the bounded wait, cadence and sourced retry family. `pr status`, the landing
+`src/pr/observer.rs`. It reads the forge through the resolved `ci_observation`
+port (the GitHub App token path when a command adapter is configured) behind
+one shared cache and rate-limit hold-off, and it owns the bounded wait,
+cadence and sourced retry family. `wait --pr`, `pr status`, the landing
 gate's `await_pr_ci`, `ci failures` and review-subject selection call that one
-reader instead of running `gh` themselves. Retry and backoff values are one
+reader instead of running `gh` themselves, so concurrent waiters share one
+forge read per poll. The host poller still appends PR observations to the
+event journal for `events`, but no waiter reads check state back from it:
+`wait --pr` polls the observer directly, so a journal gap can no longer stall
+a wait silently. Retry and backoff values are one
 sourced family (`ci.retry.*`), registered in `config/harness-knobs.json` and
 set with `provenant config set` or under `[knobs]`, so a pause names the layer
 and place that set it.
@@ -695,10 +700,16 @@ observation method shows only under `--full` and in JSON.
 A head does not settle on whichever checks happen to exist. `wait --pr` reads
 the base branch's required-check policy through the same CI observer as the
 head's checks, and stays pending until every required check has been created
-and passed on that head. A pending selector job, a required check that has not
-been created, or an unreadable policy means wait; a failed required check
-settles a failure. The names come from branch protection and rulesets, so a
-change to the required set needs no code change. An unsuccessful wait names the
+and concluded on that head: passed, or concluded skipped or neutral as the
+forge treats it, with at least one check passing. A readable policy with no
+required checks completes the same way on the observed checks. A pending
+selector job, a required check that has not been created, an unreadable
+policy, or a head with no check reported at all means wait; a failed required
+check settles a failure. An unreadable policy still reports the observed
+checks and warns `PR_OBSERVATION_UNAVAILABLE`, so a stalled policy read is
+visible instead of looking like no CI ran. The names come from branch
+protection and rulesets, so a change to the required set needs no code change.
+An unsuccessful wait names the
 failed check in its output rather than returning exit 1 without a reason.
 
 `ci failures pr NUMBER` and `ci failures run ID` read each ended job's log from

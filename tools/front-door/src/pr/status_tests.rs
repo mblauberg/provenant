@@ -708,6 +708,13 @@ fn gate_check_buckets_fail_closed() {
         observe(&[("build", "skipping")], Some(&required)).state,
         CiState::Unavailable
     );
+    // A concluded skipped required check cannot later pass; with the other
+    // required check passing, the head is verified instead of pending (#4205).
+    let both = vec!["build".to_owned(), "lint".to_owned()];
+    assert_eq!(
+        observe(&[("build", "pass"), ("lint", "skipping")], Some(&both)).state,
+        CiState::Passed
+    );
     assert_eq!(
         observe(&[("lint", "pass")], Some(&required)).state,
         CiState::Unavailable
