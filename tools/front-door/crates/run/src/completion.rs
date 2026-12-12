@@ -1642,6 +1642,45 @@ mod tests {
         Ok(())
     }
 
+    /// A declaration that omitted the optional fields settles from its
+    /// defaults and records one advisory, never a review hold.
+    #[test]
+    fn settlement_defaults_an_omitted_declaration_field_and_warns() -> TestResult {
+        let temp = tempfile::tempdir()?;
+        let clock = clock();
+        let cancel = provenant_core::CancelToken::new();
+        let call = call(&clock, &cancel);
+        let store = RunStore::open(&context(temp.path())?, &call)?;
+        let input = input();
+        store.create(&input, &call)?;
+        let record = store.record(input.attempt_id, &call)?;
+        store.declare(
+            input.attempt_id,
+            &DeclarationInput {
+                request_id: "omitted".into(),
+                payload: serde_json::json!({"status":"done"}),
+            },
+            &provenant_records::declaration::DeclarationLimit::shipped(),
+        )?;
+        let attempt = store.attempt_dir(record.attempt_id, false)?;
+        let (declared, warnings) =
+            provenant_records::warning::capture(|| store.capture_declaration(&attempt, &record));
+        assert!(matches!(declared?, DeclarationEvidence::Accepted(_)));
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert_eq!(
+            warnings[0].code.as_ref(),
+            provenant_records::warning::HANDOFF_PARSE_NOTICE.as_str()
+        );
+        for field in ["schema_version", "note", "remaining", "decisions", "verify"] {
+            assert!(
+                warnings[0].message.contains(field),
+                "{field}: {}",
+                warnings[0].message
+            );
+        }
+        Ok(())
+    }
+
     #[test]
     fn settlement_repairs_a_broad_handoff_snapshot_and_warns() -> TestResult {
         let temp = tempfile::tempdir()?;

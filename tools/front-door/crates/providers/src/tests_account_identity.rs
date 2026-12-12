@@ -1,4 +1,3 @@
-
 #[derive(Deserialize)]
 struct LiveCapture {
     id: String,
@@ -42,7 +41,10 @@ fn replay_live(
         Some(fresh) => Some(adapter.continuation(&replay(adapter, fresh, EXIT)?.1, &route, "g")?),
         None => None,
     };
-    let mut state = adapter.stream(continuation.as_ref(), &provenant_records::policy::Policy::default())?;
+    let mut state = adapter.stream(
+        continuation.as_ref(),
+        &provenant_records::policy::Policy::default(),
+    )?;
     for chunk in bytes.as_bytes().chunks(17) {
         adapter.observe(&mut state, chunk)?;
     }
@@ -151,7 +153,10 @@ fn resumed_stream_rejects_session_or_answering_model_changes() -> Result<(), Pro
         assert!(matches!(claude::Claude.observe(&mut stream, changed), Err(ProviderError::IdentityMismatch)));
         assert_eq!(claude::Claude.finish(stream, EXIT)?.status(), OutcomeStatus::Malformed);
     }
-    let mut stream = claude::Claude.stream(Some(&continuation), &provenant_records::policy::Policy::default())?;
+    let mut stream = claude::Claude.stream(
+        Some(&continuation),
+        &provenant_records::policy::Policy::default(),
+    )?;
     claude::Claude.observe(
         &mut stream,
         fixture!("claude/direct-model.jsonl").as_bytes(),
@@ -165,7 +170,10 @@ fn resumed_stream_rejects_session_or_answering_model_changes() -> Result<(), Pro
         ContinuationField, ContinuationGuard, ContinuationIssue, ContinuationRule,
     };
     assert!(matches!(
-        cursor::Cursor.stream(Some(&continuation), &provenant_records::policy::Policy::default()),
+        cursor::Cursor.stream(
+            Some(&continuation),
+            &provenant_records::policy::Policy::default()
+        ),
         Err(ProviderError::ContinuationRefused(ContinuationGuard {
             rule: ContinuationRule::Contract,
             field: ContinuationField::Provider,
@@ -191,7 +199,7 @@ fn structured_http_auth_failure_is_not_generic_error_or_success() -> Result<(), 
     // is_error and a login message. It is still an auth cause, not a generic
     // provider error that blocks settlement.
     let mut state = claude::Claude.stream(None, &provenant_records::policy::Policy::default())?;
-    claude::Claude.observe(&mut state, b"{\"type\":\"result\",\"session_id\":\"fixture\",\"subtype\":\"success\",\"is_error\":true,\"terminal_reason\":\"api_error\",\"result\":\"Not logged in \u{b7} Please run /login\"}\n")?;
+    claude::Claude.observe(&mut state, "{\"type\":\"result\",\"session_id\":\"fixture\",\"subtype\":\"success\",\"is_error\":true,\"terminal_reason\":\"api_error\",\"result\":\"Not logged in \u{b7} Please run /login\"}\n".as_bytes())?;
     assert_eq!(
         claude::Claude.account(&state)?,
         AccountDetection::AuthRequired
@@ -338,7 +346,7 @@ fn cursor_status_observes_the_signed_in_account() {
     assert_eq!(
         crate::host::local_signin(
             provenant_records::LoginReprobe::Cursor,
-        &CursorDesktopToken(std::str::from_utf8(output).unwrap(), 0, "/requester/bin"),
+            &CursorDesktopToken(std::str::from_utf8(output).unwrap(), 0, "/requester/bin"),
             Path::new("/bin/cursor-agent"),
             Path::new("/home/test"),
             Path::new("/home/test"),
