@@ -411,6 +411,25 @@ fn status_many_settled_graphs_timing() -> Result {
         journal.prepare_fixture_checkpoint(&mut checkpoint)?;
         journal.save(&checkpoint)?;
     }
+    if let Some(baseline) = std::env::var_os("PROVENANT_STATUS_BASELINE_BIN") {
+        for args in [&["status"][..], &["status", "timing-0000", "--json"][..]] {
+            let start = std::time::Instant::now();
+            let output = Command::new(&baseline)
+                .arg("--state-dir")
+                .arg(&rig.state)
+                .args(args)
+                .current_dir(&rig.project)
+                .env_clear()
+                .envs(rig.env.iter().cloned())
+                .output()?;
+            assert!(output.status.success(), "{output:?}");
+            eprintln!(
+                "baseline {args:?}: {:?}, {} output bytes",
+                start.elapsed(),
+                output.stdout.len()
+            );
+        }
+    }
     let start = std::time::Instant::now();
     for i in 0..450 {
         let graph = format!("timing-{i:04}");
