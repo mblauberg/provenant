@@ -411,10 +411,10 @@ fn parse_lanes(data: &Value, settled_after_unix: Option<i64>) -> (Vec<LaneLine>,
     let mut lanes = Vec::new();
     let rows = data["lanes"].as_array().map_or(&[][..], Vec::as_slice);
     for lane in rows {
-        // An unreadable attempt has no trustworthy finish time; keep its
-        // diagnostic visible in either inventory rather than filtering it out.
+        // An unreadable terminal attempt has no trustworthy finish time, so
+        // keep its diagnostic visible in settled history.
         if let Some(after) = settled_after_unix
-            && lane["state"] != "unreadable"
+            && !(lane["state"] == "unreadable" && lane["terminal"] == true)
         {
             if !lane["state"].as_str().is_some_and(|state| {
                 serde_json::from_value::<provenant_records::run::Outcome>(Value::String(
@@ -811,7 +811,7 @@ mod tests {
         assert_eq!(lanes[0].id, "g/done#1");
         assert_eq!(next, None);
         assert_eq!(skipped, 0);
-        let unreadable = b"{\"total\":1,\"next\":null}\n{\"cursor\":1,\"lane\":{\"key\":{\"graph\":\"g\",\"node\":\"bad\",\"attempt\":1},\"state\":\"unreadable\",\"reason\":\"bad record\"}}\n";
+        let unreadable = b"{\"total\":2,\"next\":null}\n{\"cursor\":2,\"lane\":{\"key\":{\"graph\":\"g\",\"node\":\"active\",\"attempt\":1},\"state\":\"unreadable\",\"terminal\":false}}\n{\"cursor\":1,\"lane\":{\"key\":{\"graph\":\"g\",\"node\":\"bad\",\"attempt\":1},\"state\":\"unreadable\",\"terminal\":true,\"reason\":\"bad record\"}}\n";
         let (lanes, _, _) = parse_lane_stream(unreadable, Some(0)).unwrap();
         assert_eq!(lanes.len(), 1);
         assert_eq!(lanes[0].state, "unreadable");

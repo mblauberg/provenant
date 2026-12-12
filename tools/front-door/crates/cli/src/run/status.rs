@@ -774,9 +774,9 @@ fn session_inventory_page(
             }
         let event = match entry {
             None => json!({"total": total, "next": next}),
-            Some(run::LaneStreamEntry::Unreadable(cursor, id, key, error)) => json!({
+            Some(run::LaneStreamEntry::Unreadable(cursor, id, key, terminal, error)) => json!({
                 "cursor": cursor,
-                "lane": {"key": key, "attempt_id": id, "state": "unreadable", "reason": error.to_string()}
+                "lane": {"key": key, "attempt_id": id, "state": "unreadable", "terminal": terminal, "reason": error.to_string()}
             }),
             // The settled digest filters non-terminal rows. Advance its cursor
             // without opening host evidence or delaying later settled rows.

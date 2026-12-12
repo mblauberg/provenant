@@ -33,5 +33,5 @@ pub struct LanePage {
 /// One inventory row, including a record that could not be decoded.
 pub enum LaneStreamEntry<'a> {
     Lane(u64, &'a AttemptRecord),
-    Unreadable(u64, AttemptId, WorkKey, &'a RunError),
+    Unreadable(u64, AttemptId, WorkKey, bool, &'a RunError),
 }

@@ -1568,10 +1568,10 @@ impl RunStore {
                             ErrorKind::StateCorrupt | ErrorKind::UpgradeRequired
                         ) =>
                 {
-                    let (graph, node, attempt): AttemptIndexKey = self.db.query_row(
-                        "SELECT graph,node,attempt FROM attempts WHERE id=?1 AND project=?2",
+                    let (graph, node, attempt, terminal): (String, String, u32, bool) = self.db.query_row(
+                        "SELECT graph,node,attempt,terminal FROM attempts WHERE id=?1 AND project=?2",
                         params![id.to_string(), project],
-                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
                     )?;
                     let key = provenant_records::WorkKey::new(
                         self.context.project_id,
@@ -1582,7 +1582,9 @@ impl RunStore {
                     .map_err(|_| RunError::Validation("attempt work key"))?;
                     report(
                         total,
-                        Some(LaneStreamEntry::Unreadable(cursor, id, key, &error)),
+                        Some(LaneStreamEntry::Unreadable(
+                            cursor, id, key, terminal, &error,
+                        )),
                         next,
                     );
                     unreadable.get_or_insert(error);

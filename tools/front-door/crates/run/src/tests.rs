@@ -1545,7 +1545,9 @@ fn oversized_inventory_artifact_names_its_path() -> TestResult {
         &call,
         || Duration::from_secs(30),
         |_, entry, _| match entry {
-            Some(LaneStreamEntry::Unreadable(_, attempt, _, _)) if attempt == id => seen_bad = true,
+            Some(LaneStreamEntry::Unreadable(_, attempt, _, _, _)) if attempt == id => {
+                seen_bad = true
+            }
             Some(LaneStreamEntry::Lane(_, lane)) if lane.attempt_id == good.attempt_id => {
                 seen_good = true
             }
