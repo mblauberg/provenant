@@ -98,6 +98,18 @@ to classify a corrupt record as settled.
   another's review evidence or flood every tick with an unresolvable retry.
 - Owner: `crates/fabric-runtime/src/graph/journal.rs`, `src/pr/landing/adapters.rs`
 
+### Attempt inventory reads
+
+An attempt record that cannot be decoded identifies its SQLite database and
+attempt ID in the diagnostic; an unreadable delivery, terminal or budget
+artifact names its path and record type. Attempt and settlement rows are read in one
+snapshot so a concurrent terminal publication cannot mix their revisions. A
+session inventory stream reports an unreadable row and continues the page,
+then returns an error so callers can recognise the partial inventory.
+- Why: an inventory failure must identify the record, and concurrent publication
+  must not make a valid attempt look corrupt.
+- Owner: `crates/run/src/reader.rs`
+
 `GraphDocument.subject` is additive: the host writes the admitted `PinnedSubject`
 at admission and overwrites any caller-supplied value, and its serialisation is
 skipped when absent so older execution digests stay byte-identical. A document
@@ -166,6 +178,15 @@ Edge-built facts are `Serialize` only.
 - Lint: `scripts/check-extra-fields` rejects host literal and constant keys in
   non-test extension-map reads and writes, with no allowlist.
 - Owner: `crates/records/src/`
+
+### Graph status summary
+
+A graph checkpoint publishes its bounded `!status` projection in the same
+atomic file as its detail. The projection is outside the checkpoint digest;
+overview reads it without opening prompt blobs or validating detail. A detail
+read still validates the checkpoint and its referenced text. Checkpoints with
+no projection are not indexed or converted on overview reads.
+- Owner: `crates/fabric-runtime/src/graph/journal/status_summary.rs`
 
 ### One digest preimage
 

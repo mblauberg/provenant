@@ -952,7 +952,6 @@ fn listing_leads_with_live_lanes_and_counts_settled_graphs() {
             admission_waiters: Vec::new(),
             stranded_work: Vec::new(),
         },
-        1,
         false,
     );
     assert_eq!(
@@ -964,7 +963,7 @@ fn listing_leads_with_live_lanes_and_counts_settled_graphs() {
         vec!["live", "idle"],
         "live lanes lead and settled graphs are not listed"
     );
-    assert_eq!(settling.omitted.get("settled"), Some(&1));
+    assert_eq!(settling.omitted.get("succeeded"), Some(&1));
 
     let full = finish_listing(
         Listing {
@@ -975,7 +974,6 @@ fn listing_leads_with_live_lanes_and_counts_settled_graphs() {
             admission_waiters: Vec::new(),
             stranded_work: Vec::new(),
         },
-        1,
         true,
     );
     assert_eq!(
@@ -1005,7 +1003,6 @@ fn default_listing_keeps_a_settled_graph_with_a_live_lane() {
             admission_waiters: Vec::new(),
             stranded_work: Vec::new(),
         },
-        2,
         false,
     );
     assert_eq!(
@@ -1018,7 +1015,7 @@ fn default_listing_keeps_a_settled_graph_with_a_live_lane() {
         "a settled graph with a live lane is never hidden from the default listing"
     );
     assert_eq!(
-        listing.omitted.get("settled"),
+        listing.omitted.get("succeeded"),
         Some(&1),
         "only the settled graph without a live lane is counted as omitted"
     );
@@ -1039,7 +1036,7 @@ fn an_old_settled_graph_with_a_live_lane_is_listed_and_counted() {
         .collect();
     graphs.push(cancelled_live);
     let selected = select_listing(graphs, now, false, 5, None);
-    let listing = finish_listing(selected, 1, false);
+    let listing = finish_listing(selected, false);
     assert_eq!(
         listing.rows.first().map(|row| row.name.as_str()),
         Some("cancelled-live"),
@@ -1065,13 +1062,13 @@ fn omitted_count_covers_settled_graphs_outside_the_window() {
         .collect();
     graphs.extend((0..3).map(|n| listed(&format!("old{n}"), true, now - 3 * day - n)));
     let selected = select_listing(graphs.clone(), now, false, 20, None);
-    let listing = finish_listing(selected, graphs.len(), false);
+    let listing = finish_listing(selected, false);
     assert!(
         listing.rows.is_empty(),
         "settled graphs without a live lane are hidden from the default listing"
     );
     assert_eq!(
-        listing.omitted.get("settled"),
+        listing.omitted.get("succeeded"),
         Some(&5),
         "the omitted total includes settled graphs outside the window, not just rows dropped here"
     );
@@ -1085,13 +1082,36 @@ fn only_old_settled_graphs_are_all_counted_as_omitted() {
         .map(|n| listed(&format!("old{n}"), true, now - 3 * day - n))
         .collect();
     let selected = select_listing(graphs.clone(), now, false, 20, None);
-    let listing = finish_listing(selected, graphs.len(), false);
+    let listing = finish_listing(selected, false);
     assert!(listing.rows.is_empty());
     assert_eq!(
-        listing.omitted.get("settled"),
+        listing.omitted.get("succeeded"),
         Some(&3),
         "a window with only old settled graphs still reports the omitted total"
     );
+}
+
+#[test]
+fn default_listing_folds_outcomes_and_unreadable_graphs() {
+    let mut failed = listed("failed", true, 1);
+    failed.state = "failed".into();
+    let mut unreadable = listed("broken", false, 2);
+    unreadable.state = "unreadable".into();
+    unreadable.reason = Some("repair advice".into());
+    let graphs = vec![
+        listed("success", true, 3),
+        failed,
+        unreadable,
+        listed("live", false, 4),
+    ];
+    let listing = finish_listing(select_listing(graphs.clone(), 4, false, 20, None), false);
+    assert_eq!(listing.rows.len(), 1);
+    assert_eq!(listing.rows[0].name, "live");
+    assert_eq!(listing.omitted.get("succeeded"), Some(&1));
+    assert_eq!(listing.omitted.get("failed"), Some(&1));
+    assert_eq!(listing.omitted.get("unreadable"), Some(&1));
+    let full = finish_listing(select_listing(graphs, 4, true, 20, None), true);
+    assert!(full.rows.iter().any(|graph| graph.state == "unreadable"));
 }
 
 fn listing_attempt_row(state: &str) -> Value {
@@ -1160,9 +1180,8 @@ fn terminal_settled_history_is_not_enriched_and_is_counted_as_omitted() {
         std::collections::BTreeSet::from(["active".to_owned(), "old-live".to_owned()])
     );
 
-    let settled_count = graphs.iter().filter(|graph| graph.settled).count();
     let selected = select_listing(graphs, now, false, 20, None);
-    let listing = finish_listing(selected, settled_count, false);
+    let listing = finish_listing(selected, false);
     assert!(
         listing.rows.iter().any(|row| row.name == "active"),
         "the active graph is listed"
@@ -1177,7 +1196,7 @@ fn terminal_settled_history_is_not_enriched_and_is_counted_as_omitted() {
         "the active graph's lane and the old settled graph's live lane are both counted"
     );
     assert_eq!(
-        listing.omitted.get("settled"),
+        listing.omitted.get("succeeded"),
         Some(&2),
         "both terminal settled graphs, including the one outside the page window, are omitted"
     );

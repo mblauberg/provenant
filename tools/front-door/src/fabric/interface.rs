@@ -2096,7 +2096,7 @@ impl Factory {
             "status" if input["stats"] == true => self.graph_stats(&input),
             "status" => {
                 let target = self
-                    .graph_target(required(&input, "id")?)?
+                    .graph_status_target(required(&input, "id")?)?
                     .ok_or(FacadeError::NotFound)?;
                 let run = self.graph(
                     GraphInput::Status {

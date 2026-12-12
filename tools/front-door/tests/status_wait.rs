@@ -365,6 +365,339 @@ fn a_settled_graph_ends_the_wait_and_no_work_is_nothing_to_wait_for() -> Result 
 }
 
 #[test]
+#[ignore = "manual status performance fixture"]
+#[allow(
+    clippy::disallowed_methods,
+    clippy::print_stderr,
+    reason = "manual timing fixture reports durations"
+)]
+fn status_many_settled_graphs_timing() -> Result {
+    use provenant_fabric_runtime::graph::{
+        GraphCheckpoint, GraphDocument, GraphExecution, GraphJournal,
+    };
+    let rig = TestRig::new()?;
+    let (state, project) = graph_identity(&rig)?;
+    let empty_start = std::time::Instant::now();
+    let empty = fixture_cli(&rig, &["status"])?;
+    assert!(empty.status.success(), "{empty:?}");
+    eprintln!(
+        "empty status: {:?}, {} output bytes",
+        empty_start.elapsed(),
+        empty.stdout.len()
+    );
+    let clock = provenant_os::clock::SystemClock::new();
+    let cancel = provenant_core::CancelToken::new();
+    for i in 0..450 {
+        let graph = format!("timing-{i:04}");
+        let document: GraphDocument = serde_json::from_value(json!({
+            "schema_version": support::GRAPH_DOCUMENT_SCHEMA_VERSION, "graph_id": graph,
+            "nodes": [{"id":"gate","kind":"gate","access":"read_only","condition":{"type":"budget"}}]
+        }))?;
+        let mut checkpoint: GraphCheckpoint = serde_json::from_value(json!({
+            "schema_version":support::GRAPH_CHECKPOINT_SCHEMA_VERSION,"graph_id":graph,
+            "plan_digest":format!("sha256:{}", "f".repeat(64)),
+            "nodes":[{"id":"gate","state":"succeeded","attempts":[]}]
+        }))?;
+        let mut journal = graph_journal(&graph, &state, project, &clock, &cancel)?;
+        journal.bind(GraphExecution {
+            peer_origin_context: None,
+            peer_submission_digest: None,
+            requester_path: None,
+            extra: Default::default(),
+            bases: None,
+            directory: rig.project.clone(),
+            document,
+        })?;
+        journal.prepare_fixture_checkpoint(&mut checkpoint)?;
+        journal.save(&checkpoint)?;
+    }
+    if let Some(baseline) = std::env::var_os("PROVENANT_STATUS_BASELINE_BIN") {
+        for args in [&["status"][..], &["status", "timing-0000", "--json"][..]] {
+            let start = std::time::Instant::now();
+            let output = Command::new(&baseline)
+                .arg("--state-dir")
+                .arg(&rig.state)
+                .args(args)
+                .current_dir(&rig.project)
+                .env_clear()
+                .envs(rig.env.iter().cloned())
+                .output()?;
+            assert!(output.status.success(), "{output:?}");
+            eprintln!(
+                "baseline {args:?}: {:?}, {} output bytes",
+                start.elapsed(),
+                output.stdout.len()
+            );
+        }
+    }
+    let start = std::time::Instant::now();
+    for i in 0..450 {
+        let graph = format!("timing-{i:04}");
+        assert!(
+            provenant_fabric_runtime::graph::FileJournal::read_status_checkpoint(
+                &state, project, &graph
+            )?
+            .is_some()
+        );
+    }
+    eprintln!(
+        "450 validated checkpoint reads (old listing read path): {:?}",
+        start.elapsed()
+    );
+    let start = std::time::Instant::now();
+    for i in 0..450 {
+        let graph = format!("timing-{i:04}");
+        assert!(
+            provenant_fabric_runtime::graph::FileJournal::read_status_summary(
+                &state, project, &graph
+            )?
+            .is_some()
+        );
+    }
+    eprintln!("450 published summary reads: {:?}", start.elapsed());
+    for args in [
+        &["status"][..],
+        &["status", "--json"][..],
+        &["status", "timing-0000", "--json"][..],
+    ] {
+        let start = std::time::Instant::now();
+        let output = fixture_cli(&rig, args)?;
+        let elapsed = start.elapsed();
+        assert!(output.status.success(), "{output:?}");
+        assert!(
+            !String::from_utf8_lossy(&output.stdout).contains("RESULT_TOO_LARGE")
+                && !String::from_utf8_lossy(&output.stderr).contains("RESULT_TOO_LARGE"),
+            "{output:?}"
+        );
+        eprintln!(
+            "{args:?}: {elapsed:?}, {} output bytes",
+            output.stdout.len()
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn default_status_folds_settled_and_unreadable_graphs() -> Result {
+    let rig = TestRig::new()?;
+    for graph in ["settled-one", "settled-two", "broken"] {
+        seed_graph(&rig, graph)?;
+    }
+    for graph in ["settled-one", "settled-two"] {
+        set_node_states(
+            &rig,
+            graph,
+            &[
+                ("fast", "succeeded"),
+                ("slow", "succeeded"),
+                ("blocked", "succeeded"),
+                ("skipped", "succeeded"),
+            ],
+        )?;
+    }
+    let (state, project) = graph_identity(&rig)?;
+    std::fs::write(
+        state
+            .as_path()
+            .join("fabric/graphs")
+            .join(project.to_string())
+            .join("graph-broken.json"),
+        b"invalid checkpoint",
+    )?;
+    let status = rig.command(&["status", "--json"])?;
+    assert_eq!(code(&status), 0, "{status:?}");
+    let data = envelope(&status)?;
+    assert_eq!(data["data"]["omitted"]["succeeded"], 2);
+    assert_eq!(data["data"]["omitted"]["unreadable"], 1);
+    assert_eq!(data["data"]["graphs"].as_array().map(Vec::len), Some(0));
+    let human = fixture_cli(&rig, &["status"])?;
+    assert!(human.status.success(), "{human:?}");
+    let text = String::from_utf8_lossy(&human.stdout);
+    assert!(text.contains("2 succeeded"), "{text}");
+    assert!(text.contains("1 unreadable"), "{text}");
+    assert!(text.contains("--all"), "{text}");
+    let full = rig.command(&["status", "--all", "--json"])?;
+    assert_eq!(code(&full), 0, "{full:?}");
+    let full = envelope(&full)?;
+    assert!(
+        full["data"]["graphs"]
+            .as_array()
+            .is_some_and(|graphs| graphs.iter().any(|graph| graph["name"] == "broken"))
+    );
+    Ok(())
+}
+
+#[test]
+fn overview_uses_published_summary_without_validating_detail() -> Result {
+    let rig = TestRig::new()?;
+    seed_graph(&rig, "summary-corrupt")?;
+    set_node_states(
+        &rig,
+        "summary-corrupt",
+        &[
+            ("fast", "succeeded"),
+            ("slow", "succeeded"),
+            ("blocked", "succeeded"),
+            ("skipped", "succeeded"),
+        ],
+    )?;
+    let (state, project) = graph_identity(&rig)?;
+    let path = state
+        .as_path()
+        .join("fabric/graphs")
+        .join(project.to_string())
+        .join("graph-summary-corrupt.json");
+    let mut record: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+    record["digest"] = json!("corrupt");
+    std::fs::write(path, serde_json::to_vec(&record)?)?;
+    let overview = envelope(&rig.command(&["status", "--json"])?)?;
+    assert_eq!(overview["data"]["omitted"]["succeeded"], 1, "{overview}");
+    let detail = envelope(&rig.command(&["status", "summary-corrupt", "--json"])?)?;
+    assert_eq!(detail["data"]["rows"][0]["state"], "unreadable", "{detail}");
+    assert!(
+        provenant_fabric_runtime::graph::FileJournal::read_status_checkpoint(
+            &state,
+            project,
+            "summary-corrupt"
+        )
+        .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn active_overview_does_not_read_missing_prompt_blob() -> Result {
+    let rig = TestRig::new()?;
+    seed_graph(&rig, "missing-blob")?;
+    let (state, project) = graph_identity(&rig)?;
+    let directory = state
+        .as_path()
+        .join("fabric/graphs")
+        .join(project.to_string());
+    let record: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(directory.join("graph-missing-blob.json"))?)?;
+    let digest = record["stored_text"]
+        .as_object()
+        .and_then(|refs| refs.values().next())
+        .and_then(|value| value.as_str())
+        .ok_or("stored text reference")?;
+    std::fs::remove_file(directory.join(format!("graph-missing-blob.prompt-{digest}")))?;
+    let overview = envelope(&rig.command(&["status", "--json"])?)?;
+    assert!(
+        overview["data"]["graphs"]
+            .as_array()
+            .is_some_and(|graphs| graphs.iter().any(|graph| graph["name"] == "missing-blob")),
+        "{overview}"
+    );
+    assert!(
+        provenant_fabric_runtime::graph::FileJournal::read_status_checkpoint(
+            &state,
+            project,
+            "missing-blob"
+        )
+        .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn active_overview_keeps_summary_when_detail_cannot_decode() -> Result {
+    let rig = TestRig::new()?;
+    seed_graph(&rig, "damaged-active")?;
+    let (state, project) = graph_identity(&rig)?;
+    let path = state
+        .as_path()
+        .join("fabric/graphs")
+        .join(project.to_string())
+        .join("graph-damaged-active.json");
+    let mut record: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+    record["checkpoint"]["nodes"] = json!("invalid");
+    std::fs::write(path, serde_json::to_vec(&record)?)?;
+    let overview = envelope(&rig.command(&["status", "--json"])?)?;
+    assert!(
+        overview["data"]["graphs"]
+            .as_array()
+            .is_some_and(|graphs| graphs
+                .iter()
+                .any(|graph| graph["name"] == "damaged-active" && graph["state"] == "pending")),
+        "{overview}"
+    );
+    assert!(
+        provenant_fabric_runtime::graph::FileJournal::read_status_checkpoint(
+            &state,
+            project,
+            "damaged-active"
+        )
+        .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn overview_keeps_cancelled_graph_with_possible_live_attempt_when_detail_is_damaged() -> Result {
+    let rig = TestRig::new()?;
+    seed_graph(&rig, "cancelled-uncertain")?;
+    let (state, project) = graph_identity(&rig)?;
+    let path = state
+        .as_path()
+        .join("fabric/graphs")
+        .join(project.to_string())
+        .join("graph-cancelled-uncertain.json");
+    let mut record: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+    record["!status"]["state"] = json!("cancelled");
+    record["!status"]["settled"] = json!(true);
+    record["!status"]["possible_live"] = json!(true);
+    record["checkpoint"]["nodes"] = json!("invalid");
+    std::fs::write(path, serde_json::to_vec(&record)?)?;
+    let overview = envelope(&rig.command(&["status", "--json"])?)?;
+    assert!(
+        overview["data"]["graphs"]
+            .as_array()
+            .is_some_and(|graphs| graphs.iter().any(|graph| graph["name"]
+                == "cancelled-uncertain"
+                && graph["state"] == "cancelled")),
+        "{overview}"
+    );
+    assert_eq!(overview["data"]["live_lanes"], 0, "{overview}");
+    let human = fixture_cli(&rig, &["status"])?;
+    assert!(human.status.success(), "{human:?}");
+    assert!(
+        String::from_utf8_lossy(&human.stdout).contains("cancelled-uncertain"),
+        "{human:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn overview_counts_old_checkpoint_without_loading_it() -> Result {
+    let rig = TestRig::new()?;
+    seed_graph(&rig, "old-checkpoint")?;
+    let (state, project) = graph_identity(&rig)?;
+    let path = state
+        .as_path()
+        .join("fabric/graphs")
+        .join(project.to_string())
+        .join("graph-old-checkpoint.json");
+    let mut record: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+    record
+        .as_object_mut()
+        .ok_or("checkpoint object")?
+        .remove("!status");
+    std::fs::write(path, serde_json::to_vec(&record)?)?;
+    let overview = envelope(&rig.command(&["status", "--json"])?)?;
+    assert_eq!(overview["data"]["omitted"]["unindexed"], 1, "{overview}");
+    assert!(
+        provenant_fabric_runtime::graph::FileJournal::read_status_checkpoint(
+            &state,
+            project,
+            "old-checkpoint"
+        )?
+        .is_some()
+    );
+    Ok(())
+}
+
+#[test]
 fn status_omissions_are_counted_per_state_and_paged() -> Result {
     let rig = TestRig::new()?;
     for (graph, terminal_state) in [

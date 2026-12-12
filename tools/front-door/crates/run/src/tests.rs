@@ -4,8 +4,8 @@ use provenant_core::{
     RootInputs, TestClock, WallTime,
 };
 use provenant_os::exec::{ExecOptions, Executor, StreamPolicy, SystemExecutor, Termination};
-use provenant_records::CanonicalV1;
 use provenant_records::custody::Scope;
+use provenant_records::{AttemptFile, CanonicalV1};
 use provenant_supervisor::custody::{
     CaptureTotals, ExitObservation, PublicationState, SettlementEvidence,
 };
@@ -1393,6 +1393,230 @@ fn review_required_identity_mismatch_keeps_the_writers_head() -> TestResult {
         }
     ));
     assert_eq!(store.record(id, &call)?, record);
+    Ok(())
+}
+
+#[test]
+fn missing_terminal_effects_names_the_observed_artifact() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let context = context(temp.path())?;
+    let clock = clock();
+    let cancel = CancelToken::new();
+    let call = call(&clock, &cancel);
+    let store = RunStore::open(&context, &call)?;
+    let input = input();
+    let id = input.attempt_id;
+    store.create(&input, &call)?;
+    crate::dispatch_tests::seal_exit(&store, &exit())?;
+    let attempt = store.attempt_dir(id, false)?;
+    artifacts::seal(
+        &attempt,
+        "writer-terminal.json",
+        &db::bytes(&writer::WriterTerminal {
+            schema_version: 1,
+            head: provenant_core::GitOid::parse(&"a".repeat(40))?,
+            pushed_head: None,
+            stop_work: None,
+            warnings: Vec::new(),
+        })?,
+        RECORD_LIMIT,
+    )?;
+    let old = store.record(id, &call)?;
+    artifacts::seal(
+        &attempt,
+        "terminal-effects.json",
+        &db::bytes(&crate::store::TerminalEffects {
+            schema_version: 1,
+            scope: RunStore::scope(&old),
+            effects: vec![(SettlementEffect::GitImport, EffectDisposition::Done)],
+        })?,
+        RECORD_LIMIT,
+    )?;
+    let record = store.publish_terminal(id, 1, &publication(), &exit(), &call)?;
+    let attempt_path = attempt.current_path()?;
+    std::fs::remove_file(attempt_path.join("terminal-effects.json"))?;
+    std::fs::write(
+        attempt_path.join("writer-terminal.json"),
+        db::bytes(&writer::WriterTerminal {
+            schema_version: 1,
+            head: provenant_core::GitOid::parse(&"b".repeat(40))?,
+            pushed_head: None,
+            stop_work: None,
+            warnings: Vec::new(),
+        })?,
+    )?;
+    let message = store.record_observed(id, &call).unwrap_err().to_string();
+    assert!(message.contains("terminal-effects.json"), "{message}");
+    assert!(message.contains("TerminalEffects"), "{message}");
+    assert!(matches!(store.record(id, &call), Err(RunError::Conflict)));
+    artifacts::seal(
+        &attempt,
+        "terminal-effects.json",
+        &db::bytes(&crate::store::TerminalEffects {
+            schema_version: 1,
+            scope: RunStore::scope(&record),
+            effects: Vec::new(),
+        })?,
+        RECORD_LIMIT,
+    )?;
+    let message = store.record_observed(id, &call).unwrap_err().to_string();
+    assert!(message.contains("terminal-effects.json"), "{message}");
+    assert!(message.contains("TerminalEffects"), "{message}");
+    assert!(matches!(store.record(id, &call), Err(RunError::Conflict)));
+    Ok(())
+}
+
+#[test]
+fn unreadable_warning_artifact_names_its_record() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let context = context(temp.path())?;
+    let clock = clock();
+    let cancel = CancelToken::new();
+    let call = call(&clock, &cancel);
+    let store = RunStore::open(&context, &call)?;
+    let input = input();
+    let id = input.attempt_id;
+    store.create(&input, &call)?;
+    let attempt = store.attempt_dir(id, false)?;
+    artifacts::seal(
+        &attempt,
+        "stall-warning.json",
+        &vec![b'x'; RECORD_LIMIT as usize + 1],
+        RECORD_LIMIT + 1,
+    )?;
+    let message = store.record_observed(id, &call).unwrap_err().to_string();
+    assert!(message.contains("stall-warning.json"), "{message}");
+    assert!(message.contains("attempt warning"), "{message}");
+    Ok(())
+}
+
+#[test]
+fn unreadable_budget_artifacts_name_their_record() -> TestResult {
+    for (file, record_type) in [
+        (AttemptFile::BudgetOverrun, "BudgetOverrun"),
+        (AttemptFile::BudgetWrapUpRefused, "BudgetWrapUpRefused"),
+    ] {
+        let temp = tempfile::tempdir()?;
+        let context = context(temp.path())?;
+        let clock = clock();
+        let cancel = CancelToken::new();
+        let call = call(&clock, &cancel);
+        let store = RunStore::open(&context, &call)?;
+        let input = input();
+        let id = input.attempt_id;
+        store.create(&input, &call)?;
+        let attempt = store.attempt_dir(id, false)?;
+        artifacts::seal(&attempt, file.name(), b"invalid", RECORD_LIMIT)?;
+        let message = store.record_observed(id, &call).unwrap_err().to_string();
+        assert!(message.contains(file.name()), "{message}");
+        assert!(message.contains(record_type), "{message}");
+    }
+    Ok(())
+}
+
+#[test]
+fn oversized_inventory_artifact_names_its_path() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let context = context(temp.path())?;
+    let clock = clock();
+    let cancel = CancelToken::new();
+    let call = call(&clock, &cancel);
+    let store = RunStore::open(&context, &call)?;
+    let input = input();
+    let id = input.attempt_id;
+    store.create(&input, &call)?;
+    let good = keyed_input(20, "good-inventory", "good-graph", "node", 1);
+    store.create(&good, &call)?;
+    let attempt = store.attempt_dir(id, false)?;
+    let name = AttemptFile::BudgetOverrun.name();
+    artifacts::seal(
+        &attempt,
+        name,
+        &vec![b'x'; RECORD_LIMIT as usize + 1],
+        RECORD_LIMIT + 1,
+    )?;
+    let message = store.record_observed(id, &call).unwrap_err().to_string();
+    assert!(message.contains(name), "{message}");
+    assert!(message.contains("BudgetOverrun"), "{message}");
+    let query = LaneQuery {
+        targets: Vec::new(),
+        all: true,
+        limit: 10,
+        after: 0,
+        newest_first: false,
+        owner: None,
+        unseen_after: None,
+    };
+    let mut seen_bad = false;
+    let mut seen_good = false;
+    let result = store.lanes_streaming_with_budget(
+        &query,
+        &call,
+        || Duration::from_secs(30),
+        |_, entry, _| match entry {
+            Some(LaneStreamEntry::Unreadable(_, attempt, _, _, _)) if attempt == id => {
+                seen_bad = true
+            }
+            Some(LaneStreamEntry::Lane(_, lane)) if lane.attempt_id == good.attempt_id => {
+                seen_good = true
+            }
+            _ => {}
+        },
+    );
+    assert!(result.is_err());
+    assert!(seen_bad && seen_good, "bad={seen_bad} good={seen_good}");
+    Ok(())
+}
+
+#[test]
+fn unreadable_delivery_receipt_names_its_artifact() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let context = context(temp.path())?;
+    let clock = clock();
+    let cancel = CancelToken::new();
+    let call = call(&clock, &cancel);
+    let store = RunStore::open(&context, &call)?;
+    let input = input();
+    let id = input.attempt_id;
+    store.create(&input, &call)?;
+    crate::dispatch_tests::seal_exit(&store, &exit())?;
+    store.publish_terminal(id, 1, &publication(), &exit(), &call)?;
+    let attempt = store.attempt_dir(id, false)?;
+    artifacts::seal(&attempt, "delivery.json", b"invalid", RECORD_LIMIT)?;
+    let error = store.record_observed(id, &call).unwrap_err();
+    let message = error.to_string();
+    let path = attempt.current_path()?.join("delivery.json");
+    assert!(
+        message.contains(path.to_string_lossy().as_ref()),
+        "{message}"
+    );
+    assert!(message.contains("WriterDeliveryReceipt"), "{message}");
+    Ok(())
+}
+
+#[test]
+fn unreadable_attempt_inventory_identifies_the_record() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let context = context(temp.path())?;
+    let clock = clock();
+    let cancel = CancelToken::new();
+    let call = call(&clock, &cancel);
+    let store = RunStore::open(&context, &call)?;
+    let prepared = input();
+    store.create(&prepared, &call)?;
+    store.db.execute(
+        "UPDATE attempts SET record=?1 WHERE id=?2",
+        rusqlite::params![b"invalid".as_slice(), prepared.attempt_id.to_string()],
+    )?;
+    let error = store
+        .record_observed(prepared.attempt_id, &call)
+        .unwrap_err();
+    let message = error.to_string();
+    assert!(message.contains("run.sqlite3"), "{message}");
+    assert!(
+        message.contains(&prepared.attempt_id.to_string()),
+        "{message}"
+    );
     Ok(())
 }
 

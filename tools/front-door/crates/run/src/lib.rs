@@ -129,8 +129,8 @@ use provenant_records::custody::Chair;
 pub use provenant_records::run::*;
 pub use provenant_supervisor::custody::AdmissionError;
 pub use reader::{
-    ArtifactPart, AttemptReader, Attempts, ByteRange, LanePage, LaneQuery, OutputChunk, fact,
-    observed_commands,
+    ArtifactPart, AttemptReader, Attempts, ByteRange, LANE_PAGE_MAX, LanePage, LaneQuery,
+    LaneStreamEntry, OutputChunk, fact, observed_commands,
 };
 pub use store::{PreparedRun, TerminalPublication};
 use thiserror::Error;
