@@ -17,6 +17,20 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use thiserror::Error;
 
+/// Apply a Git index's stored mode and modification time through the OS layer.
+pub fn set_mode_and_modified(
+    file: &FileHandle,
+    mode: u32,
+    modified: std::time::SystemTime,
+) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    file.file
+        .set_permissions(std::fs::Permissions::from_mode(mode & 0o7777))?;
+    file.file
+        .set_times(std::fs::FileTimes::new().set_modified(modified))
+}
+
 /// Sync file data and metadata; on macOS this is a storage-device flush unless
 /// `PROVENANT_DURABILITY=relaxed`.
 pub fn durable_sync_file(file: &File) -> io::Result<()> {

@@ -5,7 +5,6 @@ use super::*;
 use provenant_os::fs::FileHandle;
 use std::{
     io::Write,
-    os::unix::fs::PermissionsExt,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -41,10 +40,11 @@ impl IndexUpdate {
             scratch.write_all(&original)?;
             drop(scratch);
             drop(original);
-            let copied = std::fs::File::open(directory.current_path()?.join(&name))?;
-            copied.set_permissions(std::fs::Permissions::from_mode(metadata.mode & 0o7777))?;
-            copied.set_times(
-                std::fs::FileTimes::new().set_modified(system_time_from_ns(metadata.modified_ns)?),
+            let copied = directory.open_read(&name)?;
+            provenant_os::fs::set_mode_and_modified(
+                &copied,
+                metadata.mode,
+                system_time_from_ns(metadata.modified_ns)?,
             )?;
             merge(
                 &directory.current_path()?.join(&name),
@@ -61,12 +61,10 @@ impl IndexUpdate {
             update
                 .lock
                 .write_all(&directory.read_stable(&name, LIMIT)?)?;
-            update
-                .lock
-                .handoff_file()
-                .set_permissions(std::fs::Permissions::from_mode(metadata.mode & 0o7777))?;
-            update.lock.handoff_file().set_times(
-                std::fs::FileTimes::new().set_modified(system_time_from_ns(metadata.modified_ns)?),
+            provenant_os::fs::set_mode_and_modified(
+                &update.lock,
+                metadata.mode,
+                system_time_from_ns(metadata.modified_ns)?,
             )?;
             update.lock.sync()?;
             Ok(())
