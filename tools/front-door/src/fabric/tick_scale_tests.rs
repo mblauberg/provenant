@@ -19,6 +19,71 @@ pub(super) fn copy_store(
     Ok(())
 }
 
+#[allow(
+    clippy::disallowed_methods,
+    reason = "manual profile executes both CLI binaries and optionally samples the baseline"
+)]
+fn run_cli_tick(
+    binary: &std::path::Path,
+    state: &std::path::Path,
+    sample_path: Option<&std::path::Path>,
+) -> Result<std::process::Output, Box<dyn std::error::Error>> {
+    let mut child = std::process::Command::new(binary)
+        .arg("--state-dir")
+        .arg(state)
+        .args(["tick", "--json"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()?;
+    if let Some(sample_path) = sample_path {
+        let sample = std::process::Command::new("sample")
+            .arg(child.id().to_string())
+            .arg("2")
+            .arg("-file")
+            .arg(sample_path)
+            .output()?;
+        assert!(
+            sample.status.success(),
+            "sample failed for {}: {}",
+            binary.display(),
+            String::from_utf8_lossy(&sample.stderr)
+        );
+    }
+    let output = child.wait_with_output()?;
+    assert!(
+        output.status.success(),
+        "tick failed for {}: {}",
+        binary.display(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(output)
+}
+
+fn task_cpu_micros(
+    output: &std::process::Output,
+) -> Result<Vec<(String, u64)>, Box<dyn std::error::Error>> {
+    let envelope: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    let tasks = envelope
+        .get("data")
+        .and_then(|data| data.get("tasks"))
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| std::io::Error::other("tick JSON has no data.tasks array"))?;
+    tasks
+        .iter()
+        .map(|task| {
+            let name = task
+                .get("task")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| std::io::Error::other("tick task has no name"))?;
+            let cpu_micros = task
+                .get("cpu_micros")
+                .and_then(serde_json::Value::as_u64)
+                .ok_or_else(|| std::io::Error::other("tick task has no cpu_micros"))?;
+            Ok((name.to_owned(), cpu_micros))
+        })
+        .collect()
+}
+
 #[test]
 #[ignore = "manual whole-tick CPU profile at graph scale"]
 #[allow(clippy::disallowed_methods)]
@@ -220,8 +285,10 @@ fn whole_tick_cpu_at_two_thousand_settled_and_five_live_graphs()
 
     let baseline_state = rig.root.join("baseline-state");
     let after_state = rig.root.join("after-state");
+    let invariant_state = rig.root.join("invariant-state");
     copy_store(&rig.state, &baseline_state)?;
     copy_store(&rig.state, &after_state)?;
+    copy_store(&rig.state, &invariant_state)?;
     graph::capture_checkpoint_reads("settled-");
     assert!(
         graph::FileJournal::read_checkpoint_for_tick(&roots.state, project, "settled-0000")?
@@ -231,40 +298,45 @@ fn whole_tick_cpu_at_two_thousand_settled_and_five_live_graphs()
     assert_eq!(known_reads.len(), 1);
     assert_eq!(known_reads[0], "settled-0000");
     let globals = provenant_cli::Globals {
-        state_dir: Some(after_state.clone()),
+        state_dir: Some(invariant_state),
         ..Default::default()
     };
     static WORKERS: super::FreeWorkers = super::FreeWorkers;
     let baseline_binary = std::env::var_os("PROVENANT_PROFILE_BASELINE_BIN")
         .map(std::path::PathBuf::from)
         .ok_or("set PROVENANT_PROFILE_BASELINE_BIN to the baseline executable")?;
-    let version = std::process::Command::new(&baseline_binary)
+    let after_binary = std::env::var_os("PROVENANT_PROFILE_AFTER_BIN")
+        .map(std::path::PathBuf::from)
+        .ok_or("set PROVENANT_PROFILE_AFTER_BIN to the current release executable")?;
+    let baseline_version = std::process::Command::new(&baseline_binary)
         .arg("--version")
         .output()?;
-    assert!(version.status.success(), "baseline version query failed");
-    let run_baseline = |state: &std::path::Path| -> Result<(), Box<dyn std::error::Error>> {
-        let output = std::process::Command::new(&baseline_binary)
-            .arg("--state-dir")
-            .arg(state)
-            .args(["tick", "--json"])
-            .output()?;
-        assert!(
-            output.status.success(),
-            "baseline tick failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        Ok(())
-    };
-    run_baseline(&baseline_state)?;
+    assert!(
+        baseline_version.status.success(),
+        "baseline version query failed"
+    );
+    let after_version = std::process::Command::new(&after_binary)
+        .arg("--version")
+        .output()?;
+    assert!(
+        after_version.status.success(),
+        "current version query failed"
+    );
+    let sample_path =
+        std::env::var_os("PROVENANT_PROFILE_SAMPLE_PATH").map(std::path::PathBuf::from);
+    let _ = run_cli_tick(&baseline_binary, &baseline_state, sample_path.as_deref())?;
+    let _ = run_cli_tick(&after_binary, &after_state, None)?;
     let mut baseline_samples = Vec::new();
+    let mut baseline_task_cpu = Vec::new();
     for _ in 0..3 {
         let cpu_before = provenant_os::sys::resources::cpu_millis();
         let started = Instant::now();
-        run_baseline(&baseline_state)?;
+        let output = run_cli_tick(&baseline_binary, &baseline_state, None)?;
         baseline_samples.push((
             provenant_os::sys::resources::cpu_millis().saturating_sub(cpu_before),
             started.elapsed().as_micros(),
         ));
+        baseline_task_cpu = task_cpu_micros(&output)?;
     }
     graph::capture_checkpoint_reads("settled-");
     let warmup_status = crate::tick::run_selected(&globals, &WORKERS, &[]);
@@ -274,28 +346,23 @@ fn whole_tick_cpu_at_two_thousand_settled_and_five_live_graphs()
         reads.is_empty(),
         "whole tick decoded settled checkpoints: {reads:?}"
     );
+    let _ = run_cli_tick(&after_binary, &after_state, None)?;
     let mut after_samples = Vec::new();
+    let mut after_task_cpu = Vec::new();
     for _ in 0..3 {
         let cpu_before = provenant_os::sys::resources::cpu_millis();
         let started = Instant::now();
-        graph::capture_checkpoint_reads("settled-");
-        let status = crate::tick::run_selected(&globals, &WORKERS, &[]);
-        let reads = graph::finish_checkpoint_read_capture();
+        let output = run_cli_tick(&after_binary, &after_state, None)?;
         after_samples.push((
             provenant_os::sys::resources::cpu_millis().saturating_sub(cpu_before),
             started.elapsed().as_micros(),
-            status,
         ));
-        assert_eq!(status, 0, "current tick iteration failed");
-        assert!(
-            reads.is_empty(),
-            "whole tick decoded settled checkpoints: {reads:?}"
-        );
+        after_task_cpu = task_cpu_micros(&output)?;
     }
     eprintln!(
-        "whole tick fixture settled=2000 live=5 baseline={} cpu_ms/wall_us={baseline_samples:?} current_source={} cpu_ms/wall_us/status={after_samples:?}",
-        String::from_utf8_lossy(&version.stdout).trim(),
-        env!("CARGO_PKG_VERSION"),
+        "whole tick fixture settled=2000 live=5 baseline={} cpu_ms/wall_us={baseline_samples:?} baseline_task_cpu_micros={baseline_task_cpu:?} after_release={} cpu_ms/wall_us={after_samples:?} after_task_cpu_micros={after_task_cpu:?}",
+        String::from_utf8_lossy(&baseline_version.stdout).trim(),
+        String::from_utf8_lossy(&after_version.stdout).trim(),
     );
     Ok(())
 }

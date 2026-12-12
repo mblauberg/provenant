@@ -136,15 +136,34 @@ pub(super) fn read_with_offsets(
     Ok(result)
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct PublicationDigests<'a> {
+    publication_digest: &'a str,
+    previous_publication_digest: Option<&'a str>,
+    previous_checkpoint_digest: Option<&'a str>,
+}
+
+impl<'a> PublicationDigests<'a> {
+    pub(super) fn new(
+        publication_digest: &'a str,
+        previous_publication_digest: Option<&'a str>,
+        previous_checkpoint_digest: Option<&'a str>,
+    ) -> Self {
+        Self {
+            publication_digest,
+            previous_publication_digest,
+            previous_checkpoint_digest,
+        }
+    }
+}
+
 pub(super) fn append_changes(
     directory: &Directory,
     id: &str,
     previous: Option<&GraphCheckpoint>,
     current: &GraphCheckpoint,
     document: Option<&GraphDocument>,
-    publication_digest: &str,
-    previous_publication_digest: Option<&str>,
-    previous_checkpoint_digest: Option<&str>,
+    publication: PublicationDigests<'_>,
 ) -> Result<u64, JournalError> {
     let expanded = document.and_then(|document| {
         super::plans::expand(
@@ -437,17 +456,17 @@ pub(super) fn append_changes(
         1,
         &(
             saved.digest.as_str(),
-            publication_digest,
-            previous_publication_digest,
-            previous_checkpoint_digest,
+            publication.publication_digest,
+            publication.previous_publication_digest,
+            publication.previous_checkpoint_digest,
         ),
     )?
     .to_string();
     saved.details = Some(serde_json::json!({"pause_cause": current.pause_cause(),
         "cancelled":current.cancelled,"outcome":current.outcome(),
-        "publication_digest":publication_digest,
-        "previous_publication_digest":previous_publication_digest,
-        "previous_checkpoint_digest":previous_checkpoint_digest,
+        "publication_digest":publication.publication_digest,
+        "previous_publication_digest":publication.previous_publication_digest,
+        "previous_checkpoint_digest":publication.previous_checkpoint_digest,
         "publication_link_digest":publication_link_digest}));
     events.push(saved);
     append(directory, id, events)
@@ -552,9 +571,7 @@ mod tests {
             None,
             &checkpoint,
             None,
-            "current",
-            None,
-            None,
+            PublicationDigests::new("current", None, None),
         )
         .unwrap();
         let first = read(&directory, "g").unwrap();
@@ -571,9 +588,7 @@ mod tests {
             Some(&previous),
             &checkpoint,
             None,
-            "next",
-            Some("current"),
-            None,
+            PublicationDigests::new("next", Some("current"), None),
         )
         .unwrap();
         let records = read(&directory, "g").unwrap();
@@ -593,7 +608,15 @@ mod tests {
             "nodes":[{"id":"build","state":"pending","worktree":null,"attempts":[]}]
         }))
         .unwrap();
-        append_changes(&directory, "g", None, &before, None, "current", None, None).unwrap();
+        append_changes(
+            &directory,
+            "g",
+            None,
+            &before,
+            None,
+            PublicationDigests::new("current", None, None),
+        )
+        .unwrap();
         let mut after = before.clone();
         after.nodes[0].concurrency_warning = Some("cap occupied".into());
         after.nodes[0].state = NodeState::Failed;
@@ -605,9 +628,7 @@ mod tests {
             Some(&before),
             &after,
             None,
-            "next",
-            Some("current"),
-            None,
+            PublicationDigests::new("next", Some("current"), None),
         )
         .unwrap();
         let records = read(&directory, "g").unwrap();
@@ -645,9 +666,7 @@ mod tests {
             None,
             &checkpoint,
             None,
-            "current",
-            None,
-            None,
+            PublicationDigests::new("current", None, None),
         )
         .unwrap();
         assert!(
@@ -668,9 +687,7 @@ mod tests {
             Some(&before),
             &checkpoint,
             None,
-            "next",
-            Some("current"),
-            None,
+            PublicationDigests::new("next", Some("current"), None),
         )
         .unwrap();
         append_changes(
@@ -679,9 +696,7 @@ mod tests {
             Some(&checkpoint),
             &checkpoint,
             None,
-            "next",
-            Some("next"),
-            None,
+            PublicationDigests::new("next", Some("next"), None),
         )
         .unwrap();
         let attempts = read(&directory, "g")
@@ -783,9 +798,7 @@ mod tests {
             Some(&before),
             &after,
             None,
-            "next",
-            Some("current"),
-            None,
+            PublicationDigests::new("next", Some("current"), None),
         )
         .unwrap();
         let records = read(&directory, "g").unwrap();
@@ -842,9 +855,7 @@ mod tests {
             Some(&before),
             &after,
             None,
-            "next",
-            Some("current"),
-            None,
+            PublicationDigests::new("next", Some("current"), None),
         )
         .unwrap();
         let patches = read(&directory, "g")

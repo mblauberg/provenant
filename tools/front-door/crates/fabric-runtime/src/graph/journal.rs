@@ -2112,9 +2112,11 @@ impl GraphJournal for FileJournal {
                 previous.as_ref().map(|stored| &stored.checkpoint),
                 checkpoint,
                 Some(&execution.document),
-                &publication_digest,
-                previous_publication_digest.as_deref(),
-                previous_checkpoint_digest.as_deref(),
+                events::PublicationDigests::new(
+                    &publication_digest,
+                    previous_publication_digest.as_deref(),
+                    previous_checkpoint_digest.as_deref(),
+                ),
             )?;
             // This marker is the durable hand-off from save to host ingestion.
             // It precedes the authoritative checkpoint so a crash cannot leave
