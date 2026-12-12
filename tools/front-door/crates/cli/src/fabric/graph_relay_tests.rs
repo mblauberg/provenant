@@ -532,7 +532,9 @@ mod provisioning_tests {
     #[test]
     fn read_only_task_parent_provisions_a_writer_from_the_integration_base()
     -> Result<(), Box<dyn std::error::Error>> {
-        use provenant_fabric_runtime::graph::{GraphBaseBinding, GraphCheckpoint, GraphDocument};
+        use provenant_fabric_runtime::graph::{
+            GraphBaseBinding, GraphCheckpoint, GraphDocument, GraphExecution,
+        };
         let (_root, context, project, source) = authority_fixture()?;
         let git = |args: &[&str]| fixture_git_text(&project, args);
         let clock = provenant_os::clock::SystemClock;
