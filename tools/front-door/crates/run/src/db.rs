@@ -55,6 +55,8 @@ impl Request<'_> {
         Ok(())
     }
 }
+const RUN_DATABASE: &str = "run.sqlite3";
+
 /// One connection, one owning thread. No transaction survives a call or
 /// includes filesystem publication.
 pub struct RunStore {
@@ -210,10 +212,11 @@ impl RunStore {
         }
         let path = context.state_root.as_path().join("run.sqlite3");
         let db = provenant_sqlite::open_connection(&path, true)?;
-        if provenant_sqlite::stored_version(&db)? == 0 {
+        let version = provenant_sqlite::stored_version(&db)?;
+        if version == 0 {
             return Ok(None);
         }
-        provenant_sqlite::check_version(&db, SCHEMA)?;
+        provenant_sqlite::check_version(&db, schema_before_cutover(version))?;
         Ok(Some(Self {
             db,
             root,
@@ -231,8 +234,11 @@ impl RunStore {
     pub fn open(context: &ExecutionContext, request: &Request<'_>) -> Result<Self> {
         request.check()?;
         let (root, db, _initialisation) =
-            open_database(context.state_root.as_path(), "run.sqlite3", SCHEMA, request)?;
-        provenant_sqlite::ensure_schema(&db, SCHEMA)?;
+            open_database(context.state_root.as_path(), RUN_DATABASE, SCHEMA, request)?;
+        // Opens initialise the active base and apply compatible steps only.
+        // The install cut-over owns every incompatible version change.
+        let version = provenant_sqlite::stored_version(&db)?;
+        provenant_sqlite::ensure_schema(&db, schema_before_cutover(version))?;
         Ok(Self {
             db,
             root,
@@ -302,13 +308,7 @@ pub(crate) fn open_database(
     let root = root.into_anchor()?;
     // SQLite serialises transactions, but first-file and WAL setup precede them.
     let lock_name = format!("{name}.lock");
-    // Concurrent non-exclusive O_CREAT opens can fail with ENOENT on macOS.
-    // Establish the stable inode with exclusive creation before opening the lock.
-    match root.create_new(OsStr::new(&lock_name)) {
-        Ok(_) => {}
-        Err(error) if error.is_exists() => {}
-        Err(error) => return Err(error.into()),
-    }
+    prepare_database_lock(&root, &lock_name)?;
     let initialisation = root
         .lock(
             OsStr::new(&lock_name),
@@ -342,8 +342,45 @@ pub(crate) fn open_database(
     }
     Ok((root, db, initialisation))
 }
+fn prepare_database_lock(root: &Directory, lock_name: &str) -> Result<()> {
+    // Concurrent non-exclusive O_CREAT opens can fail with ENOENT on macOS.
+    // Establish the stable inode with exclusive creation before opening the lock.
+    match root.create_new(OsStr::new(lock_name)) {
+        Ok(_) => {}
+        Err(error) if error.is_exists() => {}
+        Err(error) => return Err(error.into()),
+    }
+    Ok(())
+}
+
+/// Fence writable run-store opens, including admission and settlement by
+/// already-running binaries. The caller keeps this through install cut-over.
+pub fn try_run_store_open_exclusion(state_root: &Path) -> Result<LockGuard> {
+    let root = Directory::open_anchor(state_root)?;
+    let lock_name = format!("{RUN_DATABASE}.lock");
+    prepare_database_lock(&root, &lock_name)?;
+    match root.try_lock(OsStr::new(&lock_name), LockMode::Exclusive) {
+        Err(FsError::LockTimeout { .. }) => Err(RunError::Contention),
+        result => result.map_err(Into::into),
+    }
+}
+
 /// The run store's format-major base and additive steps.
 pub(crate) const SCHEMA: provenant_sqlite::Schema = include!("schema.rs");
+
+/// A pending install cut-over leaves the previous base readable. The current
+/// run queries also work on that base, which still has the retired columns.
+fn schema_before_cutover(version: i64) -> provenant_sqlite::Schema {
+    let previous = SCHEMA
+        .migrations
+        .iter()
+        .any(|migration| migration.from == version && migration.to == SCHEMA.version);
+    provenant_sqlite::Schema {
+        version: if previous { version } else { SCHEMA.version },
+        migrations: &[],
+        ..SCHEMA
+    }
+}
 
 pub(crate) fn private(directory: &Directory) -> Result<()> {
     let m = directory.metadata()?;

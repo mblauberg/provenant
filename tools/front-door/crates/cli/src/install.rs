@@ -51,6 +51,9 @@ pub struct Upgrade {
     /// Build this checkout instead of downloading the latest release
     #[arg(long, value_parser = clap::builder::PathBufValueParser::new().try_map(crate::grammar::absolute))]
     pub from_source: Option<PathBuf>,
+    /// Download this release tag instead of resolving the latest release
+    #[arg(long, conflicts_with = "from_source", value_parser = release_tag, allow_hyphen_values = true)]
+    pub tag: Option<String>,
     /// Upgrade this host and every registered Fabric peer
     #[arg(skip)]
     pub hosts: String,
@@ -75,6 +78,18 @@ pub struct Upgrade {
     /// Override a smoke template parameter (NAME=VALUE; repeatable)
     #[arg(long = "set", requires = "verify")]
     pub set: Vec<String>,
+}
+
+pub fn release_tag(tag: &str) -> Result<String, &'static str> {
+    if !tag.is_empty()
+        && tag
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+    {
+        Ok(tag.to_owned())
+    } else {
+        Err("expected a release tag containing only letters, digits, dots, underscores or hyphens")
+    }
 }
 
 pub(crate) fn harness_parser() -> impl clap::builder::TypedValueParser<Value = Harness> {

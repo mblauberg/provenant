@@ -84,12 +84,7 @@ impl CommandSink {
     /// Spec: docs/specs/cli.md#warnings-are-typed-values
     fn display_with(&self, warning: Warning, err: &mut dyn Write) {
         let mut delivered = writeln!(err, "warning: {}", warning.message).is_ok();
-        for next in &warning.next {
-            let text = next.display_text();
-            if !text.is_empty() {
-                delivered &= writeln!(err, "  next: {text}").is_ok();
-            }
-        }
+        delivered &= display_warning_steps(&warning.next, err);
         if delivered {
             remember_for_change(&warning);
         }
@@ -123,12 +118,7 @@ impl CommandSink {
             )
             .is_ok()
         };
-        for next in &first.next {
-            let text = next.display_text();
-            if !text.is_empty() {
-                delivered &= writeln!(err, "  next: {text}").is_ok();
-            }
-        }
+        delivered &= display_warning_steps(&first.next, err);
         if delivered {
             remember_for_change(&first);
         }
@@ -187,6 +177,12 @@ impl CommandSink {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         std::mem::take(&mut state.warnings)
     }
+}
+
+fn display_warning_steps(steps: &[NextStep], err: &mut dyn Write) -> bool {
+    provenant_cli::next_steps_text(steps, &CommandPrefix::default())
+        .lines()
+        .all(|line| writeln!(err, "  {line}").is_ok())
 }
 
 impl Sink for CommandSink {

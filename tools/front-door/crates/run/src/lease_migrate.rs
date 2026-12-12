@@ -485,7 +485,8 @@ mod tests {
     }
 
     #[test]
-    fn schema_17_attempt_migrates_and_opens() -> Result<(), Box<dyn std::error::Error>> {
+    fn writable_open_keeps_schema_17_until_the_install_cutover()
+    -> Result<(), Box<dyn std::error::Error>> {
         use std::os::unix::fs::PermissionsExt;
 
         let root = tempfile::tempdir()?;
@@ -514,13 +515,47 @@ mod tests {
         drop(db);
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
 
-        migrate_database(state_root)?;
         let clock = provenant_os::clock::SystemClock::new();
         let cancel = provenant_core::CancelToken::new();
         let call = crate::Request {
             clock: &clock,
             cancel: &cancel,
         };
+        {
+            let store = crate::RunStore::open(&context, &call)?;
+            let row: (String, Vec<u8>) =
+                store
+                    .db
+                    .query_row("SELECT id, record FROM attempts WHERE id='a'", [], |row| {
+                        Ok((row.get(0)?, row.get(1)?))
+                    })?;
+            assert_eq!(row.0, "a");
+            assert_eq!(row.1, b"{}".to_vec());
+            store.write(&call, |db| {
+                db.execute(
+                    "INSERT INTO cursors (project,actor,selection,sequence) VALUES ('p','a','s',0)",
+                    [],
+                )?;
+                Ok(())
+            })?;
+            assert_eq!(provenant_sqlite::stored_version(&store.db)?, 17);
+            let sealed: i64 =
+                store
+                    .db
+                    .query_row("SELECT sealed FROM attempts WHERE id='a'", [], |row| {
+                        row.get(0)
+                    })?;
+            assert_eq!(sealed, 1);
+        }
+
+        {
+            let reader = crate::RunStore::open_read_only(&context, &call)?.ok_or("run store")?;
+            assert_eq!(provenant_sqlite::stored_version(&reader.db)?, 17);
+        }
+
+        // Only the install-owned cut-over removes the obsolete columns and
+        // advances the base after live run-store guardians have drained.
+        migrate_database(state_root)?;
         let store = crate::RunStore::open(&context, &call)?;
         let row: (String, Vec<u8>) =
             store

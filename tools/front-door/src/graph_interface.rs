@@ -1120,6 +1120,7 @@ fn smoke_lifecycle(
         keep: false,
         yes: false,
         from_source: None,
+        tag: None,
         hosts: "all".into(),
         verify: true,
         verify_only: false,

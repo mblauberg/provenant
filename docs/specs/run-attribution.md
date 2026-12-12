@@ -1,7 +1,7 @@
 # Run attribution and correlation
 
 Owner: `crates/run`, `crates/fabric-runtime`
-Anchor: `crates/run/src/pr_contribution.rs`, `crates/run/src/correlation.rs`
+Anchor: `crates/run/src/pr_contribution.rs`, `crates/fabric-runtime/src/chairs.rs`
 
 Paths are relative to `tools/front-door/`.
 

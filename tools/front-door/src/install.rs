@@ -2594,56 +2594,57 @@ impl ChildRunner {
         limit: usize,
         seconds: u64,
     ) -> Result<Vec<u8>, String> {
-        use provenant_os::exec::{ExecOptions, Executor, StreamPolicy, Termination};
+        let result = self.execute_outcome(argv, cwd, input, limit, seconds)?;
+        if command_failed(&result) {
+            return Err(command_failure(&result));
+        }
+        Ok(result.stdout.bytes)
+    }
+
+    fn execute_outcome(
+        &self,
+        argv: &[std::ffi::OsString],
+        cwd: &Path,
+        input: Option<&[u8]>,
+        limit: usize,
+        seconds: u64,
+    ) -> Result<provenant_os::exec::ExecOutcome, String> {
+        use provenant_os::exec::{ExecOptions, Executor, StreamPolicy};
         let mut options = ExecOptions::new(argv, cwd, std::time::Duration::from_secs(seconds));
         options.env = Some(&self.environment);
         options.stdin = input;
         options.stdout = StreamPolicy::Capture { limit };
         options.stderr = StreamPolicy::Capture { limit: 1_048_576 };
         options.stop_on_output_limit = true;
-        let result = self
-            .executor
+        self.executor
             .execute(options)
-            .map_err(|error| error.to_string())?;
-        if result.termination != Termination::Exit(0)
-            || result.timed_out
-            || result.cancelled
-            || result.drain_truncated
-            || result.stdout.truncated
-            || result.stderr.truncated
-            || result.stdout.read_failed
-            || result.stderr.read_failed
-        {
-            return Err(format!(
-                "Command failed ({:?}): {}{}",
-                result.termination,
-                String::from_utf8_lossy(&result.stdout.bytes),
-                String::from_utf8_lossy(&result.stderr.bytes)
-            ));
-        }
-        Ok(result.stdout.bytes)
+            .map_err(|error| error.to_string())
     }
 }
 
-/// What a host report attests to. Drives the status verb in the human view;
-/// a typed signal keeps the renderer from matching on the host's name or prose.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum HostPhase {
-    Upgrade,
-    Verify,
+fn command_failed(result: &provenant_os::exec::ExecOutcome) -> bool {
+    result.termination != provenant_os::exec::Termination::Exit(0)
+        || result.timed_out
+        || result.cancelled
+        || result.drain_truncated
+        || result.stdout.truncated
+        || result.stderr.truncated
+        || result.stdout.read_failed
+        || result.stderr.read_failed
 }
 
-#[derive(Serialize)]
-struct HostUpgrade {
-    host: String,
-    success: bool,
-    output: String,
-    #[serde(skip)]
-    phase: HostPhase,
-    /// Installed app version, reported for the local host.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    app: Option<apps::Status>,
+fn command_failure(result: &provenant_os::exec::ExecOutcome) -> String {
+    format!(
+        "Command failed ({:?}): {}{}",
+        result.termination,
+        String::from_utf8_lossy(&result.stdout.bytes),
+        String::from_utf8_lossy(&result.stderr.bytes)
+    )
 }
+
+#[path = "install/upgrade_host.rs"]
+mod upgrade_host;
+use upgrade_host::{HostPhase, HostUpgrade, UpgradeSelection, run_upgrade_host};
 
 #[path = "install_report.rs"]
 mod report;
@@ -2657,9 +2658,12 @@ use report::{
 /// enter `error.message`, where a large capture could be paged away by the
 /// renderer.
 fn failed_hosts_message(hosts: &[HostUpgrade]) -> String {
-    let failed = hosts.iter().filter(|host| !host.success).count();
+    let failed = hosts
+        .iter()
+        .filter(|host| !host.success && !host.pending)
+        .count();
     let mut message = format!("{failed} host(s) failed:\n");
-    for host in hosts.iter().filter(|host| !host.success) {
+    for host in hosts.iter().filter(|host| !host.success && !host.pending) {
         message.push_str(&format!(
             "{}: {}\n",
             host.host,
@@ -2722,6 +2726,7 @@ fn render_upgrade_hosts(hosts: &[HostUpgrade], full: bool) -> String {
     for host in hosts {
         let status = match (host.success, host.phase) {
             (true, HostPhase::Verify) => "verified".to_owned(),
+            _ if host.pending => format!("pending - {}", first_error_line(&host.output)),
             (true, HostPhase::Upgrade) => "upgraded".to_owned(),
             (false, _) => format!("failed - {}", first_error_line(&host.output)),
         };
@@ -2904,6 +2909,8 @@ pub(super) fn run_upgrade(
         }
         let mut source_archive = None;
         let script;
+        let tag;
+        let selection;
         if let Some(source) = &args.from_source {
             script = std::fs::read(source.join("install.sh")).map_err(|error| error.to_string())?;
             let manifest = source.join("tools/front-door/Cargo.toml");
@@ -2923,6 +2930,7 @@ pub(super) fn run_upgrade(
                     manifest.display()
                 ));
             }
+            selection = UpgradeSelection::Source(source);
             install_args.extend(["--source".into(), source.as_os_str().to_owned()]);
             if !fabric.peers.is_empty() {
                 let files = runner.execute(
@@ -2956,32 +2964,32 @@ pub(super) fn run_upgrade(
                 )?);
             }
         } else {
-            let latest = runner.execute(
-                &[
-                    "curl".into(),
-                    "-fLsS".into(),
-                    "--proto".into(),
-                    "=https".into(),
-                    "https://api.github.com/repos/mblauberg/provenant/releases/latest".into(),
-                ],
-                None,
-                1_048_576,
-                remaining_timeout_seconds(deadline, 30),
-            )?;
-            let release: serde_json::Value =
-                serde_json::from_slice(&latest).map_err(|error| error.to_string())?;
-            let tag = release["tag_name"]
-                .as_str()
-                .filter(|tag| {
-                    !tag.is_empty()
-                        && tag
-                            .bytes()
-                            .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
-                })
-                .ok_or("Latest release has no valid tag")?;
+            tag = if let Some(tag) = &args.tag {
+                tag.clone()
+            } else {
+                let latest = runner.execute(
+                    &[
+                        "curl".into(),
+                        "-fLsS".into(),
+                        "--proto".into(),
+                        "=https".into(),
+                        "https://api.github.com/repos/mblauberg/provenant/releases/latest".into(),
+                    ],
+                    None,
+                    1_048_576,
+                    remaining_timeout_seconds(deadline, 30),
+                )?;
+                let release: serde_json::Value =
+                    serde_json::from_slice(&latest).map_err(|error| error.to_string())?;
+                release["tag_name"]
+                    .as_str()
+                    .and_then(|tag| cli::install::release_tag(tag).ok())
+                    .ok_or("Latest release has no valid tag")?
+            };
+            selection = UpgradeSelection::Release(&tag);
             upgrade_version = Some(tag.trim_start_matches('v').to_owned());
-            install_args.extend(["--tag".into(), tag.into()]);
-            script = remote_upgrade_script(tag).into_bytes();
+            install_args.extend(["--tag".into(), tag.as_str().into()]);
+            script = remote_upgrade_script(&tag).into_bytes();
         }
         let ssh = if fabric.peers.is_empty() {
             None
@@ -3006,22 +3014,6 @@ pub(super) fn run_upgrade(
             "--state-dir".into(),
             targets.roots.state.as_path().as_os_str().to_owned(),
         ]);
-        let report = |host: String, result: Result<Vec<u8>, String>| match result {
-            Ok(bytes) => HostUpgrade {
-                host,
-                success: true,
-                output: String::from_utf8_lossy(&bytes).into_owned(),
-                phase: HostPhase::Upgrade,
-                app: None,
-            },
-            Err(output) => HostUpgrade {
-                host,
-                success: false,
-                output,
-                phase: HostPhase::Upgrade,
-                app: None,
-            },
-        };
         let mut commands: Vec<(String, Vec<std::ffi::OsString>, &[u8])> =
             vec![("local".to_owned(), local, &[])];
         // `--host` selects which registered peers to upgrade; no selection
@@ -3072,9 +3064,9 @@ pub(super) fn run_upgrade(
             ];
             commands.push((name, argv, input));
         }
-        // No host installs until every host's source, target previews and
-        // smoke checks have passed.
+        // Check every reachable host before installing on any host.
         let mut results = Vec::new();
+        let mut pending_hosts = std::collections::BTreeMap::new();
         for (name, argv, input) in &commands {
             let mut preflight = argv.clone();
             if name == "local" {
@@ -3083,31 +3075,40 @@ pub(super) fn run_upgrade(
                 let last = preflight.last_mut().ok_or("missing SSH command")?;
                 last.push(" --preflight-only </dev/null");
             }
-            let host = report(
+            let host = run_upgrade_host(
+                &runner,
                 name.clone(),
-                runner.execute(
-                    &preflight,
-                    Some(*input),
-                    1_048_576,
-                    remaining_timeout_seconds(deadline, 3_600),
-                ),
+                &preflight,
+                Some(*input),
+                remaining_timeout_seconds(deadline, 3_600),
             );
-            if !host.success {
+            if host.pending {
+                warn(selection.unreachable_peer_warning(&host.host, args.yes));
+                pending_hosts.insert(name.clone(), host);
+            } else if !host.success {
+                results.extend(pending_hosts.into_values());
                 results.push(host);
                 return Ok(results);
             }
         }
         for (name, argv, input) in commands {
-            results.push(report(
+            if let Some(host) = pending_hosts.remove(&name) {
+                results.push(host);
+                continue;
+            }
+            let host = run_upgrade_host(
+                &runner,
                 name,
-                runner.execute(
-                    &argv,
-                    Some(input),
-                    1_048_576,
-                    remaining_timeout_seconds(deadline, 3_600),
-                ),
-            ));
-            if !results.last().is_some_and(|host| host.success) {
+                &argv,
+                Some(input),
+                remaining_timeout_seconds(deadline, 3_600),
+            );
+            let failed = !host.success && !host.pending;
+            if host.pending {
+                warn(selection.unreachable_peer_warning(&host.host, args.yes));
+            }
+            results.push(host);
+            if failed {
                 break;
             }
         }
@@ -3125,7 +3126,7 @@ pub(super) fn run_upgrade(
             globals,
         ),
         Ok(mut hosts) => {
-            if args.verify && hosts.iter().all(|host| host.success) {
+            if args.verify && hosts.iter().all(|host| host.success || host.pending) {
                 let verified = runner_for_verify(&targets).and_then(|runner| {
                     verify_installed_smoke(
                         &runner,
@@ -3139,6 +3140,7 @@ pub(super) fn run_upgrade(
                     Ok(output) => hosts.push(HostUpgrade {
                         host: "smoke".into(),
                         success: true,
+                        pending: false,
                         output,
                         phase: HostPhase::Verify,
                         app: None,
@@ -3146,6 +3148,7 @@ pub(super) fn run_upgrade(
                     Err(output) => hosts.push(HostUpgrade {
                         host: "smoke".into(),
                         success: false,
+                        pending: false,
                         output,
                         phase: HostPhase::Verify,
                         app: None,
@@ -3165,7 +3168,7 @@ pub(super) fn run_upgrade(
             if let Some(local) = hosts.iter_mut().find(|host| host.host == "local") {
                 local.app = app_status;
             }
-            let success = hosts.iter().all(|host| host.success);
+            let success = hosts.iter().all(|host| host.success || host.pending);
             let mut human = render_upgrade_hosts(&hosts, globals.full);
             // One release line leads compact output; --full keeps the per-file
             // counts and capability notices that the host detail already has.

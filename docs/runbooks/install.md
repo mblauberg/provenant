@@ -123,18 +123,20 @@ provenant upgrade
 provenant upgrade --from-source /absolute/path/to/provenant
 ```
 
-Upgrade needs a receipt. It upgrades this host and every registered Fabric peer
-one after another over Fabric's SSH settings, and preflights every host before
-installing any. Source upgrades need build tools on every host and a stable
-checkout. Keep the fleet quiescent: a failure on one host leaves hosts on
-different versions, and there is no distributed rollback. Fix the reported cause
-and rerun.
+Upgrade needs a receipt. It preflights the local host and reachable Fabric peers
+before installing on them in sequence. An unreachable peer stays pending while
+the other hosts proceed. When the peer is reachable again, run the retry command
+from its warning. It includes the resolved release tag or the original source
+checkout. Each host upgrades independently, so a partial upgrade can leave
+the fleet on different versions. Source upgrades need build tools on each
+target and a stable checkout.
 
-Lanes need not drain. Install swaps the `provenant` link atomically and keeps
-every release directory a running process still uses, so a live supervisor and its
-provider keep their binary. Two things cross the swap: later re-executions through
+Install waits for active store locks to drain before an incompatible store
+cut-over. Other installs can run alongside live lanes. Install swaps the
+`provenant` link atomically and keeps release directories while a live supervisor
+or provider still uses them. Later re-executions through
 the link (settlement resume, tick, the peer agent) run the new release against the
-live attempt's records, and install restarts the peer and tick agents. When the
+live attempt's records. Install also restarts the peer and tick agents. When the
 candidate's live-attempt record format differs from the installed one, install
 warns on stderr and names every live attempt under the installed state
 root (or warns that it could not inspect them). While a store cut-over is still
@@ -143,11 +145,11 @@ new query. Cut-over ids include their target schema version. The run cut-over
 checks the SQLite schema and renames attempt artifacts from `handoff.*` to
 `declaration.*` before the new release is swapped in; old artifact names are not
 read after the cut-over. A run database at schema 17 migrates to 18; other
-unsupported base versions are refused. Source paths may include symlinked
-ancestors: the candidate resolves the source root before verifying it. Drain
-first, or expect live attempts to settle under the
-new release; drain too when a multi-host upgrade would leave peers on mixed
-versions for long.
+unsupported base versions are refused. The second lock scan follows a configurable
+two-second settle interval, leaving a residual race if a legacy CLI pauses longer
+between opening the store and taking `launcher.lock`. Ordinary opens keep the
+active run-store schema until the cut-over. The candidate resolves symlinked
+source ancestors before verifying the release.
 
 If installation fails after stopping agents, the output names the stopped agents
 and those that may still be running, prints the quoted state directory and asks

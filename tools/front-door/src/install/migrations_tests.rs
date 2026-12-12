@@ -3,8 +3,8 @@
 mod tests {
     use super::{
         AttemptScratchMove, ConfigKnobRewrite, PortConfigSourceSpellings, PortSourceSpellings,
-        ProjectGrantKeys, cutover_pending, held_store_locks, quiesce_seconds, read_receipt, run,
-        run_steps,
+        ProjectGrantKeys, cutover_pending, held_store_locks, quiesce_seconds,
+        quiesce_settle_duration, quiesce_with_settle, read_receipt, run, run_steps,
     };
     use provenant_fabric_runtime::graph::GRAPH_STORE_CUTOVER_ID;
     use provenant_os::fs::{Directory, LockMode};
@@ -847,6 +847,10 @@ leaf_source = "dispatch"
             Some("launch")
         );
         assert_eq!(quiesce_seconds(root.path()), 0);
+        assert_eq!(
+            quiesce_settle_duration(root.path()),
+            std::time::Duration::from_millis(2_000)
+        );
         assert!(
             !root.path().join("migrating-4").exists(),
             "marker removed after a complete pass"
@@ -855,6 +859,24 @@ leaf_source = "dispatch"
         let again = ConfigKnobRewrite.apply(root.path()).expect("apply twice");
         assert!(again.changed.is_empty(), "second pass changes nothing");
         assert!(again.warnings.is_empty(), "{again:?}");
+    }
+
+    #[test]
+    fn quiesce_settle_duration_uses_default_and_owner_override() {
+        let root = tempfile::tempdir().expect("tempdir");
+        assert_eq!(
+            quiesce_settle_duration(root.path()),
+            std::time::Duration::from_millis(2_000)
+        );
+        std::fs::write(
+            root.path().join("config.toml"),
+            "[domains.install]\nquiesce_settle_millis = 23\n",
+        )
+        .expect("write owner setting");
+        assert_eq!(
+            quiesce_settle_duration(root.path()),
+            std::time::Duration::from_millis(23)
+        );
     }
 
     /// Spec: docs/specs/agent-native.md#310-store-migrations
@@ -1019,6 +1041,30 @@ leaf_source = "dispatch"
         assert!(!cutover_pending(path).expect("pending"));
     }
 
+    fn legacy_run_database(path: &Path) {
+        // Match RunStore's private creation mode regardless of the test runner's umask.
+        Directory::open_anchor(path.parent().expect("state root"))
+            .expect("open state root")
+            .create_new(path.file_name().expect("database name"))
+            .expect("create private run database");
+        let db = rusqlite::Connection::open(path).expect("open run database");
+        db.execute_batch(include_str!("../../crates/run/src/schema.sql"))
+            .expect("create current run schema");
+        db.execute_batch(
+            "ALTER TABLE attempts ADD COLUMN sealed INTEGER NOT NULL DEFAULT 0 CHECK(sealed IN (0,1));
+             ALTER TABLE attempts ADD COLUMN repository TEXT;
+             ALTER TABLE attempts ADD COLUMN head TEXT;
+             DROP TRIGGER immutable_terminal_update;
+             CREATE TRIGGER immutable_terminal_update
+              BEFORE UPDATE OF rowid,oid,_rowid_,sequence,id,project,graph,node,attempt,digest,actor,operation,number,continues,refused,revision,terminal,record,sealed,repository,head ON attempts
+              WHEN OLD.terminal=1
+              BEGIN SELECT RAISE(ABORT,'terminal attempt is immutable'); END;
+             PRAGMA user_version=17;",
+        )
+        .expect("prepare schema 17 run database");
+        drop(db);
+    }
+
     /// Spec: docs/specs/agent-native.md#310-store-migrations
     #[test]
     fn not_quiescent_migrates_nothing() {
@@ -1031,6 +1077,8 @@ leaf_source = "dispatch"
         )
         .expect("write config");
         let original = std::fs::read(&config).expect("read original config");
+        let run_database = path.join("run.sqlite3");
+        legacy_run_database(&run_database);
         let queue_lock = crate::fabric::queue_registry::registry_lock_path(path);
         std::fs::create_dir_all(queue_lock.parent().unwrap()).expect("queue dir");
         let directory = Directory::open_anchor(queue_lock.parent().unwrap()).expect("queue anchor");
@@ -1048,6 +1096,131 @@ leaf_source = "dispatch"
         assert!(error.1.contains("UPGRADE_NOT_QUIESCENT"), "{error:?}");
         assert_eq!(std::fs::read(&config).expect("read config"), original);
         assert!(!path.join("migrating-4").exists(), "no marker was written");
+        let db = rusqlite::Connection::open(&run_database).expect("reopen run database");
+        let version: i64 = db
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .expect("read run schema version");
+        let sealed: bool = db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('attempts') WHERE name='sealed')",
+                [],
+                |row| row.get(0),
+            )
+            .expect("read legacy column");
+        assert_eq!(version, 17);
+        assert!(sealed, "a refused cut-over must leave schema 17 intact");
+    }
+
+    /// A legacy launcher that opens after the first scan is caught by the second.
+    #[test]
+    fn legacy_launcher_lock_during_settle_refuses_cutover() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let attempt = root.path().join("attempts/legacy-attempt");
+        std::fs::create_dir_all(&attempt).expect("attempt directory");
+        let mut legacy_guard = None;
+
+        let result = quiesce_with_settle(
+            root.path(),
+            0,
+            std::time::Duration::ZERO,
+            |_| {
+                // This callback is the settle interval in the deterministic
+                // probe: emulate a v2.14.1 CLI taking launcher.lock after scan one.
+                let directory = Directory::open_anchor(&attempt).expect("attempt anchor");
+                legacy_guard = Some(directory
+                    .try_lock(OsStr::new("launcher.lock"), LockMode::Exclusive)
+                    .expect("legacy launcher lock"));
+            },
+        );
+        let error = result
+            .err()
+            .unwrap_or_else(|| MigrationError::new("cut-over unexpectedly succeeded"));
+
+        assert!(error.to_string().contains("UPGRADE_NOT_QUIESCENT"), "{error}");
+        assert!(
+            error.to_string().contains("legacy-attempt launcher.lock"),
+            "{error}"
+        );
+        drop(legacy_guard);
+    }
+
+    #[cfg(feature = "fixture")]
+    #[test]
+    // Spec: docs/specs/state.md#format-changes-migrate-once-at-install
+    fn cutover_fences_old_guardian_opens_and_waits_for_reader_lifetime()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use provenant_core::{ActorId, AttemptId, CancelToken, ProjectId, RootInputs};
+        use provenant_run::{ExecutionContext, Request, RunStore};
+
+        let root = tempfile::tempdir()?;
+        let root_path = root.path().canonicalize()?;
+        let state = root_path.join("state");
+        provenant_os::fixture::private_state_dir(&state)?;
+        let mut inputs = RootInputs::new(root_path.join("home"), root_path.join("repo"));
+        inputs.state_dir = Some(state.clone());
+        let db = state.join("run.sqlite3");
+        legacy_run_database(&db);
+        let context = ExecutionContext {
+            state_root: inputs.resolve(&provenant_os::fs::SystemPathResolver)?.state,
+            project_id: ProjectId::from_bytes([1; 16]),
+            actor_id: ActorId::from_bytes([2; 16]),
+            read_prompts: false,
+        };
+        let clock = provenant_os::clock::SystemClock::new();
+        let cancel = CancelToken::new();
+        let call = Request {
+            clock: &clock,
+            cancel: &cancel,
+        };
+        let open = || {
+            provenant_sqlite::with_busy_timeout(std::time::Duration::ZERO, || {
+                RunStore::open(&context, &call)
+            })
+        };
+        drop(open()?);
+        let reader = AttemptId::from_bytes([3; 16]).to_string();
+        let attempt = state.join("attempts").join(&reader);
+        let evidence = attempt.join(&reader);
+        std::fs::create_dir_all(&evidence)?;
+        let lifetime = Directory::open_anchor(&evidence)?
+            .try_lock(OsStr::new("guardian.lock"), LockMode::Exclusive)?;
+        let error = super::quiesce(&state, 0, std::time::Duration::ZERO).expect_err("reader custody must drain");
+        assert!(error.to_string().contains("guardian.lock"), "{error}");
+        // A reader may need to reopen after dropping custody. The unsuccessful
+        // scan has released the gate so it can do that and finish.
+        drop(open()?);
+        drop(lifetime);
+
+        // Exercise the real cut-over and try the old open lock after the
+        // custody scan, both before the run schema change and during the
+        // attempt-file migration that follows it.
+        let project = state.join("fabric/graphs/01010101010101010101010101010101");
+        std::fs::create_dir_all(&project)?;
+        std::fs::write(project.join("graph-g-old.json"), b"{}")?;
+        let checked = std::rc::Rc::new(std::cell::Cell::new(0));
+        let checked_in_hook = checked.clone();
+        let state_in_hook = state.clone();
+        provenant_os::fixture::on_owner_lock_acquire(move |name| {
+            if name == "graph-g-old.lock" || name == "writer.lock" {
+                let gate = Directory::open_anchor(&state_in_hook)
+                    .expect("state root")
+                    .try_flock_foreign(OsStr::new("run.sqlite3.lock"), LockMode::Exclusive)
+                    .expect("try the old guardian's open lock");
+                assert!(matches!(gate, provenant_os::fs::ForeignLock::Held));
+                checked_in_hook.set(checked_in_hook.get() + 1);
+            }
+        });
+        let (applied, _) = capture(|| run(&state));
+        applied.map_err(|(code, detail)| format!("{code}: {detail}"))?;
+        assert!(
+            checked.get() >= 2,
+            "the cut-over exercised the gate around the schema change"
+        );
+        let db = rusqlite::Connection::open(&db)?;
+        let version: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        assert_eq!(version, provenant_run::RUN_STORE_SCHEMA_VERSION);
+        drop(open()?);
+        Ok(())
     }
 
     #[test]

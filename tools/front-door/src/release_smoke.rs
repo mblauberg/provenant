@@ -93,14 +93,15 @@ impl SystemSmoke {
 }
 
 /// Validate the identity envelope against the shape the CLI spec defines.
-/// Kept separate from the process invocation so a unit test can feed it the
-/// real serialised `CommandResult` and catch envelope drift.
+/// The running binary's version is irrelevant here because this check inspects
+/// the candidate. Its release identity is compared with the manifest by the
+/// caller after the envelope is decoded.
 fn check_version_identity(version: &SmokeEnvelope<SmokeVersion>) -> io::Result<()> {
     if version.schema_version != ENVELOPE_VERSION
         || version.command != "version"
         || version.status != "ok"
         || version.error.is_some()
-        || version.data.package_version != env!("CARGO_PKG_VERSION")
+        || version.data.package_version.is_empty()
         || version.data.record_schema_version != 1
         || version.data.config_schema_version != config::CONFIG_SCHEMA_VERSION
     {
@@ -168,6 +169,10 @@ mod tests {
     }
 
     fn serialised_identity() -> Vec<u8> {
+        serialised_identity_with_version(env!("CARGO_PKG_VERSION"))
+    }
+
+    fn serialised_identity_with_version(package_version: &'static str) -> Vec<u8> {
         let installation = VersionInfo {
             extra: Default::default(),
             source_digest: SourceDigest::from_bytes([0x11; 32]),
@@ -178,7 +183,7 @@ mod tests {
             config_schema_version: config::CONFIG_SCHEMA_VERSION,
         };
         let data = TestBuildIdentity {
-            package_version: env!("CARGO_PKG_VERSION"),
+            package_version,
             installation,
         };
         serde_json::to_vec(&CommandResult::new("version", Outcome::Ok, data))
@@ -197,6 +202,16 @@ mod tests {
 
     #[test]
     // Spec: docs/specs/cli.md#one-bounded-envelope-clipped-with-a-warning
+    fn version_identity_check_accepts_a_candidate_built_for_another_package_version() {
+        let bytes = serialised_identity_with_version("2.15.0");
+        let envelope: SmokeEnvelope<SmokeVersion> =
+            serde_json::from_slice(&bytes).expect("deserialise candidate version envelope");
+        check_version_identity(&envelope)
+            .expect("candidate version must not be compared with the running binary");
+    }
+
+    #[test]
+    // Spec: docs/specs/cli.md#one-bounded-envelope-clipped-with-a-warning
     fn version_identity_check_still_rejects_a_foreign_envelope_version() {
         let bytes = serialised_identity();
         let mut value: serde_json::Value =
@@ -207,6 +222,18 @@ mod tests {
         assert!(
             check_version_identity(&envelope).is_err(),
             "a foreign envelope version must still be rejected"
+        );
+    }
+
+    #[test]
+    fn smoke_error_displays_its_cause() {
+        let error = config::InstallError::Smoke(io::Error::other(
+            "release version identity envelope differs",
+        ));
+        assert!(
+            error
+                .to_string()
+                .contains("release version identity envelope differs")
         );
     }
 }
