@@ -142,8 +142,10 @@ pending, install skips that enumeration because the old store may not support th
 new query. Cut-over ids include their target schema version. The run cut-over
 checks the SQLite schema and renames attempt artifacts from `handoff.*` to
 `declaration.*` before the new release is swapped in; old artifact names are not
-read after the cut-over. A run database with an earlier base schema is refused;
-use a fresh state root for this release. Drain first, or expect live attempts to settle under the
+read after the cut-over. A run database at schema 17 migrates to 18; other
+unsupported base versions are refused. Source paths may include symlinked
+ancestors: the candidate resolves the source root before verifying it. Drain
+first, or expect live attempts to settle under the
 new release; drain too when a multi-host upgrade would leave peers on mixed
 versions for long.
 

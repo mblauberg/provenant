@@ -206,8 +206,7 @@ fn run_template(globals: &Globals, name: &str, inline: Option<&Value>) -> Option
         .load_dir(
             Layer::Project,
             &resolved
-                .roots
-                .checkout()
+                .project
                 .join(provenant_config::repository_files::TEMPLATES),
         )
         .ok()?;

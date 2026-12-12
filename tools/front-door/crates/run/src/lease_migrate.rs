@@ -490,10 +490,15 @@ mod tests {
 
     #[test]
     fn schema_17_attempt_migrates_and_opens() -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+
         let root = tempfile::tempdir()?;
         let context = crate::tests::context(root.path())?;
         let state_root = context.state_root.as_path();
         std::fs::create_dir_all(state_root)?;
+        // `create_dir_all` follows the process umask; the run store requires a
+        // private root even when the test runner uses a permissive umask.
+        std::fs::set_permissions(state_root, std::fs::Permissions::from_mode(0o700))?;
         let path = state_root.join("run.sqlite3");
         let db = rusqlite::Connection::open(&path)?;
         db.execute_batch(crate::db::SCHEMA.sql)?;
@@ -511,6 +516,7 @@ mod tests {
              VALUES ('a','p','g','n',1,'d','actor','op',1,x'7b7d',1,1,x'7b7d',1,'repo','head');",
         )?;
         drop(db);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
 
         migrate_database(state_root)?;
         let clock = provenant_os::clock::SystemClock::new();

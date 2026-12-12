@@ -18,6 +18,14 @@ pub(super) fn delegate_install_to_candidate(
     args: &cli::Install,
     globals: &cli::Globals,
 ) -> Option<u8> {
+    // Fixture releases use a probe wrapper that forwards the command to this
+    // real CLI. The wrapper sets this only after the parent smoke check; the
+    // normal install preflight still verifies the source before publication.
+    #[cfg(feature = "fixture")]
+    if std::env::var_os("PROVENANT_FIXTURE_CANDIDATE_REENTRY").is_some() {
+        return None;
+    }
+
     let candidate = args.source.join("bin/provenant");
     let current = match std::env::current_exe() {
         Ok(current) => current,
@@ -30,13 +38,19 @@ pub(super) fn delegate_install_to_candidate(
         Ok(None) => return None,
         Err(error) => return Some(candidate_handoff_error(globals, error.to_string())),
     };
+    // The release reader resolves its tree from this root; keep it canonical
+    // even when the caller supplied a symlinked temp-directory path.
+    let source = match std::fs::canonicalize(&args.source) {
+        Ok(source) => source,
+        Err(error) => return Some(candidate_handoff_error(globals, error.to_string())),
+    };
 
     let cancel = CancelToken::new();
     let smoke = match SystemSmoke::new(None) {
         Ok(smoke) => smoke,
         Err(error) => return Some(candidate_handoff_error(globals, error.to_string())),
     };
-    if let Err(error) = super::verify_release(args.source.as_path(), &smoke, &cancel) {
+    if let Err(error) = super::verify_release(&source, &smoke, &cancel) {
         return Some(super::install_error("install", &error, globals));
     }
 

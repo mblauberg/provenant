@@ -1059,6 +1059,85 @@ fn a_store_at_nineteen_migrates_to_twenty_and_drops_the_human_inbox() {
 }
 
 #[test]
+fn a_store_at_eighteen_migrates_legacy_event_details_through_twenty() {
+    let f = Fixture::new();
+    let store = f.open();
+    // Version 18 and 19 share the event-table layout. Restore the inbox tables
+    // present in both versions, then seed each legacy event-detail spelling
+    // consumed by migration_18_19.sql.
+    store.db.execute_batch(HUMAN_INBOX_V19).unwrap();
+    for (id, record) in [
+        (
+            "event-terminal-cause",
+            r#"{"detail":{"event":{"change":{"terminal_cause":"done"}}}}"#,
+        ),
+        (
+            "event-refused-cause",
+            r#"{"detail":{"event":{"change":{"cause":"handoff_refused"}}}}"#,
+        ),
+        (
+            "detail-terminal-cause",
+            r#"{"detail":{"detail":{"terminal_cause":"done"}}}"#,
+        ),
+        (
+            "detail-refused-cause",
+            r#"{"detail":{"detail":{"cause":"handoff_refused"}}}"#,
+        ),
+    ] {
+        store
+            .db
+            .execute(
+                "INSERT INTO events(project,dedup,record) VALUES(?1,?2,?3)",
+                params![project().to_string(), id, record.as_bytes()],
+            )
+            .unwrap();
+    }
+    store.db.execute_batch("PRAGMA user_version=18;").unwrap();
+    drop(store);
+
+    let store = f.open();
+    assert_eq!(provenant_sqlite::stored_version(&store.db).unwrap(), 20);
+    for (id, path, expected) in [
+        ("event-terminal-cause", "$.event.change.cause", "done"),
+        (
+            "event-refused-cause",
+            "$.event.change.cause",
+            "launch_handoff_refused",
+        ),
+        ("detail-terminal-cause", "$.detail.cause", "done"),
+        (
+            "detail-refused-cause",
+            "$.detail.cause",
+            "launch_handoff_refused",
+        ),
+    ] {
+        let (value, raw): (Option<String>, Vec<u8>) = store
+            .db
+            .query_row(
+                "SELECT json_extract(json_extract(CAST(record AS TEXT), '$.detail'), ?2),record FROM events WHERE dedup=?1",
+                params![id, path],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            value.as_deref(),
+            Some(expected),
+            "{id}: {}",
+            String::from_utf8_lossy(&raw)
+        );
+    }
+    let removed: i64 = store
+        .db
+        .query_row(
+            "SELECT count(*) FROM sqlite_schema WHERE name LIKE 'human%'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(removed, 0);
+}
+
+#[test]
 fn mail_refuses_a_record_with_another_message_id() {
     let f = Fixture::new();
     let store = f.open();
