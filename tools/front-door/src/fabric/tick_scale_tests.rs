@@ -28,7 +28,7 @@ fn run_cli_tick(
     state: &std::path::Path,
     sample_path: Option<&std::path::Path>,
 ) -> Result<std::process::Output, Box<dyn std::error::Error>> {
-    let mut child = std::process::Command::new(binary)
+    let child = std::process::Command::new(binary)
         .arg("--state-dir")
         .arg(state)
         .args(["tick", "--json"])
