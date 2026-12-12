@@ -11,6 +11,8 @@ use std::collections::VecDeque;
 
 #[path = "reader_artifacts.rs"]
 mod reader_artifacts;
+#[path = "reader_graph_references.rs"]
+mod reader_graph_references;
 #[path = "reader_inventory.rs"]
 mod reader_inventory;
 pub use reader_inventory::{LANE_PAGE_MAX, LanePage, LaneQuery, LaneStreamEntry};

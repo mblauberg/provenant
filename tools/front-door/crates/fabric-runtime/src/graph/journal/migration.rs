@@ -609,6 +609,52 @@ pub fn migrate_store(state_root: &std::path::Path) -> Result<StoreMigration, Jou
     Ok(changed)
 }
 
+/// Exercise candidate checkpoint migrations against stored bytes without
+/// publishing them. Content that the cut-over would report as unverified stays
+/// unverified; store access failures still refuse the candidate.
+pub fn preflight_store(state_root: &std::path::Path) -> Result<(), JournalError> {
+    let graphs = state_root.join("fabric").join("graphs");
+    let projects = match std::fs::read_dir(&graphs) {
+        Ok(projects) => projects,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    for project in projects {
+        let project = project?;
+        if !project.file_type()?.is_dir() {
+            continue;
+        }
+        let directory = Directory::open_anchor(&project.path())?;
+        for name in directory.entries()? {
+            let name = name?;
+            let Some(text) = name.to_str() else {
+                continue;
+            };
+            let Some(id) = text
+                .strip_prefix("graph-")
+                .and_then(|rest| rest.strip_suffix(".json"))
+            else {
+                continue;
+            };
+            match preflight_one(&directory, id) {
+                Ok(()) => {}
+                Err(error) if !store_failure(&error) => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    Ok(())
+}
+
+fn preflight_one(directory: &Directory, id: &str) -> Result<(), JournalError> {
+    let Some(bytes) = read_checkpoint_bytes(directory, id)? else {
+        return Ok(());
+    };
+    let inline = prompt_store::rehydrate(directory, id, &bytes)?;
+    let _ = migrate_checkpoint_bytes(&inline)?;
+    Ok(())
+}
+
 /// Migrate one checkpoint under its journal lock; true when it was rewritten.
 fn migrate_one(directory: &Directory, id: &str) -> Result<bool, JournalError> {
     let lock_name = format!("graph-{id}.lock");

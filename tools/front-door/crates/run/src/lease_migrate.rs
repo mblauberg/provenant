@@ -129,6 +129,126 @@ pub fn migrate_database(state_root: &Path) -> Result<(), MigrationError> {
         .map_err(|error| MigrationError::new(error.to_string()))
 }
 
+/// Check that this build can migrate the installed run database without
+/// changing it. The online backup includes committed WAL frames; the candidate
+/// schema is then applied to the private in-memory copy.
+pub fn preflight_database(state_root: &Path) -> Result<(), MigrationError> {
+    use rusqlite::backup::{Backup, StepResult};
+
+    let path = state_root.join("run.sqlite3");
+    match std::fs::symlink_metadata(&path) {
+        Ok(metadata) if metadata.file_type().is_file() => {}
+        Ok(_) => return Err(MigrationError::new("run database is not a regular file")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    }
+
+    let source = provenant_sqlite::open_connection(&path, true)
+        .map_err(|error| MigrationError::new(error.to_string()))?;
+    let version = provenant_sqlite::stored_version(&source)
+        .map_err(|error| MigrationError::new(error.to_string()))?;
+    if version == crate::db::SCHEMA.version {
+        return provenant_sqlite::check_version(&source, crate::db::SCHEMA)
+            .map_err(|error| MigrationError::new(error.to_string()));
+    }
+    provenant_sqlite::check_format(&source, crate::db::SCHEMA)
+        .map_err(|error| MigrationError::new(error.to_string()))?;
+
+    let mut candidate = rusqlite::Connection::open_in_memory()
+        .map_err(|error| MigrationError::new(error.to_string()))?;
+    {
+        let backup = Backup::new(&source, &mut candidate)
+            .map_err(|error| MigrationError::new(error.to_string()))?;
+        loop {
+            match backup
+                .step(128)
+                .map_err(|error| MigrationError::new(error.to_string()))?
+            {
+                StepResult::Done => break,
+                StepResult::More => {}
+                StepResult::Busy | StepResult::Locked => {
+                    return Err(MigrationError::new(
+                        "run database changed during install preflight; retry the install",
+                    ));
+                }
+                _ => {
+                    return Err(MigrationError::new(
+                        "SQLite backup returned an unknown state",
+                    ));
+                }
+            }
+        }
+    }
+    provenant_sqlite::ensure_schema(&candidate, crate::db::SCHEMA)
+        .map_err(|error| MigrationError::new(error.to_string()))
+}
+
+/// Check the file transforms in the run-store cut-over without renaming or
+/// deleting evidence. The actual cut-over repeats these checks under its locks.
+pub fn preflight_store(state_root: &Path) -> Result<(), MigrationError> {
+    let attempts = state_root.join("attempts");
+    let entries = match std::fs::read_dir(&attempts) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    for entry in entries {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if AttemptId::parse(&name).is_err() {
+            continue;
+        }
+        let directory = Directory::open_anchor(&entry.path())
+            .map_err(|error| MigrationError::new(error.to_string()))?;
+        for (from, to) in RENAMED_ATTEMPT_FILES {
+            let source = match directory.metadata_at(OsStr::new(from), false) {
+                Ok(_) => true,
+                Err(error) if error.is_not_found() => false,
+                Err(error) => return Err(MigrationError::new(error.to_string())),
+            };
+            if source {
+                match directory.metadata_at(OsStr::new(to), false) {
+                    Ok(_) => {
+                        return Err(MigrationError::new(format!(
+                            "{}: both {from} and {to} exist; the attempt artifact rename cannot proceed",
+                            entry.path().display()
+                        )));
+                    }
+                    Err(error) if error.is_not_found() => {}
+                    Err(error) => return Err(MigrationError::new(error.to_string())),
+                }
+            }
+        }
+        let Some(raw) =
+            crate::artifacts::read_sealed(&directory, "writer-owned.json", crate::RECORD_LIMIT)
+                .map_err(|error| MigrationError::new(error.to_string()))?
+        else {
+            continue;
+        };
+        let ownership: LegacyWriterOwnership =
+            crate::db::decode(&raw).map_err(|error| MigrationError::new(error.to_string()))?;
+        if ownership.schema_version != WRITER_OWNERSHIP_VERSION {
+            continue;
+        }
+        if migrate(WRITER_OWNERSHIP_VERSION, LEASE_STORE_VERSION, &ownership)?.is_some() {
+            let slot = slot_for_request(state_root, &directory).ok_or_else(|| {
+                MigrationError::new(format!(
+                    "{}: no sealed writer slot for migrated lease",
+                    entry.path().display()
+                ))
+            })?;
+            Directory::open_anchor(&slot)
+                .map_err(|error| MigrationError::new(format!("{}: {error}", slot.display())))?;
+        }
+    }
+    Ok(())
+}
+
 /// One cut-over for the run store. Every attempt's sealed ownership record is
 /// rewritten under that attempt's writer lock. A `migrating-<to>` marker makes
 /// an interrupted pass resumable, and records already converted are skipped.
@@ -234,13 +354,13 @@ mod tests {
     use provenant_core::{HostId, WallTime};
 
     #[test]
-    fn old_run_schema_is_refused_without_rewriting_it() {
+    fn unsupported_run_schema_is_refused_without_rewriting_it() {
         let root = tempfile::tempdir().unwrap();
         let canonical_root = std::fs::canonicalize(root.path()).unwrap();
         let path = canonical_root.join("run.sqlite3");
         std::fs::File::create(&path).unwrap();
         let db = provenant_sqlite::open_connection(&path, false).unwrap();
-        db.execute_batch("CREATE TABLE evidence (value TEXT); INSERT INTO evidence VALUES ('kept'); PRAGMA user_version=17;").unwrap();
+        db.execute_batch("CREATE TABLE evidence (value TEXT); INSERT INTO evidence VALUES ('kept'); PRAGMA user_version=16;").unwrap();
         drop(db);
 
         assert!(migrate_database(&canonical_root).is_err());
@@ -251,8 +371,108 @@ mod tests {
         let evidence: String = db
             .query_row("SELECT value FROM evidence", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 17);
+        assert_eq!(version, 16);
         assert_eq!(evidence, "kept");
+    }
+
+    #[test]
+    fn schema_17_attempt_migrates_and_opens() -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        let context = crate::tests::context(root.path())?;
+        let state_root = context.state_root.as_path();
+        std::fs::create_dir_all(state_root)?;
+        let path = state_root.join("run.sqlite3");
+        let db = rusqlite::Connection::open(&path)?;
+        db.execute_batch(crate::db::SCHEMA.sql)?;
+        db.execute_batch(
+            "ALTER TABLE attempts ADD COLUMN sealed INTEGER NOT NULL DEFAULT 0 CHECK(sealed IN (0,1));
+             ALTER TABLE attempts ADD COLUMN repository TEXT;
+             ALTER TABLE attempts ADD COLUMN head TEXT;
+             DROP TRIGGER immutable_terminal_update;
+             CREATE TRIGGER immutable_terminal_update
+              BEFORE UPDATE OF rowid,oid,_rowid_,sequence,id,project,graph,node,attempt,digest,actor,operation,number,continues,refused,revision,terminal,record,sealed,repository,head ON attempts
+              WHEN OLD.terminal=1
+              BEGIN SELECT RAISE(ABORT,'terminal attempt is immutable'); END;
+             PRAGMA user_version=17;
+             INSERT INTO attempts (id,project,graph,node,attempt,digest,actor,operation,number,operation_record,revision,terminal,record,sealed,repository,head)
+             VALUES ('a','p','g','n',1,'d','actor','op',1,x'7b7d',1,1,x'7b7d',1,'repo','head');",
+        )?;
+        drop(db);
+
+        migrate_database(state_root)?;
+        let clock = provenant_os::clock::SystemClock::new();
+        let cancel = provenant_core::CancelToken::new();
+        let call = crate::Request {
+            clock: &clock,
+            cancel: &cancel,
+        };
+        let store = crate::RunStore::open(&context, &call)?;
+        let row: (String, Vec<u8>) =
+            store
+                .db
+                .query_row("SELECT id, record FROM attempts WHERE id='a'", [], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })?;
+        assert_eq!(row.0, "a");
+        assert_eq!(row.1, b"{}".to_vec());
+        let version = provenant_sqlite::stored_version(&store.db)?;
+        assert_eq!(version, 18);
+        for column in ["sealed", "repository", "head"] {
+            let exists: bool = store.db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('attempts') WHERE name=?1)",
+                [column],
+                |row| row.get(0),
+            )?;
+            assert!(!exists, "obsolete column remains: {column}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn preflight_migrates_a_copy_and_keeps_the_source_at_17()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        let state_root = std::fs::canonicalize(root.path())?;
+        let path = state_root.join("run.sqlite3");
+        let db = rusqlite::Connection::open(&path)?;
+        db.execute_batch(crate::db::SCHEMA.sql)?;
+        db.execute_batch(
+            "ALTER TABLE attempts ADD COLUMN sealed INTEGER NOT NULL DEFAULT 0 CHECK(sealed IN (0,1));
+             ALTER TABLE attempts ADD COLUMN repository TEXT;
+             ALTER TABLE attempts ADD COLUMN head TEXT;
+             DROP TRIGGER immutable_terminal_update;
+             CREATE TRIGGER immutable_terminal_update
+              BEFORE UPDATE OF rowid,oid,_rowid_,sequence,id,project,graph,node,attempt,digest,actor,operation,number,continues,refused,revision,terminal,record,sealed,repository,head ON attempts
+              WHEN OLD.terminal=1
+              BEGIN SELECT RAISE(ABORT,'terminal attempt is immutable'); END;
+             PRAGMA user_version=17;",
+        )?;
+        drop(db);
+
+        preflight_database(&state_root)?;
+        let db = provenant_sqlite::open_connection(&path, true)?;
+        assert_eq!(provenant_sqlite::stored_version(&db)?, 17);
+        Ok(())
+    }
+
+    #[test]
+    fn preflight_refuses_artifact_rename_collision_without_changing_files()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        let state_root = std::fs::canonicalize(root.path())?;
+        let attempt = state_root
+            .join("attempts")
+            .join(AttemptId::from_bytes([12; 16]).to_string());
+        std::fs::create_dir_all(&attempt)?;
+        let old = attempt.join("handoff.json");
+        let new = attempt.join("declaration.json");
+        std::fs::write(&old, b"old")?;
+        std::fs::write(&new, b"new")?;
+
+        assert!(preflight_store(&state_root).is_err());
+        assert_eq!(std::fs::read(old)?, b"old");
+        assert_eq!(std::fs::read(new)?, b"new");
+        Ok(())
     }
 
     fn owner(holder: Option<AttemptId>) -> WorktreeOwner {

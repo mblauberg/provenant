@@ -570,6 +570,7 @@ dependencies = [
  "provenant-records",
  "provenant-redact",
  "provenant-routing",
+ "provenant-run",
  "provenant-test-support",
  "rusqlite",
  "serde",

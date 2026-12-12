@@ -552,6 +552,15 @@ fn overview_uses_published_summary_without_validating_detail() -> Result {
     std::fs::write(path, serde_json::to_vec(&record)?)?;
     let overview = envelope(&rig.command(&["status", "--json"])?)?;
     assert_eq!(overview["data"]["omitted"]["succeeded"], 1, "{overview}");
+    let listing = envelope(&rig.command(&["status", "--all", "--json"])?)?;
+    assert!(
+        listing["data"]["graphs"]
+            .as_array()
+            .is_some_and(|graphs| graphs
+                .iter()
+                .any(|graph| graph["name"] == "summary-corrupt" && graph["state"] == "unreadable")),
+        "{listing}"
+    );
     let detail = envelope(&rig.command(&["status", "summary-corrupt", "--json"])?)?;
     assert_eq!(detail["data"]["rows"][0]["state"], "unreadable", "{detail}");
     assert!(
@@ -566,7 +575,7 @@ fn overview_uses_published_summary_without_validating_detail() -> Result {
 }
 
 #[test]
-fn active_overview_does_not_read_missing_prompt_blob() -> Result {
+fn active_listing_reports_missing_prompt_blob() -> Result {
     let rig = TestRig::new()?;
     seed_graph(&rig, "missing-blob")?;
     let (state, project) = graph_identity(&rig)?;
@@ -583,12 +592,7 @@ fn active_overview_does_not_read_missing_prompt_blob() -> Result {
         .ok_or("stored text reference")?;
     std::fs::remove_file(directory.join(format!("graph-missing-blob.prompt-{digest}")))?;
     let overview = envelope(&rig.command(&["status", "--json"])?)?;
-    assert!(
-        overview["data"]["graphs"]
-            .as_array()
-            .is_some_and(|graphs| graphs.iter().any(|graph| graph["name"] == "missing-blob")),
-        "{overview}"
-    );
+    assert_eq!(overview["data"]["omitted"]["unreadable"], 1, "{overview}");
     assert!(
         provenant_fabric_runtime::graph::FileJournal::read_status_checkpoint(
             &state,
@@ -601,7 +605,7 @@ fn active_overview_does_not_read_missing_prompt_blob() -> Result {
 }
 
 #[test]
-fn active_overview_keeps_summary_when_detail_cannot_decode() -> Result {
+fn active_listing_reports_detail_that_cannot_decode() -> Result {
     let rig = TestRig::new()?;
     seed_graph(&rig, "damaged-active")?;
     let (state, project) = graph_identity(&rig)?;
@@ -614,14 +618,7 @@ fn active_overview_keeps_summary_when_detail_cannot_decode() -> Result {
     record["checkpoint"]["nodes"] = json!("invalid");
     std::fs::write(path, serde_json::to_vec(&record)?)?;
     let overview = envelope(&rig.command(&["status", "--json"])?)?;
-    assert!(
-        overview["data"]["graphs"]
-            .as_array()
-            .is_some_and(|graphs| graphs
-                .iter()
-                .any(|graph| graph["name"] == "damaged-active" && graph["state"] == "pending")),
-        "{overview}"
-    );
+    assert_eq!(overview["data"]["omitted"]["unreadable"], 1, "{overview}");
     assert!(
         provenant_fabric_runtime::graph::FileJournal::read_status_checkpoint(
             &state,
@@ -634,7 +631,7 @@ fn active_overview_keeps_summary_when_detail_cannot_decode() -> Result {
 }
 
 #[test]
-fn overview_keeps_cancelled_graph_with_possible_live_attempt_when_detail_is_damaged() -> Result {
+fn overview_reports_damaged_cancelled_graph_with_possible_live_attempt() -> Result {
     let rig = TestRig::new()?;
     seed_graph(&rig, "cancelled-uncertain")?;
     let (state, project) = graph_identity(&rig)?;
@@ -650,28 +647,32 @@ fn overview_keeps_cancelled_graph_with_possible_live_attempt_when_detail_is_dama
     record["checkpoint"]["nodes"] = json!("invalid");
     std::fs::write(path, serde_json::to_vec(&record)?)?;
     let overview = envelope(&rig.command(&["status", "--json"])?)?;
-    assert!(
-        overview["data"]["graphs"]
-            .as_array()
-            .is_some_and(|graphs| graphs.iter().any(|graph| graph["name"]
-                == "cancelled-uncertain"
-                && graph["state"] == "cancelled")),
-        "{overview}"
-    );
+    assert_eq!(overview["data"]["omitted"]["unreadable"], 1, "{overview}");
     assert_eq!(overview["data"]["live_lanes"], 0, "{overview}");
     let human = fixture_cli(&rig, &["status"])?;
     assert!(human.status.success(), "{human:?}");
     assert!(
-        String::from_utf8_lossy(&human.stdout).contains("cancelled-uncertain"),
+        String::from_utf8_lossy(&human.stdout).contains("unreadable"),
         "{human:?}"
     );
     Ok(())
 }
 
 #[test]
-fn overview_counts_old_checkpoint_without_loading_it() -> Result {
+fn overview_counts_unindexed_history_and_keeps_active_work() -> Result {
     let rig = TestRig::new()?;
     seed_graph(&rig, "old-checkpoint")?;
+    seed_graph(&rig, "old-active")?;
+    set_node_states(
+        &rig,
+        "old-checkpoint",
+        &[
+            ("fast", "succeeded"),
+            ("slow", "succeeded"),
+            ("blocked", "succeeded"),
+            ("skipped", "succeeded"),
+        ],
+    )?;
     let (state, project) = graph_identity(&rig)?;
     let path = state
         .as_path()
@@ -684,8 +685,27 @@ fn overview_counts_old_checkpoint_without_loading_it() -> Result {
         .ok_or("checkpoint object")?
         .remove("!status");
     std::fs::write(path, serde_json::to_vec(&record)?)?;
+    let active_path = state
+        .as_path()
+        .join("fabric/graphs")
+        .join(project.to_string())
+        .join("graph-old-active.json");
+    let mut active: serde_json::Value = serde_json::from_slice(&std::fs::read(&active_path)?)?;
+    active
+        .as_object_mut()
+        .ok_or("checkpoint object")?
+        .remove("!status");
+    std::fs::write(active_path, serde_json::to_vec(&active)?)?;
     let overview = envelope(&rig.command(&["status", "--json"])?)?;
-    assert_eq!(overview["data"]["omitted"]["unindexed"], 1, "{overview}");
+    assert_eq!(overview["data"]["omitted"]["unindexed"], 2, "{overview}");
+    assert!(
+        overview["data"]["graphs"]
+            .as_array()
+            .is_some_and(|graphs| graphs
+                .iter()
+                .any(|graph| graph["name"] == "old-active" && graph["state"] == "pending")),
+        "{overview}"
+    );
     assert!(
         provenant_fabric_runtime::graph::FileJournal::read_status_checkpoint(
             &state,

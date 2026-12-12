@@ -1,7 +1,11 @@
 provenant_sqlite::Schema {
     sql: include_str!("schema.sql"),
     version: 18,
-    migrations: &[],
+    migrations: &[provenant_sqlite::Migration {
+        from: 17,
+        to: 18,
+        sql: include_str!("migration_17_18.sql"),
+    }],
     steps: &[
         provenant_sqlite::Step {
             minor: 3,

@@ -246,11 +246,11 @@ fn host_git_with_tail(
         None
     };
 
+    // Keep Git hooks enabled: some host operations push or update refs, and
+    // the selected PROVENANT_GIT wrapper enforces that hooks remain in force.
     let argv: Vec<OsString> = std::iter::once(git.as_os_str().to_owned())
             .chain(
                 [
-                    "-c",
-                    "core.hooksPath=/dev/null",
                     "-c",
                     "core.fsmonitor=false",
                     "-c",
@@ -1131,6 +1131,56 @@ pub(crate) fn stale_graphs(
 mod tests {
     #[allow(unused_imports)] // The worktree driver includes this module without libtest.
     use super::*;
+
+    #[allow(
+        clippy::unwrap_used,
+        reason = "the single-threaded test recorder is uncontended"
+    )]
+    #[test]
+    fn host_git_invocations_leave_hooks_enabled() -> Result<(), Box<dyn std::error::Error>> {
+        struct RecordingExecutor(std::sync::Mutex<Vec<OsString>>);
+
+        impl Executor for RecordingExecutor {
+            fn execute(
+                &self,
+                options: ExecOptions<'_>,
+            ) -> Result<ExecOutcome, provenant_os::exec::ExecError> {
+                self.0
+                    .lock()
+                    .map_err(|_| provenant_os::exec::ExecError::Io {
+                        operation: "record host Git argv",
+                        source: std::io::Error::other("recorder mutex poisoned"),
+                    })?
+                    .extend(options.argv.iter().cloned());
+                Ok(ExecOutcome {
+                    termination: Termination::Exit(0),
+                    stdout: Default::default(),
+                    stderr: Default::default(),
+                    timed_out: false,
+                    drain_truncated: false,
+                    overflow_stopped: false,
+                    cancelled: false,
+                    elapsed_micros: 0,
+                })
+            }
+        }
+
+        let temp = tempfile::tempdir()?;
+        let executor = RecordingExecutor(Default::default());
+        host_git_with_stderr(
+            temp.path(),
+            &executor,
+            &["remote", "get-url", "--push", "--all", "bound"],
+            Duration::from_secs(5),
+            false,
+        )?;
+        let argv = executor
+            .0
+            .into_inner()
+            .map_err(|_| std::io::Error::other("recorder mutex poisoned"))?;
+        assert!(!argv.iter().any(|arg| arg == "core.hooksPath=/dev/null"));
+        Ok(())
+    }
 
     #[test]
     fn fetched_default_is_resolved_by_repo_facts() -> Result<(), Box<dyn std::error::Error>> {

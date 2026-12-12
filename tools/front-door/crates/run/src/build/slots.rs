@@ -975,28 +975,10 @@ fn clear_git(command: &mut Command) {
 fn checkout_commit(repo: &Path, commit: &str) -> bool {
     // A stale stat cache makes `checkout --force` rewrite files whose content
     // is unchanged, which would rebuild units that did not change. Refresh it
-    // first so only genuinely different files get a new mtime. A failure here
-    // only means there is real local work to discard, which checkout does.
-    git_status(
-        repo,
-        &[
-            "-c",
-            "core.hooksPath=/dev/null",
-            "update-index",
-            "--refresh",
-        ],
-    );
-    git_status(
-        repo,
-        &[
-            "-c",
-            "core.hooksPath=/dev/null",
-            "checkout",
-            "--force",
-            "--detach",
-            commit,
-        ],
-    )
+    // first so only genuinely different files get a new mtime. Keep Git's
+    // configured hooks enabled for both operations.
+    git_status(repo, &["update-index", "--refresh"]);
+    git_status(repo, &["checkout", "--force", "--detach", commit])
 }
 
 fn git_config_status(repo: &Path, setting: StoreSetting, value: &str) -> bool {

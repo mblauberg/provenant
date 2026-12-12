@@ -6,7 +6,7 @@ mod observations;
 mod status_summary;
 #[cfg(test)]
 pub(super) use migration::migrate_checkpoint_bytes;
-pub use migration::{GRAPH_STORE_CUTOVER_ID, migrate, migrate_store};
+pub use migration::{GRAPH_STORE_CUTOVER_ID, migrate, migrate_store, preflight_store};
 pub use status_summary::StatusSummary;
 mod guidance;
 pub use guidance::{
@@ -218,6 +218,62 @@ pub struct GraphCollectionReport {
     pub removed: usize,
     pub interrupted_at: Option<std::path::PathBuf>,
     pub continuation: Option<String>,
+}
+
+struct GraphAttemptReferences<'a> {
+    store: Option<provenant_run::RunStore>,
+    request: provenant_run::Request<'a>,
+}
+
+impl<'a> GraphAttemptReferences<'a> {
+    fn open(
+        root: &StateRoot,
+        project: ProjectId,
+        cancel: &'a provenant_core::CancelToken,
+        clock: &'a dyn Clock,
+    ) -> Result<Self, JournalError> {
+        let request = provenant_run::Request { clock, cancel };
+        let context = provenant_run::ExecutionContext {
+            state_root: root.clone(),
+            project_id: project,
+            actor_id: provenant_core::ActorId::from_bytes([0; 16]),
+            read_prompts: false,
+        };
+        let store = provenant_run::RunStore::open_disk_read_only(&context, &request)
+            .map_err(run_reference_error)?;
+        Ok(Self { store, request })
+    }
+
+    fn has_live_or_unresolved_attempt(&self, graph: &str) -> Result<bool, JournalError> {
+        self.store.as_ref().map_or(Ok(false), |store| {
+            store
+                .graph_has_live_or_unresolved_attempt(graph, &self.request)
+                .map_err(run_reference_error)
+        })
+    }
+}
+
+fn run_reference_error(error: impl std::fmt::Display) -> JournalError {
+    JournalError::Io(std::io::Error::other(format!(
+        "run-store graph reference proof unavailable: {error}"
+    )))
+}
+
+/// Peer graphs remain referenced by an origin on another host. The retained
+/// origin binding identifies that relationship, but does not prove that the
+/// origin has released it. The peer protocol has no durable release receipt,
+/// so preserve identified peer graphs until that proof exists. The `peer-`
+/// graph-name prefix used for peer graphs survives an interrupted cleanup
+/// that removed the sidecar first.
+fn peer_origin_unreleased(directory: &Directory, graph_id: &str) -> Result<bool, JournalError> {
+    if graph_id.starts_with("peer-") {
+        return Ok(true);
+    }
+    match directory.open_read(OsStr::new(&format!("peer-origin-{graph_id}.json"))) {
+        Ok(_) => Ok(true),
+        Err(error) if error.is_not_found() => Ok(false),
+        Err(error) => Err(error.into()),
+    }
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -867,6 +923,7 @@ impl FileJournal {
             Err(error) if error.is_not_found() => return Ok(report),
             Err(error) => return Err(error.into()),
         };
+        let references = GraphAttemptReferences::open(root, project, &control.cancel, clock)?;
         let cursor = GraphCollectionCursor::parse(control.detail);
         if cursor.as_ref().is_some_and(|cursor| {
             matches!(
@@ -879,7 +936,13 @@ impl FileJournal {
                     | "pending-prompts"
             )
         }) {
-            return Self::collect_unreferenced_artifacts(root, project, control, clock);
+            return Self::collect_unreferenced_artifacts(
+                root,
+                project,
+                &references,
+                control,
+                clock,
+            );
         }
         if let Some(cursor) = cursor
             .as_ref()
@@ -896,6 +959,7 @@ impl FileJournal {
                 &directory,
                 id,
                 &candidate,
+                &references,
                 control,
                 clock,
                 cursor
@@ -974,8 +1038,14 @@ impl FileJournal {
                         Err(error) => return Err(JournalError::from(error).for_graph(id)),
                     };
                     if metadata.modified_ns < before_ns {
-                        let removed =
-                            Self::collect_unreadable(&directory, id, before_ns, control, clock)?;
+                        let removed = Self::collect_unreadable(
+                            &directory,
+                            id,
+                            before_ns,
+                            &references,
+                            control,
+                            clock,
+                        )?;
                         report.removed = report.removed.saturating_add(usize::from(removed));
                     }
                     continue;
@@ -985,6 +1055,12 @@ impl FileJournal {
             let Some(stored) = load_checkpoint(&journal.directory, id)? else {
                 continue;
             };
+            if stored.execution.document.peer_origin_work_key.is_some()
+                || peer_origin_unreleased(&journal.directory, id)?
+                || references.has_live_or_unresolved_attempt(id)?
+            {
+                continue;
+            }
             let checkpoint = &stored.checkpoint;
             if checkpoint.pause.is_some()
                 || stored_pending(&stored)
@@ -1132,7 +1208,13 @@ impl FileJournal {
             cancel: control.cancel.clone(),
             keep_going: control.keep_going,
         };
-        let orphan = Self::collect_unreferenced_artifacts(root, project, &orphan_control, clock)?;
+        let orphan = Self::collect_unreferenced_artifacts(
+            root,
+            project,
+            &references,
+            &orphan_control,
+            clock,
+        )?;
         report.removed = report.removed.saturating_add(orphan.removed);
         if let Some(path) = orphan.interrupted_at {
             report.interrupted_at = Some(path);
@@ -1143,8 +1225,13 @@ impl FileJournal {
             .as_ref()
             .filter(|cursor| cursor.phase == "retired")
             .map(|cursor| (cursor.cookie, cursor.directory));
-        let retired =
-            Self::collect_retired_archives(&directory, before_ns, control, retired_resume)?;
+        let retired = Self::collect_retired_archives(
+            &directory,
+            before_ns,
+            &references,
+            control,
+            retired_resume,
+        )?;
         report.removed = report.removed.saturating_add(retired.removed);
         if let Some(path) = retired.interrupted_at {
             interrupt_graph_collection(
@@ -1166,6 +1253,7 @@ impl FileJournal {
         directory: &Directory,
         graph_id: &str,
         before_ns: i128,
+        references: &GraphAttemptReferences<'_>,
         control: &provenant_core::SweepControl<'_>,
         clock: &dyn Clock,
     ) -> Result<bool, JournalError> {
@@ -1195,6 +1283,11 @@ impl FileJournal {
             Err(error) if error.is_unreadable() => {}
             _ => return Ok(false),
         }
+        if peer_origin_unreleased(directory, graph_id)?
+            || references.has_live_or_unresolved_attempt(graph_id)?
+        {
+            return Ok(false);
+        }
         directory.unlink(&name)?;
         directory
             .sync()
@@ -1209,6 +1302,7 @@ impl FileJournal {
     fn collect_retired_archives(
         directory: &Directory,
         before_ns: i128,
+        references: &GraphAttemptReferences<'_>,
         control: &provenant_core::SweepControl<'_>,
         resume: Option<(provenant_os::fs::DirectoryPosition, GraphDirectoryStamp)>,
     ) -> Result<RetiredCollection, JournalError> {
@@ -1250,6 +1344,9 @@ impl FileJournal {
                 Err(error) if error.is_not_found() => continue,
                 Err(error) => return Err(error.into()),
             };
+            if retired_archive_has_live_references(&child, references)? {
+                continue;
+            }
             let complete = remove_tree(&child, control)?;
             drop(child);
             if !complete {
@@ -1276,6 +1373,7 @@ impl FileJournal {
     fn collect_unreferenced_artifacts(
         root: &StateRoot,
         project: ProjectId,
+        references: &GraphAttemptReferences<'_>,
         control: &provenant_core::SweepControl<'_>,
         clock: &dyn Clock,
     ) -> Result<GraphCollectionReport, JournalError> {
@@ -1318,6 +1416,7 @@ impl FileJournal {
                 &directory,
                 id,
                 &outer_path,
+                references,
                 control,
                 clock,
                 prompt_resume,
@@ -1390,7 +1489,7 @@ impl FileJournal {
                     continue;
                 }
                 let cleaned = Self::collect_unreferenced_id(
-                    root, project, &directory, id, &path, control, clock, None,
+                    root, project, &directory, id, &path, references, control, clock, None,
                 )?;
                 report.removed = report
                     .removed
@@ -1466,7 +1565,7 @@ impl FileJournal {
                 continue;
             };
             let cleaned = Self::collect_unreferenced_id(
-                root, project, &directory, id, &path, control, clock, None,
+                root, project, &directory, id, &path, references, control, clock, None,
             )?;
             report.removed = report
                 .removed
@@ -1499,6 +1598,7 @@ impl FileJournal {
         directory: &Directory,
         id: &str,
         candidate: &std::path::Path,
+        references: &GraphAttemptReferences<'_>,
         control: &provenant_core::SweepControl<'_>,
         clock: &dyn Clock,
         prompt_resume: Option<provenant_os::fs::DirectoryPosition>,
@@ -1528,6 +1628,11 @@ impl FileJournal {
             Err(error) if error.is_lock_timeout() || error.is_unreadable() => return Ok(result),
             Err(error) => return Err(error),
         };
+        if peer_origin_unreleased(&journal.directory, id)?
+            || references.has_live_or_unresolved_attempt(id)?
+        {
+            return Ok(result);
+        }
         match journal.directory.open_read(&journal.checkpoint_name()) {
             Ok(_) => return Ok(result),
             Err(error) if error.is_not_found() => {}
@@ -2112,6 +2217,64 @@ fn orphan_artifact_id(entry: &OsStr) -> Option<&str> {
             })
         })?;
     valid_identifier(id).then_some(id)
+}
+
+fn retired_archive_has_live_references(
+    directory: &Directory,
+    references: &GraphAttemptReferences<'_>,
+) -> Result<bool, JournalError> {
+    for entry in directory.entries()? {
+        let entry = entry?;
+        let metadata = match directory.metadata_at(&entry, false) {
+            Ok(metadata) => metadata,
+            Err(error) if error.is_not_found() => continue,
+            Err(error) => return Err(error.into()),
+        };
+        if metadata.kind == provenant_os::fs::FileKind::Directory {
+            let child = directory.open_verified_directory(&entry)?;
+            if retired_archive_has_live_references(&child, references)? {
+                return Ok(true);
+            }
+            continue;
+        }
+        let graph_id = retired_archive_graph_id(&entry);
+        let Some(graph_id) = graph_id else {
+            // An unknown archived file has no graph identity to prove safe.
+            return Ok(true);
+        };
+        if peer_origin_unreleased(directory, graph_id)?
+            || references.has_live_or_unresolved_attempt(graph_id)?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn retired_archive_graph_id(entry: &OsStr) -> Option<&str> {
+    let text = entry.to_str()?;
+    if let Some(graph_id) = text
+        .strip_prefix("graph-")
+        .and_then(|name| name.strip_suffix(".json"))
+    {
+        return valid_identifier(graph_id).then_some(graph_id);
+    }
+    if let Some(graph_id) = text
+        .strip_prefix("graph-")
+        .and_then(|name| name.strip_suffix(".reserved"))
+    {
+        return valid_identifier(graph_id).then_some(graph_id);
+    }
+    if let Some(graph_id) = text
+        .strip_prefix("peer-origin-")
+        .and_then(|name| name.strip_suffix(".json"))
+    {
+        return valid_identifier(graph_id).then_some(graph_id);
+    }
+    if let Some(graph_id) = text.strip_suffix(".pending") {
+        return valid_identifier(graph_id).then_some(graph_id);
+    }
+    orphan_artifact_id(entry)
 }
 
 fn entry_exists(directory: &Directory, name: &OsStr) -> Result<bool, JournalError> {

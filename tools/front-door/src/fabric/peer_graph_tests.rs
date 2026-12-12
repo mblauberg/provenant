@@ -229,7 +229,9 @@ fn add_child(
 // Spec: docs/specs/fabric.md#publication-boundary
 #[test]
 fn graph_output_claim_requires_the_retained_launch_and_origin() -> TestResult {
-    use provenant_fabric_runtime::hosts::{OutputAudience, PeerAction, PeerRequest, ProjectLocator, };
+    use provenant_fabric_runtime::hosts::{
+        OutputAudience, PeerAction, PeerRequest, ProjectLocator,
+    };
     use provenant_fabric_runtime::identity::{Address, CrossHostProjectKey};
     if host_test(
         "fabric::peer_tests::peer_graph_tests::graph_output_claim_requires_the_retained_launch_and_origin",
@@ -441,7 +443,11 @@ fn peer_reader_is_pinned_to_the_initiator_subject() -> TestResult {
     .ok_or("receiver graph missing")?;
     assert_eq!(execution.document.schema_version, 2);
     assert_eq!(
-        execution.document.subject.as_ref().map(|subject| subject.head),
+        execution
+            .document
+            .subject
+            .as_ref()
+            .map(|subject| subject.head),
         Some(head.parse()?)
     );
     let node = execution.document.nodes.first().ok_or("receiver node")?;
@@ -449,9 +455,7 @@ fn peer_reader_is_pinned_to_the_initiator_subject() -> TestResult {
         // This module is also compiled under `feature = "fixture"` without
         // libtest, where the `#[test]` bodies are absent and a top-level
         // import would be unused. Keep the path at its single use site.
-        provenant_fabric_runtime::graph::SourceBinding::Commit { commit } => {
-            Some(commit.as_str())
-        }
+        provenant_fabric_runtime::graph::SourceBinding::Commit { commit } => Some(commit.as_str()),
         _ => None,
     });
     assert_eq!(
@@ -904,7 +908,10 @@ fn peer_review_base_submission_dispatches_with_the_senders_schema() -> TestResul
         graph,
     )?
     .ok_or("receiver graph document")?;
-    assert_eq!(execution.document.review_base.as_deref(), Some(head.as_str()));
+    assert_eq!(
+        execution.document.review_base.as_deref(),
+        Some(head.as_str())
+    );
     assert_eq!(
         execution.document.schema_version,
         u64::from(graph::minimum_schema_version(&execution.document)),
@@ -1228,9 +1235,9 @@ fn peer_hosted_lane_subtree_pages_are_bounded_complete_and_private() -> TestResu
 }
 
 #[test]
-fn peer_hosted_lane_collection_preserves_origin_status() -> TestResult {
+fn peer_hosted_lane_collection_keeps_origin_reference_until_release() -> TestResult {
     if host_test(
-        "fabric::peer_tests::peer_graph_tests::peer_hosted_lane_collection_preserves_origin_status",
+        "fabric::peer_tests::peer_graph_tests::peer_hosted_lane_collection_keeps_origin_reference_until_release",
     )? {
         return Ok(());
     }
@@ -1281,7 +1288,7 @@ fn peer_hosted_lane_collection_preserves_origin_status() -> TestResult {
             &factory.clock
         )?
         .removed,
-        1
+        0
     );
     assert!(
         FileJournal::read_checkpoint(
@@ -1289,15 +1296,18 @@ fn peer_hosted_lane_collection_preserves_origin_status() -> TestResult {
             factory.context.identity.project,
             graph
         )?
-        .is_none()
+        .is_some(),
+        "collection keeps a peer graph while the origin release is unproven"
     );
     let fields = super::super::peer::peer_graph_fields(&factory, parent)?;
-    assert_eq!(fields.peer_graph_collected, Some(true));
+    assert_eq!(fields.peer_graph_collected, None);
     assert!(super::super::peer::peer_origin_matches(
         &fields,
         &origin_key()
     ));
     assert_eq!(fields.peer_graph, receipt.peer_graph);
+    let subtree = fields.peer_subtree.as_ref().ok_or("peer subtree")?;
+    assert_eq!(subtree.status, graph::GraphStatus::Complete);
     let mut record = store.record(parent, &call)?;
     record.peer.merge(fields);
     let peer = factory.context.identity.host;
@@ -1305,13 +1315,16 @@ fn peer_hosted_lane_collection_preserves_origin_status() -> TestResult {
     if local == peer {
         local = provenant_core::HostId::from_bytes([1; 16]);
     }
-    let mut row = json!({"graph_id":"origin-graph","node_id":"parent","state":"terminal","outcome":"succeeded"});
-    assert!(super::super::unified::retain_collected_peer_row(
+    let mut row = json!({"graph_id":"origin-graph","node_id":"parent","state":"running"});
+    assert!(!super::super::unified::retain_collected_peer_row(
         &mut row, &record, peer, local
     ));
     assert_eq!(row["graph_id"], "origin-graph");
-    assert_eq!(row["outcome"], "succeeded");
-    assert_eq!(row["peer_graph_collected"], true);
+    assert_eq!(
+        row["state"], "running",
+        "the live origin row remains visible"
+    );
+    assert!(row.get("peer_graph_collected").is_none());
     let mut local_row = json!({});
     assert!(!super::super::unified::retain_collected_peer_row(
         &mut local_row,
@@ -1516,7 +1529,10 @@ fn peer_pre_acceptance_refusal_is_definite_and_carries_the_peer_code() -> TestRe
     let unknown =
         super::super::peer::peer_graph_receipt(&factory, operation.clone(), &graph, &pending)
             .unwrap_err();
-    assert!(matches!(unknown, FacadeError::LaunchUnknown { .. }), "{unknown:?}");
+    assert!(
+        matches!(unknown, FacadeError::LaunchUnknown { .. }),
+        "{unknown:?}"
+    );
     // Settled by a pre-acceptance refusal: definite, with the peer's cause.
     checkpoint.nodes[0].attempts.clear();
     checkpoint.nodes[0].state = graph::NodeState::Blocked;

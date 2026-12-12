@@ -7,6 +7,37 @@ use provenant_os::{
 use std::{convert::Infallible, ffi::OsStr, os::unix::fs::PermissionsExt};
 struct Owner;
 
+fn seed_live_run_attempt(
+    root: &StateRoot,
+    project: ProjectId,
+    graph_id: &str,
+    clock: &dyn Clock,
+    cancel: &CancelToken,
+) {
+    std::fs::create_dir_all(root.as_path()).unwrap();
+    std::fs::set_permissions(root.as_path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let context = provenant_run::ExecutionContext {
+        state_root: root.clone(),
+        project_id: project,
+        actor_id: provenant_core::ActorId::from_bytes([0; 16]),
+        read_prompts: false,
+    };
+    let request = provenant_run::Request { clock, cancel };
+    drop(provenant_run::RunStore::open(&context, &request).unwrap());
+
+    let database = rusqlite::Connection::open(root.as_path().join("run.sqlite3")).unwrap();
+    database
+        .execute(
+            "INSERT INTO attempts \
+             (sequence,id,project,graph,node,attempt,digest,actor,operation,number,continues, \
+              refused,operation_record,revision,terminal,record) \
+             VALUES (1,'11111111111111111111111111111111',?1,?2,'node',1,'digest','actor', \
+                     'operation',1,NULL,0,X'7B7D',1,0,X'7B7D')",
+            rusqlite::params![project.to_string(), graph_id],
+        )
+        .unwrap();
+}
+
 fn collect_terminal(
     root: &StateRoot,
     project: ProjectId,
@@ -2073,7 +2104,292 @@ fn checkpoint_collection_deletes_an_old_unreadable_graph_and_its_derived_files()
 }
 
 #[test]
-fn checkpoint_collection_deletes_old_retired_archives() {
+fn checkpoint_collection_keeps_an_old_unreadable_graph_named_by_a_live_attempt() {
+    let temp = crate::test_support::tempdir().unwrap();
+    std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let base = std::fs::canonicalize(temp.path()).unwrap();
+    let inputs = provenant_test_support::root_inputs(&base).unwrap();
+    let root = StateRoot::resolve(&inputs, &SystemPathResolver).unwrap();
+    let project = ProjectId::from_bytes([1; 16]);
+    let clock = SystemClock::new();
+    let cancel = CancelToken::new();
+    let directory = root
+        .as_path()
+        .join("fabric/graphs")
+        .join(project.to_string());
+    std::fs::create_dir_all(&directory).unwrap();
+    std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let checkpoint = directory.join("graph-g-live.json");
+    std::fs::write(&checkpoint, b"not a checkpoint").unwrap();
+    std::fs::set_permissions(&checkpoint, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1);
+    std::fs::File::options()
+        .write(true)
+        .open(&checkpoint)
+        .unwrap()
+        .set_times(std::fs::FileTimes::new().set_modified(old))
+        .unwrap();
+    let prompt = directory.join(format!("graph-g-live.prompt-{}", "a".repeat(64)));
+    let events = directory.join("g-live.events.jsonl");
+    let unreadable = directory.join("graph-g-live.unreadable");
+    std::fs::write(&prompt, b"prompt").unwrap();
+    std::fs::write(&events, b"event\n").unwrap();
+    std::fs::write(&unreadable, b"quarantined").unwrap();
+    std::fs::write(directory.join("graph-g-live.reserved"), b"1").unwrap();
+    seed_live_run_attempt(&root, project, "g-live", &clock, &cancel);
+
+    assert_eq!(
+        collect_terminal(&root, project, i128::MAX, &cancel, &clock).unwrap(),
+        0
+    );
+    assert!(
+        checkpoint.exists(),
+        "a live attempt keeps its graph checkpoint"
+    );
+    assert!(
+        prompt.exists(),
+        "prompt data remains with its referenced graph"
+    );
+    assert!(
+        events.exists(),
+        "event data remains with its referenced graph"
+    );
+    assert!(
+        unreadable.exists(),
+        "the unreadable marker remains with its graph"
+    );
+}
+
+#[test]
+fn checkpoint_collection_keeps_peer_origin_graph_without_release_proof() {
+    let temp = crate::test_support::tempdir().unwrap();
+    std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let base = std::fs::canonicalize(temp.path()).unwrap();
+    let inputs = provenant_test_support::root_inputs(&base).unwrap();
+    let root = StateRoot::resolve(&inputs, &SystemPathResolver).unwrap();
+    let project = ProjectId::from_bytes([1; 16]);
+    let clock = SystemClock::new();
+    let cancel = CancelToken::new();
+    let budget = WaitBudget::cli(clock.mono_now(), 5).unwrap();
+    let origin = provenant_records::WorkKey::new(project, "origin", "writer", 1).unwrap();
+    let mut fixture = stored_fixture();
+    fixture.execution.document.peer_origin_work_key = Some(origin.clone());
+    let mut journal = FileJournal::open(&root, project, "g-test", budget, &cancel, &clock).unwrap();
+    journal.bind(fixture.execution.clone()).unwrap();
+    journal.save(&fixture.checkpoint).unwrap();
+    drop(journal);
+
+    assert_eq!(
+        collect_terminal(&root, project, i128::MAX, &cancel, &clock).unwrap(),
+        0
+    );
+    assert!(
+        FileJournal::read_checkpoint(&root, project, "g-test")
+            .unwrap()
+            .is_some(),
+        "an origin binding keeps readable peer graph files without a release receipt"
+    );
+    assert_eq!(
+        FileJournal::peer_origin(&root, project, "g-test").unwrap(),
+        Some(origin)
+    );
+}
+
+#[test]
+fn checkpoint_collection_keeps_unreadable_peer_graph_with_origin_binding() {
+    let temp = crate::test_support::tempdir().unwrap();
+    std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let base = std::fs::canonicalize(temp.path()).unwrap();
+    let inputs = provenant_test_support::root_inputs(&base).unwrap();
+    let root = StateRoot::resolve(&inputs, &SystemPathResolver).unwrap();
+    let project = ProjectId::from_bytes([1; 16]);
+    let clock = SystemClock::new();
+    let cancel = CancelToken::new();
+    let graph_id = "g-unreadable-peer";
+    let directory = root
+        .as_path()
+        .join("fabric/graphs")
+        .join(project.to_string());
+    std::fs::create_dir_all(&directory).unwrap();
+    std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let checkpoint = directory.join(format!("graph-{graph_id}.json"));
+    std::fs::write(&checkpoint, b"not a checkpoint").unwrap();
+    std::fs::set_permissions(&checkpoint, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1);
+    std::fs::File::options()
+        .write(true)
+        .open(&checkpoint)
+        .unwrap()
+        .set_times(std::fs::FileTimes::new().set_modified(old))
+        .unwrap();
+    let origin_sidecar = directory.join(format!("peer-origin-{graph_id}.json"));
+    std::fs::write(&origin_sidecar, b"{}").unwrap();
+
+    assert_eq!(
+        collect_terminal(&root, project, i128::MAX, &cancel, &clock).unwrap(),
+        0
+    );
+    assert!(
+        checkpoint.exists(),
+        "the origin binding keeps unreadable peer files"
+    );
+    assert!(origin_sidecar.exists(), "the origin binding remains intact");
+}
+
+#[test]
+fn checkpoint_collection_keeps_peer_orphan_artifacts_after_binding_sidecar_loss() {
+    let temp = crate::test_support::tempdir().unwrap();
+    std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let base = std::fs::canonicalize(temp.path()).unwrap();
+    let inputs = provenant_test_support::root_inputs(&base).unwrap();
+    let root = StateRoot::resolve(&inputs, &SystemPathResolver).unwrap();
+    let project = ProjectId::from_bytes([1; 16]);
+    let clock = SystemClock::new();
+    let cancel = CancelToken::new();
+    let graph_id = format!("peer-{}", "b".repeat(40));
+    let directory = root
+        .as_path()
+        .join("fabric/graphs")
+        .join(project.to_string());
+    std::fs::create_dir_all(&directory).unwrap();
+    std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let events = directory.join(format!("{graph_id}.events.jsonl"));
+    let reservation = directory.join(format!("graph-{graph_id}.reserved"));
+    std::fs::write(&events, b"event\n").unwrap();
+    std::fs::write(&reservation, b"1").unwrap();
+    let retained_graph_id = "g-origin-orphan";
+    let retained_events = directory.join(format!("{retained_graph_id}.events.jsonl"));
+    let retained_reservation = directory.join(format!("graph-{retained_graph_id}.reserved"));
+    let origin_sidecar = directory.join(format!("peer-origin-{retained_graph_id}.json"));
+    std::fs::write(&retained_events, b"event\n").unwrap();
+    std::fs::write(&retained_reservation, b"1").unwrap();
+    std::fs::write(&origin_sidecar, b"{}").unwrap();
+
+    assert_eq!(
+        collect_terminal(&root, project, i128::MAX, &cancel, &clock).unwrap(),
+        0
+    );
+    assert!(events.exists(), "orphan cleanup keeps peer event data");
+    assert!(reservation.exists(), "orphan cleanup keeps peer identity");
+    assert!(
+        retained_events.exists(),
+        "orphan cleanup keeps origin-referenced event data"
+    );
+    assert!(retained_reservation.exists());
+    assert!(origin_sidecar.exists());
+}
+
+#[test]
+fn checkpoint_collection_keeps_archives_with_peer_origin_binding() {
+    let temp = crate::test_support::tempdir().unwrap();
+    std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let base = std::fs::canonicalize(temp.path()).unwrap();
+    let inputs = provenant_test_support::root_inputs(&base).unwrap();
+    let root = StateRoot::resolve(&inputs, &SystemPathResolver).unwrap();
+    let project = ProjectId::from_bytes([1; 16]);
+    let clock = SystemClock::new();
+    let cancel = CancelToken::new();
+    let archive = root
+        .as_path()
+        .join("fabric/graphs")
+        .join(project.to_string())
+        .join("retired/archive-peer-origin");
+    std::fs::create_dir_all(&archive).unwrap();
+    std::fs::write(archive.join("graph-g-peer-origin.json"), b"{}").unwrap();
+    std::fs::write(archive.join("peer-origin-g-peer-origin.json"), b"{}").unwrap();
+    let name_only = archive.parent().unwrap().join("archive-peer-name-only");
+    std::fs::create_dir_all(&name_only).unwrap();
+    std::fs::write(
+        name_only.join(format!("graph-peer-{}.json", "c".repeat(40))),
+        b"{}",
+    )
+    .unwrap();
+
+    assert_eq!(
+        collect_terminal(&root, project, i128::MAX, &cancel, &clock).unwrap(),
+        0
+    );
+    assert!(
+        archive.exists(),
+        "archive cleanup keeps a peer-origin binding"
+    );
+    assert!(archive.join("graph-g-peer-origin.json").exists());
+    assert!(
+        name_only.exists(),
+        "the peer name keeps an archive after sidecar loss"
+    );
+}
+
+#[test]
+fn checkpoint_collection_keeps_orphan_artifacts_named_by_a_live_attempt() {
+    let temp = crate::test_support::tempdir().unwrap();
+    std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let base = std::fs::canonicalize(temp.path()).unwrap();
+    let inputs = provenant_test_support::root_inputs(&base).unwrap();
+    let root = StateRoot::resolve(&inputs, &SystemPathResolver).unwrap();
+    let project = ProjectId::from_bytes([1; 16]);
+    let clock = SystemClock::new();
+    let cancel = CancelToken::new();
+    let directory = root
+        .as_path()
+        .join("fabric/graphs")
+        .join(project.to_string());
+    std::fs::create_dir_all(&directory).unwrap();
+    std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let prompt = directory.join(format!("graph-g-live.prompt-{}", "a".repeat(64)));
+    let events = directory.join("g-live.events.jsonl");
+    std::fs::write(&prompt, b"prompt").unwrap();
+    std::fs::write(&events, b"event\n").unwrap();
+    std::fs::write(directory.join("graph-g-live.reserved"), b"1").unwrap();
+    seed_live_run_attempt(&root, project, "g-live", &clock, &cancel);
+
+    assert_eq!(
+        collect_terminal(&root, project, i128::MAX, &cancel, &clock).unwrap(),
+        0
+    );
+    assert!(
+        prompt.exists(),
+        "orphan cleanup retains referenced prompt data"
+    );
+    assert!(
+        events.exists(),
+        "orphan cleanup retains referenced event data"
+    );
+}
+
+#[test]
+fn checkpoint_collection_refuses_when_the_run_store_cannot_prove_references() {
+    let temp = crate::test_support::tempdir().unwrap();
+    std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let base = std::fs::canonicalize(temp.path()).unwrap();
+    let inputs = provenant_test_support::root_inputs(&base).unwrap();
+    let root = StateRoot::resolve(&inputs, &SystemPathResolver).unwrap();
+    let project = ProjectId::from_bytes([1; 16]);
+    let clock = SystemClock::new();
+    let cancel = CancelToken::new();
+    let directory = root
+        .as_path()
+        .join("fabric/graphs")
+        .join(project.to_string());
+    std::fs::create_dir_all(&directory).unwrap();
+    std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let checkpoint = directory.join("graph-g-bad.json");
+    std::fs::write(&checkpoint, b"not a checkpoint").unwrap();
+    std::fs::create_dir_all(root.as_path()).unwrap();
+    std::fs::set_permissions(root.as_path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let run_store = root.as_path().join("run.sqlite3");
+    std::fs::write(&run_store, b"not a run store").unwrap();
+    std::fs::set_permissions(&run_store, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    assert!(collect_terminal(&root, project, i128::MAX, &cancel, &clock).is_err());
+    assert!(
+        checkpoint.exists(),
+        "unknown custody keeps every graph file"
+    );
+}
+
+#[test]
+fn checkpoint_collection_deletes_old_unreferenced_archives_and_keeps_live_references() {
     let temp = crate::test_support::tempdir().unwrap();
     std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     let base = std::fs::canonicalize(temp.path()).unwrap();
@@ -2091,6 +2407,9 @@ fn checkpoint_collection_deletes_old_retired_archives() {
     std::fs::create_dir_all(old.join("pending")).unwrap();
     std::fs::write(old.join("graph-g-old.json"), b"{}").unwrap();
     std::fs::write(old.join("pending/g-old.pending"), b"1").unwrap();
+    let live = retired.join("g-live-456");
+    std::fs::create_dir_all(&live).unwrap();
+    std::fs::write(live.join("graph-g-live.json"), b"not a checkpoint").unwrap();
     let fresh = retired.join("g-fresh-456");
     std::fs::create_dir_all(&fresh).unwrap();
     let epoch = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1);
@@ -2098,13 +2417,19 @@ fn checkpoint_collection_deletes_old_retired_archives() {
         .unwrap()
         .set_times(std::fs::FileTimes::new().set_modified(epoch))
         .unwrap();
+    std::fs::File::open(&live)
+        .unwrap()
+        .set_times(std::fs::FileTimes::new().set_modified(epoch))
+        .unwrap();
+    seed_live_run_attempt(&root, project, "g-live", &clock, &cancel);
 
     let cutoff_ns = (i128::from(clock.wall_now().unwrap().as_micros()) - 86_400_000_000) * 1_000;
     assert_eq!(
         collect_terminal(&root, project, cutoff_ns, &cancel, &clock).unwrap(),
         1
     );
-    assert!(!old.exists(), "an old archive is deleted");
+    assert!(!old.exists(), "an old unreferenced archive is deleted");
+    assert!(live.exists(), "an archive named by a live attempt is kept");
     assert!(fresh.exists(), "an archive inside the age is kept");
 }
 

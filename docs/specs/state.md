@@ -149,6 +149,14 @@ is skipped by the rewrite and fails only its own decode, because one damaged row
 must not block every writable open. An additive optional attempt field such as
 `first_output_at` needs no base bump or migration: an older row decodes to `None`,
 which is the true value for a time nothing recorded.
+
+The run store's single supported base crossing is 17 to 18. It drops the unused
+`attempts.sealed`, `attempts.repository` and `attempts.head` columns while
+preserving every attempt row. Its install cut-over also renames persisted
+`handoff.*` attempt artifacts to `declaration.*`. Install applies the candidate
+migration to an online snapshot of the run database and exercises the other
+store transforms against stored content before publication, then rechecks
+immediately before activation; run-store bases below 17 remain refused.
 - Why: additive changes preserve stored state, while a single declared rewrite
   lets a vocabulary change reach existing rows without a permanent decoder
   shim.
@@ -374,12 +382,19 @@ landed predicate and evidence source; shallow history, conflicted merge trees,
 an offline forge and rewritten default branches stay typed kept outcomes.
 
 Graph journals are collected after `domains.fabric.graph.retention_days`
-(default 3): a settled graph's checkpoint, prompt blobs, event log and markers
-go together, while a live graph or one a live lane references stays. An
-unreadable graph is collected at the same age. `provenant retire graph:ID`
-deletes a graph under its lock instead of archiving it, keeping the name
-reservation so an identity is never reused. Archive directories older releases
-left under `retired/` are collected at the same age.
+(default 3) only when the run store proves no active or custody-pending attempt
+names the project and graph. A live graph or one a live lane references stays;
+the same proof is required for unreadable checkpoints, resumed sidecar cleanup
+and retired archives. If the run store cannot be read, GC keeps the files.
+Peer-hosted graphs also retain an origin reference on another host. The peer
+protocol has no durable origin-release receipt yet, so GC keeps graphs with a
+peer-origin binding, including after interrupted cleanup removes that sidecar.
+The `peer-` name prefix used for peer graphs remains a second identity signal;
+these graphs stay until origin release can be proved. The explicit command
+`provenant retire graph:ID` deletes a graph under its lock instead of archiving
+it, keeping the name reservation so an identity is never reused. Older
+`retired/` archives are collected at the same age only when every contained
+graph passes these reference checks.
 
 Scheduled collection runs daily from `provenant tick`, and the daily deadline
 advances only when a collection completes: launching a detached worker moves

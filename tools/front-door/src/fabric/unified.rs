@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 mod status_listing;
 #[path = "unified_target_fault.rs"]
 mod target_faults;
-use status_listing::{compact_history, listing_summary, published_graph};
+use status_listing::{compact_history, listing_summary};
 use target_faults::{
     TargetFault, command_target_fault, is_target_not_found, outside_project_fault, target_fault,
 };
@@ -2732,6 +2732,7 @@ fn collect_graph_listing(
         let root = &factory.context.roots.state;
         let project = factory.context.identity.project;
         let mut graphs = Vec::new();
+        let mut active_unindexed = 0;
         // Every graph starts as a cheap checkpoint projection. Evidence is
         // added later only where it can change the page, so settled history
         // does not spend the shared wait budget. Keyed by name so the page
@@ -2754,7 +2755,7 @@ fn collect_graph_listing(
                     ),
                 );
                 let now = factory.clock.wall_now()?.as_micros();
-                return Ok(finish_listing(
+                let mut listing = finish_listing(
                     select_listing(
                         graphs,
                         now,
@@ -2763,7 +2764,11 @@ fn collect_graph_listing(
                         command.cursor,
                     ),
                     command.all || globals.full,
-                ));
+                );
+                if active_unindexed > 0 {
+                    *listing.omitted.entry("unindexed".into()).or_default() += active_unindexed;
+                }
+                return Ok(listing);
             }
             if !command.all
                 && !globals.full
@@ -2772,7 +2777,16 @@ fn collect_graph_listing(
                 graphs.push(graph);
                 continue;
             }
-            match FileJournal::read_overview_checkpoint(root, project, &name) {
+            if !command.all
+                && !globals.full
+                && matches!(
+                    FileJournal::read_status_summary(root, project, &name),
+                    Ok(None)
+                )
+            {
+                active_unindexed += 1;
+            }
+            match FileJournal::read_status_checkpoint(root, project, &name) {
                 Ok(Some(checkpoint)) => {
                     use provenant_fabric_runtime::graph::{GraphOutcome, GraphStatus};
                     let run = graph_snapshot(checkpoint);
@@ -2832,23 +2846,21 @@ fn collect_graph_listing(
                 }
                 Ok(None) => {}
                 Err(error) if error.is_unreadable() => {
-                    graphs.push(published_graph(root, project, &name).unwrap_or_else(|| {
-                        ListedGraph {
-                            reason: Some(
-                                provenant_fabric_runtime::graph::unreadable_graph_explanation(
-                                    &name, &error,
-                                ),
+                    graphs.push(ListedGraph {
+                        reason: Some(
+                            provenant_fabric_runtime::graph::unreadable_graph_explanation(
+                                &name, &error,
                             ),
-                            name,
-                            state: "unreadable".into(),
-                            settled: false,
-                            digests: Vec::new(),
-                            template: None,
-                            nodes: 0,
-                            created_micros: None,
-                            changed_micros: None,
-                        }
-                    }));
+                        ),
+                        name,
+                        state: "unreadable".into(),
+                        settled: false,
+                        digests: Vec::new(),
+                        template: None,
+                        nodes: 0,
+                        created_micros: None,
+                        changed_micros: None,
+                    });
                 }
                 Err(error) => return Err(error.into()),
             }
@@ -2904,6 +2916,9 @@ fn collect_graph_listing(
             },
         );
         finished.stranded_work = stranded_work;
+        if active_unindexed > 0 {
+            *finished.omitted.entry("unindexed".into()).or_default() += active_unindexed;
+        }
         if deadline.is_some_and(|deadline| deadline.is_expired(factory.clock.mono_now())) {
             use provenant_records::warning::{STATUS_LISTING_PARTIAL, Warning, warn};
             warn(
@@ -3395,8 +3410,8 @@ pub(crate) fn finish_listing(mut listing: Listing, full: bool) -> Listing {
         .sort_by_key(|graph| !graph_has_live_lane(graph));
     if !full {
         listing.rows.retain(|graph| {
-            let hidden =
-                (graph.settled && !graph_has_live_lane(graph)) || graph.state == "unreadable";
+            let hidden = (graph.settled && !graph_has_live_lane(graph))
+                || matches!(graph.state.as_str(), "unreadable" | "unindexed");
             if hidden {
                 *listing.omitted.entry(graph.state.clone()).or_default() += 1;
             }

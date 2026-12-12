@@ -1,5 +1,6 @@
 //! Compact first phase of graph listing.
 use super::*;
+use provenant_fabric_runtime::graph::GraphStatus;
 
 pub(super) fn compact_history(
     root: &provenant_core::StateRoot,
@@ -11,7 +12,29 @@ pub(super) fn compact_history(
             (summary.state, true, summary.nodes)
         }
         Ok(Some(_)) => return Ok(None),
-        Ok(None) => ("unindexed".into(), true, 0),
+        Ok(None) => {
+            // Older checkpoints have no projection. Inspect their lifecycle so
+            // active work is expanded instead of being folded into history.
+            match FileJournal::read_overview_checkpoint(root, project, name) {
+                Ok(Some(checkpoint)) => {
+                    let run = graph_snapshot(checkpoint);
+                    if !matches!(run.status, GraphStatus::Complete | GraphStatus::Cancelled)
+                        || run.checkpoint.nodes.iter().any(|node| {
+                            node.recorded_attempts().any(|attempt| {
+                                attempt.attempt_ref.is_some()
+                                    && attempt.state != AttemptState::Terminal
+                            })
+                        })
+                    {
+                        return Ok(None);
+                    }
+                    ("unindexed".into(), false, 0)
+                }
+                Ok(None) => return Ok(None),
+                Err(error) if error.is_unreadable() => ("unreadable".into(), false, 0),
+                Err(error) => return Err(error),
+            }
+        }
         Err(error) if error.is_unreadable() => ("unreadable".into(), false, 0),
         Err(error) => return Err(error),
     };
@@ -26,27 +49,6 @@ pub(super) fn compact_history(
         reason: None,
         digests: Vec::new(),
     }))
-}
-
-pub(super) fn published_graph(
-    root: &provenant_core::StateRoot,
-    project: provenant_core::ProjectId,
-    name: &str,
-) -> Option<ListedGraph> {
-    let summary = FileJournal::read_status_summary(root, project, name).ok()??;
-    Some(ListedGraph {
-        name: name.to_owned(),
-        state: summary.state,
-        // A failed detail read cannot prove that a possible live attempt has
-        // stopped, so keep the graph on the page without claiming liveness.
-        settled: summary.settled && !summary.possible_live,
-        nodes: summary.nodes,
-        template: None,
-        created_micros: None,
-        changed_micros: None,
-        reason: None,
-        digests: Vec::new(),
-    })
 }
 
 pub(super) fn listing_summary(
@@ -118,7 +120,7 @@ pub(super) fn listing_summary(
             .chain(summary_rows)
             .chain(listing.omitted.iter().map(|(state, count)| {
                 if state == "unindexed" {
-                    format!("{count} graphs without a status summary; preview retention with `provenant gc --dry-run`, then use `provenant gc --apply`")
+                    format!("{count} graphs without a status summary; use --all to inspect them")
                 } else {
                     format!("{count} {state} graph(s) not shown; use --all to list them")
                 }

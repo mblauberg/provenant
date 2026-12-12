@@ -26,7 +26,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod candidate;
 mod migrations;
+mod publication;
 
 #[derive(Debug)]
 enum EdgeError {
@@ -1245,6 +1247,17 @@ enum Refused {
     Install(InstallError),
     Fail(Outcome, &'static str, String),
 }
+
+fn preflight_destination_stores(state_root: &Path) -> Result<(), Refused> {
+    migrations::preflight_stores(state_root).map_err(|error| {
+        Refused::Fail(
+            Outcome::Error,
+            "UPGRADE_MIGRATION_FAILED",
+            format!("candidate cannot migrate the installed stores: {error}"),
+        )
+    })
+}
+
 impl From<EdgeError> for Refused {
     fn from(error: EdgeError) -> Self {
         Self::Edge(error)
@@ -1301,6 +1314,9 @@ struct SyncOptions {
 }
 
 pub(super) fn run_install(args: cli::Install, globals: &cli::Globals) -> u8 {
+    if let Some(exit_code) = candidate::delegate_install_to_candidate(&args, globals) {
+        return exit_code;
+    }
     let mut args = args;
     if args.upgrade_preflight {
         args.dry_run = true;
@@ -1318,36 +1334,8 @@ struct PreparedInstall {
     live_record_warning: Option<String>,
 }
 
-/// Publish, then migrate only once publication succeeded. Both steps record
-/// into the one `state` the caller reports from, so a stop made by migration
-/// is still visible after a failure.
-fn after_publication<S, T, U, E>(
-    state: &mut S,
-    publish: impl FnOnce(&mut S) -> Result<T, E>,
-    migrate: impl FnOnce(&mut S) -> Result<U, E>,
-) -> Result<(T, U), E> {
-    let published = publish(state)?;
-    let migrated = migrate(state)?;
-    Ok((published, migrated))
-}
-
 #[cfg(test)]
-mod publication_migration_tests {
-    #[test]
-    fn publication_failure_does_not_start_store_migration() {
-        let mut migration_started = false;
-        let result = super::after_publication::<bool, (), (), &str>(
-            &mut migration_started,
-            |_| Err("publication failed"),
-            |started| {
-                *started = true;
-                Ok(())
-            },
-        );
-        assert_eq!(result, Err("publication failed"));
-        assert!(!migration_started);
-    }
-}
+mod publication_migration_tests;
 
 fn supports_hooks(batch: &Targets) -> bool {
     batch.harnesses.iter().any(|target| {
@@ -1381,6 +1369,7 @@ fn preflight_install(
     context: &InstallContext<'_>,
     smoke: &SystemSmoke,
 ) -> Result<PreparedInstall, Refused> {
+    preflight_destination_stores(destination.state.as_path())?;
     let Batches {
         targets: mut batches,
         findings: skipped,
@@ -1585,8 +1574,9 @@ fn apply_install(
     reporter.home = Some(home.clone());
     let mut migrated = Vec::new();
     let result: Result<_, Refused> = (|| {
-        let (mut combined, applied) = after_publication(
+        let (mut combined, applied) = publication::preflight_before_publication(
             &mut reporter,
+            |_| preflight_destination_stores(environment.roots.state.as_path()),
             |reporter| {
                 let mut combined = InstallOutcome {
                     actions: Vec::new(),

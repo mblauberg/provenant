@@ -151,12 +151,20 @@ trigger; `provenant tick` takes the same path.
   merged or whose PR is closed warns with its age and evidence. `gc --apply`
   stops it through the path `provenant stop` uses.
 - A settled graph journal is collected after
-  `domains.fabric.graph.retention_days` (default 3). Its checkpoint, prompt
-  blobs, event log, pending and unreadable markers and advance note go
-  together. A graph that is live, or one a live lane still references, is
-  never touched, and an unreadable graph is collected at the same age. Archive
-  directories left under `retired/` by older releases are collected at the
-  same age too.
+  `domains.fabric.graph.retention_days` (default 3). Before deleting its
+  checkpoint or derived files, GC checks the run store for active and
+  custody-pending attempts for that project and graph. A matching attempt
+  keeps the graph, including an unreadable checkpoint and files resumed from a
+  partial cleanup. If the run store cannot prove a graph's references, GC
+  stops without deleting that graph's files. Archive directories left under
+  `retired/` by older releases are collected at the same age only when their
+  graph references can be checked. Peer-hosted graphs retain an origin
+  reference on another host. The current peer protocol has no durable origin
+  release receipt, so GC keeps graphs with a peer-origin binding, including
+  unreadable checkpoints, orphan sidecars and archived files. The `peer-`
+  graph-name prefix used for peer graphs preserves that protection if
+  interrupted cleanup removed the binding sidecar. These graphs remain until
+  the protocol can prove origin release.
 - After a merge, background cleanup removes only that branch's worktree and
   attempt scratch. At lane launch and at settlement, free space on the state
   volume below `gc.free_floor` starts one bounded best-effort sweep; no daemon

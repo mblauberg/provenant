@@ -985,7 +985,7 @@ fn rewrite_config_knobs(document: &mut toml_edit::DocumentMut) -> bool {
 
 /// Edit one config file structurally, preserving comments and unrelated keys,
 /// and publish it atomically at mode 0600 like a normal config write.
-fn rewrite_config_file(path: &Path) -> Result<bool, MigrationError> {
+fn parse_config_rewrite(path: &Path) -> Result<Option<Vec<u8>>, MigrationError> {
     let parent = path
         .parent()
         .ok_or_else(|| MigrationError::new(format!("{}: no parent", path.display())))?;
@@ -1004,13 +1004,28 @@ fn rewrite_config_file(path: &Path) -> Result<bool, MigrationError> {
         MigrationError::new(format!("{}: invalid TOML: {error}", path.display()))
     })?;
     if !rewrite_config_knobs(&mut document) {
-        return Ok(false);
+        return Ok(None);
     }
+    Ok(Some(document.to_string().into_bytes()))
+}
+
+fn rewrite_config_file(path: &Path) -> Result<bool, MigrationError> {
+    let Some(bytes) = parse_config_rewrite(path)? else {
+        return Ok(false);
+    };
+    let parent = path
+        .parent()
+        .ok_or_else(|| MigrationError::new(format!("{}: no parent", path.display())))?;
+    let directory = Directory::open_anchor(parent)
+        .map_err(|error| MigrationError::new(format!("{}: {error}", parent.display())))?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| MigrationError::new(format!("{}: no file name", path.display())))?;
     directory
         .atomic_write_with_permissions(
             name,
             ".config-migrate.",
-            document.to_string().as_bytes(),
+            &bytes,
             0o600,
             PublishMode::Replace,
         )
@@ -1087,6 +1102,37 @@ enum StoreCutover {
     Config,
 }
 
+fn preflight_config_cutover(state_root: &Path) -> Result<(), MigrationError> {
+    let mut paths = vec![state_root.join("config.toml")];
+    let projects = state_root.join("projects");
+    match std::fs::read_dir(&projects) {
+        Ok(entries) => {
+            for entry in entries {
+                let entry = entry?;
+                let path = entry.path().join("config.toml");
+                match std::fs::symlink_metadata(&path) {
+                    Ok(_) => paths.push(path),
+                    Err(error) if error.kind() == ErrorKind::NotFound => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    for path in paths {
+        match std::fs::symlink_metadata(&path) {
+            Ok(_) => {
+                let _ = parse_config_rewrite(&path)?;
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    crate::pr::landing::receipt::preflight_pending(state_root)
+        .map_err(|error| MigrationError::new(error.to_string()))
+}
+
 impl StoreCutover {
     /// Run and config cut-overs rewrite shared stores, so they wait for every
     /// store lock to clear. The graph cut-over locks one graph at a time and
@@ -1100,6 +1146,18 @@ impl StoreCutover {
             Self::Graph => provenant_fabric_runtime::graph::GRAPH_STORE_CUTOVER_ID,
             Self::Run => provenant_run::RUN_STORE_CUTOVER_ID,
             Self::Config => provenant_config::CONFIG_STORE_CUTOVER_ID,
+        }
+    }
+
+    fn preflight(&self, state_root: &Path) -> Result<(), MigrationError> {
+        match self {
+            Self::Graph => provenant_fabric_runtime::graph::preflight_store(state_root)
+                .map_err(|error| MigrationError::new(format!("graph store cut-over: {error}"))),
+            Self::Run => {
+                provenant_run::lease_migrate::preflight_database(state_root)?;
+                provenant_run::lease_migrate::preflight_store(state_root)
+            }
+            Self::Config => preflight_config_cutover(state_root),
         }
     }
 
@@ -1172,6 +1230,22 @@ fn pending_cutovers(state_root: &Path) -> Result<Vec<StoreCutover>, String> {
 
 pub(super) fn cutover_pending(state_root: &Path) -> Result<bool, String> {
     Ok(!pending_cutovers(state_root)?.is_empty())
+}
+
+/// Exercise every pending store transform using this build before install
+/// publishes its binary or stops an agent. The activation path repeats this
+/// check immediately before publication.
+pub(super) fn preflight_stores(state_root: &Path) -> Result<(), String> {
+    let pending = pending_cutovers(state_root)?;
+    if !pending.iter().any(|step| matches!(step, StoreCutover::Run)) {
+        provenant_run::lease_migrate::preflight_database(state_root)
+            .map_err(|error| error.to_string())?;
+    }
+    for step in pending {
+        step.preflight(state_root)
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(())
 }
 
 /// Run every pending step against the state root and return every recorded id.
