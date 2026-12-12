@@ -569,6 +569,120 @@ mod provisioning_tests {
         Ok(())
     }
 
+    #[test]
+    fn relay_refusal_names_the_failing_parent_check() {
+        fn check(error: &ServiceError) -> Option<&str> {
+            match error {
+                ServiceError::Cli { data, .. } => data["check"].as_str(),
+                _ => None,
+            }
+        }
+        for expected in [
+            WriterCheck::IdentityInvalid,
+            WriterCheck::InspectionFailed,
+            WriterCheck::IncarnationChanged,
+            WriterCheck::NoParentAuthority,
+            WriterCheck::NotOwnerWorktree,
+            WriterCheck::ParentPathDiffers,
+            WriterCheck::ProvisionFlag,
+            WriterCheck::WriterResolve,
+        ] {
+            let error = writer_refused(expected, "PROMPT_SENTINEL");
+            assert_eq!(
+                check(&error),
+                Some(expected.as_str()),
+                "{expected:?}: {error:?}"
+            );
+            // The check and next step reach the lane's structured error.
+            let structured = error.structured_error();
+            assert_eq!(structured["check"], expected.as_str());
+            assert!(
+                structured["next"]
+                    .as_str()
+                    .is_some_and(|next| !next.is_empty()),
+                "{structured}"
+            );
+            assert!(!structured.to_string().contains("PROMPT_SENTINEL"));
+            match error {
+                ServiceError::Cli {
+                    code,
+                    message,
+                    data,
+                } => {
+                    assert_eq!(code, "writer_parent_required");
+                    assert!(message.contains(expected.as_str()), "{message}");
+                    assert!(message.contains("next: "), "{message}");
+                    assert!(data["next"].as_str().is_some_and(|next| !next.is_empty()));
+                }
+                other => panic!("unexpected error: {other:?}"),
+            }
+        }
+    }
+
+    // Spec: docs/specs/run-launch.md#admission-and-custody
+    #[test]
+    fn shared_writer_refusal_names_which_authority_check_failed()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use provenant_fabric_runtime::graph::GraphCheckpoint;
+        let (_root, context, project, source) = authority_fixture()?;
+        let parent = project.join(".worktrees/parent");
+        provision_writer(
+            &context,
+            ".worktrees/parent",
+            "parent",
+            &source,
+            WaitBudget::cli(provenant_os::clock::SystemClock.mono_now(), 5)?,
+            &CancelToken::new(),
+        )?;
+        let parent = parent.canonicalize()?;
+        let sealed = crate::fabric::checkout_subject(&context.roots, &parent)?;
+        let checkpoint = |path: &std::path::Path| -> Result<GraphCheckpoint, serde_json::Error> {
+            serde_json::from_value(json!({
+                "schema_version":2,"graph_id":"sharing","plan_digest":"fixture",
+                "nodes":[{"id":"parent--child","state":"pending","worktree":path,"attempts":[]}],
+                "expansions":[{"source":"parent","nodes":[{
+                    "id":"parent--child","access":"worktree_write","worktree":path,"prompt":"write"
+                }]}]
+            }))
+        };
+        let check = |error: ServiceError| match error {
+            ServiceError::Cli { data, .. } => data["check"].as_str().map(str::to_owned),
+            other => panic!("unexpected error: {other:?}"),
+        };
+        assert_eq!(
+            check(bind_shared_writers(&context, &mut checkpoint(&parent)?, None).unwrap_err()),
+            Some("no_parent_authority".into())
+        );
+        assert_eq!(
+            check(
+                bind_shared_writers(
+                    &context,
+                    &mut checkpoint(&project.join(".worktrees/unrelated"))?,
+                    Some(&sealed)
+                )
+                .unwrap_err()
+            ),
+            Some("not_owner_worktree".into())
+        );
+        let forged = CustodySubject::worktree("/fixture/gone", "generation");
+        assert_eq!(
+            check(
+                bind_shared_writers(&context, &mut checkpoint(&parent)?, Some(&forged))
+                    .unwrap_err()
+            ),
+            Some("inspection_failed".into())
+        );
+        let invalid = CustodySubject::worktree("", "");
+        assert_eq!(
+            check(
+                bind_shared_writers(&context, &mut checkpoint(&parent)?, Some(&invalid))
+                    .unwrap_err()
+            ),
+            Some("identity_invalid".into())
+        );
+        Ok(())
+    }
+
     // Spec: docs/specs/fabric.md#graph-admission-and-refusal-causes
     #[test]
     fn registry_lock_refusal_forwards_the_recorded_holder() {

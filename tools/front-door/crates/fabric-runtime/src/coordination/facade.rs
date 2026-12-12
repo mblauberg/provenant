@@ -272,7 +272,7 @@ impl GraphRelayCause {
                 "the child exceeds limits.child_depth; raise the graph's child depth limit"
             }
             Self::WriterParentRequired => {
-                "the writer child needs a registered parent worktree or a graph integration branch and source commit"
+                "the writer child needs a registered parent worktree or a graph integration branch and source commit; omit worktree to provision a new checkout, or share only the owning lane's checkout"
             }
             Self::WriterWorktree => {
                 "the writer needs a valid registered worktree; pass --worktree or omit it for a host-provisioned checkout"

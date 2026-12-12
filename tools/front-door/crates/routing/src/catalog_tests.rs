@@ -375,6 +375,34 @@ fn partial_discovery_keeps_writer_advice_for_each_family() -> Result<(), Box<dyn
     Ok(())
 }
 
+// Spec: docs/specs/routing.md#provider-model-discovery
+#[test]
+fn a_new_codex_model_is_discovered_without_a_catalogue_edit()
+-> Result<(), Box<dyn std::error::Error>> {
+    // Codex 0.177 lists gpt-6.3-astra with a new reasoning level. Discovery is
+    // data: the listing alone adds it, with its advertised controls.
+    let snapshot = crate::parse_codex_models(
+        br#"{"models":[
+            {"slug":"gpt-6.3-astra","supported_reasoning_levels":[{"effort":"low"},{"effort":"persistent"}],"service_tiers":[{"id":"priority"}]},
+            {"slug":"gpt-6.2-sol","supported_reasoning_levels":[{"effort":"high"}]}
+        ]}"#,
+        1,
+    )?;
+    let catalogue = Catalogue::bundled()?.with_discovery(&[snapshot])?;
+    assert!(
+        catalogue
+            .model(&ModelId::parse("codex/gpt-6.3-astra")?)
+            .is_some(),
+        "a listed model is in the effective catalogue without a bundled entry"
+    );
+    let entry = catalogue
+        .model(&ModelId::parse("codex/gpt-6.3-astra")?)
+        .ok_or("discovered model")?;
+    assert_eq!(entry.efforts, ["low", "persistent"]);
+    assert_eq!(entry.service_tiers, ["priority"]);
+    Ok(())
+}
+
 #[test]
 fn partial_writer_advisory_override_keeps_bundled_classes() -> Result<(), Box<dyn std::error::Error>>
 {

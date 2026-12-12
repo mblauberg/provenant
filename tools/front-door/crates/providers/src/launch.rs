@@ -1343,6 +1343,12 @@ pub(crate) fn finalise_provider_env(
             &mut spec.env,
         );
     }
+    // One launcher and one lane environment for every adapter: shell tools in
+    // the lane reach its own `provenant` (declare, progress) with the lane's
+    // store, attempt and depth pinned, whatever the provider replaced.
+    input
+        .provenant
+        .launcher(scratch, &mut spec.env, &mut spec.setup, input.policy)?;
     input
         .provenant
         .grant(&mut spec.profile.spec, &mut spec.setup, hooks);

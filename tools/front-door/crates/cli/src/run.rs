@@ -1390,6 +1390,21 @@ impl Registry<'_> {
                     decoded.signals.push(run::SettlementSignal::ProviderStop);
                     early_stop = true;
                 }
+                ProviderEvent::CaptureSkipped { line, kind } => {
+                    warn(
+                        Warning::new(
+                            provenant_records::warning::PROVIDER_CAPTURE_SKIPPED,
+                            format!(
+                                "provider capture at stdout.log line {line} was skipped: {kind} item could not be decoded"
+                            ),
+                            provenant_records::provenance::Source {
+                                layer: provenant_records::provenance::Layer::Host,
+                                origin: Some("stdout.log".into()),
+                            },
+                        )
+                        .subject(format!("stdout.log:{line}")),
+                    );
+                }
                 ProviderEvent::Usage(report) => {
                     has_usage = true;
                     accumulator.push(report.clone());

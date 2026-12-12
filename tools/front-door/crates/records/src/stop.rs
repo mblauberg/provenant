@@ -164,7 +164,7 @@ impl NextStep {
 /// Facts the table reads beside the cause.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct StopFacts {
-    /// Fresh same-route attempts already taken after stops with this cause.
+    /// Same-route retries already taken after stops with this cause.
     pub retries: u8,
     /// No process of the stopped attempt can still write: settlement proved
     /// its custody released. The default, `false`, sends every stop to the
@@ -238,9 +238,12 @@ pub struct StopRule {
     pub default: NextStep,
     /// A pinned cause always takes its default; `on_stop` cannot move it.
     pub pinned: bool,
-    /// Fresh attempts on the same route before the default applies. A
-    /// transient cause takes one.
+    /// Same-route retries before the default applies. A transient cause takes
+    /// one.
     pub retries: u8,
+    /// How a bounded same-route retry resumes. Most causes start fresh;
+    /// provider transport retries the session that was interrupted.
+    pub retry_continuation: Continuation,
     /// The advance code a stop reports when no route takes it over. Derived
     /// from the sealed cause, never re-projected from the provider outcome.
     pub advance_code: &'static str,
@@ -275,6 +278,7 @@ const fn rule(cause: StopCause, default: NextStep, source: crate::run::CauseSour
         default,
         pinned: false,
         retries: 0,
+        retry_continuation: Continuation::Fresh,
         advance_code: default_advance_code(cause),
     }
 }
@@ -287,6 +291,24 @@ const fn once(cause: StopCause, default: NextStep, source: crate::run::CauseSour
         default,
         pinned: false,
         retries: 1,
+        retry_continuation: Continuation::Fresh,
+        advance_code: default_advance_code(cause),
+    }
+}
+
+/// A transient cause that retries the same provider session once.
+const fn once_resume(
+    cause: StopCause,
+    default: NextStep,
+    source: crate::run::CauseSource,
+) -> StopRule {
+    StopRule {
+        cause,
+        source,
+        default,
+        pinned: false,
+        retries: 1,
+        retry_continuation: Continuation::Resume,
         advance_code: default_advance_code(cause),
     }
 }
@@ -298,6 +320,7 @@ const fn pinned(cause: StopCause, source: crate::run::CauseSource) -> StopRule {
         default: CHAIR,
         pinned: true,
         retries: 0,
+        retry_continuation: Continuation::Fresh,
         advance_code: default_advance_code(cause),
     }
 }
@@ -354,7 +377,7 @@ pub const STOP_TABLE: &[StopRule] = {
         rule(HandoffMalformed, CHAIR, crate::run::CauseSource::Provider),
         pinned(Steered, crate::run::CauseSource::Host),
         once(Unclassified, NEW, crate::run::CauseSource::Provider),
-        once(ProviderTransport, NEW, crate::run::CauseSource::Provider),
+        once_resume(ProviderTransport, NEW, crate::run::CauseSource::Provider),
         rule(ProviderStoreFailed, CHAIR, crate::run::CauseSource::Host),
     ]
 };
@@ -511,7 +534,7 @@ impl StopCause {
         match on_stop.get(self) {
             Some(step) if !rule.pinned => step,
             _ if facts.retries < rule.retries => NextStep::SameRoute {
-                continuation: Continuation::Fresh,
+                continuation: rule.retry_continuation,
             },
             _ => rule.default,
         }

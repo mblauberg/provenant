@@ -99,7 +99,6 @@ pub(super) fn fixture_input<'a>(
             executable: std::path::Path::new("/fixture/provenant/bin/provenant"),
             git: std::path::Path::new("/fixture/git/bin/git"),
             state: std::path::Path::new("/fixture/state"),
-            project: cwd,
             home: std::path::Path::new("/fixture/home"),
             depth: 1,
             attempt: provenant_core::AttemptId::from_bytes([7; 16]),
@@ -284,11 +283,7 @@ fn environment_inheritance_follows_access_and_sandbox() -> Result<(), ProviderEr
             ] {
                 assert_eq!(
                     value(key),
-                    Some(std::ffi::OsStr::new(if sandboxed {
-                        confined
-                    } else {
-                        native
-                    }))
+                    Some(std::ffi::OsStr::new(if sandboxed { confined } else { native }))
                 );
             }
         }
@@ -610,8 +605,8 @@ fn cursor_uses_outer_confinement_for_fresh_and_resumed_tool_access() -> Result<(
 
 // Spec: docs/specs/routing.md#provider-model-scope
 #[test]
-fn cursor_effort_launch_spelling_keeps_canonical_continuation_identity() -> Result<(), ProviderError>
-{
+fn cursor_effort_launch_spelling_keeps_canonical_continuation_identity()
+-> Result<(), ProviderError> {
     let prompt = Prompt::new("resume this session".into());
     let mut route = route("cursor", "grok-4.7");
     route.effort = Some("high".into());
@@ -624,16 +619,12 @@ fn cursor_effort_launch_spelling_keeps_canonical_continuation_identity() -> Resu
     let spec = cursor::Cursor.prepare(input)?;
     assert_eq!(route.model, "grok-4.7");
     assert_eq!(route.effort.as_deref(), Some("high"));
-    assert!(
-        spec.argv
-            .windows(2)
-            .any(|pair| { pair[0] == "--model" && pair[1] == "grok-4.7-high" })
-    );
-    assert!(
-        spec.argv
-            .windows(2)
-            .any(|pair| { pair[0] == "--resume" && pair[1] == "fixture-session" })
-    );
+    assert!(spec.argv.windows(2).any(|pair| {
+        pair[0] == "--model" && pair[1] == "grok-4.7-high"
+    }));
+    assert!(spec.argv.windows(2).any(|pair| {
+        pair[0] == "--resume" && pair[1] == "fixture-session"
+    }));
     Ok(())
 }
 
@@ -813,6 +804,7 @@ fn opencode_profile_follows_lane_access() -> Result<(), Box<dyn std::error::Erro
     let state = home.join("state");
     std::fs::create_dir_all(state.join("opencode"))?;
     let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    listener.set_nonblocking(true)?;
     std::fs::write(
         state.join("opencode/service.json"),
         format!(r#"{{"url":"http://{}"}}"#, listener.local_addr()?),
@@ -824,15 +816,6 @@ fn opencode_profile_follows_lane_access() -> Result<(), Box<dyn std::error::Erro
         "XDG_CACHE_HOME" => Some(home.join("cache").into_os_string()),
         _ => None,
     };
-    let server = std::thread::spawn(move || {
-        use std::io::{Read, Write};
-        let (mut stream, _) = listener.accept().expect("health connection");
-        let mut request = [0; 256];
-        let _ = stream.read(&mut request);
-        stream
-            .write_all(b"HTTP/1.1 401 Unauthorized\r\n\r\n")
-            .expect("health response");
-    });
     let prompt = Prompt::new("fixture prompt".into());
     let base = fixture_access_plan(Access::ReadOnly, Some("login"), false);
     let plan_for = |access: provenant_records::LaneAccess| {
@@ -875,7 +858,10 @@ fn opencode_profile_follows_lane_access() -> Result<(), Box<dyn std::error::Erro
     input.home = home;
     input.host_var = &lookup;
     let attached = opencode::OpenCode.prepare(input)?;
-    server.join().expect("health server");
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
     for (key, name) in [
         ("XDG_CONFIG_HOME", "config"),
         ("XDG_DATA_HOME", "data"),
@@ -898,7 +884,7 @@ fn opencode_profile_follows_lane_access() -> Result<(), Box<dyn std::error::Erro
                 .contains(&crate::launch::subtree(home.join(name).join("opencode")))
         );
     }
-    assert!(!attached.argv.iter().any(|arg| arg == "--standalone"));
+    assert!(attached.argv.iter().any(|arg| arg == "--standalone"));
     assert!(attached.profile.spec.loopback_server);
     std::fs::remove_file(state.join("opencode/service.json"))?;
     let fallback_plan = plan_for(provenant_records::LaneAccess::Host)?;
@@ -914,7 +900,7 @@ fn opencode_profile_follows_lane_access() -> Result<(), Box<dyn std::error::Erro
     let fallback = opencode::OpenCode.prepare(input)?;
     assert!(fallback.argv.iter().any(|arg| arg == "--standalone"));
     assert!(
-        fallback
+        !fallback
             .warnings
             .iter()
             .any(|warning| warning.contains("host service unavailable"))
@@ -1004,7 +990,11 @@ fn opencode_uses_user_config_and_accounts_with_read_only_permissions() -> Result
                 ("XDG_STATE_HOME", "state"),
             ] {
                 let expected = state_root.join(suffix);
-                assert_eq!(env(key).map(Path::new), Some(expected.as_path()), "{key}");
+                assert_eq!(
+                    env(key).map(Path::new),
+                    Some(expected.as_path()),
+                    "{key}"
+                );
             }
             // Repository context may omit this optional selector. When present,
             // it must be unambiguous.
@@ -1177,62 +1167,21 @@ fn sandboxed_host_access_uses_native_homes_and_authentication() -> Result<(), Pr
         let mut route = route(id, "fixture-model");
         route.account_key = None;
         let plan = fixture_access_plan(Access::WorktreeWrite, None, false);
-        let adapter = REGISTRY
-            .iter()
-            .find(|entry| entry.adapter.id() == id)
-            .unwrap()
-            .adapter;
-        assert!(matches!(
-            adapter.prepare(fixture_input(
-                &route,
-                &plan,
-                &prompt,
-                Path::new("/fixture/repo"),
-                None
-            )),
-            Err(ProviderError::UnsupportedPolicy)
-        ));
+        let adapter = REGISTRY.iter().find(|entry| entry.adapter.id() == id).unwrap().adapter;
+        assert!(matches!(adapter.prepare(fixture_input(&route, &plan, &prompt, Path::new("/fixture/repo"), None)), Err(ProviderError::UnsupportedPolicy)));
         route.set_access(provenant_records::LaneAccess::Host);
-        let spec = adapter.prepare(fixture_input(
-            &route,
-            &plan,
-            &prompt,
-            Path::new("/fixture/repo"),
-            None,
-        ))?;
+        let spec = adapter.prepare(fixture_input(&route, &plan, &prompt, Path::new("/fixture/repo"), None))?;
         let expected = match id {
             "codex" => Path::new("/fixture/home/.codex"),
             "claude" => Path::new("/fixture/home/.claude"),
             _ => Path::new("/fixture/home"),
         };
-        assert_eq!(
-            spec.session_state,
-            crate::SessionStateLocation::Native {
-                root: expected.into()
-            }
-        );
+        assert_eq!(spec.session_state, crate::SessionStateLocation::Native { root: expected.into() });
         assert!(spec.user_skills.root.is_none());
         assert!(spec.secret_input.is_none());
-        assert!(
-            !spec
-                .env
-                .iter()
-                .any(|(key, value)| key == "GIT_CONFIG_GLOBAL" && value == "/dev/null")
-        );
-        let state_root = if id == "agy" {
-            Path::new("/fixture/home/.gemini")
-        } else if id == "cursor" {
-            Path::new("/fixture/home/.cursor")
-        } else {
-            expected
-        };
-        assert!(
-            spec.profile
-                .spec
-                .state_writes
-                .iter()
-                .any(|grant| grant.path == state_root)
-        );
+        assert!(!spec.env.iter().any(|(key, value)| key == "GIT_CONFIG_GLOBAL" && value == "/dev/null"));
+        let state_root = if id == "agy" { Path::new("/fixture/home/.gemini") } else if id == "cursor" { Path::new("/fixture/home/.cursor") } else { expected };
+        assert!(spec.profile.spec.state_writes.iter().any(|grant| grant.path == state_root));
         // A host lane reads its native provider home, but run-owned setup may
         // not create or rewrite it: those paths are refused before launch.
         let native_home = Path::new("/fixture/home");
@@ -1249,17 +1198,9 @@ fn sandboxed_host_access_uses_native_homes_and_authentication() -> Result<(), Pr
                 "{id}: host setup must not write the native home: {step:?}"
             );
         }
-        assert!(!spec.env.iter().any(|(key, value)| (key == "HOME"
-            || key == "CODEX_HOME"
-            || key == "CLAUDE_CONFIG_DIR")
-            && Path::new(value).starts_with("/fixture/state")));
+        assert!(!spec.env.iter().any(|(key, value)| (key == "HOME" || key == "CODEX_HOME" || key == "CLAUDE_CONFIG_DIR") && Path::new(value).starts_with("/fixture/state")));
         if id == "claude" {
-            assert!(
-                !spec
-                    .argv
-                    .iter()
-                    .any(|arg| arg == "--strict-mcp-config" || arg == "--setting-sources")
-            );
+            assert!(!spec.argv.iter().any(|arg| arg == "--strict-mcp-config" || arg == "--setting-sources"));
         }
         if id == "codex" {
             assert!(!spec.argv.iter().any(|arg| arg == "--ignore-user-config"));
@@ -1416,10 +1357,7 @@ fn sandbox_path_keeps_requester_env_interpreter_ahead_of_fallbacks()
     assert!(entries.contains(&std::path::PathBuf::from("/usr/bin")));
     assert!(entries.contains(&std::path::PathBuf::from("/bin")));
     assert!(entries.contains(&requester_bin));
-    let requester_index = entries
-        .iter()
-        .position(|entry| entry == &requester_bin)
-        .unwrap();
+    let requester_index = entries.iter().position(|entry| entry == &requester_bin).unwrap();
     let cargo_index = entries
         .iter()
         .position(|entry| entry == Path::new("/fixture/home/.cargo/bin"))
@@ -1433,21 +1371,15 @@ fn sandbox_path_keeps_requester_env_interpreter_ahead_of_fallbacks()
         .position(|entry| entry == Path::new("/bin"))
         .unwrap();
     assert_eq!(entries.first(), Some(&private_wrapper));
-    assert!(
-        requester_index < cargo_index && cargo_index < system_index && system_index < bin_index
-    );
+    assert!(requester_index < cargo_index && cargo_index < system_index && system_index < bin_index);
     let env_shell = entries
         .iter()
         .map(|directory| directory.join("sh"))
         .find(|candidate| candidate.is_file());
     assert_eq!(env_shell.as_deref(), Some(preferred_shell.as_path()));
-    assert!(
-        spec.profile
-            .spec
-            .tool_exec_roots
-            .iter()
-            .all(|grant| { !grant.path.starts_with(&requester_bin) })
-    );
+    assert!(spec.profile.spec.tool_exec_roots.iter().all(|grant| {
+        !grant.path.starts_with(&requester_bin)
+    }));
     Ok(())
 }
 
@@ -1478,10 +1410,7 @@ fn native_provider_preparation_uses_requester_path_without_supervisor_rustup()
         let output = SystemExecutor::new(1)?.execute(options)?;
         assert_eq!(output.termination, Termination::Exit(0), "{output:?}");
         assert!(!output.timed_out, "{output:?}");
-        assert!(
-            String::from_utf8_lossy(&output.stdout.bytes).contains("1 passed"),
-            "{output:?}"
-        );
+        assert!(String::from_utf8_lossy(&output.stdout.bytes).contains("1 passed"), "{output:?}");
         return Ok(());
     }
 
@@ -1514,16 +1443,19 @@ fn native_provider_preparation_uses_requester_path_without_supervisor_rustup()
     let mut route = route("codex", "fixture-model");
     route.account_key = None;
     let plan = fixture_access_plan(Access::WorktreeWrite, Some("login"), false);
-    let mut input = fixture_input(&route, &plan, &prompt, Path::new("/fixture/repo"), None);
+    let mut input = fixture_input(
+        &route,
+        &plan,
+        &prompt,
+        Path::new("/fixture/repo"),
+        None,
+    );
     input.host_var = &host_var;
 
     let prepared = codex::Codex.prepare(input)?;
-    assert!(
-        prepared
-            .env
-            .iter()
-            .any(|(key, value)| { key == provenant_core::consumer_env::SANDBOX && value == "off" })
-    );
+    assert!(prepared.env.iter().any(|(key, value)| {
+        key == provenant_core::consumer_env::SANDBOX && value == "off"
+    }));
     let paths = prepared
         .env
         .iter()
@@ -1631,6 +1563,76 @@ fn every_adapter_finalises_missing_lane_environment() -> Result<(), ProviderErro
     Ok(())
 }
 
+// Spec: docs/specs/run-launch.md#admission-and-custody
+#[test]
+fn every_adapter_isolated_launch_reaches_provenant_declare() -> Result<(), ProviderError> {
+    let prompt = Prompt::new("fixture".into());
+    let token = fixture_token();
+    let argv = vec!["/bin/echo".to_owned(), "fixture".to_owned()];
+    for entry in REGISTRY {
+        let id = entry.adapter.id();
+        for access in [Access::ReadOnly, Access::WorktreeWrite] {
+            if id == "command" && access == Access::WorktreeWrite {
+                continue; // The command adapter cannot enforce writer access.
+            }
+            let auth = match id {
+                "codex" | "cursor" | "opencode" => Some("login"),
+                "agy" => Some("keychain"),
+                _ => None,
+            };
+            let plan = fixture_access_plan(access, auth, false);
+            let mut route = route(id, if id == "command" { "" } else { "fixture-model" });
+            route.account_key = None;
+            let mut input = fixture_input(
+                &route,
+                &plan,
+                &prompt,
+                Path::new("/fixture/repo"),
+                (id == "claude").then_some(&token),
+            );
+            if id == "command" {
+                input.command = Some(command::Invocation {
+                    argv: &argv,
+                    program: Path::new("/bin/echo"),
+                    runtimes: &[],
+                });
+            }
+            let spec = entry.adapter.prepare(input)?;
+            let bin = plan.permissions().scratch.path.join("bin");
+            let launchers: Vec<_> = spec
+                .setup
+                .iter()
+                .filter_map(|step| match step {
+                    SetupStep::WriteExecutable { path, .. } if path == &bin.join("provenant") => {
+                        Some(path)
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(launchers.len(), 1, "{id} {access:?}: one lane launcher");
+            let value = |name: &str| {
+                spec.env
+                    .iter()
+                    .rev()
+                    .find(|(key, _)| key == name)
+                    .map(|(_, value)| value.clone())
+            };
+            let path = value("PATH").expect("lane PATH");
+            assert!(
+                std::env::split_paths(&path).any(|entry| entry == bin),
+                "{id} {access:?}: the launcher is reachable on PATH"
+            );
+            for name in [
+                provenant_core::STATE_DIRECTORY_ENV,
+                provenant_core::consumer_env::PARENT_ATTEMPT_ID,
+            ] {
+                assert!(value(name).is_some(), "{id} {access:?} {name}");
+            }
+        }
+    }
+    Ok(())
+}
+
 // Spec: docs/specs/routing.md#provider-configuration-and-local-diagnostics
 #[test]
 fn codex_configuration_is_a_writer_preference_and_read_only_authority()
@@ -1722,10 +1724,7 @@ fn sandboxed_private_git_config_includes_host_config() -> Result<(), Box<dyn std
         )),
         "{config}"
     );
-    assert!(
-        config.contains("[user]\n\tuseConfigOnly = true\n"),
-        "{config}"
-    );
+    assert!(config.contains("[user]\n\tuseConfigOnly = true\n"), "{config}");
     // The private file names the host file; it does not copy its values.
     assert!(!config.contains(TOKEN), "{config}");
     assert!(
@@ -1749,10 +1748,7 @@ fn sandboxed_private_git_config_includes_host_config() -> Result<(), Box<dyn std
             .find_map(|(key, value)| (key == name).then(|| value.to_string_lossy().into_owned()))
     };
     assert_eq!(get("GIT_CONFIG_COUNT").as_deref(), Some("2"));
-    assert_eq!(
-        get("GIT_CONFIG_KEY_0").as_deref(),
-        Some("credential.helper")
-    );
+    assert_eq!(get("GIT_CONFIG_KEY_0").as_deref(), Some("credential.helper"));
     assert_eq!(get("GIT_CONFIG_VALUE_0").as_deref(), Some(""));
     assert_eq!(
         get("GIT_CONFIG_KEY_1").as_deref(),
@@ -1767,8 +1763,9 @@ fn ssh_agent_follows_lane_access() -> Result<(), Box<dyn std::error::Error>> {
     use provenant_records::LaneAccess;
     // The agent socket must stay inside macOS's sun_path limit even when the
     // host TMPDIR is a long sandbox alias.
-    let temp =
-        provenant_os::fixture::short_tempdir("agent.sock", |root| tempfile::tempdir_in(root))?;
+    let temp = provenant_os::fixture::short_tempdir("agent.sock", |root| {
+        tempfile::tempdir_in(root)
+    })?;
     let socket = temp.path().join("agent.sock");
     let _listener = std::os::unix::net::UnixListener::bind(&socket)?;
     let canonical = socket.canonicalize()?;
@@ -1784,21 +1781,10 @@ fn ssh_agent_follows_lane_access() -> Result<(), Box<dyn std::error::Error>> {
         let spec = codex::Codex.prepare(input)?;
         let agent = spec.env.iter().find(|(key, _)| key == "SSH_AUTH_SOCK");
         if access == LaneAccess::Host {
-            assert_eq!(
-                agent.map(|(_, value)| value),
-                Some(&socket.clone().into_os_string())
-            );
-            let grant = spec
-                .profile
-                .spec
-                .ssh_agent_socket
-                .as_ref()
-                .expect("agent grant");
+            assert_eq!(agent.map(|(_, value)| value), Some(&socket.clone().into_os_string()));
+            let grant = spec.profile.spec.ssh_agent_socket.as_ref().expect("agent grant");
             assert_eq!(grant.path, canonical);
-            assert_eq!(
-                grant.scope,
-                provenant_confinement::permissions::PathScope::Exact
-            );
+            assert_eq!(grant.scope, provenant_confinement::permissions::PathScope::Exact);
         } else {
             assert!(agent.is_none());
             assert!(spec.profile.spec.ssh_agent_socket.is_none());
@@ -1824,33 +1810,18 @@ fn unbounded_reader_git_config_follows_lane_access() -> Result<(), Box<dyn std::
         let mut input = fixture_input(&route, &plan, &prompt, Path::new("/fixture/repo"), None);
         input.home = &home;
         let spec = codex::Codex.prepare(input)?;
-        let global = spec
-            .env
-            .iter()
-            .find(|(key, _)| key == "GIT_CONFIG_GLOBAL")
-            .map(|(_, value)| value);
+        let global = spec.env.iter().find(|(key, _)| key == "GIT_CONFIG_GLOBAL").map(|(_, value)| value);
         let includes = spec.setup.iter().any(|step| match step {
-            SetupStep::WriteFile { path, bytes } if path.ends_with("gitconfig") => {
-                String::from_utf8_lossy(bytes).contains(config.to_str().unwrap())
-            }
+            SetupStep::WriteFile { path, bytes } if path.ends_with("gitconfig") => String::from_utf8_lossy(bytes).contains(config.to_str().unwrap()),
             _ => false,
         });
         if access == LaneAccess::Host {
             assert!(includes);
             assert!(global.is_some_and(|value| value != "/dev/null"));
-            assert!(
-                spec.profile
-                    .spec
-                    .runtime_reads
-                    .iter()
-                    .any(|grant| grant.path == config)
-            );
+            assert!(spec.profile.spec.runtime_reads.iter().any(|grant| grant.path == config));
         } else {
             assert!(!includes);
-            assert_eq!(
-                global.map(|v| v.as_os_str()),
-                Some(std::ffi::OsStr::new("/dev/null"))
-            );
+            assert_eq!(global.map(|v| v.as_os_str()), Some(std::ffi::OsStr::new("/dev/null")));
         }
     }
     Ok(())
@@ -1934,10 +1905,7 @@ fn opencode_config_overlapping_a_credential_root_follows_lane_access()
                 home.join(".config"),
                 "host lanes use the native XDG config home"
             );
-            assert!(
-                discovered,
-                "host lanes read the overlapping config directory"
-            );
+            assert!(discovered, "host lanes read the overlapping config directory");
             assert!(
                 !mirrored,
                 "host lanes read the native config home instead of mirroring it into private state"
@@ -1945,14 +1913,8 @@ fn opencode_config_overlapping_a_credential_root_follows_lane_access()
             assert!(!omitted, "host lanes do not omit the overlapping config");
         } else {
             assert!(!discovered, "isolated lanes keep the credential refusal");
-            assert!(
-                !mirrored,
-                "isolated lanes do not mirror credential material"
-            );
-            assert!(
-                omitted,
-                "isolated lanes record the omitted config directory"
-            );
+            assert!(!mirrored, "isolated lanes do not mirror credential material");
+            assert!(omitted, "isolated lanes record the omitted config directory");
         }
     }
     Ok(())

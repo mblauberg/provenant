@@ -3207,6 +3207,9 @@ pub struct Replay<'a> {
     pub stored_ref: Option<&'a str>,
     /// Actor to submit under when no reference was saved.
     pub launch_actor: &'a str,
+    /// Continuation selected by the persisted stop decision for this attempt.
+    /// `None` is the first attempt; a different route is always fresh.
+    pub continuation: Option<provenant_records::Continuation>,
 }
 
 /// User-facing content for a graph node's submitted task.

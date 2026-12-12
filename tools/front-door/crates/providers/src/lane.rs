@@ -998,7 +998,7 @@ impl LaneRuntime<'_> {
     /// `scrubbed_git_config` is for a provider whose shell subprocesses lose
     /// `GIT_CONFIG_GLOBAL`: `scratch/bin/git` then wraps the selected Git and
     /// sets the variable itself, and restores its configured global file.
-    pub(crate) fn environment(
+    pub(crate) fn git_environment(
         &self,
         scratch: &Path,
         env: &mut Vec<(OsString, OsString)>,
@@ -1020,8 +1020,7 @@ impl LaneRuntime<'_> {
             },
             scrubbed_git_config,
             policy,
-        )?;
-        self.launcher(scratch, env, setup, policy)
+        )
     }
 
     /// The lane's own `provenant`: `scratch/bin/provenant` leads PATH and
@@ -3767,13 +3766,7 @@ mod tests {
         let mut env = Vec::new();
         let mut setup = Vec::new();
         let error = lane
-            .environment(
-                Path::new("/fixture/scratch"),
-                &mut env,
-                &mut setup,
-                false,
-                policy,
-            )
+            .launcher(Path::new("/fixture/scratch"), &mut env, &mut setup, policy)
             .expect_err("the required command context cannot encode the selected executable");
         assert_eq!(
             error.boundary_class(),
