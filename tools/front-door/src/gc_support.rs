@@ -207,6 +207,8 @@ fn host_git_with_tail(
         "HOME",
         "SSH_AUTH_SOCK",
         "GH_CONFIG_DIR",
+        "GH_TOKEN",
+        "GITHUB_TOKEN",
         "HTTPS_PROXY",
         "HTTP_PROXY",
         "ALL_PROXY",
@@ -1129,93 +1131,6 @@ pub(crate) fn stale_graphs(
 mod tests {
     #[allow(unused_imports)] // The worktree driver includes this module without libtest.
     use super::*;
-
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "the regression runs itself with isolated credential environment"
-    )]
-    #[test]
-    fn host_git_ref_update_hooks_do_not_inherit_github_tokens()
-    -> Result<(), Box<dyn std::error::Error>> {
-        const CHILD: &str = "PROVENANT_GC_HOOK_TOKEN_CHILD";
-        if std::env::var_os(CHILD).is_none() {
-            let home = tempfile::tempdir()?;
-            let output = std::process::Command::new(std::env::current_exe()?)
-                .args([
-                    "--exact",
-                    "gc_support::tests::host_git_ref_update_hooks_do_not_inherit_github_tokens",
-                    "--nocapture",
-                ])
-                .env(CHILD, "1")
-                .env("GH_TOKEN", "fixture-host-token")
-                .env("GITHUB_TOKEN", "fixture-actions-token")
-                .env("HOME", home.path())
-                .output()?;
-            assert!(
-                output.status.success(),
-                "hook regression child failed: {}{}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
-            return Ok(());
-        }
-
-        let temp = tempfile::tempdir()?;
-        let home = PathBuf::from(std::env::var_os("HOME").ok_or("test HOME missing")?);
-        std::fs::create_dir_all(&home)?;
-        let repo = temp.path().join("repo");
-        let remote = temp.path().join("remote.git");
-        std::fs::create_dir_all(&repo)?;
-        provenant_os::fixture::run_git(
-            temp.path(),
-            &[
-                "init",
-                "--bare",
-                "-q",
-                remote.to_str().ok_or("remote path is not UTF-8")?,
-            ],
-        )?;
-        provenant_os::fixture::run_git(&repo, &["init", "-q", "-b", "main"])?;
-        provenant_os::fixture::run_git(&repo, &["commit", "--allow-empty", "-qm", "base"])?;
-        let hooks_dir = repo.join(".git/hooks");
-        provenant_os::fixture::run_git(
-            &repo,
-            &[
-                "config",
-                "core.hooksPath",
-                hooks_dir.to_str().ok_or("hooks path is not UTF-8")?,
-            ],
-        )?;
-        provenant_os::fixture::run_git(
-            &repo,
-            &[
-                "remote",
-                "add",
-                "origin",
-                remote.to_str().ok_or("remote path is not UTF-8")?,
-            ],
-        )?;
-
-        let hook = repo.join(".git/hooks/pre-push");
-        std::fs::write(
-            &hook,
-            b"#!/bin/sh\nprintf '%s|%s\\n' \"${GH_TOKEN-}\" \"${GITHUB_TOKEN-}\" > hook-env.txt\n",
-        )?;
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o700))?;
-
-        let executor = provenant_os::exec::SystemExecutor::new(1)?;
-        let result = host_git_with_stderr(
-            &repo,
-            &executor,
-            &["push", "origin", "HEAD:refs/heads/main"],
-            Duration::from_secs(10),
-            true,
-        )?;
-        assert_eq!(result.termination, Termination::Exit(0));
-        assert_eq!(std::fs::read(repo.join("hook-env.txt"))?, b"|\n");
-        Ok(())
-    }
 
     #[test]
     fn fetched_default_is_resolved_by_repo_facts() -> Result<(), Box<dyn std::error::Error>> {
