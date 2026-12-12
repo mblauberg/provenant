@@ -4,8 +4,8 @@ use provenant_core::{
     RootInputs, TestClock, WallTime,
 };
 use provenant_os::exec::{ExecOptions, Executor, StreamPolicy, SystemExecutor, Termination};
-use provenant_records::CanonicalV1;
 use provenant_records::custody::Scope;
+use provenant_records::{AttemptFile, CanonicalV1};
 use provenant_supervisor::custody::{
     CaptureTotals, ExitObservation, PublicationState, SettlementEvidence,
 };
@@ -1397,6 +1397,55 @@ fn review_required_identity_mismatch_keeps_the_writers_head() -> TestResult {
 }
 
 #[test]
+fn unreadable_budget_artifacts_name_their_record() -> TestResult {
+    for (file, record_type) in [
+        (AttemptFile::BudgetOverrun, "BudgetOverrun"),
+        (AttemptFile::BudgetWrapUpRefused, "BudgetWrapUpRefused"),
+    ] {
+        let temp = tempfile::tempdir()?;
+        let context = context(temp.path())?;
+        let clock = clock();
+        let cancel = CancelToken::new();
+        let call = call(&clock, &cancel);
+        let store = RunStore::open(&context, &call)?;
+        let input = input();
+        let id = input.attempt_id;
+        store.create(&input, &call)?;
+        let attempt = store.attempt_dir(id, false)?;
+        artifacts::seal(&attempt, file.name(), b"invalid", RECORD_LIMIT)?;
+        let message = store.record_observed(id, &call).unwrap_err().to_string();
+        assert!(message.contains(file.name()), "{message}");
+        assert!(message.contains(record_type), "{message}");
+    }
+    Ok(())
+}
+
+#[test]
+fn oversized_inventory_artifact_names_its_path() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let context = context(temp.path())?;
+    let clock = clock();
+    let cancel = CancelToken::new();
+    let call = call(&clock, &cancel);
+    let store = RunStore::open(&context, &call)?;
+    let input = input();
+    let id = input.attempt_id;
+    store.create(&input, &call)?;
+    let attempt = store.attempt_dir(id, false)?;
+    let name = AttemptFile::BudgetOverrun.name();
+    artifacts::seal(
+        &attempt,
+        name,
+        &vec![b'x'; RECORD_LIMIT as usize + 1],
+        RECORD_LIMIT + 1,
+    )?;
+    let message = store.record_observed(id, &call).unwrap_err().to_string();
+    assert!(message.contains(name), "{message}");
+    assert!(message.contains("BudgetOverrun"), "{message}");
+    Ok(())
+}
+
+#[test]
 fn unreadable_delivery_receipt_names_its_artifact() -> TestResult {
     let temp = tempfile::tempdir()?;
     let context = context(temp.path())?;
@@ -1413,7 +1462,11 @@ fn unreadable_delivery_receipt_names_its_artifact() -> TestResult {
     artifacts::seal(&attempt, "delivery.json", b"invalid", RECORD_LIMIT)?;
     let error = store.record_observed(id, &call).unwrap_err();
     let message = error.to_string();
-    assert!(message.contains("delivery.json"), "{message}");
+    let path = attempt.current_path()?.join("delivery.json");
+    assert!(
+        message.contains(path.to_string_lossy().as_ref()),
+        "{message}"
+    );
     assert!(message.contains("WriterDeliveryReceipt"), "{message}");
     Ok(())
 }

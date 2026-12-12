@@ -11,6 +11,9 @@ use std::collections::VecDeque;
 
 #[path = "reader_artifacts.rs"]
 mod reader_artifacts;
+#[path = "reader_inventory.rs"]
+mod reader_inventory;
+pub use reader_inventory::{LANE_PAGE_MAX, LanePage, LaneQuery, LaneStreamEntry};
 
 type AttemptIndexKey = (String, String, u32);
 type AttemptIndexRow = (Vec<u8>, i64, i64, bool, AttemptIndexKey);
@@ -337,34 +340,6 @@ fn inventory_page_sql(all: bool, newest_first: bool, has_cursor: bool) -> String
     }
 }
 const UNSEEN_TARGET: &str = " AND (?5 IS NULL OR terminal=0 OR EXISTS(SELECT 1 FROM events WHERE attempt=attempts.id AND sequence>?5))";
-/// Largest attempt inventory page; callers can continue with its cursor.
-pub const LANE_PAGE_MAX: u64 = 100;
-#[derive(Clone, Debug)]
-pub struct LaneQuery {
-    /// Exact selections include terminal lanes. Without them the page holds
-    /// active lanes, or every retained lane when `all` is set.
-    pub targets: Vec<AttemptId>,
-    pub all: bool,
-    pub limit: u64,
-    /// Exclusive attempt-sequence cursor.
-    pub after: u64,
-    /// Return highest sequence first; `after` then acts as an exclusive upper bound.
-    pub newest_first: bool,
-    /// Without targets, restrict the page to runs this actor submitted.
-    pub owner: Option<ActorId>,
-    /// Drop terminal lanes whose last event is at or before this cursor.
-    pub unseen_after: Option<u64>,
-}
-#[derive(Debug)]
-pub struct LanePage {
-    pub lanes: Vec<AttemptRecord>,
-    pub next: Option<u64>,
-}
-/// One inventory row, including a record that could not be decoded.
-pub enum LaneStreamEntry<'a> {
-    Lane(u64, &'a AttemptRecord),
-    Unreadable(u64, AttemptId, provenant_records::WorkKey, &'a RunError),
-}
 /// How a record read treats the sealed process checkpoint. The mode is chosen
 /// explicitly by the caller: mutations and recovery need a durable read, views
 /// only need to report what is already published.
@@ -1004,25 +979,25 @@ impl RunStore {
         if record.settlement_receipts.as_ref().is_some_and(|receipts| {
             receipts.git_import == provenant_records::run::EffectDisposition::Done
         }) && let Ok(attempt) = self.attempt_dir(id, false)
-            && let Some(raw) = match read {
-                RecordRead::Durable => {
-                    crate::artifacts::read_sealed(&attempt, "writer-terminal.json", RECORD_LIMIT)?
-                }
-                RecordRead::Observed => crate::artifacts::read_sealed_observed(
-                    &attempt,
-                    "writer-terminal.json",
-                    RECORD_LIMIT,
-                )?,
-            }
+            && let Some(raw) = reader_artifacts::read(
+                &attempt,
+                "writer-terminal.json",
+                "WriterTerminal",
+                read == RecordRead::Durable,
+            )?
         {
             let writer: crate::writer::WriterTerminal =
                 reader_artifacts::decode(&attempt, "writer-terminal.json", "WriterTerminal", &raw)?;
             if record.head.is_some_and(|head| head != writer.head) {
                 // An early outcome may still name the launch head. Only its
                 // sealed deferred-import disposition permits the later head.
-                let raw =
-                    crate::artifacts::read_sealed(&attempt, "terminal-effects.json", RECORD_LIMIT)?
-                        .ok_or(RunError::Conflict)?;
+                let raw = reader_artifacts::read(
+                    &attempt,
+                    "terminal-effects.json",
+                    "TerminalEffects",
+                    true,
+                )?
+                .ok_or(RunError::Conflict)?;
                 let effects: crate::store::TerminalEffects = reader_artifacts::decode(
                     &attempt,
                     "terminal-effects.json",
@@ -1056,15 +1031,12 @@ impl RunStore {
                 ..
             }
         ) && let Ok(attempt) = self.attempt_dir(id, false)
-            && let Some(raw) = match read {
-                RecordRead::Durable => {
-                    crate::artifacts::read_sealed(&attempt, "delivery.json", RECORD_LIMIT)?
-                }
-                // A view never pays a durable flush per settled writer.
-                RecordRead::Observed => {
-                    crate::artifacts::read_sealed_observed(&attempt, "delivery.json", RECORD_LIMIT)?
-                }
-            }
+            && let Some(raw) = reader_artifacts::read(
+                &attempt,
+                "delivery.json",
+                "WriterDeliveryReceipt",
+                read == RecordRead::Durable,
+            )?
         {
             let delivery: WriterDeliveryReceipt =
                 reader_artifacts::decode(&attempt, "delivery.json", "WriterDeliveryReceipt", &raw)?;
@@ -1100,13 +1072,19 @@ impl RunStore {
         }
 
         if let Ok(attempt) = self.attempt_dir(id, false)
-            && let Some(raw) = crate::artifacts::read_sealed_observed(
+            && let Some(raw) = reader_artifacts::read(
                 &attempt,
                 provenant_records::AttemptFile::BudgetOverrun.name(),
-                RECORD_LIMIT,
+                "BudgetOverrun",
+                false,
             )?
         {
-            let overrun = crate::db::decode::<provenant_records::limit::BudgetOverrun>(&raw)?;
+            let overrun = reader_artifacts::decode::<provenant_records::limit::BudgetOverrun>(
+                &attempt,
+                provenant_records::AttemptFile::BudgetOverrun.name(),
+                "BudgetOverrun",
+                &raw,
+            )?;
             record.budget_overrun = Some(overrun.clone());
             if let Some(limit) = record
                 .limits
@@ -1117,13 +1095,19 @@ impl RunStore {
             }
         }
         if let Ok(attempt) = self.attempt_dir(id, false)
-            && let Some(raw) = crate::artifacts::read_sealed_observed(
+            && let Some(raw) = reader_artifacts::read(
                 &attempt,
                 provenant_records::AttemptFile::BudgetWrapUpRefused.name(),
-                RECORD_LIMIT,
+                "BudgetWrapUpRefused",
+                false,
             )?
         {
-            let refusal = crate::db::decode::<provenant_records::limit::BudgetWrapUpRefused>(&raw)?;
+            let refusal = reader_artifacts::decode::<provenant_records::limit::BudgetWrapUpRefused>(
+                &attempt,
+                provenant_records::AttemptFile::BudgetWrapUpRefused.name(),
+                "BudgetWrapUpRefused",
+                &raw,
+            )?;
             record.budget_wrap_up_refused = Some(refusal.clone());
             if let Some(limit) = record
                 .limits
