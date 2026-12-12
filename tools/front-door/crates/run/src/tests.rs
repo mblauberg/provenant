@@ -1440,6 +1440,20 @@ fn missing_terminal_effects_names_the_observed_artifact() -> TestResult {
     assert!(message.contains("terminal-effects.json"), "{message}");
     assert!(message.contains("TerminalEffects"), "{message}");
     assert!(matches!(store.record(id, &call), Err(RunError::Conflict)));
+    artifacts::seal(
+        &attempt,
+        "terminal-effects.json",
+        &db::bytes(&crate::store::TerminalEffects {
+            schema_version: 1,
+            scope: RunStore::scope(&record),
+            effects: Vec::new(),
+        })?,
+        RECORD_LIMIT,
+    )?;
+    let message = store.record_observed(id, &call).unwrap_err().to_string();
+    assert!(message.contains("terminal-effects.json"), "{message}");
+    assert!(message.contains("TerminalEffects"), "{message}");
+    assert!(matches!(store.record(id, &call), Err(RunError::Conflict)));
     Ok(())
 }
 

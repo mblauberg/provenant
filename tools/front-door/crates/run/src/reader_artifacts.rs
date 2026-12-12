@@ -34,6 +34,6 @@ fn path(attempt: &Directory, name: &str) -> std::path::PathBuf {
         .join(name)
 }
 
-pub(super) fn missing(attempt: &Directory, name: &str, record_type: &str) -> RunError {
+pub(super) fn conflict(attempt: &Directory, name: &str, record_type: &str) -> RunError {
     RunError::Conflict.with_record_context(path(attempt, name), record_type)
 }

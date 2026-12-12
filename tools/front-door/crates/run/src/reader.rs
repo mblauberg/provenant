@@ -999,7 +999,7 @@ impl RunStore {
                 )?
                 .ok_or_else(|| match read {
                     RecordRead::Durable => RunError::Conflict,
-                    RecordRead::Observed => reader_artifacts::missing(
+                    RecordRead::Observed => reader_artifacts::conflict(
                         &attempt,
                         "terminal-effects.json",
                         "TerminalEffects",
@@ -1024,7 +1024,14 @@ impl RunStore {
                             )
                     })
                 {
-                    return Err(RunError::Conflict);
+                    return Err(match read {
+                        RecordRead::Durable => RunError::Conflict,
+                        RecordRead::Observed => reader_artifacts::conflict(
+                            &attempt,
+                            "terminal-effects.json",
+                            "TerminalEffects",
+                        ),
+                    });
                 }
             }
             record.head = Some(writer.head);
