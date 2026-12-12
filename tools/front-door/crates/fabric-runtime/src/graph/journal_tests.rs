@@ -4873,6 +4873,22 @@ fn graph_store_preflight_checks_checkpoint_directory_writeability() {
     );
 }
 
+#[test]
+fn graph_store_preflight_refuses_a_nonregular_checkpoint_lock() {
+    let temp = crate::test_support::tempdir().unwrap();
+    let graphs = temp.path().join("fabric/graphs");
+    let project = graphs.join(ProjectId::from_bytes([1; 16]).to_string());
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::write(project.join("graph-g-lock.json"), b"checkpoint bytes").unwrap();
+    std::fs::create_dir(project.join("graph-g-lock.lock")).unwrap();
+
+    let result = super::journal::preflight_store(temp.path());
+
+    assert!(result.is_err(), "nonregular graph lock passed preflight");
+    assert!(project.join("graph-g-lock.json").exists());
+    assert!(project.join("graph-g-lock.lock").is_dir());
+}
+
 /// Every older envelope is upgraded through the same runtime validation, for
 /// both stored fixtures and each park reason, without a stale ask deadline.
 #[test]

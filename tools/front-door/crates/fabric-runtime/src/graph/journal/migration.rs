@@ -650,6 +650,7 @@ pub fn preflight_store(state_root: &std::path::Path) -> Result<(), JournalError>
         }
         let directory = Directory::open_anchor(&project.path())?;
         let mut needs_write = false;
+        let mut needs_lock_create = false;
         for name in directory.entries()? {
             let name = name?;
             let Some(text) = name.to_str() else {
@@ -661,13 +662,15 @@ pub fn preflight_store(state_root: &std::path::Path) -> Result<(), JournalError>
             else {
                 continue;
             };
+            let lock_name = format!("graph-{id}.lock");
+            needs_lock_create |= !directory.probe_lock_openable(OsStr::new(&lock_name))?;
             match preflight_one(&directory, id) {
                 Ok(changed) => needs_write |= changed,
                 Err(error) if !store_failure(&error) => {}
                 Err(error) => return Err(error),
             }
         }
-        if needs_write {
+        if needs_write || needs_lock_create {
             directory.probe_writable()?;
         }
     }

@@ -824,6 +824,39 @@ impl Directory {
         self.lock_with_timeout(name, mode, Duration::ZERO, &CancelToken::new())
     }
 
+    /// Check that an existing owner lock can be opened read/write by the lock
+    /// path without creating it or acquiring its flock. Returns false when the
+    /// lock is absent; callers that will create it must also probe the parent.
+    pub fn probe_lock_openable(&self, name: &OsStr) -> Result<bool> {
+        let name = component(name)?;
+        if !name.as_bytes().ends_with(b".lock") {
+            return Err(FsError::InvalidLockName { name: name.into() });
+        }
+        let path = self.path.join(name);
+        let owner_uid = os::effective_uid();
+        let directory_metadata = self.metadata()?;
+        verify_lock_directory(name, directory_metadata, owner_uid)?;
+        let before = match self.metadata_at(name, false) {
+            Ok(metadata) => metadata,
+            Err(error) if error.is_not_found() => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        if before.kind != FileKind::Regular {
+            return Err(FsError::NotRegular {
+                name: path.into_os_string(),
+            });
+        }
+        let file = os::open_lock_existing(&self.file, name)
+            .map_err(error("open existing owner lock", &path))?;
+        let opened = file
+            .metadata()
+            .map(Metadata::from_std)
+            .map_err(error("fstat existing owner lock", &path))?;
+        let after = self.metadata_at(name, false)?;
+        verify_owner_lock_metadata(name, Some(before), opened, after, self.device, owner_uid)?;
+        Ok(true)
+    }
+
     /// Observe a stable existing lock using a read-only descriptor. This never
     /// creates a missing lock or changes its contents, mode or timestamps.
     pub fn try_lock_existing(&self, name: &OsStr, mode: LockMode) -> Result<LockGuard> {

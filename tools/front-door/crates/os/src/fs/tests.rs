@@ -40,6 +40,22 @@ fn writable_probe_leaves_the_directory_unchanged() {
 }
 
 #[test]
+fn lock_openability_probe_does_not_disturb_a_live_holder() {
+    let temp = tempfile::tempdir().unwrap();
+    let directory = Directory::open_anchor(temp.path()).unwrap();
+    let name = OsStr::new("writer.lock");
+    assert!(!directory.probe_lock_openable(name).unwrap());
+    let holder = directory.try_lock(name, LockMode::Exclusive).unwrap();
+    assert!(directory.probe_lock_openable(name).unwrap());
+    assert!(matches!(
+        directory.try_lock(name, LockMode::Exclusive),
+        Err(FsError::LockTimeout { .. })
+    ));
+    drop(holder);
+    assert!(directory.try_lock(name, LockMode::Exclusive).is_ok());
+}
+
+#[test]
 fn retired_owner_lock_refuses_stale_and_shared_guards() {
     let temp = tempfile::tempdir().unwrap();
     let directory = Directory::open_anchor(temp.path()).unwrap();

@@ -256,6 +256,14 @@ pub fn preflight_store(state_root: &Path) -> Result<(), MigrationError> {
         }
         let directory = Directory::open_anchor(&entry.path())
             .map_err(|error| MigrationError::new(error.to_string()))?;
+        let writer_lock_exists = directory
+            .probe_lock_openable(OsStr::new("writer.lock"))
+            .map_err(|error| {
+                MigrationError::new(format!(
+                    "{}: writer lock cannot be opened: {error}",
+                    entry.path().display()
+                ))
+            })?;
         let mut will_modify = false;
         for (from, to) in RENAMED_ATTEMPT_FILES {
             let source = match directory.metadata_at(OsStr::new(from), false) {
@@ -301,6 +309,14 @@ pub fn preflight_store(state_root: &Path) -> Result<(), MigrationError> {
                     let slot_directory = Directory::open_anchor(&slot).map_err(|error| {
                         MigrationError::new(format!("{}: {error}", slot.display()))
                     })?;
+                    slot_directory
+                        .probe_lock_openable(OsStr::new("writer.lock"))
+                        .map_err(|error| {
+                            MigrationError::new(format!(
+                                "{}: slot writer lock cannot be opened: {error}",
+                                slot.display()
+                            ))
+                        })?;
                     slot_directory.probe_writable().map_err(|error| {
                         MigrationError::new(format!(
                             "{}: lease destination: {error}",
@@ -310,7 +326,7 @@ pub fn preflight_store(state_root: &Path) -> Result<(), MigrationError> {
                 }
             }
         }
-        if will_modify {
+        if will_modify || !writer_lock_exists {
             directory.probe_writable().map_err(|error| {
                 MigrationError::new(format!("{}: {error}", entry.path().display()))
             })?;
@@ -655,6 +671,48 @@ mod tests {
         std::fs::create_dir_all(attempts.join(format!("migrating-{LEASE_STORE_VERSION}")))?;
 
         assert!(preflight_store(&state_root).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn preflight_refuses_a_nonregular_attempt_writer_lock() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let root = tempfile::tempdir()?;
+        let state_root = std::fs::canonicalize(root.path())?;
+        let attempt = state_root
+            .join("attempts")
+            .join(AttemptId::from_bytes([23; 16]).to_string());
+        std::fs::create_dir_all(attempt.join("writer.lock"))?;
+        std::fs::write(attempt.join("handoff.json"), b"legacy")?;
+
+        let result = preflight_store(&state_root);
+
+        assert!(result.is_err(), "nonregular writer lock passed preflight");
+        assert!(attempt.join("writer.lock").is_dir());
+        assert!(attempt.join("handoff.json").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn preflight_refuses_a_nonregular_slot_writer_lock() -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        let state_root = std::fs::canonicalize(root.path())?;
+        let holder = AttemptId::from_bytes([24; 16]);
+        let attempt = state_root.join("attempts").join(holder.to_string());
+        std::fs::create_dir_all(&attempt)?;
+        let directory = Directory::open_anchor(&attempt)?;
+        write_ownership(&directory, true, Some(holder));
+        let slot = write_slot_request(&state_root, &directory);
+        std::fs::create_dir(slot.join("writer.lock"))?;
+
+        let result = preflight_store(&state_root);
+
+        assert!(
+            result.is_err(),
+            "nonregular slot writer lock passed preflight"
+        );
+        assert!(attempt.join("writer-owned.json").exists());
+        assert!(slot.join("writer.lock").is_dir());
         Ok(())
     }
 

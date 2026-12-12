@@ -1,6 +1,7 @@
 use super::{LandingError, model::*};
 use provenant_os::fs::{Directory, PublishMode as FsPublishMode};
 use sha2::{Digest, Sha256};
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -461,8 +462,13 @@ pub(crate) fn preflight_pending(state: &Path) -> Result<(), LandingError> {
     let landing = path
         .parent()
         .ok_or_else(|| failed("locate landing state directory", "missing parent"))?;
-    Directory::open_anchor(landing)
-        .and_then(|directory| directory.probe_writable())
+    let landing_directory = Directory::open_anchor(landing)
+        .map_err(|error| failed("open landing state directory", error))?;
+    landing_directory
+        .probe_lock_openable(OsStr::new("publication.lock"))
+        .map_err(|error| failed("open landing publication lock", error))?;
+    landing_directory
+        .probe_writable()
         .map_err(|error| failed("probe landing state directory", error))?;
     for entry in entries {
         let path = entry
@@ -537,6 +543,21 @@ pub(crate) mod tests {
         reason = "used only by #[test] functions, which the worktrees driver compiles out"
     )]
     use std::collections::BTreeMap;
+
+    #[test]
+    fn pending_migration_preflight_refuses_a_nonregular_publication_lock() {
+        let root = tempfile::tempdir().unwrap();
+        let landing = root.path().join("landing");
+        std::fs::create_dir_all(landing.join("pending")).unwrap();
+        std::fs::write(landing.join("pending").join("pending.json"), b"record").unwrap();
+        std::fs::create_dir(landing.join("publication.lock")).unwrap();
+
+        let result = preflight_pending(root.path());
+
+        assert!(result.is_err(), "nonregular landing lock passed preflight");
+        assert!(landing.join("pending/pending.json").exists());
+        assert!(landing.join("publication.lock").is_dir());
+    }
 
     pub(crate) fn candidate(commit: &str) -> Candidate {
         LandingFixture::candidate(commit)
