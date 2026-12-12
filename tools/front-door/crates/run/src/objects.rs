@@ -659,16 +659,17 @@ pub(crate) fn remote_containing(
         common,
         &args(&[
             "for-each-ref",
-            "--merged",
+            "--contains",
             &head,
             "--format=%(refname)",
             "refs/remotes/",
         ]),
         cancel,
     )?;
+    // A remote's symbolic HEAD only aliases another listed ref.
     Ok(String::from_utf8_lossy(&output)
         .lines()
-        .next()
+        .find(|reference| !reference.ends_with("/HEAD"))
         .map(str::to_owned))
 }
 
