@@ -4058,11 +4058,23 @@ fn settlement_publish_diverged_branch_reports_error()
     settlement_fault_modes(&["publish_diverged"])
 }
 
+#[test]
+// Spec: docs/specs/run.md#lane-git-and-import
+fn settlement_distinguishes_stale_index_from_uncommitted_files()
+-> std::result::Result<(), Box<dyn std::error::Error>> {
+    settlement_fault_modes(&["index_stale", "index_stale_dirty"])
+}
+
 fn settlement_fault_modes(modes: &[&str]) -> std::result::Result<(), Box<dyn std::error::Error>> {
     for &mode in modes {
         use crate::delivery_tests::{PrepareFixture, registered_landed_writer_fixture};
         use std::ffi::OsStr;
         let fixture = PrepareFixture::new()?;
+        let lane_text = |args: &[&str]| {
+            let mut command = vec!["-C", fixture.writer.worktree.to_str().ok_or("lane")?];
+            command.extend_from_slice(args);
+            fixture.git_text(&command)
+        };
         let execution = registered_landed_writer_fixture(&fixture)?;
         let (clock, cancel) = (clock(), CancelToken::new());
         let call = call(&clock, &cancel);
@@ -4242,6 +4254,26 @@ fn settlement_fault_modes(modes: &[&str]) -> std::result::Result<(), Box<dyn std
         } else {
             None
         };
+        let stale_index = mode.starts_with("index_stale");
+        let left_edit = mode == "index_stale_dirty";
+        if stale_index {
+            let worktree = &fixture.writer.worktree;
+            let staged = worktree.join("host-staged.txt");
+            std::fs::write(&staged, "host snapshot\n")?;
+            fixture.lane_git(&["add", "host-staged.txt"])?;
+            std::fs::remove_file(staged)?;
+            std::fs::write(worktree.join("lane-commit.txt"), "committed by lane\n")?;
+            let private = |args: &[&str]| {
+                crate::delivery_tests::private_git(&fixture, &candidate, &git, args)
+            };
+            private(&["add", "lane-commit.txt"])?;
+            private(&["commit", "-m", "Lane work"])?;
+            private(&["push", "origin", launch.branch.as_str()])?;
+            if left_edit {
+                std::fs::write(worktree.join("lane-commit.txt"), "edit after commit\n")?;
+            }
+        }
+        let mut staged_reversal = None;
         let mut published_head = None;
         let mut advanced_tip = None;
         if mode.starts_with("publish_") {
@@ -4266,6 +4298,14 @@ fn settlement_fault_modes(modes: &[&str]) -> std::result::Result<(), Box<dyn std
                     launch.worktree.repo(),
                     launch.branch.as_str(),
                 )?);
+                fixture.lane_git(&["rm", "--cached", "later.txt"])?;
+                assert_eq!(
+                    lane_text(&["write-tree"])?,
+                    lane_text(&["rev-parse", "HEAD~1^{tree}"])?,
+                    "host staged a reversal matching the older lane tree"
+                );
+                let index = launch.worktree.repo().private_git_dir().join("index");
+                staged_reversal = Some((index.clone(), std::fs::read(index)?));
             } else {
                 fixture.lane_git(&["reset", "--hard", &launch.base.to_string()])?;
                 fixture.commit(&fixture.writer.worktree, "Competing branch")?;
@@ -4300,7 +4340,27 @@ fn settlement_fault_modes(modes: &[&str]) -> std::result::Result<(), Box<dyn std
         observed.scope = scope;
         crate::dispatch_tests::seal_exit(&store, &observed)?;
 
-        let providers = crate::dispatch_tests::Fake::default();
+        let providers = if stale_index {
+            crate::dispatch_tests::declare_handoff(
+                &store,
+                id,
+                "stale-index-done",
+                serde_json::json!({
+                    "schema_version": 2,
+                    "status": "done",
+                    "note": "Published lane work",
+                    "remaining": [],
+                    "decisions": [],
+                    "verify": [],
+                }),
+            )?;
+            let mut providers =
+                crate::dispatch_tests::Fake::with_observed(Some(route()), Some(Outcome::Succeeded));
+            providers.answer = Some("Published lane work.".to_owned());
+            providers
+        } else {
+            crate::dispatch_tests::Fake::default()
+        };
         crate::artifacts::seal(
             &attempt,
             "launch.json",
@@ -4411,6 +4471,31 @@ fn settlement_fault_modes(modes: &[&str]) -> std::result::Result<(), Box<dyn std
                 "drive held-Recovery settlement import and effects: {error}"
             ))
         })?;
+        if stale_index {
+            let AttemptState::Terminal {
+                outcome, reason, ..
+            } = &first.record.state
+            else {
+                return Err(
+                    format!("expected terminal settlement, got {:?}", first.record.state).into(),
+                );
+            };
+            let expected = if left_edit {
+                Outcome::Uncommitted
+            } else {
+                Outcome::Succeeded
+            };
+            assert_eq!(*outcome, expected, "{reason:?}");
+            assert_eq!(
+                lane_text(&["diff", "--cached", "--name-only"])?,
+                "host-staged.txt"
+            );
+            assert_eq!(lane_text(&["show", ":host-staged.txt"])?, "host snapshot");
+            assert!(
+                read_sealed(&attempt, crate::writer::INDEX_OUT_OF_SYNC, RECORD_LIMIT)?.is_none()
+            );
+            continue;
+        }
         if mode == "publish_advanced" {
             // A host branch that already contains the lane tip needs no
             // forced publication: the import completes and the fence clears.
@@ -4442,6 +4527,12 @@ fn settlement_fault_modes(modes: &[&str]) -> std::result::Result<(), Box<dyn std
             )?;
             assert_eq!(journal["phase"], "complete");
             assert!(journal["blocking_reason"].is_null());
+            let (index, expected_bytes) = staged_reversal.ok_or("staged reversal")?;
+            assert_eq!(std::fs::read(index)?, expected_bytes);
+            assert_eq!(
+                lane_text(&["diff", "--cached", "--name-status"])?,
+                "D\tlater.txt"
+            );
             assert_eq!(
                 std::fs::read_to_string(fixture.writer.worktree.join("later.txt"))?,
                 "later lane contents\n"
@@ -4482,7 +4573,7 @@ fn settlement_fault_modes(modes: &[&str]) -> std::result::Result<(), Box<dyn std
                         attempt: id,
                         history: provenant_config::LaneHistory::resolve(&run.request.task.profile,),
                     },
-                    |_| Ok(()),
+                    |_, _| Ok(()),
                 )
                 .is_err()
             );

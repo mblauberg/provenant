@@ -613,7 +613,7 @@ impl<'a> Service<'a> {
                     format!(" (check these paths first: {})", notice.paths.join(", "))
                 };
                 let note = format!(
-                    "index_out_of_sync: the worktree's native Git index was left unchanged and may not follow the published branch tip: {}; to resync it run in that worktree{paths}: {}",
+                    "index_out_of_sync: the worktree's native Git index may not follow the published branch tip: {}; to resync it, preserve any staged changes{paths} before running {} in that worktree",
                     notice.reason,
                     crate::objects::NATIVE_INDEX_REMEDY
                 );

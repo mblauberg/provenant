@@ -646,7 +646,7 @@ fn terminal_resumes_after_branch_publication_before_its_phase_checkpoint()
 fn terminal_resumes_after_a_merged_publication_and_converges()
 -> std::result::Result<(), Box<dyn std::error::Error>> {
     let fixture = PrepareFixture::new()?;
-    let review = fixture.terminal_via_merged_resume(|| {
+    let review = fixture.terminal_via_merged_resume(None, || {
         std::fs::write(
             fixture.writer.worktree.join("resumed.txt"),
             "durable branch\n",
@@ -684,6 +684,7 @@ fn terminal_resumes_after_a_merged_publication_and_converges()
         b"durable branch\n"
     );
     fixture.lane_git(&["cat-file", "-e", &format!("{tip}:resumed.txt")])?;
+    fixture.lane_git(&["diff-index", "--cached", "--quiet", &tip, "--"])?;
     // The resume cleared this attempt's import-extra pins, which the crash
     // left behind before the phase checkpoint.
     let pins = capture(&[
@@ -694,6 +695,34 @@ fn terminal_resumes_after_a_merged_publication_and_converges()
     assert!(
         pins.is_empty(),
         "import-extra pins survived the resumed settlement: {pins}"
+    );
+    Ok(())
+}
+
+#[test]
+// Spec: docs/specs/run.md#lane-git-and-import
+fn merged_resume_preserves_a_host_staged_deletion_of_the_lane_addition()
+-> std::result::Result<(), Box<dyn std::error::Error>> {
+    let fixture = PrepareFixture::new()?;
+    let review = fixture.terminal_via_merged_resume(Some("resumed.txt"), || {
+        std::fs::write(
+            fixture.writer.worktree.join("resumed.txt"),
+            "durable branch\n",
+        )?;
+        fixture.lane_git(&["add", "resumed.txt"])?;
+        fixture.commit(&fixture.writer.worktree, "resumable merge publication")
+    })?;
+    assert!(!review);
+    let git = provenant_os::git::git_executable().ok_or("git executable")?;
+    let native = |args: &[&str]| super::worktree_git(&fixture, &git, args);
+    assert_eq!(
+        native(&["diff", "--cached", "--name-status"])?,
+        "D\tresumed.txt"
+    );
+    assert_eq!(native(&["show", "HEAD:resumed.txt"])?, "durable branch");
+    assert_eq!(
+        std::fs::read(fixture.writer.worktree.join("resumed.txt"))?,
+        b"durable branch\n"
     );
     Ok(())
 }

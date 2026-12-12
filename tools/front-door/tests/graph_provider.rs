@@ -126,6 +126,7 @@ fn shared_worktree_writer_fixture(prompt: &str) -> Result<Option<String>> {
             own_file,
         ])?;
         if prompt.contains("SHARED_WORKTREE_DIRTY_AFTER_COMMIT") {
+            fixture_git(&["update-index", "--assume-unchanged", own_file])?;
             fs::write(own_file, "first lane late uncommitted edit\n")?;
         }
         fs::write(barrier.join("first-committed"), b"committed")?;
@@ -2554,6 +2555,10 @@ fn shared_worktree_writers_case(dirty_after_commit: bool) -> Result {
     }
     let rig = writer_registry_fixture()?;
     let _cleanup = rig.process_cleanup();
+    let account = rig.root.join("codex");
+    let key = provenant_providers::identity::codex_account(&fs::read(account.join("auth.json"))?)
+        .ok_or("fixture account key")?;
+    support::register_account(&rig, "codex", "fixture", &key, &account)?;
     writeln!(
         OpenOptions::new()
             .append(true)

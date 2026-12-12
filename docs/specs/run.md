@@ -209,15 +209,20 @@ with the branch cannot be its merge target and refuses with `WRITER_SCOPE`, nami
 a merge or rebase remedy; a shallow clone whose missing history prevents proof warns and proceeds.
 These rules apply both to a free managed path and to a clean checkout reused at an occupied path.
 
-The worktree's native index follows the branch from a recorded commit and the digest of the
-index Provenant left, advanced under a per-worktree lock (never the admission gate) after
-each publication and on every settlement or resume until it matches the tip. The advance is
-advisory and never fails settlement. If Git refuses it, or the index or record changed or
-cannot be read, both are left unchanged and status reports `index_out_of_sync` with the reason,
-the paths and one command that resets them together. A commit made through a private index
-converges the checkout's own index to the new commit when that index still holds exactly the
-commit's parent tree, so a later host-side commit cannot revert the lane's work; an index with
-the host's own staged changes is left alone.
+A worktree lock serialises publication (including file convergence) with each
+uncommitted census. The census checks files against a temporary index seeded
+from the branch tip. Each sibling can account for its own clean private commits
+independently. A released reservation cannot erase a different writer's proof.
+
+Before moving the branch, settlement takes Git’s own `index.lock` and merges
+the two trees into a copy of the native index. Only a successful ref update can
+install that copy. Disjoint host staging survives. A busy index, conflicting
+staging or failed advance leaves the index alone and raises an advisory
+`index_out_of_sync`. A no-op or resume never replays an index change. After an
+interruption, inspect staged changes first. Run `git reset -q` only if there is
+no staging to keep.
+- Why: after a ref move, a stale index and an intentional staged undo can have
+  identical contents.
 
 Import retention refs belong to each attempt, even for an identical commit. Settlement clears
 an attempt's import pins on every terminal outcome, and GC removes the pins of any settled or

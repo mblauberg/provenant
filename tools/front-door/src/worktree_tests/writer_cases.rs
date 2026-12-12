@@ -223,6 +223,13 @@ pub(super) fn writer_settlement_merges_upstream_advance() -> Result {
         return Ok(());
     }
     let rig = repository()?;
+    // The provider's synchronisation and completion files are test signals.
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(rig.project.join(".gitignore"))?
+        .write_all(b"/.writer-fixture-ready\n/.writer-fixture-release\n/writer-edited\n")?;
+    git(&rig, &["add", ".gitignore"])?;
+    git(&rig, &["commit", "-qm", "Ignore writer fixture signals"])?;
     ok(
         &rig,
         &["worktree", "create", "writer", "--base", "HEAD", "--json"],
@@ -471,21 +478,18 @@ pub(super) fn writer_terminal_retains_sequencer_state() -> Result {
         || ready.exists(),
         |exists| *exists,
     )?;
-    // Rewind the lane's shared Git view, keeping the host ref separate until
-    // settlement verifies and publishes it.
+    // Rewind the private ref and index, leaving source-base in the shared
+    // working tree as real uncommitted work against the rewound tip.
     let previous = git(&rig, &["-C", path_text, "rev-parse", "HEAD^"])?;
     lane_git(
         &rig,
         &context,
         attempt,
         &path,
-        &["reset", "--hard", &previous],
+        &["reset", "--mixed", &previous],
     )?;
     fs::write(release, b"release")?;
     let terminal = await_terminal(&store, attempt, &call)?;
-    // The private rewind removes source-base from the shared working tree,
-    // while the host index still records it. Settlement reports that dirty
-    // state even when the rewound tip itself is published.
     assert_terminal_outcome(&terminal, provenant_run::Outcome::Uncommitted)?;
     assert!(
         matches!(
@@ -499,6 +503,22 @@ pub(super) fn writer_terminal_retains_sequencer_state() -> Result {
     assert_eq!(
         git(&rig, &["-C", path_text, "rev-parse", "HEAD"])?,
         previous
+    );
+    assert_eq!(fs::read(path.join("source-base"))?, b"new base");
+    assert_eq!(
+        git(
+            &rig,
+            &[
+                "-C",
+                path_text,
+                "status",
+                "--porcelain",
+                "--untracked-files=all",
+                "--",
+                "source-base",
+            ],
+        )?,
+        "?? source-base"
     );
     wait_for_writer_release(&store)?;
     cleanup.disarm();

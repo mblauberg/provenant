@@ -30,6 +30,16 @@ pub struct StatusPath {
 
 /// Parse `git status --porcelain=v2 -z` without interpreting path bytes as text.
 pub fn parse_porcelain_v2_z(raw: &[u8]) -> Result<Vec<StatusPath>, StatusError> {
+    parse_porcelain(raw, false)
+}
+
+/// A caller with a tree-seeded index only needs the working-file column.
+/// The staged column compares that index with the live HEAD.
+pub(crate) fn parse_porcelain_worktree(raw: &[u8]) -> Result<Vec<StatusPath>, StatusError> {
+    parse_porcelain(raw, true)
+}
+
+fn parse_porcelain(raw: &[u8], worktree_only: bool) -> Result<Vec<StatusPath>, StatusError> {
     if raw.is_empty() {
         return Ok(Vec::new());
     }
@@ -64,6 +74,9 @@ pub fn parse_porcelain_v2_z(raw: &[u8]) -> Result<Vec<StatusPath>, StatusError> 
                 if pieces.len() != 9 || pieces.first() != Some(&&b"1"[..]) || path.is_empty() {
                     return Err(StatusError::Malformed);
                 }
+                if worktree_only && pieces[1].get(1) == Some(&b'.') {
+                    continue;
+                }
                 let kind = if pieces.get(2) != Some(&&b"N..."[..])
                     || pieces
                         .get(3..6)
@@ -88,6 +101,9 @@ pub fn parse_porcelain_v2_z(raw: &[u8]) -> Result<Vec<StatusPath>, StatusError> 
                 let original = fields.next().ok_or(StatusError::Malformed)?;
                 if original.is_empty() {
                     return Err(StatusError::Malformed);
+                }
+                if worktree_only && pieces[1].get(1) == Some(&b'.') {
+                    continue;
                 }
                 let kind = if pieces.get(2) != Some(&&b"N..."[..])
                     || pieces

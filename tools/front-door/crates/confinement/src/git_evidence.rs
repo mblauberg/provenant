@@ -1,8 +1,12 @@
 //! Pinned, bounded Git evidence obtained only through confinement's closed utility API.
 use crate::repo::{RepoPath, VerifiedRepo};
 use crate::review_exempt::ReviewExempt;
-use crate::status::{StatusError, StatusKind, parse_index_entries, parse_porcelain_v2_z};
-use crate::utility::{GitRead, UtilityBudget, UtilityError, UtilityRuntime, run_utility};
+use crate::status::{
+    StatusError, StatusKind, parse_index_entries, parse_porcelain_v2_z, parse_porcelain_worktree,
+};
+use crate::utility::{
+    GitRead, UtilityBudget, UtilityError, UtilityRuntime, run_utility_using_index,
+};
 use provenant_core::CancelToken;
 use provenant_core::{GitOid, RelativePath};
 use provenant_os::{
@@ -16,7 +20,7 @@ use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 use std::ops::Deref;
 use std::os::unix::ffi::OsStrExt;
-use std::path::Component;
+use std::path::{Component, Path};
 use thiserror::Error;
 
 pub const MAX_DISCLOSURE_FILES: usize = 10_000;
@@ -91,6 +95,7 @@ pub struct Git<'a> {
     pub(crate) runtime: &'a UtilityRuntime,
     pub(crate) budget: UtilityBudget,
     pub(crate) cancel: &'a CancelToken,
+    index: Option<&'a Path>,
 }
 
 impl<'a> Git<'a> {
@@ -107,6 +112,7 @@ impl<'a> Git<'a> {
             runtime,
             budget,
             cancel,
+            index: None,
         }
     }
 }
@@ -262,9 +268,19 @@ impl<'a> Git<'a> {
     /// Symlinks no review-exempt listing may cover: index entries, plus any
     /// path that was a symlink in any of `bases` or in HEAD among the paths changed
     /// between them, so unstaging a committed link does not hide it.
+    #[cfg(test)]
     pub(crate) fn symlink_paths(
         &self,
         bases: &[GitOid],
+    ) -> Result<BTreeSet<Vec<u8>>, GitEvidenceError> {
+        self.symlink_paths_at(bases, self.head()?, true)
+    }
+
+    fn symlink_paths_at(
+        &self,
+        bases: &[GitOid],
+        head: GitOid,
+        include_staged: bool,
     ) -> Result<BTreeSet<Vec<u8>>, GitEvidenceError> {
         let raw = self
             .read(GitRead::IndexEntries { paths: Vec::new() })?
@@ -279,9 +295,10 @@ impl<'a> Git<'a> {
         }
         // Staged changes against HEAD, so a committed link removed from the
         // index without a new commit is still known.
-        let staged = self.read(GitRead::StagedModes)?.stdout.bytes;
-        paths.extend(raw_symlink_paths(&staged)?);
-        let head = self.head()?;
+        if include_staged {
+            let staged = self.read(GitRead::StagedModes)?.stdout.bytes;
+            paths.extend(raw_symlink_paths(&staged)?);
+        }
         for base in bases {
             let raw = self
                 .read(GitRead::ChangedModes { base: *base, head })?
@@ -292,22 +309,48 @@ impl<'a> Git<'a> {
         Ok(paths)
     }
 
-    /// Changed and untracked paths, whether or not the writer also committed:
-    /// a commit does not clean the tree. Ignored paths, `.review-snapshots/`
-    /// and the project's review-exempt paths never count.
+    #[cfg(test)]
     pub fn uncommitted_since(
         &self,
         base: GitOid,
         exempt: &ReviewExempt,
     ) -> Result<Vec<Vec<u8>>, GitEvidenceError> {
-        let exempt = &exempt.with_symlinks(
-            self.symlink_paths(&[base])
-                .map_err(|_| GitEvidenceError::UntrackedOrUnsupportedPath)?,
-        );
-        // Lists each untracked file, not its directory, whatever
-        // `status.showUntrackedFiles` says.
+        let symlinks = self.symlink_paths(&[base])?;
+        self.uncommitted_paths(exempt, symlinks, false)
+    }
+
+    /// Compare working files against an isolated index seeded from the pinned
+    /// commit. Native staging, native index flags, and live HEAD are irrelevant.
+    pub fn uncommitted_since_in_index(
+        &self,
+        base: GitOid,
+        head: GitOid,
+        exempt: &ReviewExempt,
+        index: &Path,
+    ) -> Result<Vec<Vec<u8>>, GitEvidenceError> {
+        let git = Git {
+            index: Some(index),
+            ..*self
+        };
+        let symlinks = git.symlink_paths_at(&[base], head, false)?;
+        git.uncommitted_paths(exempt, symlinks, true)
+    }
+
+    fn uncommitted_paths(
+        &self,
+        exempt: &ReviewExempt,
+        symlinks: BTreeSet<Vec<u8>>,
+        worktree_only: bool,
+    ) -> Result<Vec<Vec<u8>>, GitEvidenceError> {
+        let exempt = exempt.with_symlinks(symlinks);
+        // Lists each untracked file, whatever status.showUntrackedFiles says.
         let status = self.read(GitRead::StatusIncludingIgnored)?;
-        Ok(parse_porcelain_v2_z(&status.stdout.bytes)?
+        let paths = if worktree_only {
+            parse_porcelain_worktree(&status.stdout.bytes)?
+        } else {
+            parse_porcelain_v2_z(&status.stdout.bytes)?
+        };
+        Ok(paths
             .into_iter()
             .filter(|record| record.kind != StatusKind::Ignored)
             .map(|record| record.path)
@@ -344,13 +387,14 @@ impl<'a> Git<'a> {
     }
 
     pub(crate) fn read(&self, read: GitRead) -> Result<ExecOutcome, GitEvidenceError> {
-        let output = run_utility(
+        let output = run_utility_using_index(
             self.executor,
             read,
             self.repo,
             self.runtime,
             self.budget,
             self.cancel,
+            self.index,
         )?;
         if output.termination != Termination::Exit(0) {
             return Err(GitEvidenceError::GitFailed);
@@ -652,6 +696,45 @@ mod tests {
         let mut after = git.uncommitted_since(base, &ReviewExempt::none())?;
         after.sort();
         assert_eq!(after, [b".gitignore".to_vec(), b"new/file.rs".to_vec()]);
+        Ok(())
+    }
+
+    #[test]
+    // Spec: docs/specs/run.md#lane-git-and-import
+    fn pinned_worktree_status_ignores_live_head_and_native_index_flags()
+    -> Result<(), Box<dyn Error>> {
+        let fixture = Fixture::new()?;
+        fs::write(fixture.root.join("kept"), "original")?;
+        fixture.run(&["add", "kept"])?;
+        fixture.run(&["commit", "-m", "pinned tip"])?;
+        let pinned = fixture.head()?;
+        let index = fixture._temp.path().join("pinned.index");
+        fs::copy(fixture.repo.private_git_dir().join("index"), &index)?;
+        // Move HEAD without changing the working files or the observation's index.
+        fixture.run(&["reset", "--soft", "HEAD^"])?;
+        fixture.run(&["update-index", "--assume-unchanged", "kept"])?;
+
+        let cancel = CancelToken::new();
+        let git = Git::new(
+            &fixture.executor,
+            &fixture.repo,
+            &fixture.runtime,
+            fixture.budget()?,
+            &cancel,
+        );
+        let paths =
+            || git.uncommitted_since_in_index(pinned, pinned, &ReviewExempt::none(), &index);
+        assert!(paths()?.is_empty());
+        fixture.run(&["reset", "--soft", &pinned.to_string()])?;
+        fs::write(fixture.root.join("kept"), "a real edit")?;
+        assert!(
+            fixture
+                .run(&["status", "--porcelain"])?
+                .stdout
+                .bytes
+                .is_empty()
+        );
+        assert_eq!(paths()?, [b"kept".to_vec()]);
         Ok(())
     }
 

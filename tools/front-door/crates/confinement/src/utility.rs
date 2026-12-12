@@ -1496,8 +1496,23 @@ pub fn run_utility(
     budget: UtilityBudget,
     cancel: &CancelToken,
 ) -> Result<ExecOutcome, UtilityError> {
+    run_utility_using_index(executor, operation, repo, runtime, budget, cancel, None)
+}
+
+pub(crate) fn run_utility_using_index(
+    executor: &dyn Executor,
+    operation: GitRead,
+    repo: &VerifiedRepo,
+    runtime: &UtilityRuntime,
+    budget: UtilityBudget,
+    cancel: &CancelToken,
+    index: Option<&Path>,
+) -> Result<ExecOutcome, UtilityError> {
+    if index.is_some_and(|path| !path.is_absolute()) {
+        return Err(UtilityError::InvalidOperationValue);
+    }
     let stdin = git_stdin(&operation);
-    let index_file = attempt_index_file(&operation)?;
+    let attempt_index = attempt_index_file(&operation)?;
     execute_git(
         executor,
         repo,
@@ -1506,7 +1521,7 @@ pub fn run_utility(
         cancel,
         GitEnvironment {
             release_scan: false,
-            index_file: index_file.as_deref(),
+            index_file: attempt_index.as_deref().or(index),
         },
         |attribute_source| git_args(operation, repo, attribute_source, stdin),
     )
