@@ -1397,6 +1397,53 @@ fn review_required_identity_mismatch_keeps_the_writers_head() -> TestResult {
 }
 
 #[test]
+fn missing_terminal_effects_names_the_observed_artifact() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let context = context(temp.path())?;
+    let clock = clock();
+    let cancel = CancelToken::new();
+    let call = call(&clock, &cancel);
+    let store = RunStore::open(&context, &call)?;
+    let input = input();
+    let id = input.attempt_id;
+    store.create(&input, &call)?;
+    crate::dispatch_tests::seal_exit(&store, &exit())?;
+    let mut record = store.publish_terminal(id, 1, &publication(), &exit(), &call)?;
+    record.head = Some(provenant_core::GitOid::parse(&"a".repeat(40))?);
+    let mut receipts = record
+        .settlement_receipts
+        .clone()
+        .ok_or("settlement receipts")?;
+    receipts.git_import = EffectDisposition::Done;
+    store.db.execute(
+        "UPDATE attempts SET record=?1 WHERE id=?2",
+        rusqlite::params![db::bytes(&record)?, id.to_string()],
+    )?;
+    store.db.execute(
+        "UPDATE settlement_receipts SET record=?1 WHERE attempt=?2",
+        rusqlite::params![db::bytes(&receipts)?, id.to_string()],
+    )?;
+    let attempt = store.attempt_dir(id, false)?;
+    artifacts::seal(
+        &attempt,
+        "writer-terminal.json",
+        &db::bytes(&writer::WriterTerminal {
+            schema_version: 1,
+            head: provenant_core::GitOid::parse(&"b".repeat(40))?,
+            pushed_head: None,
+            stop_work: None,
+            warnings: Vec::new(),
+        })?,
+        RECORD_LIMIT,
+    )?;
+    let message = store.record_observed(id, &call).unwrap_err().to_string();
+    assert!(message.contains("terminal-effects.json"), "{message}");
+    assert!(message.contains("TerminalEffects"), "{message}");
+    assert!(matches!(store.record(id, &call), Err(RunError::Conflict)));
+    Ok(())
+}
+
+#[test]
 fn unreadable_warning_artifact_names_its_record() -> TestResult {
     let temp = tempfile::tempdir()?;
     let context = context(temp.path())?;

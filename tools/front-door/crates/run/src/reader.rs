@@ -997,7 +997,14 @@ impl RunStore {
                     "TerminalEffects",
                     true,
                 )?
-                .ok_or(RunError::Conflict)?;
+                .ok_or_else(|| match read {
+                    RecordRead::Durable => RunError::Conflict,
+                    RecordRead::Observed => reader_artifacts::missing(
+                        &attempt,
+                        "terminal-effects.json",
+                        "TerminalEffects",
+                    ),
+                })?;
                 let effects: crate::store::TerminalEffects = reader_artifacts::decode(
                     &attempt,
                     "terminal-effects.json",
