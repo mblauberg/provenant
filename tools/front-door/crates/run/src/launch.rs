@@ -94,6 +94,27 @@ struct GitOwnContext<'a> {
 }
 
 impl GitOwnContext<'_> {
+    fn prepare_index(
+        &self,
+        git_dir: &Path,
+        previous: provenant_core::GitOid,
+        target: provenant_core::GitOid,
+    ) -> Result<crate::objects::IndexUpdate> {
+        let directory = provenant_os::fs::Directory::open_anchor(git_dir)?;
+        crate::objects::IndexUpdate::prepare(directory, previous, target, |copy, command| {
+            let mut env = self.env.to_vec();
+            env.retain(|(key, _)| key != "GIT_INDEX_FILE");
+            env.push(("GIT_INDEX_FILE".into(), copy.as_os_str().to_owned()));
+            let merged = GitOwnContext { env: &env, ..*self }
+                .run(command, "read-tree index sync")
+                .map_err(|error| RunError::Io(std::io::Error::other(error)))?;
+            if !merged.ok {
+                return Err(RunError::Io(std::io::Error::other(merged.stderr)));
+            }
+            Ok(())
+        })
+    }
+
     fn run(
         &self,
         args: &[&str],
@@ -426,31 +447,7 @@ pub fn commit_own_paths(
             .map_err(|_| to_error(CommitOwnError::InvalidOid(made.stdout.trim().to_owned())))?;
         let new_text = new.to_string();
 
-        let directory = provenant_os::fs::Directory::open_anchor(git_dir);
-        let prepared = directory
-            .as_ref()
-            .map_err(|e| e.to_string())
-            .and_then(|directory| {
-                crate::objects::IndexUpdate::prepare(directory, |copy| {
-                    let mut copy_env = env.to_vec();
-                    copy_env.retain(|(key, _)| key != "GIT_INDEX_FILE");
-                    copy_env.push(("GIT_INDEX_FILE".into(), copy.as_os_str().to_owned()));
-                    let merged = GitOwnContext {
-                        env: &copy_env,
-                        ..git
-                    }
-                    .run(
-                        &["read-tree", "-i", "-m", &expected_text, &new_text],
-                        "read-tree index sync",
-                    )
-                    .map_err(|e| RunError::Io(std::io::Error::other(e)))?;
-                    if !merged.ok {
-                        return Err(RunError::Io(std::io::Error::other(merged.stderr)));
-                    }
-                    Ok(())
-                })
-                .map_err(|e| e.to_string())
-            });
+        let prepared = git.prepare_index(git_dir, expected, new);
         let update = git
             .run(
                 &[
@@ -463,9 +460,7 @@ pub fn commit_own_paths(
             )
             .map_err(to_error)?;
         if update.ok {
-            if let Err(detail) =
-                prepared.and_then(|index| index.install().map_err(|e| e.to_string()))
-            {
+            if let Err(detail) = prepared.and_then(crate::objects::IndexUpdate::install) {
                 use provenant_records::warning::{NATIVE_INDEX_SYNC_FAILED, Warning, warn};
                 // Spec: docs/specs/cli.md#warnings-are-typed-values
                 warn(Warning::new(

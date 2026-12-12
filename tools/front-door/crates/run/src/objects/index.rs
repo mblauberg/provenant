@@ -8,29 +8,43 @@ use std::io::Write;
 const LIMIT: u64 = 64 * 1024 * 1024;
 pub(crate) const NATIVE_INDEX_REMEDY: &str = "git reset -q";
 
-pub(crate) struct IndexUpdate<'a> {
-    directory: &'a Directory,
+pub(crate) struct IndexUpdate {
+    directory: Directory,
     lock: FileHandle,
 }
 
-impl<'a> IndexUpdate<'a> {
+impl IndexUpdate {
     /// Git writes the merge to an isolated copy. It cannot use index.lock
     /// itself as scratch because read-tree replaces its output by rename.
     pub(crate) fn prepare(
-        directory: &'a Directory,
-        merge: impl FnOnce(&Path) -> Result<()>,
+        directory: Directory,
+        previous: GitOid,
+        target: GitOid,
+        merge: impl FnOnce(&Path, &[&str]) -> Result<()>,
     ) -> Result<Self> {
         let mut update = Self {
-            directory,
             lock: directory.create_new(OsStr::new("index.lock"))?,
+            directory,
         };
+        let directory = &update.directory;
+        provenant_confinement::worktrees::check_git_operation_terminal(directory, None)?;
         let original = directory.read_stable(OsStr::new("index"), LIMIT)?;
         let name = provenant_os::fs::temporary_name()?;
         let mut scratch = directory.create_new(&name)?;
         let result = (|| -> Result<()> {
             scratch.write_all(&original)?;
             drop(scratch);
-            merge(&directory.current_path()?.join(&name))?;
+            drop(original);
+            merge(
+                &directory.current_path()?.join(&name),
+                &[
+                    "read-tree",
+                    "-i",
+                    "-m",
+                    &previous.to_string(),
+                    &target.to_string(),
+                ],
+            )?;
             update
                 .lock
                 .write_all(&directory.read_stable(&name, LIMIT)?)?;
@@ -49,7 +63,7 @@ impl<'a> IndexUpdate<'a> {
     }
 }
 
-impl Drop for IndexUpdate<'_> {
+impl Drop for IndexUpdate {
     fn drop(&mut self) {
         // Identity-checked, so even a new lock after our rename is safe.
         let _ = self
@@ -96,44 +110,38 @@ pub(crate) fn publish_checkout(
     Ok((published, sync))
 }
 
-fn prepare<'a>(
+fn prepare(
     git: &Path,
-    repo: &'a VerifiedRepo,
+    repo: &VerifiedRepo,
     previous: GitOid,
     target: GitOid,
-) -> Result<IndexUpdate<'a>> {
-    IndexUpdate::prepare(repo.private_dir(), |copy| {
-        if provenant_confinement::worktrees::incomplete_git_operation(repo.private_dir(), None)?
-            .is_some()
-        {
-            return Err(RunError::Validation("unfinished Git operation"));
-        }
-        execute_bounded(
-            git,
-            repo.private_git_dir(),
-            repo.root_path(),
-            &args(&[
-                "read-tree",
-                "-i",
-                "-m",
-                &previous.to_string(),
-                &target.to_string(),
-            ]),
-            None,
-            Execution {
-                index_file: Some(copy),
-                ..Execution::default()
-            },
-        )?;
-        Ok(())
-    })
+) -> Result<IndexUpdate> {
+    IndexUpdate::prepare(
+        repo.private_dir().try_clone()?,
+        previous,
+        target,
+        |copy, command| {
+            execute_bounded(
+                git,
+                repo.private_git_dir(),
+                repo.root_path(),
+                &args(command),
+                None,
+                Execution {
+                    index_file: Some(copy),
+                    ..Execution::default()
+                },
+            )?;
+            Ok(())
+        },
+    )
 }
 
 fn finish(
     git: &Path,
     repo: &VerifiedRepo,
     published: &Published,
-    prepared: Option<Result<IndexUpdate<'_>>>,
+    prepared: Option<Result<IndexUpdate>>,
 ) -> IndexSync {
     let target = published.tip.to_string();
     let run = |arguments: &[&str]| {
@@ -145,44 +153,57 @@ fn finish(
             None,
         )
     };
-    let result = (|| -> Result<()> {
-        if let Some(update) = prepared {
-            let update = update?;
-            let head = run(&["rev-parse", "--verify", "--end-of-options", "HEAD^{commit}"])?;
-            if head.strip_suffix(b"\n") != Some(target.as_bytes()) {
-                return Err(RunError::Validation(
-                    "checkout HEAD moved before native index advance",
-                ));
+    let differences = || -> Result<Vec<String>> {
+        let meta = repo.private_dir().metadata_at(OsStr::new("index"), false)?;
+        if meta.kind != FileKind::Regular || meta.size > LIMIT {
+            return Err(RunError::Validation(
+                "native index is not a bounded regular file",
+            ));
+        }
+        Ok(run(&[
+            "diff-index",
+            "--cached",
+            "--name-only",
+            "--no-renames",
+            "-z",
+            &target,
+            "--",
+        ])?
+        .split(|byte| *byte == 0)
+        .filter(|path| !path.is_empty())
+        .map(|path| String::from_utf8_lossy(path).into_owned())
+        .collect())
+    };
+    let (reason, paths) = match prepared {
+        Some(update) => {
+            let result = update.and_then(|update| {
+                let head = run(&["rev-parse", "--verify", "--end-of-options", "HEAD^{commit}"])?;
+                if head.strip_suffix(b"\n") != Some(target.as_bytes()) {
+                    return Err(RunError::Validation(
+                        "checkout HEAD moved before native index advance",
+                    ));
+                }
+                update.install()
+            });
+            match result {
+                Ok(()) => return IndexSync::Synced,
+                Err(error) => (error.to_string(), differences().unwrap_or_default()),
             }
-            return update.install();
         }
         // No ref move, including resume. There is no authority to write.
-        run(&["diff-index", "--cached", "--quiet", &target, "--"])?;
-        Ok(())
-    })();
-    match result {
-        Ok(()) => IndexSync::Synced,
-        Err(error) => {
-            let paths = run(&[
-                "diff-index",
-                "--cached",
-                "--name-only",
-                "--no-renames",
-                "-z",
-                &target,
-                "--",
-            ])
-            .unwrap_or_default()
-            .split(|byte| *byte == 0)
-            .filter(|path| !path.is_empty())
-            .map(|path| String::from_utf8_lossy(path).into_owned())
-            .collect();
-            IndexSync::OutOfSync(IndexOutOfSync {
-                followed: Some(published.previous),
-                target: Some(published.tip),
+        None => match differences() {
+            Ok(paths) if paths.is_empty() => return IndexSync::Synced,
+            Ok(paths) => (
+                "index differs from the published tip and may contain host staging".into(),
                 paths,
-                reason: error.to_string(),
-            })
-        }
-    }
+            ),
+            Err(error) => (error.to_string(), Vec::new()),
+        },
+    };
+    IndexSync::OutOfSync(IndexOutOfSync {
+        followed: (published.previous != published.tip).then_some(published.previous),
+        target: Some(published.tip),
+        paths,
+        reason,
+    })
 }

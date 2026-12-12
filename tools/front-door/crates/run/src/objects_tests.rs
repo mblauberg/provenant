@@ -3390,6 +3390,36 @@ fn native_index_refuses_replay_even_when_it_still_equals_the_previous_tree() -> 
 
 #[test]
 // Spec: docs/specs/run.md#lane-git-and-import
+fn native_index_held_by_host_stays_untouched_through_publish_and_resume() -> TestResult {
+    let mut fixture = Fixture::new("sha1")?;
+    let (_attempt, _) = fixture.overlay()?;
+    fixture.import()?;
+    let repo = fixture.worktree.repo();
+    let index = repo.private_git_dir().join("index");
+    let before = fs::read(&index)?;
+    let lock = index.with_extension("lock");
+    fs::write(&lock, b"host pending write")?;
+    let (published, sync) = publish_indexed(&fixture, fixture.head, fixture.import_attempt)?;
+    assert_eq!(published.tip, fixture.head);
+    assert!(matches!(sync, super::IndexSync::OutOfSync(_)));
+    assert_eq!(fs::read(&lock)?, b"host pending write");
+    assert_eq!(fs::read(&index)?, before);
+    fs::remove_file(lock)?;
+    git(
+        &fixture.git,
+        &fixture.home,
+        &fixture.lane,
+        None,
+        &["rm", "--cached", "-f", "file"],
+    )?;
+    let staged = fs::read(&index)?;
+    publish_indexed(&fixture, fixture.head, fixture.import_attempt)?;
+    assert_eq!(fs::read(index)?, staged);
+    Ok(())
+}
+
+#[test]
+// Spec: docs/specs/run.md#lane-git-and-import
 fn native_index_lock_excludes_git_staging_and_is_discarded_on_failed_cas() -> TestResult {
     let mut fixture = Fixture::new("sha1")?;
     let (_attempt, _) = fixture.overlay()?;
