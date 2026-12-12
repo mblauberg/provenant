@@ -77,6 +77,8 @@ The steps run in this fixed order and are shared by tick:
 4. Re-read the live revision under the lock and abandon if it moved.
 5. `advance_with_budget` under the checkpoint's sealed execution binding, with `budget = deadline.remaining()`.
 
+Contract coverage exercises queue admission and journal recovery through their production owners. A replay of a saved graph must preserve its checkpoint and must not start another writer; a stale revision must not advance. Custody refusals retain their source and class through command rendering.
+
 - **Callers.**
   - `wait` calls `wake` on every wake-up; this replaces `advance_after_remote_terminal`. If its graph worker cannot start, it reports the OS cause and a retry step; the work continues.
   - Inline `run` also calls it.

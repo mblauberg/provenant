@@ -86,7 +86,8 @@ and launch receipt. Git hooks remain part of commit and push.
 
 Read `status TARGET`, `output TARGET` and `trace TARGET` before replacing work,
 address the recorded cause, and never launch a second writer while custody is
-uncertain or reset a worktree with edits.
+uncertain or reset a worktree with edits. Inspect the persisted queue and graph
+before retrying: a saved graph may already own the claimed item.
 
 | Intent | Command |
 | --- | --- |
