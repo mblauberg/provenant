@@ -43,13 +43,11 @@ data.
 
 ## Lane verification
 
-Writer lanes run the commands and scopes declared in the project's `verify.lane`
-port. A valid declaration is authoritative over the resolved legacy
-`lanes.verification` format-only scope; its tiers, commands, scopes and source
-also appear in the launch receipt. With no valid declaration writers run the
-repository formatter and declared pre-commit hooks. Git hooks are part of
-commit and push. Build admission and shared caches remain subject to host
-policy.
+Writer lanes run the checks and generators their change needs. The advisory
+`[knobs] lanes.builds` policy is `targeted` by default; `allowed` permits wider
+builds and `off` leaves builds and tests to the chair and CI. The project's
+`verify.lane` port supplies commands, scopes and their source in the preamble
+and launch receipt. Git hooks remain part of commit and push.
 
 ## Publication order
 
@@ -144,8 +142,7 @@ and never fails the tick.
 
 A writer preamble renders the project's `verify.lane` entries with their tier,
 argv, scope and source. Invalid entries warn and are omitted; without a usable
-entry the resolved `lanes.verification` scope or formatter and declared
-pre-commit hooks remain in force. The launch receipt records the same effective
+entry the resolved `lanes.builds` guidance remains in force. The launch receipt records the same effective
 valid entries and source as the writer preamble.
 
 Admission attribution has host scope and serves the chair's host-owned warm

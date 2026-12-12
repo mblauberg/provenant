@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 
 pub(super) type ExecutableLocator<'a> = dyn Fn(&str) -> Result<PathBuf, String> + 'a;
 
+mod cache_environment;
 mod command;
 pub(super) mod confinement;
 mod continuation;

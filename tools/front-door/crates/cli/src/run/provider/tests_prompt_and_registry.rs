@@ -512,7 +512,6 @@ fn local_login_preparation_booking_survives_ordinary_quota_tick()
         &roots,
         provenant_config::ProjectLocation::new(repo.common_git_dir())?,
     )?;
-
     let now = provenant_os::clock::SystemClock::new().unix_seconds();
     let account = provenant_quota::AccountScope {
         extra: Default::default(),
@@ -1614,7 +1613,8 @@ fn prepare_with_partial_account_estimates(
     let project = base.join("repo");
     let assets = base.join("release");
     let git_home = base.join("git-home");
-    for path in [&home, &state, &project, &assets, &git_home] {
+    let shared_cache = base.join("shared-build-cache");
+    for path in [&home, &state, &project, &assets, &git_home, &shared_cache] {
         std::fs::DirBuilder::new().mode(0o700).create(path)?;
     }
     let executor = SystemExecutor::new(1)?;
@@ -1727,6 +1727,12 @@ fn prepare_with_partial_account_estimates(
         &roots,
         provenant_config::ProjectLocation::new(repo.common_git_dir())?,
     )?;
+    let cache_value = serde_json::to_string(&shared_cache.to_string_lossy())?;
+    config.push_str(&format!(
+        "\n[domains.lanes.projects.\"{}\".cache_env]\nBUILD_CACHE = {cache_value}\n",
+        binding.project_id()
+    ));
+    std::fs::write(state.join("config.toml"), config)?;
     let executable = assets.join("opencode/bin/opencode");
     std::fs::create_dir_all(executable.parent().ok_or("provider bin")?)?;
     std::fs::write(&executable, b"#!/bin/sh\nprintf 'opencode 2.2.0\\n'\n")?;
@@ -1790,7 +1796,7 @@ fn prepare_with_partial_account_estimates(
         cancel: Some(&cancel),
         repo_facts: Default::default(),
     };
-    Ok(prepare_with(
+    let prepared = prepare_with(
         &registry,
         &task,
         prompt,
@@ -1804,7 +1810,30 @@ fn prepare_with_partial_account_estimates(
             }
         },
         None,
-    ))
+    );
+    if let Ok(launch) = &prepared {
+        assert_eq!(
+            launch
+                .environment
+                .iter()
+                .find(|(name, _)| name == std::ffi::OsStr::new("BUILD_CACHE"))
+                .map(|(_, value)| value.as_os_str()),
+            Some(shared_cache.as_os_str()),
+            "project cache settings reach the actual prepared lane environment"
+        );
+        let profile = &launch
+            .confinement
+            .as_ref()
+            .ok_or("prepared launch confinement")?
+            .profile
+            .spec;
+        assert!(profile.tool_writes.iter().any(|grant| grant.path == shared_cache));
+        assert!(profile
+            .tool_exec_roots
+            .iter()
+            .any(|grant| grant.path == shared_cache));
+    }
+    Ok(prepared)
 }
 
 #[test]

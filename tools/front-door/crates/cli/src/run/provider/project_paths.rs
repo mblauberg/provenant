@@ -233,6 +233,7 @@ fn apply_to(
     let mut shared = Vec::new();
     let mut read = Vec::new();
     let mut exec = Vec::new();
+    let mut cache_env = Vec::new();
     let mut warnings = Vec::new();
     if let Some(settings) = context.settings {
         // Exec roots must remain read-only, even when two settings overlap.
@@ -363,8 +364,73 @@ fn apply_to(
                 }
             }
         }
+        for (name, value) in &settings.cache_env {
+            let key = format!(
+                "domains.lanes.projects.{}.cache_env.{name}",
+                context.project
+            );
+            let result =
+                resolve(Path::new(value), false, primary, &context, plan).and_then(|grant| {
+                    if grant.scope != PathScope::Subtree {
+                        return Err("not_directory");
+                    }
+                    let write = provenant_confinement::permissions::WriteGrant {
+                        source: provenant_confinement::permissions::WriteSource::ToolWrite,
+                        path: grant.path.clone(),
+                        scope: grant.scope,
+                    };
+                    if !host_indexes_protected(context.state_root, std::slice::from_ref(&write)) {
+                        return Err("host_state");
+                    }
+                    if profile
+                        .spec
+                        .tool_exec_roots
+                        .iter()
+                        .any(|root| overlaps(&grant.path, &root.path))
+                    {
+                        return Err("executable_root");
+                    }
+                    Ok(grant)
+                });
+            match result {
+                Ok(grant) => {
+                    if !profile.spec.tool_writes.iter().any(|existing| {
+                        existing.path == grant.path
+                            || (existing.scope == PathScope::Subtree
+                                && grant.path.starts_with(&existing.path))
+                    }) {
+                        profile.spec.tool_writes.push(grant.clone());
+                    }
+                    profile.spec.runtime_reads.push(grant.clone());
+                    profile.spec.tool_exec_roots.push(grant.clone());
+                    cache_env.push(json!({
+                        "name": name,
+                        "path": grant.path.to_string_lossy(),
+                        "source": key,
+                    }));
+                }
+                Err(reason) => {
+                    if let provenant_records::policy::Effect::Warn(warning) = context.policy.check(
+                        "PROJECT_PATHS_RESOLVE_NONE",
+                        provenant_records::policy::Facts::violation(format!(
+                            "configured cache path {key} was omitted: {reason}"
+                        )),
+                    ) {
+                        warnings.push(json!({
+                            "code": "cache_env_ignored",
+                            "policy_code": "PROJECT_PATHS_RESOLVE_NONE",
+                            "source": format!("{:?}", context.policy.rule("PROJECT_PATHS_RESOLVE_NONE").source),
+                            "key": key,
+                            "reason": reason,
+                            "policy_message": warning.message,
+                            "path": value,
+                        }));
+                    }
+                }
+            }
+        }
     }
-    json!({"shared_paths": shared, "read_paths": read, "exec_roots": exec, "warnings": warnings})
+    json!({"shared_paths": shared, "read_paths": read, "exec_roots": exec, "cache_env": cache_env, "warnings": warnings})
 }
 
 #[cfg(test)]

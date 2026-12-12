@@ -5469,6 +5469,7 @@ pub(super) fn prepare_candidates_inner(
                     executable: &provenant_executable,
                     git: &git,
                     state: roots.state.as_path(),
+                    project: &cwd,
                     home: &home,
                     depth: paths.lane_depth,
                     attempt: paths.attempt_id,
@@ -6045,7 +6046,7 @@ pub(super) fn prepare_candidates_inner(
             provider.lane_token = Some(true);
             provider.registered_lane_token = Some(true);
         }
-        provider.project_paths = Some(serde_json::from_value(project_paths)?);
+        provider.project_paths = Some(serde_json::from_value(project_paths.clone())?);
         provider.argv_prompt_limit = Some(provenant_records::run::ArgvPromptLimitReceipt {
             value: argv_limit as u64,
             key: ARGV_LIMIT_KEY.into(),
@@ -6311,6 +6312,7 @@ pub(super) fn prepare_candidates_inner(
             reasons.push(setup_skip(&label, error));
             continue;
         }
+        super::cache_environment::apply(&mut spec.env, &project_paths);
         return Ok(run::PreparedLaunch {
             limits,
             continuation_expectation,
@@ -7104,6 +7106,7 @@ mod user_skills_tests {
                             executable: &executable,
                             git: &executable,
                             state: &root,
+                            project: &root.join("repo"),
                             home: &home,
                             depth: 1,
                             attempt: AttemptId::from_bytes([7; 16]),

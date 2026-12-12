@@ -1118,6 +1118,7 @@ fn main() -> Result<()> {
                 executable: &args.provenant,
                 git: &git,
                 state: &args.root.join("provenant-state"),
+                project: cwd,
                 home: &home,
                 depth: 1,
                 attempt: provenant_core::AttemptId::from_bytes(nonce),

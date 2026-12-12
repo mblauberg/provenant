@@ -1072,6 +1072,8 @@ pub struct WriteGrantLimitReceipt {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ProjectPathEntry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     #[serde(default)]
     pub path: String,
     #[serde(default)]
@@ -1103,6 +1105,8 @@ pub struct ProjectPathsReceipt {
     pub read_paths: Vec<ProjectPathEntry>,
     #[serde(default)]
     pub exec_roots: Vec<ProjectPathEntry>,
+    #[serde(default)]
+    pub cache_env: Vec<ProjectPathEntry>,
     #[serde(default)]
     pub warnings: Vec<ProjectPathWarning>,
     #[serde(flatten)]

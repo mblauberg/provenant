@@ -5,13 +5,12 @@ use super::{
     BuildContext, BuildError, Captured, Exception, ExecPlace, Job, JobOutcome, JobResult,
     RunContext, SlotChanges,
 };
+mod census;
 mod target;
 use provenant_core::{Clock, MonoTime};
 use provenant_os::fs::{Directory, FsError, LockGuard, LockMode};
 use provenant_os::git_config::{ConfigContext, ConfigMutation, StoreSetting};
-use provenant_supervisor::census::{
-    MAX_CENSUS_ENTRIES, ProcessIdentity, ProcessObservation, ProcessObserver, SystemProcessObserver,
-};
+use provenant_supervisor::census::{ProcessObservation, ProcessObserver, SystemProcessObserver};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::{
@@ -267,8 +266,8 @@ pub fn stage(job: &Job, context: &RunContext, index: u64) -> Result<PreparedSlot
     // reap an orphaned build group, so the live-child probe is not repeated
     // here; the guards are held through every reset below.
     let custody = SlotCustody::from_guards(slot_lock, intent_lease);
-    let orphan_killed =
-        reap_orphan(&paths.job, &custody).map_err(|_| Exception::PoolUnavailable)?;
+    let orphan_killed = reap_orphan(&paths.job, &custody, &context.home, &context.state)
+        .map_err(|_| Exception::PoolUnavailable)?;
     let mut record = SlotRecord::read(&paths.record)
         .map_err(|_| Exception::PoolUnavailable)?
         .unwrap_or_else(|| SlotRecord {
@@ -555,6 +554,9 @@ pub fn execute_staged(
     ));
     let callback_identity = std::sync::Arc::clone(&process_identity);
     let path = staged.paths.job.clone();
+    let slot_root = staged.paths.root.clone();
+    let home = context.home.clone();
+    let state = context.state.clone();
     let owner = owned_job.owner.clone();
     let mut on_spawn = move |pid| match mark_job(&path, pid, &owner) {
         Ok(Some(identity)) => {
@@ -566,7 +568,8 @@ pub fn execute_staged(
         // already fences the slot until its whole process tree is gone.
         Ok(None) => {}
         Err(error) => {
-            let termination_error = terminate_untracked_group(pid).err();
+            let termination_error =
+                census::terminate_untracked_group(pid, &slot_root, &home, &state).err();
             if let Ok(mut slot) = callback_error.lock() {
                 *slot = Some(match termination_error {
                     Some(termination) => {
@@ -644,7 +647,12 @@ pub fn execute_staged(
             detail: format!("job.json persistence failed after spawn: {error}"),
         });
     }
-    match reap_orphan(&staged.paths.job, &staged.custody) {
+    match reap_orphan(
+        &staged.paths.job,
+        &staged.custody,
+        &context.home,
+        &context.state,
+    ) {
         Ok(true) => {
             outcome.infra = Some(super::InfraKind::SlotLayout);
             outcome
@@ -1253,7 +1261,12 @@ fn mark_job(
 /// Delete a stale job marker. Only a holder of the slot's custody may clear a
 /// running marker (and signal its recorded group), so a live build cannot lose
 /// its marker underneath it.
-fn reap_orphan(path: &Path, _custody: &SlotCustody) -> std::io::Result<bool> {
+fn reap_orphan(
+    path: &Path,
+    _custody: &SlotCustody,
+    home: &Path,
+    state: &Path,
+) -> std::io::Result<bool> {
     let marker: JobMarker = match fs::read(path) {
         Ok(bytes) => serde_json::from_slice(&bytes).map_err(std::io::Error::other)?,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
@@ -1269,254 +1282,15 @@ fn reap_orphan(path: &Path, _custody: &SlotCustody) -> std::io::Result<bool> {
     if marker.pid != u32::try_from(marker.pgid).unwrap_or_default() || marker.owner.is_empty() {
         return Err(std::io::Error::other("invalid stale job marker identity"));
     }
-    let killed = terminate_recorded_group(&marker)?;
+    let slot_root = path
+        .parent()
+        .ok_or_else(|| std::io::Error::other("job marker has no slot root"))?;
+    let scoped = census::ScopedCensus::new(home, state, slot_root);
+    let killed = census::terminate_recorded_group(&marker, &scoped)?;
     fs::remove_file(path)?;
     Ok(killed)
 }
 
-fn terminate_untracked_group(pid: u32) -> std::io::Result<()> {
-    let identity = match SystemProcessObserver.observe(i64::from(pid)) {
-        ProcessObservation::Present(fact) => fact.identity,
-        _ => {
-            return Err(std::io::Error::other(
-                "spawned process identity unavailable",
-            ));
-        }
-    };
-    let marker = JobMarker {
-        pid,
-        pgid: i32::try_from(pid).map_err(std::io::Error::other)?,
-        start_time: identity.native_start,
-        boot: identity.boot,
-        session_id: identity.session_id,
-        owner: "untracked".into(),
-        state: JobMarkerState::Running,
-    };
-    terminate_recorded_group(&marker).map(|_| ())
-}
-
-fn group_members(marker: &JobMarker) -> std::io::Result<Vec<ProcessIdentity>> {
-    let observer = SystemProcessObserver;
-    let current_boot = observer.boot_identity().map_err(std::io::Error::other)?;
-    if !marker.boot.is_empty() && marker.boot != current_boot {
-        return Ok(Vec::new());
-    }
-    let leader = observer.observe(i64::from(marker.pid));
-    let (boot, session_id) = match leader {
-        ProcessObservation::Present(fact)
-            if fact.identity.native_start == marker.start_time
-                && fact.identity.group_id == i64::from(marker.pgid)
-                && (marker.boot.is_empty() || fact.identity.boot == marker.boot)
-                && (marker.session_id <= 0 || fact.identity.session_id == marker.session_id) =>
-        {
-            (fact.identity.boot, fact.identity.session_id)
-        }
-        ProcessObservation::Present(fact) if fact.identity.native_start != marker.start_time => {
-            // The leader PID has been reused. Its group cannot be the recorded
-            // group, so do not signal the newly allocated identity.
-            return Ok(Vec::new());
-        }
-        ProcessObservation::Present(_) => {
-            return Err(std::io::Error::other(
-                "job marker leader no longer matches its recorded group",
-            ));
-        }
-        ProcessObservation::Absent => {
-            if marker.boot.is_empty() || marker.session_id <= 0 {
-                return Err(std::io::Error::other(
-                    "job marker lacks group identity after leader exit",
-                ));
-            }
-            if marker.boot != current_boot {
-                return Ok(Vec::new());
-            }
-            let census = observer
-                .census(MAX_CENSUS_ENTRIES)
-                .map_err(std::io::Error::other)?;
-            if !census.is_complete() {
-                return Err(std::io::Error::other(
-                    "process census is incomplete after build leader exit",
-                ));
-            }
-            let group_remains = census.facts().any(|fact| {
-                !fact.zombie
-                    && fact.identity.boot == marker.boot
-                    && fact.identity.group_id == i64::from(marker.pgid)
-                    && fact.identity.session_id == marker.session_id
-            });
-            if group_remains {
-                return Err(std::io::Error::other(
-                    "build leader exited without a recorded matching descendant identity",
-                ));
-            }
-            return Ok(Vec::new());
-        }
-        ProcessObservation::Unknown(_) => {
-            return Err(std::io::Error::other(
-                "could not verify the recorded job process identity",
-            ));
-        }
-    };
-    if boot != current_boot || session_id <= 0 {
-        return Ok(Vec::new());
-    }
-    let census = observer
-        .census(MAX_CENSUS_ENTRIES)
-        .map_err(std::io::Error::other)?;
-    if !census.is_complete() {
-        return Err(std::io::Error::other(
-            "process census is incomplete while checking a build group",
-        ));
-    }
-    let mut members = Vec::new();
-    for fact in census.facts().filter(|fact| {
-        !fact.zombie
-            && fact.identity.boot == boot
-            && fact.identity.group_id == i64::from(marker.pgid)
-            && fact.identity.session_id == session_id
-    }) {
-        if fact.identity.pid == i64::from(marker.pid)
-            && fact.identity.native_start != marker.start_time
-        {
-            return Ok(Vec::new());
-        }
-        members.push(fact.identity.clone());
-    }
-    Ok(members)
-}
-
-fn same_identity(left: &ProcessIdentity, right: &ProcessIdentity) -> bool {
-    left.boot == right.boot
-        && left.pid == right.pid
-        && left.native_start == right.native_start
-        && left.group_id == right.group_id
-        && left.session_id == right.session_id
-}
-
-/// Reobserve a group only after its original leader and members were verified
-/// before TERM. The caller compares these rows with that saved identity set.
-fn group_members_after_signal(marker: &JobMarker) -> std::io::Result<Vec<ProcessIdentity>> {
-    let observer = SystemProcessObserver;
-    let current_boot = observer.boot_identity().map_err(std::io::Error::other)?;
-    if marker.boot != current_boot || marker.session_id <= 0 {
-        return Ok(Vec::new());
-    }
-    match observer.observe(i64::from(marker.pid)) {
-        ProcessObservation::Present(fact) if fact.identity.native_start != marker.start_time => {
-            // Census the recorded group: verified descendants may outlive the leader.
-        }
-        ProcessObservation::Present(fact)
-            if fact.identity.boot != marker.boot
-                || fact.identity.group_id != i64::from(marker.pgid)
-                || fact.identity.session_id != marker.session_id =>
-        {
-            return Err(std::io::Error::other(
-                "job marker leader changed group identity during cleanup",
-            ));
-        }
-        ProcessObservation::Present(_) | ProcessObservation::Absent => {}
-        ProcessObservation::Unknown(_) => {
-            // A complete census below can still verify previously observed
-            // identities when a direct PID observation is inconclusive.
-        }
-    }
-    let census = observer
-        .census(MAX_CENSUS_ENTRIES)
-        .map_err(std::io::Error::other)?;
-    if !census.is_complete() {
-        return Err(std::io::Error::other(
-            "process census is incomplete while confirming build group cleanup",
-        ));
-    }
-    Ok(census
-        .facts()
-        .filter(|fact| {
-            !fact.zombie
-                && fact.identity.boot == marker.boot
-                && fact.identity.group_id == i64::from(marker.pgid)
-                && fact.identity.session_id == marker.session_id
-        })
-        .map(|fact| fact.identity.clone())
-        .collect())
-}
-
-fn remaining_recorded_members(
-    marker: &JobMarker,
-    observed: &[ProcessIdentity],
-) -> std::io::Result<(bool, bool)> {
-    let current = group_members_after_signal(marker)?;
-    let known = current
-        .iter()
-        .any(|member| observed.iter().any(|before| same_identity(before, member)));
-    let unknown = current
-        .iter()
-        .any(|member| !observed.iter().any(|before| same_identity(before, member)));
-    Ok((known, unknown))
-}
-
-fn terminate_recorded_group(marker: &JobMarker) -> std::io::Result<bool> {
-    let clock = provenant_os::clock::SystemClock::new();
-    let observed = group_members(marker)?;
-    if observed.is_empty() {
-        return Ok(false);
-    }
-    let _ = provenant_os::pid::signal_process_group(
-        i64::from(marker.pgid),
-        provenant_os::pid::ProcessSignal::Terminate,
-    )
-    .map_err(std::io::Error::other)?;
-    let deadline = MonoTime::from_micros(clock.mono_now().as_micros().saturating_add(5_000_000));
-    loop {
-        let (known, unknown) = remaining_recorded_members(marker, &observed)?;
-        if unknown {
-            return Err(std::io::Error::other(
-                "unobserved process identity appeared in the build group",
-            ));
-        }
-        if !known {
-            return Ok(true);
-        }
-        if clock.mono_now() >= deadline {
-            break;
-        }
-        let _ = clock.wait_until(MonoTime::from_micros(
-            clock.mono_now().as_micros().saturating_add(50_000),
-        ));
-    }
-    let (known, unknown) = remaining_recorded_members(marker, &observed)?;
-    if unknown {
-        return Err(std::io::Error::other(
-            "unobserved process identity appeared in the build group",
-        ));
-    }
-    if known {
-        let _ = provenant_os::pid::signal_process_group(
-            i64::from(marker.pgid),
-            provenant_os::pid::ProcessSignal::Kill,
-        )
-        .map_err(std::io::Error::other)?;
-        let kill_deadline =
-            MonoTime::from_micros(clock.mono_now().as_micros().saturating_add(1_000_000));
-        while clock.mono_now() < kill_deadline {
-            let (known, unknown) = remaining_recorded_members(marker, &observed)?;
-            if unknown {
-                return Err(std::io::Error::other(
-                    "unobserved process identity appeared in the build group",
-                ));
-            }
-            if !known {
-                return Ok(true);
-            }
-            let _ = clock.wait_until(MonoTime::from_micros(
-                clock.mono_now().as_micros().saturating_add(50_000),
-            ));
-        }
-        return Err(std::io::Error::other(
-            "build process group survived SIGKILL",
-        ));
-    }
-    Ok(true)
-}
 fn fingerprint_scan(target: &Path, started_at: SystemTime) -> Vec<(String, bool)> {
     let mut units = Vec::new();
     let Ok(profiles) = fs::read_dir(target) else {
@@ -1747,7 +1521,11 @@ mod tests {
     fn stale_job_marker_terminates_its_recorded_process_group() {
         use std::os::unix::process::CommandExt;
         let tmp = tempfile::tempdir().unwrap();
-        let paths = SlotPaths::new(&tmp.path().join("home"), "project", 0);
+        let home = tmp.path().join("home");
+        let state = tmp.path().join("state");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&state).unwrap();
+        let paths = SlotPaths::new(&home, "project", 0);
         std::fs::create_dir_all(&paths.root).unwrap();
         // Staging adopts the guards before it reaps a recorded group, so the
         // live-child probe must not stand in the way of this cleanup.
@@ -1763,7 +1541,7 @@ mod tests {
         mark_job(&paths.job, child.id(), "test-owner")
             .unwrap()
             .unwrap();
-        reap_orphan(&paths.job, &custody).unwrap();
+        reap_orphan(&paths.job, &custody, &home, &state).unwrap();
         let status = child.wait().unwrap();
         assert!(!status.success());
         assert!(!paths.job.exists());
@@ -1773,7 +1551,11 @@ mod tests {
     fn job_marker_tolerates_a_leader_that_exited_before_observation() {
         use std::os::unix::process::CommandExt;
         let tmp = tempfile::tempdir().unwrap();
-        let paths = SlotPaths::new(&tmp.path().join("home"), "project", 0);
+        let home = tmp.path().join("home");
+        let state = tmp.path().join("state");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&state).unwrap();
+        let paths = SlotPaths::new(&home, "project", 0);
         std::fs::create_dir_all(&paths.root).unwrap();
         mark_intent(&paths.job, "test-owner").unwrap();
         let mut child = std::process::Command::new("sh")
@@ -1821,7 +1603,7 @@ mod tests {
             slot_lock(&paths.lock).unwrap(),
             acquire_intent_lease(&paths.root).unwrap(),
         );
-        assert!(!reap_orphan(&paths.job, &custody).unwrap());
+        assert!(!reap_orphan(&paths.job, &custody, &home, &state).unwrap());
         assert!(!paths.job.exists());
     }
 }

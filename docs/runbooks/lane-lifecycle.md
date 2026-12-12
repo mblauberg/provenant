@@ -73,13 +73,11 @@ refs intact. Failed and cancelled lanes keep their worktrees.
 
 ## Lane verification
 
-Writer lanes run the commands and scopes declared in the project's `verify.lane`
-port. A valid declaration is authoritative over the resolved legacy
-`lanes.verification` format-only scope; its tiers, commands, scopes and source
-also appear in the launch receipt. With no valid declaration writers run the
-repository formatter and declared pre-commit hooks. Git hooks are part of
-commit and push. Build admission and shared caches remain subject to host
-policy.
+Writer lanes run the checks and generators their change needs. The advisory
+`[knobs] lanes.builds` policy is `targeted` by default; `allowed` permits wider
+builds and `off` leaves builds and tests to the chair and CI. The project's
+`verify.lane` port supplies commands, scopes and their source in the preamble
+and launch receipt. Git hooks remain part of commit and push.
 
 ## Recovery
 

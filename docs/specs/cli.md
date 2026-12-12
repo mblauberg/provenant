@@ -97,7 +97,7 @@ its reader because the locator names a project the peer can resolve.
 
 `provenant build` inspects and resets the host's build slots without reading
 their files, and `provenant verify` runs a tier through the chair's one
-host-owned warm check. Lanes never build. A skipped `build maintain` reports why
+host-owned warm check. Lanes may run targeted builds. A skipped `build maintain` reports why
 as a warning, never a failure, and a `build report` row whose affected-package
 selection cannot be computed stays unknown.
 

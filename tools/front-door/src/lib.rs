@@ -1662,7 +1662,11 @@ pub fn dispatch(
     // A command admitted under an admission class runs directly under that slot:
     // it needs no roots, telemetry or result envelope, and ends with the command's exit code.
     if let ParseOutcome::Invocation(inv) = &parsed
-        && let Command::Admit { class, command } = &inv.command
+        && let Command::Admit {
+            class,
+            lock_only,
+            command,
+        } = &inv.command
     {
         let mut env: Vec<_> = std::env::vars_os().collect();
         if !env
@@ -1698,7 +1702,7 @@ pub fn dispatch(
                 }
             }
         }
-        return u8::try_from(admit::run(class, command, &env)).unwrap_or(1);
+        return u8::try_from(admit::run(class, command, &env, *lock_only)).unwrap_or(1);
     }
     // No product installation, Git probe or provider access is needed to count.
     // Read-only catalogue and checkpoint observation must not record demand

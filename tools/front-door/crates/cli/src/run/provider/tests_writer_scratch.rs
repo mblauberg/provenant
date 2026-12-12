@@ -301,15 +301,12 @@ fn writer_preparation_steps(
                 ("lanes.access".into(), serde_json::json!("isolated")),
             ]
             .into(),
-            knob_sources: [(
-                "lanes.access".into(),
-                provenant_records::Layer::Launch,
-            )]
-            .into(),
+            knob_sources: [("lanes.access".into(), provenant_records::Layer::Launch)].into(),
             ..Default::default()
         },
         prompt_digest: provenant_records::CanonicalV1::file_digest(prompt.as_bytes()),
-        route: run::RequestedRoute::Model { required_family: None,
+        route: run::RequestedRoute::Model {
+            required_family: None,
             extra: Default::default(),
             provider: "cursor".into(),
             model: "cursor/composer-2.5".into(),
@@ -388,7 +385,8 @@ fn writer_preparation_steps(
             provenant_os::fs::LockMode::Exclusive,
         )?;
         let mut blocked = task.clone();
-        blocked.route = run::RequestedRoute::Model { required_family: None,
+        blocked.route = run::RequestedRoute::Model {
+            required_family: None,
             extra: Default::default(),
             provider: "codex".into(),
             model: "codex/gpt-6.1-sol".into(),
@@ -444,7 +442,8 @@ fn writer_preparation_steps(
             "schema_version=1\n[domains.routing]\nsettlement_retries=1\n[[domains.routing.pools.fence-fixture]]\nmodel='codex/gpt-6.1-sol'\nweight=1\nefforts=[]\n[[domains.routing.pools.fence-fixture]]\nmodel='cursor/composer-2.5'\nweight=1\nefforts=[]\n",
         )?;
         let mut pool = task.clone();
-        pool.route = run::RequestedRoute::Named { required_family: None,
+        pool.route = run::RequestedRoute::Named {
+            required_family: None,
             extra: Default::default(),
             name: "fence-fixture".into(),
             effort: None,
@@ -484,10 +483,7 @@ fn writer_preparation_steps(
             Some(0),
         )?;
         assert_eq!(prepared.route.provider.as_deref(), Some("cursor"));
-        assert_eq!(
-            prepared.route.model.as_deref(),
-            Some("cursor/composer-2.5")
-        );
+        assert_eq!(prepared.route.model.as_deref(), Some("cursor/composer-2.5"));
         let selection = prepared
             .route
             .pool_selection
@@ -539,7 +535,8 @@ fn writer_preparation_steps(
         )?;
         let mut protected = task.clone();
         protected.profile.confidential = true;
-        protected.route = run::RequestedRoute::Named { required_family: None,
+        protected.route = run::RequestedRoute::Named {
+            required_family: None,
             extra: Default::default(),
             name: "protected-fixture".into(),
             effort: None,
@@ -680,7 +677,8 @@ fn writer_preparation_steps(
             format!("schema_version=1\n{protected_policy}"),
         )?;
         let mut senior = protected.clone();
-        senior.route = run::RequestedRoute::Named { required_family: None,
+        senior.route = run::RequestedRoute::Named {
+            required_family: None,
             extra: Default::default(),
             name: "senior".into(),
             effort: None,
@@ -767,7 +765,8 @@ fn writer_preparation_steps(
     // A recorded sign-out followed by a healthy account-scoped status probe
     // must permit preparation without waiting for the quota backoff.
     let now = clock.unix_seconds();
-    let stale_scope = provenant_quota::AccountScope { extra: Default::default(),
+    let stale_scope = provenant_quota::AccountScope {
+        extra: Default::default(),
         adapter: "cursor".into(),
         account_key: "local".into(),
         label: "default".into(),
@@ -843,12 +842,7 @@ fn writer_preparation_steps(
     )
     .err()
     .ok_or("stale writer source was accepted")?;
-    assert!(
-        error
-            .to_string()
-            .contains("invalid Git base"),
-        "{error}"
-    );
+    assert!(error.to_string().contains("invalid Git base"), "{error}");
     assert!(error.to_string().contains(&"a".repeat(40)), "{error}");
     let call = run::Request {
         clock: &clock,
@@ -873,7 +867,7 @@ fn writer_preparation_steps(
                 fresh_continuation: None,
                 schema_version: 1,
                 task: run::TaskRequest {
-            fixture: None,
+                    fixture: None,
                     context: Some(provenant_records::run::WorkContext {
                         graph_id: Some(format!("lane-{attempt_id}")),
                         node_id: Some("node".into()),
@@ -894,7 +888,10 @@ fn writer_preparation_steps(
     // Exercise the actual adapter, sandbox compiler and fixture executable in both lane modes.
     #[cfg(target_os = "macos")]
     {
-        use provenant_confinement::permissions::{AccessMode, AnchoredDirectory, Anchors, BackendContext, prepare_writer_directories, required_anchors, system_backend, };
+        use provenant_confinement::permissions::{
+            AccessMode, AnchoredDirectory, Anchors, BackendContext, prepare_writer_directories,
+            required_anchors, system_backend,
+        };
         let skill_root = home.join(".gemini/skills");
         let login = home.join("Library/Keychains/login.keychain-db");
         std::fs::create_dir_all(login.parent().unwrap())?;
@@ -932,7 +929,8 @@ printf 'agy 1.0.0\n'
         }
         for (n, write, linked) in [(7u8, true, false), (8u8, false, false), (9u8, false, true)] {
             let mut request = task.clone();
-            request.route = run::RequestedRoute::Model { required_family: None,
+            request.route = run::RequestedRoute::Model {
+                required_family: None,
                 extra: Default::default(),
                 provider: "agy".into(),
                 model: "agy/gemini-3.8-flash".into(),
@@ -955,7 +953,10 @@ printf 'agy 1.0.0\n'
                 temporary_alias: None,
             };
             for path in [&paths.scratch, &paths.provider_state, &paths.temporary] {
-                std::fs::DirBuilder::new().recursive(true).mode(0o700).create(path)?;
+                std::fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(path)?;
             }
             let linked_cwd = project.join(".worktrees/writer");
             let selected_registry = Registry {
@@ -1165,7 +1166,11 @@ printf 'agy 1.0.0\n'
                 "write grant for {path:?}: {settings}"
             );
         }
-        let receipt = prepared.route.user_skills.as_ref().ok_or("user skills receipt")?;
+        let receipt = prepared
+            .route
+            .user_skills
+            .as_ref()
+            .ok_or("user skills receipt")?;
         // Policy selection is independent of whether the platform stages skills.
         // Unsandboxed launches use the user's own skill tree without staging it.
         assert_eq!(
@@ -1245,12 +1250,13 @@ printf 'agy 1.0.0\n'
             confinement.writer.as_ref().ok_or("writer")?,
         )?;
     }
-    let argv_limit = launch.route.argv_prompt_limit.as_ref().ok_or("argv prompt limit")?;
+    let argv_limit = launch
+        .route
+        .argv_prompt_limit
+        .as_ref()
+        .ok_or("argv prompt limit")?;
     assert_eq!(argv_limit.value, 60_000);
-    assert_eq!(
-        argv_limit.key,
-        "domains.run.argv_prompt_limit_bytes"
-    );
+    assert_eq!(argv_limit.key, "domains.run.argv_prompt_limit_bytes");
     assert!(matches!(
         &argv_limit.origin,
         provenant_records::run::OriginReceipt::User { .. }
@@ -1342,6 +1348,7 @@ printf 'agy 1.0.0\n'
                 executable: &codex_runtime,
                 git: &git,
                 state: &state,
+                project: &project.join(".worktrees/writer"),
                 home: &home,
                 depth: 1,
                 attempt: attempt_id,
@@ -1864,11 +1871,7 @@ printf 'agy 1.0.0\n'
             "-l".into(),
             label.into(),
         ];
-        let mut options = ExecOptions::new(
-            &argv,
-            &attempt,
-            std::time::Duration::from_secs(5),
-        );
+        let mut options = ExecOptions::new(&argv, &attempt, std::time::Duration::from_secs(5));
         options.env = Some(&publishing.environment);
         executor.execute(options)
     };
@@ -1897,7 +1900,8 @@ printf 'agy 1.0.0\n'
         "schema_version=1\n[domains.routing]\nsettlement_retries=1\n[[domains.routing.pools.redraw-fixture]]\nmodel='cursor/composer-2.5'\nweight=1\nefforts=[]\n[[domains.routing.pools.redraw-fixture]]\nmodel='cursor/grok-4.7'\nweight=1\nefforts=[]\n",
     )?;
     let mut redraw_task = task.clone();
-    redraw_task.route = run::RequestedRoute::Named { required_family: None,
+    redraw_task.route = run::RequestedRoute::Named {
+        required_family: None,
         extra: Default::default(),
         name: "redraw-fixture".into(),
         effort: None,
@@ -2074,10 +2078,7 @@ printf 'agy 1.0.0\n'
     )?;
     drop(update);
     assert_eq!(launch.route.provider.as_deref(), Some("cursor"));
-    assert_eq!(
-        launch.route.model.as_deref(),
-        Some("cursor/composer-2.5")
-    );
+    assert_eq!(launch.route.model.as_deref(), Some("cursor/composer-2.5"));
     assert_eq!(launch.argv[0], executable.as_os_str());
     let scratch = paths.temporary.join("candidate-0");
     let metadata: serde_json::Value =
@@ -2113,7 +2114,8 @@ printf 'agy 1.0.0\n'
     // A continuation must use the exact applied provider, model and
     // account without consulting that pool or the original account alias.
     let mut prior = store.record(attempt_id, &call)?;
-    prior.requested_route = run::RequestedRoute::Named { required_family: None,
+    prior.requested_route = run::RequestedRoute::Named {
+        required_family: None,
         extra: Default::default(),
         name: "retired-pool".into(),
         effort: None,
