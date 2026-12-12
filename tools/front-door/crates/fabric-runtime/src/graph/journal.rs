@@ -2,6 +2,7 @@ use super::*;
 
 mod migration;
 mod names;
+mod observations;
 #[cfg(test)]
 pub(super) use migration::migrate_checkpoint_bytes;
 pub use migration::{GRAPH_STORE_CUTOVER_ID, migrate, migrate_store};
@@ -53,6 +54,27 @@ thread_local! { static READ_GRAPH_IDS: std::cell::RefCell<Vec<String>> = const {
 #[cfg(feature = "fixture")]
 pub fn take_checkpoint_read_ids() -> Vec<String> {
     READ_GRAPH_IDS.with(|ids| std::mem::take(&mut *ids.borrow_mut()))
+}
+
+/// A fixture-only capture of matching checkpoint reads across tick worker threads.
+#[cfg(feature = "fixture")]
+static SHARED_READ_CAPTURE: std::sync::Mutex<Option<(String, Vec<String>)>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(feature = "fixture")]
+pub fn capture_checkpoint_reads(prefix: &str) {
+    if let Ok(mut capture) = SHARED_READ_CAPTURE.lock() {
+        *capture = Some((prefix.to_owned(), Vec::new()));
+    }
+}
+
+#[cfg(feature = "fixture")]
+pub fn finish_checkpoint_read_capture() -> Vec<String> {
+    SHARED_READ_CAPTURE
+        .lock()
+        .ok()
+        .and_then(|mut capture| capture.take().map(|(_, ids)| ids))
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -182,8 +204,6 @@ pub struct FileJournal {
     /// Envelope extensions sit outside the checkpoint digest.
     pub(super) extra: provenant_records::ExtraFields,
     pub(super) graph_id: String,
-    state_root: StateRoot,
-    project: ProjectId,
     pub(super) directory: Directory,
     pub(super) execution: Option<GraphExecution>,
     pub(super) _lock: LockGuard,
@@ -426,67 +446,6 @@ impl FileJournal {
         .map_err(|error: JournalError| error.for_graph(&error_graph_id))
     }
 
-    /// Replay the latest committed checkpoint marker into the shared journal.
-    /// An unreadable checkpoint is quarantined once and skipped by later ticks;
-    /// a failed index otherwise never changes the authoritative graph.
-    pub fn index_observation(
-        root: &StateRoot,
-        project: ProjectId,
-        graph_id: &str,
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        let Some(stored) = load_checkpoint_for_tick(root, project, graph_id)? else {
-            return Ok(());
-        };
-        Self::index_stored_observation(
-            root,
-            project,
-            graph_id,
-            &graph_directory(root, project)?,
-            &stored,
-        )
-    }
-
-    fn index_stored_observation(
-        root: &StateRoot,
-        project: ProjectId,
-        graph_id: &str,
-        directory: &Directory,
-        stored: &StoredCheckpoint,
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        use provenant_records::lane_contract::{
-            Coverage, ObservationCursor, ObservationEvent, ObservationKind, ObservationLineage,
-        };
-        let source_digest =
-            CanonicalV1::record_digest("fabric-graph-event", 1, &stored.checkpoint)?.to_string();
-        let source_index = events::read(directory, graph_id)?
-            .iter()
-            .enumerate()
-            .rev()
-            .find(|(_, event)| {
-                event.kind == GraphEventKind::Checkpoint && event.digest == source_digest
-            })
-            .map(|(index, _)| index + 1)
-            .unwrap_or(0);
-        let clock = provenant_os::clock::SystemClock::new();
-        let cancel = CancelToken::new();
-        let request = provenant_fabric_store::Request {
-            clock: &clock,
-            cancel: &cancel,
-        };
-        let store = provenant_fabric_store::Store::open(root, &request)?;
-        store.append_observation(&ObservationEvent {
-            header: provenant_records::RecordHeader::V1,
-            id: format!("graph-checkpoint:{graph_id}:{source_index}:{}", stored.digest),
-            cursor: ObservationCursor { project, seq: 0 },
-            lineage: ObservationLineage { attempt: None, parent_attempt: None, work: None, extra: Default::default() },
-            kind: ObservationKind::GraphCheckpoint,
-            coverage: Coverage::Partial,
-            detail: serde_json::json!({"graph":graph_id,"digest":stored.digest,"source":"graph_checkpoint","source_index":source_index}),
-            extra: Default::default(),
-        }, provenant_core::WallTime::from_micros(0)?, &request)?;
-        Ok(())
-    }
-
     /// Persist cancellation without waiting for the graph's journal lock.
     pub fn request_cancellation(
         root: &StateRoot,
@@ -653,8 +612,6 @@ impl FileJournal {
             Ok(Self {
                 extra,
                 graph_id: graph_id.to_owned(),
-                state_root: root.clone(),
-                project,
                 directory: graphs_dir,
                 execution,
                 _lock: lock,
@@ -689,8 +646,6 @@ impl FileJournal {
             Ok(Self {
                 extra,
                 graph_id: graph_id.to_owned(),
-                state_root: root.clone(),
-                project,
                 directory: graphs_dir,
                 execution,
                 _lock: lock,
@@ -715,10 +670,13 @@ impl FileJournal {
         if !valid_identifier(graph_id) {
             return Err(JournalError::InvalidGraphId.for_graph(graph_id).into());
         }
-        let mut journal = Self::open(root, project, graph_id, budget, cancel, clock)?;
-        let Some(checkpoint) = journal.load(graph_id)? else {
+        let journal = Self::open(root, project, graph_id, budget, cancel, clock)?;
+        let Some(stored) = load_checkpoint(&journal.directory, graph_id)? else {
             return Ok(None);
         };
+        let checkpoint = stored.checkpoint.clone();
+        observations::index_pending_for_open_journal(root, project, &journal, &stored)?;
+        observations::clear_cursor_for_open_journal(&journal)?;
         let bytes = read_checkpoint_bytes(&journal.directory, graph_id)?
             .ok_or(JournalError::BadEnvelope)?;
         let stamp = clock.wall_now()?.as_micros();
@@ -1109,6 +1067,9 @@ impl FileJournal {
                     );
                     return Ok(());
                 }
+                observations::index_pending_for_open_journal(root, project, &journal, &stored)
+                    .map_err(|error| JournalError::Io(std::io::Error::other(error.to_string())))?;
+                observations::clear_cursor_for_open_journal(&journal)?;
                 journal.directory.unlink(&name)?;
                 report.removed = report.removed.saturating_add(1);
                 let prompts = prompt_store::collect(&journal.directory, id, control, None)?;
@@ -2092,7 +2053,7 @@ impl GraphJournal for FileJournal {
                 execution: execution.clone(),
             };
             let inline = CanonicalV1::bytes(&stored)?;
-            let validated = decode_checkpoint_limited(
+            decode_checkpoint_limited(
                 inline.as_bytes(),
                 &self.graph_id,
                 inline.as_bytes().len() as u64,
@@ -2111,12 +2072,23 @@ impl GraphJournal for FileJournal {
                 return Err(JournalError::TooLarge);
             }
             let previous_bytes = read_checkpoint_bytes(&self.directory, &self.graph_id)?;
+            let previous_publication_digest = previous_bytes
+                .as_deref()
+                .map(CanonicalV1::file_digest)
+                .map(|digest| digest.to_string());
             let previous_current = !previous_bytes
                 .as_deref()
                 .is_some_and(migration::needs_upgrade);
             let previous = previous_bytes
                 .map(|bytes| decode_checkpoint_in(&self.directory, &bytes, &self.graph_id))
                 .transpose()?;
+            let previous_checkpoint_digest = previous
+                .as_ref()
+                .map(|previous| {
+                    CanonicalV1::record_digest("fabric-graph-event", 1, &previous.checkpoint)
+                })
+                .transpose()?
+                .map(|digest| digest.to_string());
             // An older stored version is republished even when unchanged.
             // Otherwise a save that changes nothing publishes nothing: no event, no
             // rewritten checkpoint or reservation, no observation. A waiter
@@ -2133,13 +2105,21 @@ impl GraphJournal for FileJournal {
                 return self.confirm_unchanged(&stored);
             }
             self.reserve_name()?;
+            let publication_digest = CanonicalV1::file_digest(bytes.as_bytes()).to_string();
             events::append_changes(
                 &self.directory,
                 &self.graph_id,
                 previous.as_ref().map(|stored| &stored.checkpoint),
                 checkpoint,
                 Some(&execution.document),
+                &publication_digest,
+                previous_publication_digest.as_deref(),
+                previous_checkpoint_digest.as_deref(),
             )?;
+            // This marker is the durable hand-off from save to host ingestion.
+            // It precedes the authoritative checkpoint so a crash cannot leave
+            // a committed revision with no work for the next tick.
+            observations::mark_pending(&self.directory, &self.graph_id)?;
             let markers = open_or_create(&self.directory, OsStr::new("pending"))?;
             let pending = stored_pending(&stored);
             if pending {
@@ -2160,24 +2140,6 @@ impl GraphJournal for FileJournal {
                 #[cfg(test)]
                 inject_crash(CrashPoint::TerminalCheckpoint);
                 remove_pending_marker(&markers, &self.graph_id)?;
-            }
-            // Index only after authoritative checkpoint publication. Failed
-            // hints are healed by the host tick and waiter gap reconciliation.
-            #[allow(clippy::disallowed_methods)]
-            if let Err(error) = Self::index_stored_observation(
-                &self.state_root,
-                self.project,
-                &self.graph_id,
-                &self.directory,
-                &validated,
-            ) {
-                use provenant_records::warning::{GRAPH_OBSERVATION_DEFERRED, Warning, warn};
-                // Spec: docs/specs/cli.md#warnings-are-typed-values
-                warn(Warning::new(
-                    GRAPH_OBSERVATION_DEFERRED,
-                    format!("graph observation indexing deferred: {error}"),
-                    provenant_records::warning::detected_source(GRAPH_OBSERVATION_DEFERRED),
-                ));
             }
             Ok(())
         })()
@@ -2481,6 +2443,13 @@ pub(super) fn read_checkpoint_bytes(
     CHECKPOINT_READS.with(|reads| reads.set(reads.get() + 1));
     #[cfg(feature = "fixture")]
     READ_GRAPH_IDS.with(|ids| ids.borrow_mut().push(graph_id.to_owned()));
+    #[cfg(feature = "fixture")]
+    if let Ok(mut capture) = SHARED_READ_CAPTURE.lock()
+        && let Some((prefix, ids)) = capture.as_mut()
+        && graph_id.starts_with(prefix.as_str())
+    {
+        ids.push(graph_id.to_owned());
+    }
     let file = match directory.open_read(OsStr::new(&format!("graph-{graph_id}.json"))) {
         Ok(file) => file,
         Err(error) if error.is_not_found() => return Ok(None),

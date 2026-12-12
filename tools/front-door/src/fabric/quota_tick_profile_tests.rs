@@ -1,0 +1,219 @@
+#[test]
+#[ignore = "manual quota timer CPU profile with a configured no-probe account"]
+#[allow(clippy::disallowed_methods)]
+#[allow(
+    clippy::print_stderr,
+    reason = "this ignored test prints its CPU report"
+)]
+fn quota_tick_idle_timer_cpu_with_fake_model_listing_provider()
+-> Result<(), Box<dyn std::error::Error>> {
+    const TEST: &str = "fabric::peer_tests::quota_tick_profile_tests::quota_tick_idle_timer_cpu_with_fake_model_listing_provider";
+    if std::env::var_os("PROVENANT_PROFILE_FAKE_PROVIDER_CHILD").is_none() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir()?;
+        let fake_bin = temp.path().join("fake-bin");
+        std::fs::create_dir(&fake_bin)?;
+        std::fs::set_permissions(&fake_bin, std::fs::Permissions::from_mode(0o700))?;
+        let fake_codex = fake_bin.join("codex");
+        std::fs::write(
+            &fake_codex,
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$MODEL_LIST_LOG\"\nprintf '%s\\n' '{\"models\":[{\"slug\":\"gpt-6.2-sol\",\"supported_reasoning_levels\":[{\"effort\":\"high\"}]}]}'\n",
+        )?;
+        std::fs::set_permissions(&fake_codex, std::fs::Permissions::from_mode(0o700))?;
+        let log = temp.path().join("model-list.log");
+        let path = format!("{}:/usr/bin:/bin", fake_bin.display());
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", TEST, "--ignored", "--nocapture"])
+            .env_remove(provenant_core::consumer_env::LANE_DEPTH)
+            .env_remove(provenant_core::consumer_env::PARENT_ATTEMPT_ID)
+            .env_remove(provenant_core::STATE_DIRECTORY_ENV)
+            .env_remove(provenant_core::RUN_STATE_DIRECTORY_ENV)
+            .env("PATH", path)
+            .env("MODEL_LIST_LOG", &log)
+            .env("PROVENANT_PROFILE_FAKE_PROVIDER_CHILD", "1")
+            .output()?;
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.lines().any(|line| line == "running 1 test"),
+            "{stdout}"
+        );
+        use std::io::Write;
+        std::io::stderr().lock().write_all(stdout.as_bytes())?;
+        std::io::stderr().lock().write_all(&output.stderr)?;
+        return Ok(());
+    }
+
+    use provenant_core::Clock;
+    use provenant_quota::{AccountScope, ProbeCapture, ProbeFailure, QuotaError, QuotaProbePlan};
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Instant;
+
+    struct Effects(std::sync::atomic::AtomicUsize);
+    impl provenant_quota::QuotaEffects for Effects {
+        fn accounts(&self) -> Result<Vec<AccountScope>, QuotaError> {
+            Ok(vec![AccountScope {
+                extra: Default::default(),
+                adapter: "codex".into(),
+                account_key: "codex-profile".into(),
+                label: "fixture".into(),
+            }])
+        }
+        fn capture(
+            &self,
+            _: &QuotaProbePlan,
+            _: Option<&provenant_quota::AccountRecord>,
+        ) -> Result<ProbeCapture, ProbeFailure> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err(ProbeFailure::Disabled)
+        }
+    }
+
+    let rig = crate::worktree_tests::support::TestRig::new()?;
+    let account_directory = rig.root.join("codex-profile");
+    std::fs::create_dir(&account_directory)?;
+    let scope = AccountScope {
+        extra: Default::default(),
+        adapter: "codex".into(),
+        account_key: "codex-profile".into(),
+        label: "fixture".into(),
+    };
+    let now = provenant_os::clock::SystemClock::new()
+        .wall_now()?
+        .as_timestamp()
+        .as_second();
+    std::fs::write(
+        rig.state.join("config.toml"),
+        format!(
+            "schema_version=1\n[domains.accounts.entries.codex-profile]\nadapter='codex'\nlabel='fixture'\nkey='codex-profile'\ndirectory='{}'\n",
+            account_directory.display()
+        ),
+    )?;
+    let quota_directory = rig.state.join("quota").join("codex-profile");
+    std::fs::create_dir_all(&quota_directory)?;
+    std::fs::set_permissions(
+        rig.state.join("quota"),
+        std::fs::Permissions::from_mode(0o700),
+    )?;
+    std::fs::set_permissions(&quota_directory, std::fs::Permissions::from_mode(0o700))?;
+    let record = serde_json::json!({
+        "schema_version": 1,
+        "account": scope,
+        "revision": 0,
+        "snapshot": null,
+        "allowance": {},
+        "claim": null,
+        "last_attempt_unix_seconds": now,
+        "backoff_until_unix_seconds": null,
+        "failures": 0,
+        "last_error": null,
+        "auth_verified_unix_seconds": null,
+        "auth_state": null,
+        "credential_metadata": [],
+        "auth_retry_pending": false,
+        "refusals": [],
+        "cleared_refusals": [],
+        "capacity_cooldowns": []
+    });
+    let record_path = quota_directory.join("codex.json");
+    std::fs::write(&record_path, serde_json::to_vec(&record)?)?;
+    std::fs::set_permissions(&record_path, std::fs::Permissions::from_mode(0o600))?;
+
+    let baseline_state = rig.root.join("quota-baseline-state");
+    let after_state = rig.root.join("quota-after-state");
+    super::tick_profile_tests::copy_store(&rig.state, &baseline_state)?;
+    super::tick_profile_tests::copy_store(&rig.state, &after_state)?;
+    let baseline_binary = std::env::var_os("PROVENANT_PROFILE_BASELINE_BIN")
+        .map(std::path::PathBuf::from)
+        .ok_or("set PROVENANT_PROFILE_BASELINE_BIN to the baseline executable")?;
+    let command = || {
+        vec![
+            std::ffi::OsString::from("--state-dir"),
+            baseline_state.clone().into_os_string(),
+            "quota".into(),
+            "tick".into(),
+            "--trigger".into(),
+            "timer".into(),
+            "--json".into(),
+        ]
+    };
+    let mut baseline_samples = Vec::new();
+    for _ in 0..4 {
+        let cpu_before = provenant_os::sys::resources::cpu_millis();
+        let started = Instant::now();
+        let output = std::process::Command::new(&baseline_binary)
+            .args(command())
+            .output()?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        baseline_samples.push((
+            provenant_os::sys::resources::cpu_millis().saturating_sub(cpu_before),
+            started.elapsed().as_micros(),
+        ));
+    }
+
+    let after_roots = crate::roots::child(&rig.home, &rig.assets, after_state.clone())?;
+    let globals = provenant_cli::Globals {
+        state_dir: Some(after_state),
+        ..Default::default()
+    };
+    let effects = Effects(std::sync::atomic::AtomicUsize::new(0));
+    let command = provenant_cli::quota::Quota::Tick {
+        adapter: provenant_cli::quota::Filter { adapter: None },
+        trigger: provenant_cli::quota::Trigger::Timer,
+        power: provenant_cli::quota::Power::Ac,
+    };
+    let mut after_samples = Vec::new();
+    for _ in 0..4 {
+        let cpu_before = provenant_os::sys::resources::cpu_millis();
+        let started = Instant::now();
+        let status = provenant_cli::quota::run(
+            command.clone(),
+            &globals,
+            &after_roots,
+            provenant_providers::REGISTRY,
+            &effects,
+            |_| {
+                provenant_records::AbsolutePath::new(&rig.root.join("quota-report.json"))
+                    .map_err(std::io::Error::other)
+            },
+        );
+        after_samples.push((
+            provenant_os::sys::resources::cpu_millis().saturating_sub(cpu_before),
+            started.elapsed().as_micros(),
+            status,
+        ));
+        assert_eq!(status, 0, "current quota timer tick failed");
+    }
+    assert_eq!(effects.0.load(std::sync::atomic::Ordering::SeqCst), 0);
+    let invocations =
+        std::fs::read_to_string(std::env::var_os("MODEL_LIST_LOG").ok_or("model listing log")?)?;
+    let args: Vec<_> = invocations.lines().collect();
+    assert_eq!(
+        args, ["debug models"; 4],
+        "baseline should list once per timer tick; current idle timer should skip listing"
+    );
+    use std::io::Write;
+    writeln!(
+        std::io::stderr().lock(),
+        "quota idle timer configured codex account, no probe; baseline={} cpu_ms/wall_us={baseline_samples:?} current source={} cpu_ms/wall_us/status={after_samples:?}; model-list-args={args:?}",
+        String::from_utf8_lossy(
+            &std::process::Command::new(&baseline_binary)
+                .arg("--version")
+                .output()?
+                .stdout
+        )
+        .trim(),
+        env!("CARGO_PKG_VERSION"),
+    )?;
+    Ok(())
+}

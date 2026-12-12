@@ -221,7 +221,8 @@ trigger; `provenant tick` takes the same path.
 ### Scheduling
 
 On macOS the tick agent schedules collection; other installs schedule
-`provenant tick`. A failed or interrupted sweep retries after 15 minutes, then
+`provenant tick`. If another tick is running, the invocation reports `tick=busy`
+and exits immediately. A failed or interrupted sweep retries after 15 minutes, then
 1, 4 and 16 hours (capped at the daily cadence); tick shows `gc=retry_pending`
 with the failure's age and next retry. A sweep that stopped at its budget ends
 as `partial` and counts as progress. Read the tick logs when a sweep fails.

@@ -1212,32 +1212,10 @@ pub(crate) fn ingest_lifecycle(
     Ok(())
 }
 
-const GRAPH_INDEX: &str = "graphs-indexed-through.json";
-/// A checkpoint's file time can precede its publication by the length of a
-/// durable write, and wall clocks step. Re-indexing a graph is idempotent.
-const GRAPH_INDEX_OVERLAP_MICROS: i64 = 10 * 60 * 1_000_000;
-
-/// The oldest file time a pass must cover. A clock that stepped back makes the
-/// saved time meaningless, so that pass covers every graph.
-fn index_graphs_since(covered: i64, started: i64) -> i64 {
-    if covered > started {
-        return 0;
-    }
-    covered.saturating_sub(GRAPH_INDEX_OVERLAP_MICROS)
-}
-
 fn index_graphs(roots: &Roots, project: ProjectId) -> Result<()> {
     use provenant_fabric_runtime::graph::FileJournal;
-    // Saving a checkpoint indexes it; this pass only repairs an index lost to a
-    // crash. A checkpoint unchanged since a completed pass was covered by it.
-    let dir = directory(roots, project)?;
-    let started = SystemClock.wall_now()?.as_micros();
-    let covered: i64 = read(&dir, GRAPH_INDEX)?;
-    let since = index_graphs_since(covered, started);
-    for graph in FileJournal::graph_ids_modified_since(&roots.state, project, since)? {
-        FileJournal::index_observation(&roots.state, project, &graph)?;
-    }
-    save(&dir, GRAPH_INDEX, &started)
+    FileJournal::index_pending_observations(&roots.state, project)?;
+    Ok(())
 }
 
 /// Reconcile immutable note files into the shared stream. The source-local

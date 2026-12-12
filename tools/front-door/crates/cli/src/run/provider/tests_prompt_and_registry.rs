@@ -903,7 +903,7 @@ fn registry_provider_resolves_prepares_and_reports_quota(
     }
     .resolve(&provenant_os::fs::SystemPathResolver)?;
     let effects = Effects(std::cell::Cell::new(0), adapter_name, account_key);
-    let report = crate::quota::execute(
+    let (report, _) = crate::quota::execute(
         &crate::quota::Quota::Tick {
             adapter: crate::quota::Filter {
                 adapter: Some(adapter_name.into()),

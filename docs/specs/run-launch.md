@@ -191,6 +191,12 @@ provisioning, and provisioning verifies the exact branch and head.
 - Why: an owned writer must land in one project-owned location wherever the launch ran, and a
   failed bind must not leave a half-made worktree.
 
+A newly created worktree reports process occupancy as unknown. Its configured post-create command
+runs after the path appears, and an unrelated process may enter before creation returns; absence
+before creation cannot prove current non-occupancy. This advisory result does not decide custody,
+which remains with the writer slot and retained fences.
+- Why: occupancy observed before or during setup cannot establish custody after the setup command.
+
 A writer node that reuses an existing worktree declares its comparison `base`. When none is
 declared, the host resolves one from the worktree branch's upstream, else from its merge base
 with the default branch; `run --explain` reports each chosen commit and its source. The base is

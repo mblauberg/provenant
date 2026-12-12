@@ -713,15 +713,25 @@ execution as an exact graph ID does.
 Save validates the inline checkpoint before externalising text, then verifies
 that durable blobs reconstruct the same representation before publication. The
 strict decoder verifies both the envelope digest and the base plan digest, so
-publication and landing review reject the same corrupt state; the observation
-index uses the validated published value and recovery loads and validates the
-committed checkpoint independently. A save whose schema version, digest and envelope
-extensions equal the stored checkpoint's publishes nothing: no event, rewritten
-checkpoint or reservation, or observation, because a waiter watching those files would
-wake itself. It still makes the pending marker agree with the stored state and syncs
-the directory, so an interrupted publication converges and a repeated save claims no
-durability it lacks. A scheduling pass that only observes an accepted attempt opens no
-launch window, so it changes nothing to save. `graph::checkpoint_digest` and
+publication and landing review reject the same corrupt state. A save writes a
+durable observation marker before publishing its checkpoint. The host tick takes
+the graph lock, follows the committed checkpoint event chain, appends each missed
+checkpoint observation and advances a per-graph cursor before clearing the marker.
+Uncommitted event tails are skipped; the first linked revision may root at an older
+unlinked checkpoint event, while later missing predecessors are errors. A link digest
+protects predecessor metadata, and identical retry rows represent one publication.
+Failed ingestion leaves the marker for retry. Byte-identical corrupt checkpoints are
+reported once while their marker remains, and one corrupt graph does not hold up other
+dirty graphs. Saves therefore do no
+shared-stream indexing work, while the append-only graph journal remains the source
+for every committed checkpoint observation. A save whose schema version, digest
+and envelope extensions equal the stored checkpoint's publishes nothing: no event,
+rewritten checkpoint or reservation, or observation, because a waiter watching
+those files would wake itself. It still makes the pending marker agree with the
+stored state and syncs the directory, so an interrupted publication converges and
+a repeated save claims no durability it lacks. A scheduling pass that only
+observes an accepted attempt opens no launch window, so it changes nothing to save.
+`graph::checkpoint_digest` and
 `graph::graph_plan_digest` own the identities; hand-built fixtures use
 `FileJournal::prepare_fixture_checkpoint`, and production saves never repair a
 supplied plan digest. An active expansion pause and the graph pause must agree:
