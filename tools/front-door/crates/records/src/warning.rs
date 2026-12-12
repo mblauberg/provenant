@@ -230,6 +230,9 @@ pub const ORPHAN_PROCESS_ATTRIBUTED: WarningCode = WarningCode("ORPHAN_PROCESS_A
 /// An abandoned lane left a stale Git worktree registration; the lane settled.
 pub const ABANDON_STALE_WORKTREE_REGISTRATION: WarningCode =
     WarningCode("ABANDON_STALE_WORKTREE_REGISTRATION");
+/// An abandoned lane's checkout was already removed; its recorded head was on
+/// a remote, so the abandonment released it.
+pub const ABANDON_WORKTREE_REMOVED: WarningCode = WarningCode("ABANDON_WORKTREE_REMOVED");
 /// A lane tool-state commit was refused by policy; settlement continues.
 pub const TOOL_STATE_COMMIT_FAILED: WarningCode = WarningCode("TOOL_STATE_COMMIT_FAILED");
 /// An admission receipt is visible but its durability is unconfirmed.

@@ -643,6 +643,35 @@ pub(crate) fn is_ancestor(git: &Path, repo: &VerifiedRepo, ancestor: GitOid, hea
     .is_ok()
 }
 
+/// The first remote-tracking ref that contains `head`, read from the host's
+/// common Git directory. Used when a lane's checkout is already gone: a
+/// recorded head a remote carries has no uncommitted work left to lose.
+pub(crate) fn remote_containing(
+    common: &Path,
+    head: GitOid,
+    cancel: Option<&CancelToken>,
+) -> Result<Option<String>> {
+    let git = provenant_os::git::git_executable().ok_or(RunError::GitUnavailable)?;
+    let head = head.to_string();
+    let output = execute(
+        &git,
+        common,
+        common,
+        &args(&[
+            "for-each-ref",
+            "--merged",
+            &head,
+            "--format=%(refname)",
+            "refs/remotes/",
+        ]),
+        cancel,
+    )?;
+    Ok(String::from_utf8_lossy(&output)
+        .lines()
+        .next()
+        .map(str::to_owned))
+}
+
 /// The known history a published lane tip descends from.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Ancestor {

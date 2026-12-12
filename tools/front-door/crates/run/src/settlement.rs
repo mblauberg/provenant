@@ -1298,6 +1298,100 @@ mod tests {
         Ok(())
     }
 
+    /// A checkout already removed from disk loses nothing uncommitted, but
+    /// abandonment releases it only once its recorded head is on a remote.
+    #[test]
+    #[allow(clippy::disallowed_methods)] // The test builds its Git fixture directly.
+    fn a_removed_worktree_releases_only_a_recorded_head_on_a_remote() -> TestResult {
+        // Spec: docs/specs/supervisor.md#explicit-abandonment
+        use provenant_confinement::worktrees::Occupancy;
+        let temp = tempfile::tempdir()?;
+        let checkout = temp.path().join("checkout");
+        std::fs::create_dir_all(&checkout)?;
+        let git = provenant_os::git::git_executable().ok_or("git executable")?;
+        let run_git = |args: &[&str]| -> TestResult {
+            let output = std::process::Command::new(&git)
+                .args(args)
+                .current_dir(&checkout)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .output()?;
+            assert!(
+                output.status.success(),
+                "{args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            Ok(())
+        };
+        run_git(&["init", "-q"])?;
+        run_git(&["config", "user.email", "lane@example.invalid"])?;
+        run_git(&["config", "user.name", "lane"])?;
+        std::fs::write(checkout.join("work.txt"), "work")?;
+        run_git(&["add", "work.txt"])?;
+        run_git(&["commit", "-q", "-m", "work"])?;
+        let output = std::process::Command::new(&git)
+            .args(["rev-parse", "HEAD"])
+            .current_dir(&checkout)
+            .output()?;
+        assert!(output.status.success());
+        let head =
+            GitOid::parse(String::from_utf8(output.stdout)?.trim()).map_err(|_| "head oid")?;
+        let head_text = head.to_string();
+        let attempt = Directory::open_anchor(temp.path())?;
+        crate::artifacts::seal(
+            &attempt,
+            "writer-terminal.json",
+            &crate::db::bytes(&crate::writer::WriterTerminal {
+                schema_version: 1,
+                head,
+                pushed_head: None,
+                stop_work: None,
+                warnings: Vec::new(),
+            })?,
+            RECORD_LIMIT,
+        )?;
+        let worktree = checkout.join(".worktrees/abandon");
+        let writer = crate::WriterRequest {
+            extra: Default::default(),
+            custody_project: None,
+            project: checkout.clone(),
+            worktree: worktree.clone(),
+        };
+        let clock = clock();
+        let cancel = CancelToken::new();
+        let call = crate::tests::call(&clock, &cancel);
+        let common = checkout.join(".git");
+        let state =
+            Occupancy::census_unknown(worktree.clone(), "worker census did not return the tree");
+        let release = |attempt: &Directory| {
+            removed_worktree_release(
+                attempt,
+                scope(),
+                &worktree,
+                &state,
+                &writer,
+                Some(&common),
+                &call,
+            )
+        };
+        // No remote carries the recorded head: refuse, naming the head.
+        let evidence = match release(&attempt).unwrap_err() {
+            RunError::AbandonBlocked(evidence) => evidence,
+            other => panic!("expected a typed abandon refusal, got {other:?}"),
+        };
+        assert!(evidence.to_string().contains(&head.to_string()));
+        // A remote-tracking ref that contains it makes the removal free.
+        run_git(&["update-ref", "refs/remotes/origin/main", head_text.as_str()])?;
+        assert_eq!(
+            release(&attempt)?,
+            Some((head, "refs/remotes/origin/main".to_owned()))
+        );
+        // An existing checkout is not a removal: the census still decides.
+        std::fs::create_dir_all(&worktree)?;
+        assert_eq!(release(&attempt)?, None);
+        Ok(())
+    }
+
     #[test]
     fn abandon_with_missing_retained_fence_settles_and_keeps_worktree() -> TestResult {
         // Spec: docs/specs/supervisor.md#explicit-abandonment
@@ -3515,6 +3609,60 @@ fn abandon_refused(evidence: AbandonmentRefusal) -> RunError {
     RunError::AbandonBlocked(Box::new(evidence))
 }
 
+/// For an abandon whose checkout is already removed: the recorded head and the
+/// remote-tracking ref that contains it. A missing checkout loses nothing
+/// uncommitted, but its work must still be shown to survive somewhere; a head
+/// no remote carries refuses with the reason, never a silent release.
+fn removed_worktree_release(
+    attempt: &Directory,
+    scope: Scope,
+    path: &std::path::Path,
+    state: &provenant_confinement::worktrees::Occupancy,
+    writer: &crate::WriterRequest,
+    common: Option<&std::path::Path>,
+    call: &crate::Request<'_>,
+) -> Result<Option<(GitOid, String)>> {
+    let missing = std::fs::symlink_metadata(path)
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
+    if !missing {
+        return Ok(None);
+    }
+    let refuse = |evidence: String| -> Result<Option<(GitOid, String)>> {
+        Err(abandon_refused(AbandonmentRefusal::Occupancy {
+            path: path.to_owned(),
+            state: state.clone(),
+            evidence,
+        }))
+    };
+    let head = crate::writer::terminal_head(attempt)?.or(pinned_head(attempt, scope)?);
+    let Some(head) = head else {
+        return refuse(
+            "the worktree is gone and no head was recorded, so its work cannot be shown to survive; restore the path or push its branch"
+                .into(),
+        );
+    };
+    let common = match common.map(std::path::Path::to_owned) {
+        Some(common) => Some(common),
+        None => provenant_os::git::repository_marker(&writer.project)
+            .and_then(|marker| marker.common_dir),
+    };
+    let Some(common) = common else {
+        return refuse(format!(
+            "the worktree is gone and the host repository for {} could not be located; restore the path or push its branch",
+            writer.project.display()
+        ));
+    };
+    match crate::objects::remote_containing(&common, head, Some(call.cancel)) {
+        Ok(Some(reference)) => Ok(Some((head, reference))),
+        Ok(None) => refuse(format!(
+            "the worktree is gone and recorded head {head} is on no remote-tracking ref; push it or restore the path"
+        )),
+        Err(error) => refuse(format!(
+            "the worktree is gone and recorded head {head} could not be checked against a remote: {error}"
+        )),
+    }
+}
+
 impl crate::RunStore {
     /// Same-boot guardian loss for an abandonment whose custody is not
     /// observed absent: the proof makes the recovery quiescent, and an
@@ -3846,7 +3994,16 @@ impl crate::RunStore {
             workers.invalidate();
             let (state, detail) =
                 provenant_confinement::worktrees::observe_writer_tree(workers, &path);
-            if writer.is_none() || !state.is_available() {
+            // A checkout removed from disk cannot hold uncommitted work. Once
+            // its recorded head is on a remote, nothing can be lost, so the
+            // census is free with a warning instead of refusing forever.
+            let removed = match writer.as_ref() {
+                Some(writer) if !state.is_available() => {
+                    removed_worktree_release(&attempt, scope, &path, &state, writer, common, call)?
+                }
+                _ => None,
+            };
+            if writer.is_none() || (!state.is_available() && removed.is_none()) {
                 let evidence = if writer.is_none() {
                     "attempt has no recorded confinement worktree".into()
                 } else {
@@ -3862,6 +4019,18 @@ impl crate::RunStore {
                     state,
                     evidence,
                 }));
+            }
+            if let Some((head, reference)) = removed {
+                use provenant_records::warning::{ABANDON_WORKTREE_REMOVED, Warning, warn};
+                // Spec: docs/specs/cli.md#warnings-are-typed-values
+                warn(Warning::new(
+                    ABANDON_WORKTREE_REMOVED,
+                    format!(
+                        "abandoned lane {id} had no worktree at {}; its recorded head {head} is reachable from {reference}, so no uncommitted work can be lost",
+                        path.display()
+                    ),
+                    provenant_records::warning::detected_source(ABANDON_WORKTREE_REMOVED),
+                ));
             }
             let current = self.record(id, call)?;
             if Self::scope(&current) != scope || current.state != record.state {

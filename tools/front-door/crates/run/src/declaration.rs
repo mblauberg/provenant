@@ -213,7 +213,7 @@ impl RunStore {
         }
         let payload_bytes = serde_json::to_vec(&input.payload).map_err(io)?;
         let sequence = state.next_sequence;
-        let handoff = match Handoff::from_json(&payload_bytes) {
+        let (handoff, defaulted) = match Handoff::from_declaration(&payload_bytes) {
             Ok(handoff) => handoff,
             Err(error) => {
                 let line = DeclarationLine::Rejected {
@@ -234,6 +234,7 @@ impl RunStore {
             request_id: input.request_id.clone(),
             digest,
             handoff,
+            defaulted,
         }));
         let bytes = encoded_line(&line).map_err(io)?;
         admit(&bytes, lines_bytes(&dir), limit)?;
@@ -384,6 +385,51 @@ mod tests {
             ),
             Err(DeclarationError::Closed)
         ));
+        Ok(())
+    }
+
+    /// A declaration missing the schema version, note or lists is accepted
+    /// with host defaults and a recorded advisory, not held for review.
+    #[test]
+    fn a_declaration_missing_meaningless_fields_is_accepted_with_defaults() -> TestResult {
+        let temp = tempfile::tempdir()?;
+        let context = context(temp.path())?;
+        let clock = clock();
+        let cancel = CancelToken::new();
+        let call = call(&clock, &cancel);
+        let store = RunStore::open(&context, &call)?;
+        let attempt = AttemptId::from_bytes([9; 16]);
+        store.create(
+            &PreparedRun {
+                attempt_id: attempt,
+                operation_id: OperationId::parse("declaration-defaults-fixture")?,
+                created_at: clock.wall_now()?,
+                request: proposal(),
+                prompt: "private".into(),
+            },
+            &call,
+        )?;
+        let dir = store.attempt_dir(attempt, false)?;
+        store.declare(
+            attempt,
+            &DeclarationInput {
+                request_id: "defaults".into(),
+                payload: json!({"status":"done"}),
+            },
+            &DeclarationLimit::shipped(),
+        )?;
+        let (evidence, counts) = store.close_declarations(&dir)?;
+        let DeclarationEvidence::Accepted(sealed) = &evidence else {
+            panic!("expected the defaulted declaration to be accepted, got {evidence:?}")
+        };
+        assert_eq!(sealed.handoff.schema_version, 2);
+        assert_eq!(sealed.handoff.note, "no note supplied; status done");
+        assert!(sealed.handoff.remaining.is_empty());
+        assert_eq!(
+            sealed.defaulted,
+            ["schema_version", "note", "remaining", "decisions", "verify"]
+        );
+        assert_eq!(counts.rejected, 0);
         Ok(())
     }
 

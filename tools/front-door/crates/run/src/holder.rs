@@ -2383,8 +2383,9 @@ impl RunStore {
     }
 
     /// The non-exempt uncommitted work a succeeding writer left, or `None`
-    /// when it committed or its tree is clean. Shared by the full terminal pass
-    /// and the deferred delivery, so neither delivers a dirty worktree.
+    /// when its tree is clean; a commit does not clean the tree. Shared by the
+    /// full terminal pass and the deferred delivery, so neither delivers a
+    /// dirty worktree.
     fn writer_uncommitted(
         &self,
         record: &AttemptRecord,
