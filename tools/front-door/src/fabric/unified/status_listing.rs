@@ -71,7 +71,9 @@ pub(super) fn listing_summary(
     let mut shown_indices = std::collections::BTreeSet::new();
 
     for (i, graph) in listing.rows.iter().enumerate() {
-        if StateRank::of(listed_state(graph)).needs_attention() {
+        if StateRank::of(listed_state(graph)).needs_attention()
+            || (graph.state == "cancelled" && !graph.settled)
+        {
             let mut line = format!(
                 "{} {} {} {}",
                 graph.name,

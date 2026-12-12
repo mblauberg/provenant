@@ -640,6 +640,12 @@ fn overview_keeps_cancelled_graph_with_possible_live_attempt_when_detail_is_dama
         "{overview}"
     );
     assert_eq!(overview["data"]["live_lanes"], 0, "{overview}");
+    let human = fixture_cli(&rig, &["status"])?;
+    assert!(human.status.success(), "{human:?}");
+    assert!(
+        String::from_utf8_lossy(&human.stdout).contains("cancelled-uncertain"),
+        "{human:?}"
+    );
     Ok(())
 }
 
