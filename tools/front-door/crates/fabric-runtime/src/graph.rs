@@ -2821,7 +2821,7 @@ fn observe_attempt<R: AttemptOwner, J: GraphJournal>(
 fn restart_continuation(
     checkpoint: &GraphCheckpoint,
     node: &str,
-    attempt: u64,
+    attempt: u32,
 ) -> Option<provenant_records::Continuation> {
     checkpoint
         .expansions
