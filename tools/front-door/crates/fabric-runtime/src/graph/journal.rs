@@ -226,6 +226,7 @@ pub struct GraphCollectionReport {
 struct GraphAttemptReferences<'a> {
     store: Option<provenant_run::RunStore>,
     request: provenant_run::Request<'a>,
+    unproven: bool,
 }
 
 impl<'a> GraphAttemptReferences<'a> {
@@ -252,10 +253,24 @@ impl<'a> GraphAttemptReferences<'a> {
                 .validate_unresolved_graph_references(&request)
                 .map_err(run_reference_error)?;
         }
-        Ok(Self { store, request })
+        // Without a run database, retained attempt records are the only
+        // evidence left; any of them withholds the proof that nothing refers
+        // to a graph, so collection keeps every graph.
+        let unproven = store.is_none()
+            && std::fs::read_dir(root.as_path().join("attempts"))
+                .map(|mut entries| entries.next().is_some())
+                .unwrap_or(false);
+        Ok(Self {
+            store,
+            request,
+            unproven,
+        })
     }
 
     fn has_live_or_unresolved_attempt(&self, graph: &str) -> Result<bool, JournalError> {
+        if self.unproven {
+            return Ok(true);
+        }
         self.store.as_ref().map_or(Ok(false), |store| {
             store
                 .graph_has_live_or_unresolved_attempt(graph, &self.request)

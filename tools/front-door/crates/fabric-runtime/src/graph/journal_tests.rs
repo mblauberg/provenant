@@ -5098,3 +5098,41 @@ fn graph_store_cutover_id_names_the_current_schema_version() {
         "{GRAPH_STORE_CUTOVER_ID}"
     );
 }
+
+#[test]
+fn checkpoint_collection_keeps_graphs_when_attempts_outlive_the_run_database() {
+    let temp = crate::test_support::tempdir().unwrap();
+    std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let base = std::fs::canonicalize(temp.path()).unwrap();
+    let inputs = provenant_test_support::root_inputs(&base).unwrap();
+    let root = StateRoot::resolve(&inputs, &SystemPathResolver).unwrap();
+    let project = ProjectId::from_bytes([1; 16]);
+    let clock = SystemClock::new();
+    let cancel = CancelToken::new();
+    let directory = root
+        .as_path()
+        .join("fabric/graphs")
+        .join(project.to_string());
+    std::fs::create_dir_all(&directory).unwrap();
+    std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let checkpoint = directory.join("graph-g-old.json");
+    std::fs::write(&checkpoint, b"not a checkpoint").unwrap();
+    std::fs::set_permissions(&checkpoint, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1);
+    std::fs::File::options()
+        .write(true)
+        .open(&checkpoint)
+        .unwrap()
+        .set_times(std::fs::FileTimes::new().set_modified(old))
+        .unwrap();
+    // An attempt record with no run database to prove it released the graph.
+    std::fs::create_dir_all(
+        root.as_path()
+            .join("attempts/0123456789abcdef0123456789abcdef"),
+    )
+    .unwrap();
+
+    let now_ns = i128::from(clock.wall_now().unwrap().as_micros()) * 1_000;
+    collect_terminal(&root, project, now_ns, &cancel, &clock).unwrap();
+    assert!(checkpoint.exists(), "unproven references keep the graph");
+}
