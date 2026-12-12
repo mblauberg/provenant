@@ -1301,6 +1301,7 @@ mod tests {
     /// A checkout already removed from disk loses nothing uncommitted, but
     /// abandonment releases it only once its recorded head is on a remote.
     #[test]
+    #[allow(clippy::disallowed_methods)] // The test builds its Git fixture directly.
     fn a_removed_worktree_releases_only_a_recorded_head_on_a_remote() -> TestResult {
         // Spec: docs/specs/supervisor.md#explicit-abandonment
         use provenant_confinement::worktrees::Occupancy;
@@ -1380,7 +1381,7 @@ mod tests {
         };
         assert!(evidence.to_string().contains(&head.to_string()));
         // A remote-tracking ref that contains it makes the removal free.
-        run_git(&["update-ref", "refs/remotes/origin/main", &head_text])?;
+        run_git(&["update-ref", "refs/remotes/origin/main", head_text.as_str()])?;
         assert_eq!(
             release(&attempt)?,
             Some((head, "refs/remotes/origin/main".to_owned()))

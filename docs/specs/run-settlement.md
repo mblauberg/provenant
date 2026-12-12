@@ -262,7 +262,8 @@ event stating success and outranks a clean exit, `weak` requires the provider's 
 `absent` (raw command output) accepts a clean exit. A complete read-only answer can
 succeed without a handoff. A valid complete handoff before a host token-budget stop also succeeds
 when no unfinished-work signal remains, retaining the typed host stop and releasing dependants. A
-writer with non-exempt uncommitted work does not deliver it, whether or not it also committed: a commit does not clean the tree.
+writer with non-exempt uncommitted work does not deliver it, whether or not it also committed:
+a commit does not clean the tree.
 - Why: a crash, truncation or wrong identity must not read as success.
 
 A declared stop or a model writer with no accepted declaration makes an otherwise successful

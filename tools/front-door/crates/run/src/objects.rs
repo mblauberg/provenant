@@ -652,6 +652,7 @@ pub(crate) fn remote_containing(
     cancel: Option<&CancelToken>,
 ) -> Result<Option<String>> {
     let git = provenant_os::git::git_executable().ok_or(RunError::GitUnavailable)?;
+    let head = head.to_string();
     let output = execute(
         &git,
         common,
@@ -659,7 +660,7 @@ pub(crate) fn remote_containing(
         &args(&[
             "for-each-ref",
             "--merged",
-            &head.to_string(),
+            &head,
             "--format=%(refname)",
             "refs/remotes/",
         ]),
