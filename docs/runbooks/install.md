@@ -145,9 +145,11 @@ new query. Cut-over ids include their target schema version. The run cut-over
 checks the SQLite schema and renames attempt artifacts from `handoff.*` to
 `declaration.*` before the new release is swapped in; old artifact names are not
 read after the cut-over. A run database at schema 17 migrates to 18; other
-unsupported base versions are refused. Ordinary opens keep the active run-store
-schema until the cut-over. The candidate resolves symlinked source ancestors
-before verifying the release.
+unsupported base versions are refused. The second lock scan follows a configurable
+two-second settle interval, leaving a residual race if a legacy CLI pauses longer
+between opening the store and taking `launcher.lock`. Ordinary opens keep the
+active run-store schema until the cut-over. The candidate resolves symlinked
+source ancestors before verifying the release.
 
 If installation fails after stopping agents, the output names the stopped agents
 and those that may still be running, prints the quoted state directory and asks

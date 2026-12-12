@@ -463,7 +463,7 @@ The run SQLite store accepts its current base schema only. Earlier base versions
 
 **Cut-over** by `provenant upgrade`, which already moves every host in one run:
 1. Install the new binary.
-2. Quiesce: disable the tick schedule, then wait up to `domains.install.quiesce_seconds` (300) for graph, queue and lease locks to drain. If they do not drain, refuse with `UPGRADE_NOT_QUIESCENT`, which lists the holders, and migrate nothing.
+2. Quiesce: disable the tick schedule, then wait up to `domains.install.quiesce_seconds` (300) for graph, queue and lease locks to drain. After a clean scan, keep the run-store open exclusion and rescan after `domains.install.quiesce_settle_millis` (2000). If either scan finds a holder, refuse with `UPGRADE_NOT_QUIESCENT`, which lists the holders, and migrate nothing.
 3. Migrate graph, then queue, then config, recording each step ID in the install receipt (`install/migrations.rs`).
 4. Re-enable tick.
 

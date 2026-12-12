@@ -3,8 +3,8 @@
 mod tests {
     use super::{
         AttemptScratchMove, ConfigKnobRewrite, PortConfigSourceSpellings, PortSourceSpellings,
-        ProjectGrantKeys, cutover_pending, held_store_locks, quiesce_seconds, read_receipt, run,
-        run_steps,
+        ProjectGrantKeys, cutover_pending, held_store_locks, quiesce_seconds,
+        quiesce_settle_duration, quiesce_with_settle, read_receipt, run, run_steps,
     };
     use provenant_fabric_runtime::graph::GRAPH_STORE_CUTOVER_ID;
     use provenant_os::fs::{Directory, LockMode};
@@ -847,6 +847,10 @@ leaf_source = "dispatch"
             Some("launch")
         );
         assert_eq!(quiesce_seconds(root.path()), 0);
+        assert_eq!(
+            quiesce_settle_duration(root.path()),
+            std::time::Duration::from_millis(2_000)
+        );
         assert!(
             !root.path().join("migrating-4").exists(),
             "marker removed after a complete pass"
@@ -855,6 +859,24 @@ leaf_source = "dispatch"
         let again = ConfigKnobRewrite.apply(root.path()).expect("apply twice");
         assert!(again.changed.is_empty(), "second pass changes nothing");
         assert!(again.warnings.is_empty(), "{again:?}");
+    }
+
+    #[test]
+    fn quiesce_settle_duration_uses_default_and_owner_override() {
+        let root = tempfile::tempdir().expect("tempdir");
+        assert_eq!(
+            quiesce_settle_duration(root.path()),
+            std::time::Duration::from_millis(2_000)
+        );
+        std::fs::write(
+            root.path().join("config.toml"),
+            "[domains.install]\nquiesce_settle_millis = 23\n",
+        )
+        .expect("write owner setting");
+        assert_eq!(
+            quiesce_settle_duration(root.path()),
+            std::time::Duration::from_millis(23)
+        );
     }
 
     /// Spec: docs/specs/agent-native.md#310-store-migrations
@@ -1087,6 +1109,39 @@ leaf_source = "dispatch"
             .expect("read legacy column");
         assert_eq!(version, 17);
         assert!(sealed, "a refused cut-over must leave schema 17 intact");
+    }
+
+    /// A legacy launcher that opens after the first scan is caught by the second.
+    #[test]
+    fn legacy_launcher_lock_during_settle_refuses_cutover() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let attempt = root.path().join("attempts/legacy-attempt");
+        std::fs::create_dir_all(&attempt).expect("attempt directory");
+        let mut legacy_guard = None;
+
+        let result = quiesce_with_settle(
+            root.path(),
+            0,
+            std::time::Duration::ZERO,
+            |_| {
+                // This callback is the settle interval in the deterministic
+                // probe: emulate a v2.14.1 CLI taking launcher.lock after scan one.
+                let directory = Directory::open_anchor(&attempt).expect("attempt anchor");
+                legacy_guard = Some(directory
+                    .try_lock(OsStr::new("launcher.lock"), LockMode::Exclusive)
+                    .expect("legacy launcher lock"));
+            },
+        );
+        let error = result
+            .err()
+            .unwrap_or_else(|| MigrationError::new("cut-over unexpectedly succeeded"));
+
+        assert!(error.to_string().contains("UPGRADE_NOT_QUIESCENT"), "{error}");
+        assert!(
+            error.to_string().contains("legacy-attempt launcher.lock"),
+            "{error}"
+        );
+        drop(legacy_guard);
     }
 
     #[cfg(feature = "fixture")]

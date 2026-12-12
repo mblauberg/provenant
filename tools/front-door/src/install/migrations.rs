@@ -32,6 +32,9 @@ pub(crate) fn migrating_marker(to: u64) -> String {
 /// Default bounded wait for the store cut-over's quiesce gate. The owner can
 /// override it at `domains.install.quiesce_seconds`.
 const DEFAULT_QUIESCE_SECONDS: u64 = 300;
+/// A second scan closes the legacy-open race after this short settle interval.
+/// The owner can override it at `domains.install.quiesce_settle_millis`.
+const DEFAULT_QUIESCE_SETTLE_MILLIS: u64 = 2_000;
 /// Version written by the config knob cut-over; the graph and run stores own
 /// their own markers beside their records.
 const CONFIG_KNOB_VERSION: u64 = 4;
@@ -800,6 +803,17 @@ fn quiesce_seconds(state_root: &Path) -> u64 {
         .unwrap_or(DEFAULT_QUIESCE_SECONDS)
 }
 
+/// Delay between the two clean scans that close the legacy-open race.
+fn quiesce_settle_duration(state_root: &Path) -> std::time::Duration {
+    let millis = provenant_config::read_config_layers(state_root, None)
+        .candidates("domains.install.quiesce_settle_millis")
+        .into_iter()
+        .rev()
+        .find_map(|setting| setting.value.as_u64())
+        .unwrap_or(DEFAULT_QUIESCE_SETTLE_MILLIS);
+    std::time::Duration::from_millis(millis)
+}
+
 /// Every store lock a cut-over must see drain. `try_flock_foreign` observes an
 /// existing lock through a read-only descriptor: it never creates a lock file
 /// for an idle store, so a quiescence check changes nothing. The bounded loop
@@ -912,7 +926,20 @@ fn held_store_locks(state_root: &Path) -> Vec<String> {
 
 /// Close admission and guardian reopen before the last custody scan. A busy
 /// scan releases the open gate so existing guardians can reopen to finish.
-fn quiesce(state_root: &Path, seconds: u64) -> Result<LockGuard, MigrationError> {
+fn quiesce(
+    state_root: &Path,
+    seconds: u64,
+    settle: std::time::Duration,
+) -> Result<LockGuard, MigrationError> {
+    quiesce_with_settle(state_root, seconds, settle, provenant_os::sys::wait_pause)
+}
+
+fn quiesce_with_settle(
+    state_root: &Path,
+    seconds: u64,
+    settle: std::time::Duration,
+    mut pause: impl FnMut(std::time::Duration),
+) -> Result<LockGuard, MigrationError> {
     // An explicit real-time boundary: use the OS monotonic coordinate and its
     // bounded pause rather than sampling std time or sleeping directly.
     let deadline = provenant_os::sys::monotonic_now()
@@ -923,7 +950,16 @@ fn quiesce(state_root: &Path, seconds: u64) -> Result<LockGuard, MigrationError>
             Ok(guard) => {
                 let holders = held_store_locks(state_root);
                 if holders.is_empty() {
-                    return Ok(guard);
+                    pause(settle);
+                    let holders = held_store_locks(state_root);
+                    if holders.is_empty() {
+                        return Ok(guard);
+                    }
+                    drop(guard);
+                    return Err(MigrationError::new(format!(
+                        "UPGRADE_NOT_QUIESCENT: store locks are still held: {}",
+                        holders.join(", ")
+                    )));
                 }
                 holders
             }
@@ -1322,7 +1358,13 @@ pub(super) fn run(state_root: &Path) -> Result<Vec<String>, (&'static str, Strin
         let _quiescence = pending
             .iter()
             .any(StoreCutover::needs_quiescence)
-            .then(|| quiesce(state_root, quiesce_seconds(state_root)))
+            .then(|| {
+                quiesce(
+                    state_root,
+                    quiesce_seconds(state_root),
+                    quiesce_settle_duration(state_root),
+                )
+            })
             .transpose()
             .map_err(|error| {
                 let message = error.to_string();
