@@ -771,6 +771,14 @@ pub struct HostHealth {
     /// row and on rows nobody probed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub readiness: Option<PeerReadiness>,
+    /// Whether the fleet may upgrade this peer, with the setting's source.
+    /// Absent on the local row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upgrade: Option<provenant_records::Sourced<bool>>,
+    /// Whether this host sends event traffic to the peer, with the setting's
+    /// source. Absent on the local row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub events: Option<provenant_records::Sourced<bool>>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PeerHealth {

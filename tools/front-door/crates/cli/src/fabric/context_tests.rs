@@ -28,6 +28,8 @@ fn unlocatable_peer_project_is_a_typed_operation_error_with_setting_and_next()
             destination: "worker".into(),
             remote_executable: None,
             connect_timeout_seconds: 10,
+            upgrade: true,
+            events: true,
         },
     );
     // `locate` never mirrors, so a project outside the peer's home is an
@@ -809,6 +811,8 @@ fn peer_host_resolves_a_label_or_a_configured_host_id_only()
             destination: "studio".into(),
             remote_executable: None,
             connect_timeout_seconds: 10,
+            upgrade: true,
+            events: true,
         },
     );
     assert_eq!(context.peer_host("studio"), Some(host));

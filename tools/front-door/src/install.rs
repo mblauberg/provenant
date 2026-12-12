@@ -2644,6 +2644,8 @@ impl ChildRunner {
 enum HostPhase {
     Upgrade,
     Verify,
+    /// The peer opted out with `domains.fabric.peers.<name>.upgrade = false`.
+    Skipped,
 }
 
 #[derive(Serialize)]
@@ -2734,6 +2736,10 @@ fn render_upgrade_hosts(hosts: &[HostUpgrade], full: bool) -> String {
         let status = match (host.success, host.phase) {
             (true, HostPhase::Verify) => "verified".to_owned(),
             (true, HostPhase::Upgrade) => "upgraded".to_owned(),
+            (true, HostPhase::Skipped) => format!(
+                "skipped - domains.fabric.peers.{}.upgrade is false",
+                host.host
+            ),
             (false, _) => format!("failed - {}", first_error_line(&host.output)),
         };
         human.push_str(&format!("{}: {}\n", host.host, status));
@@ -2792,6 +2798,31 @@ fn selected_upgrade_hosts(args: &cli::Upgrade) -> Option<std::collections::BTree
                 .collect(),
         )
     }
+}
+
+/// Peers an upgrade drives, and the ones it skips. `--host` narrows the fleet;
+/// a peer whose own `upgrade` setting is false is removed even when named, so
+/// a host kept at a fixed version is never driven by the others.
+fn upgrade_peers<'a>(
+    peers: &'a std::collections::BTreeMap<String, provenant_fabric_runtime::config::Peer>,
+    selected: Option<&std::collections::BTreeSet<String>>,
+) -> (
+    Vec<(&'a str, &'a provenant_fabric_runtime::config::Peer)>,
+    Vec<&'a str>,
+) {
+    let mut driven = Vec::new();
+    let mut skipped = Vec::new();
+    for (name, peer) in peers {
+        if selected.is_some_and(|hosts| !hosts.contains(name)) {
+            continue;
+        }
+        if peer.upgrade {
+            driven.push((name.as_str(), peer));
+        } else {
+            skipped.push(name.as_str());
+        }
+    }
+    (driven, skipped)
 }
 
 fn remaining_timeout_seconds(deadline: provenant_core::Deadline, maximum: u64) -> u64 {
@@ -3033,14 +3064,9 @@ pub(super) fn run_upgrade(
         // (or `all`) keeps the whole fleet. Smoke placement is a separate
         // `--verify-host` flag carried in `args.host`.
         let selected_hosts = selected_upgrade_hosts(&args);
+        let (peers, skipped_peers) = upgrade_peers(&fabric.peers, selected_hosts.as_ref());
         // Construct the entire fleet before running either phase.
-        for (name, peer) in fabric.peers {
-            if selected_hosts
-                .as_ref()
-                .is_some_and(|hosts| !hosts.contains(&name))
-            {
-                continue;
-            }
+        for (name, peer) in peers {
             let (command, input) = if let Some(archive) = &source_archive {
                 (
                     format!(
@@ -3072,11 +3098,21 @@ pub(super) fn run_upgrade(
                 "-oBatchMode=yes".into(),
                 format!("-oConnectTimeout={}", peer.connect_timeout_seconds).into(),
                 "--".into(),
-                peer.destination.into(),
+                peer.destination.clone(),
                 command.into(),
             ];
-            commands.push((name, argv, input));
+            commands.push((name.to_owned(), argv, input));
         }
+        let skipped_rows = skipped_peers
+            .into_iter()
+            .map(|name| HostUpgrade {
+                host: name.to_owned(),
+                success: true,
+                output: String::new(),
+                phase: HostPhase::Skipped,
+                app: None,
+            })
+            .collect::<Vec<_>>();
         // No host installs until every host's source, target previews and
         // smoke checks have passed.
         let mut results = Vec::new();
@@ -3116,6 +3152,7 @@ pub(super) fn run_upgrade(
                 break;
             }
         }
+        results.extend(skipped_rows);
         Ok(results)
     })();
     match upgraded {

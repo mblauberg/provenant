@@ -1836,3 +1836,33 @@ fn smoke_fixture_is_projectable_to_a_peer() -> Result<(), Box<dyn std::error::Er
     assert_eq!(locator.resolve(&home)?, common_dir);
     Ok(())
 }
+
+/// #4244: a peer kept at a fixed version opts out of upgrade traffic, and
+/// naming it with `--host` does not override its own setting.
+#[allow(dead_code)]
+#[test]
+fn an_upgrade_opt_out_peer_is_skipped_and_named() {
+    use provenant_fabric_runtime::config::Peer;
+    let peer = |upgrade| Peer {
+        host: provenant_core::HostId::from_bytes([1; 16]),
+        destination: "worker".into(),
+        remote_executable: None,
+        connect_timeout_seconds: 10,
+        upgrade,
+        events: true,
+    };
+    let peers = std::collections::BTreeMap::from([
+        ("fixed".to_owned(), peer(false)),
+        ("moving".to_owned(), peer(true)),
+    ]);
+    let (driven, skipped) = super::upgrade_peers(&peers, None);
+    assert_eq!(
+        driven.iter().map(|(name, _)| *name).collect::<Vec<_>>(),
+        ["moving"]
+    );
+    assert_eq!(skipped, ["fixed"]);
+    let selected = std::collections::BTreeSet::from(["fixed".to_owned()]);
+    let (driven, skipped) = super::upgrade_peers(&peers, Some(&selected));
+    assert!(driven.is_empty(), "the peer's own opt-out wins");
+    assert_eq!(skipped, ["fixed"]);
+}

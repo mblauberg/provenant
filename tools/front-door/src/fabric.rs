@@ -532,11 +532,13 @@ impl F3Facade for BoundFacade<'_> {
         let ctx = &self.factory.context;
         let mut candidates: std::collections::BTreeMap<
             provenant_core::HostId,
-            Option<&provenant_fabric_runtime::config::Peer>,
+            Option<(&str, &provenant_fabric_runtime::config::Peer)>,
         > = std::collections::BTreeMap::new();
         candidates.insert(ctx.identity.host, None);
-        for peer in ctx.config.peers.values() {
-            candidates.entry(peer.host).or_insert(Some(peer));
+        for (name, peer) in &ctx.config.peers {
+            candidates
+                .entry(peer.host)
+                .or_insert(Some((name.as_str(), peer)));
         }
         let selected = candidates
             .into_iter()
@@ -560,7 +562,7 @@ impl F3Facade for BoundFacade<'_> {
             if cancel.is_cancelled() {
                 return Err(FacadeError::Cancelled);
             }
-            let Some(peer) = peer else {
+            let Some((name, peer)) = peer else {
                 page.push(HostHealth {
                     protocol: Some(PROTOCOL),
                     features: Some(newest_feature_protocol()),
@@ -578,9 +580,20 @@ impl F3Facade for BoundFacade<'_> {
                         .submit,
                     ),
                     readiness: None,
+                    upgrade: None,
+                    events: None,
                 });
                 continue;
             };
+            let sourced = |field: &str, value: bool| provenant_records::Sourced {
+                value,
+                source: provenant_cli::config_reads::origin_source(
+                    ctx.config_origins.get(field),
+                    field,
+                ),
+            };
+            let upgrade_key = format!("domains.fabric.peers.{name}.upgrade");
+            let events_key = format!("domains.fabric.peers.{name}.events");
             let mut health = HostHealth {
                 protocol: None,
                 features: None,
@@ -589,6 +602,8 @@ impl F3Facade for BoundFacade<'_> {
                 available: false,
                 execution: None,
                 readiness: Some(provenant_fabric_runtime::hosts::PeerReadiness::not_probed()),
+                upgrade: Some(sourced(&upgrade_key, peer.upgrade)),
+                events: Some(sourced(&events_key, peer.events)),
             };
             let cap = fair_probe_micros(
                 budget.remaining(self.factory.clock.mono_now()).as_micros(),
@@ -763,7 +778,13 @@ impl Factory {
         if ctx.in_lane {
             return Ok(EventCoverage {
                 unknown_hosts: std::iter::once(ctx.identity.host)
-                    .chain(ctx.config.peers.values().map(|peer| peer.host))
+                    .chain(
+                        ctx.config
+                            .peers
+                            .values()
+                            .filter(|peer| peer.events)
+                            .map(|peer| peer.host),
+                    )
                     .collect::<std::collections::BTreeSet<_>>()
                     .into_iter()
                     .collect(),
@@ -792,7 +813,14 @@ impl Factory {
         };
         let mut hosts = std::collections::BTreeSet::new();
         hosts.insert(ctx.identity.host);
-        hosts.extend(ctx.config.peers.values().map(|p| p.host));
+        // A peer that opts out of events has no consumer to drive.
+        hosts.extend(
+            ctx.config
+                .peers
+                .values()
+                .filter(|peer| peer.events)
+                .map(|p| p.host),
+        );
         let mut coverage = EventCoverage::default();
         for host in hosts {
             if !allow_peers && host != ctx.identity.host {

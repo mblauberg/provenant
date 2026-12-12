@@ -19,7 +19,15 @@ host = "<peer host ID from fabric identity>"
 destination = "studio"                     # SSH alias or user@alias, no options
 remote_executable = "/opt/provenant/bin/provenant"   # optional, absolute
 connect_timeout_seconds = 10
+upgrade = true                             # false keeps this peer at its version
+events = true                              # false sends no event traffic to it
 ```
+
+`upgrade = false` removes the peer from `provenant upgrade`'s fleet even when
+`--host` names it; the report says the peer was skipped and names the setting.
+`events = false` leaves the peer out of the automatic event fan-out. Both
+default to true, and `provenant hosts` reports each peer's value with the
+setting's source.
 
 `domains.fabric.ssh_executable` overrides SSH discovery. A key restricted to the
 peer entrypoint works:

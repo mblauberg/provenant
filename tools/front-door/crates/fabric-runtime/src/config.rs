@@ -805,9 +805,20 @@ pub struct Peer {
     pub remote_executable: Option<std::path::PathBuf>,
     #[serde(default = "default_connect_timeout_seconds")]
     pub connect_timeout_seconds: u64,
+    /// Whether this host may upgrade the peer. `false` keeps a peer at a fixed
+    /// version: the fleet skips it and names the setting.
+    #[serde(default = "default_true")]
+    pub upgrade: bool,
+    /// Whether this host sends event traffic to the peer. `false` leaves a
+    /// peer with no event consumer out of the event fan-out.
+    #[serde(default = "default_true")]
+    pub events: bool,
 }
 fn default_connect_timeout_seconds() -> u64 {
     10
+}
+fn default_true() -> bool {
+    true
 }
 fn deserialize_ssh_executable<'de, D>(
     deserializer: D,
@@ -1108,6 +1119,8 @@ pub const FIELD_METADATA: &[FieldMetadata] = &[
     FieldMetadata::int("lanes.lane_port_block", 1, 1024),
     FieldMetadata::int("lanes.lane_port_blocks", 0, 1024),
     FieldMetadata::int("peers.{peer}.connect_timeout_seconds", 1, 30),
+    FieldMetadata::new("peers.{peer}.upgrade", "bool"),
+    FieldMetadata::new("peers.{peer}.events", "bool"),
     FieldMetadata::new("commands.{name}.argv", "array"),
     FieldMetadata::new("commands.{name}.runtimes", "array"),
     FieldMetadata::new("home_hosts.{host}", "string"),
@@ -1321,6 +1334,61 @@ mod tests {
         );
     }
 
+    /// #4244: a peer receives upgrade and event traffic unless its own entry
+    /// opts out, and each explicit opt-out is recorded with its origin.
+    #[test]
+    fn peer_upgrade_and_events_default_on_and_can_be_opted_out() {
+        #[derive(Serialize, Deserialize)]
+        struct Domains {
+            fabric: FabricConfig,
+        }
+        struct Resolver;
+        impl provenant_core::PathResolver for Resolver {
+            fn resolve_existing_ancestor(
+                &self,
+                path: &std::path::Path,
+            ) -> std::io::Result<PathBuf> {
+                Ok(path.to_owned())
+            }
+        }
+        let mut inputs =
+            provenant_core::RootInputs::new("/fixture/home".into(), "/fixture/checkout".into());
+        inputs.state_dir = Some("/fixture/state".into());
+        let roots = inputs.resolve(&Resolver).unwrap();
+        let sections = provenant_config::DomainSections::<Domains>::new(&[SECTION]);
+        let load = |text: &[u8]| {
+            provenant_config::load_with_domains(&roots, Some(text), &sections)
+                .unwrap()
+                .domains
+                .fabric
+                .peers
+                .remove("worker")
+                .unwrap()
+        };
+        let plain = load(
+            b"schema_version = 1\n[domains.fabric.peers.worker]\nhost = '00000000000000000000000000000001'\ndestination = 'worker'\n",
+        );
+        assert!(plain.upgrade && plain.events, "both default on");
+        let opted_out = load(
+            b"schema_version = 1\n[domains.fabric.peers.worker]\nhost = '00000000000000000000000000000001'\ndestination = 'worker'\nupgrade = false\nevents = false\n",
+        );
+        assert!(!opted_out.upgrade);
+        assert!(!opted_out.events);
+        let origins = provenant_config::load_with_domains(
+            &roots,
+            Some(
+                &b"schema_version = 1\n[domains.fabric.peers.worker]\nhost = '00000000000000000000000000000001'\ndestination = 'worker'\nupgrade = false\n"[..],
+            ),
+            &sections,
+        )
+        .unwrap()
+        .origins;
+        assert!(matches!(
+            origins.get("domains.fabric.peers.worker.upgrade"),
+            Some(provenant_config::Origin::User { .. })
+        ));
+    }
+
     #[test]
     fn host_native_entries_are_opt_in_and_validate_their_declared_kind() {
         let mut value = serde_json::to_value(config()).unwrap();
@@ -1367,6 +1435,8 @@ mod tests {
                     destination: "worker".into(),
                     remote_executable: Some(PathBuf::from("/opt/provenant/bin/provenant")),
                     connect_timeout_seconds: 10,
+                    upgrade: true,
+                    events: true,
                 },
             )]),
             ssh_executable: Some(PathBuf::from("/opt/homebrew/bin/ssh")),

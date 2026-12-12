@@ -1887,6 +1887,8 @@ fn smoke_graph_explains_writer_gating_for_default_remote_and_local() -> Result {
             destination: "fixture".into(),
             remote_executable: None,
             connect_timeout_seconds: 10,
+            upgrade: true,
+            events: true,
         },
     );
     let factory = Factory {
@@ -2049,6 +2051,8 @@ fn cross_host_launch_document_round_trips_through_peer_decode() -> Result {
             destination: "studio".into(),
             remote_executable: None,
             connect_timeout_seconds: 10,
+            upgrade: true,
+            events: true,
         },
     );
     let factory = Factory {
@@ -4235,6 +4239,8 @@ fn peer_placed_writer_explain_is_proposed_on_the_peer() -> Result {
             destination: "studio".into(),
             remote_executable: None,
             connect_timeout_seconds: 10,
+            upgrade: true,
+            events: true,
         },
     );
     let factory = Factory {
@@ -4303,6 +4309,8 @@ fn explain_plans_peer_writer_on_peer() -> Result {
             destination: "studio".into(),
             remote_executable: None,
             connect_timeout_seconds: 10,
+            upgrade: true,
+            events: true,
         },
     );
     let factory = Factory {

@@ -50,6 +50,9 @@ pub struct Context {
     pub project_root: PathBuf,
     /// Origin captured with the effective graph configuration.
     pub graph_prompt_limit_source: provenant_records::Layer,
+    /// Where each effective configuration leaf came from, for reports that
+    /// must name a setting's source.
+    pub config_origins: std::collections::BTreeMap<String, provenant_config::Origin>,
     /// Captured once from the host-set lane environment, never from arguments.
     pub in_lane: bool,
     /// `domains.fabric.project_projection` with its resolved layer and origin.
@@ -646,6 +649,7 @@ impl Context {
             port_table,
             project_root,
             graph_prompt_limit_source,
+            config_origins: resolved.origins,
             in_lane: false,
             executor,
             home: home.to_path_buf(),
@@ -724,6 +728,7 @@ impl Context {
             port_table,
             project_root,
             graph_prompt_limit_source,
+            config_origins: resolved.origins,
             in_lane: in_lane(),
             executor,
             home: home.to_path_buf(),
@@ -845,6 +850,7 @@ impl Context {
             port_table,
             project_root,
             graph_prompt_limit_source,
+            config_origins: resolved.origins,
             in_lane: in_lane(),
             executor,
             home: home.to_path_buf(),
@@ -914,6 +920,7 @@ impl Context {
             port_table,
             project_root,
             graph_prompt_limit_source,
+            config_origins: resolved.origins,
             in_lane: in_lane(),
             executor,
             home: home.to_path_buf(),

@@ -479,6 +479,8 @@ fn validate_refuses_the_target_as_its_own_source() {
                 destination: name.into(),
                 remote_executable: None,
                 connect_timeout_seconds: 10,
+                upgrade: true,
+                events: true,
             },
         );
     }
@@ -1008,6 +1010,8 @@ fn ssh_transport_conforms_to_the_peer_transport_port() {
         destination: "worker".into(),
         remote_executable: None,
         connect_timeout_seconds: 10,
+        upgrade: true,
+        events: true,
     };
     let project = ProjectLocator {
         extra: Default::default(),
@@ -1087,6 +1091,8 @@ fn fixed_peer_transport_preserves_mutation_uncertainty_without_retry() {
         destination: "worker".into(),
         remote_executable: None,
         connect_timeout_seconds: 10,
+        upgrade: true,
+        events: true,
     };
     let ssh = Ssh {
         request: Mutex::new(None),
@@ -1360,6 +1366,8 @@ fn exchange_action_error(executor: &dyn Executor, action: PeerAction) -> PeerErr
         destination: "worker".into(),
         remote_executable: None,
         connect_timeout_seconds: 10,
+        upgrade: true,
+        events: true,
     };
     let transport = SshTransport {
         executor,
@@ -1708,6 +1716,8 @@ fn protocol_mismatch_names_both_versions_without_decoding_payload() {
                 destination: "studio".into(),
                 remote_executable: None,
                 connect_timeout_seconds: 10,
+                upgrade: true,
+                events: true,
             };
             let error = transport
                 .exchange(
@@ -1933,6 +1943,8 @@ fn session_handoff_fits_one_frame_and_keeps_its_operation_on_a_lost_reply() {
         destination: "worker".into(),
         remote_executable: None,
         connect_timeout_seconds: 10,
+        upgrade: true,
+        events: true,
     };
     let ssh = Ssh {
         request: Mutex::new(None),
@@ -1995,6 +2007,8 @@ fn peer_policy_overrides_remote_executable_and_connect_timeout() {
         destination: "worker".into(),
         remote_executable: Some("/opt/provenant/bin/provenant".into()),
         connect_timeout_seconds: 7,
+        upgrade: true,
+        events: true,
     };
     let ssh = Ssh {
         request: Mutex::new(None),
@@ -2052,6 +2066,8 @@ fn peer_exchange_respects_a_fair_probe_cap() {
         destination: "worker".into(),
         remote_executable: None,
         connect_timeout_seconds: 10,
+        upgrade: true,
+        events: true,
     };
     let ssh = Ssh {
         request: Mutex::new(None),
@@ -2138,6 +2154,8 @@ fn peer_exchange_within_a_deadline_includes_termination_and_reap() {
         destination: "worker".into(),
         remote_executable: None,
         connect_timeout_seconds: 10,
+        upgrade: true,
+        events: true,
     };
     let executor = Budgets(Mutex::new(Vec::new()));
     let transport = SshTransport {
@@ -2222,6 +2240,8 @@ fn a_recent_healthy_probe_serves_the_next_exchanges_to_that_peer() {
         destination: "worker".into(),
         remote_executable: None,
         connect_timeout_seconds: 10,
+        upgrade: true,
+        events: true,
     };
     let ssh = |lose_reply| Ssh {
         request: Mutex::new(None),
@@ -2334,6 +2354,8 @@ fn a_failed_exchange_or_release_probe_never_leaves_a_healthy_probe_behind() {
         destination: "worker".into(),
         remote_executable: None,
         connect_timeout_seconds: 10,
+        upgrade: true,
+        events: true,
     };
     let ssh = |lose_reply| Ssh {
         request: Mutex::new(None),

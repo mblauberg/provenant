@@ -711,6 +711,8 @@ mod tests {
                     destination: "worker".into(),
                     remote_executable: None,
                     connect_timeout_seconds: 10,
+                    upgrade: true,
+                    events: true,
                 },
                 request,
                 journal,
