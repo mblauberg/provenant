@@ -1458,7 +1458,8 @@ impl RunStore {
             call.cancel,
             call.clock,
         ) {
-            Ok(recovery) => Ok(Some(recovery)),
+            Ok(recovery) if recovery.scope() == scope => Ok(Some(recovery)),
+            Ok(_) => Err(RunError::Validation("writer recovery scope mismatch")),
             Err(error) => {
                 if let CustodyError::Filesystem(filesystem) = &error
                     && filesystem.is_not_found()
@@ -2383,8 +2384,9 @@ impl RunStore {
     }
 
     /// The non-exempt uncommitted work a succeeding writer left, or `None`
-    /// when it committed or its tree is clean. Shared by the full terminal pass
-    /// and the deferred delivery, so neither delivers a dirty worktree.
+    /// when its tree is clean; a commit does not clean the tree. Shared by the
+    /// full terminal pass and the deferred delivery, so neither delivers a
+    /// dirty worktree.
     fn writer_uncommitted(
         &self,
         record: &AttemptRecord,
@@ -4893,7 +4895,7 @@ mod budget_result_tests {
         });
         let provider_bytes = serde_json::to_vec(&provider)?;
         std::fs::write(
-            attempt.current_path()?.join("handoff.json"),
+            attempt.current_path()?.join("declaration.json"),
             &provider_bytes,
         )?;
         let declared = serde_json::json!({

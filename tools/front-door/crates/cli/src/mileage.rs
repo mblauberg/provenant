@@ -38,7 +38,14 @@ pub fn run(command: Mileage, edge: &Edge<'_>) -> Reply {
                 }),
             };
             let mut result = CommandResult::new("telemetry mileage", Status::Error, Value::Null);
-            result.error = Some(CommandError::new(kind.code(), message, None, repair));
+            result.error = Some(CommandError::new(
+                kind.code(),
+                message,
+                None,
+                vec![provenant_records::command_result::NextStep::condition(
+                    repair,
+                )],
+            ));
             Reply {
                 result,
                 human: String::new(),

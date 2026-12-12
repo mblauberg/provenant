@@ -68,7 +68,13 @@ Your scripts can tell when they run inside a lane and adapt:
 When your tooling and Provenant share a checkout:
 
 - Do not read or write Provenant's state root or run directories; use
-  `provenant status --json`, `output` and `trace`.
+  `provenant status --json`, `output` and `trace`. Default status counts
+  settled graphs by outcome and unreadable graphs together; older graphs without
+  a published summary are counted separately. Use `provenant gc --dry-run` to
+  preview retention, `provenant gc --apply` to collect eligible records, and
+  `status --all` to inspect individual records.
+- If an attempt inventory reports an unreadable record, retain its database
+  path and attempt ID from the diagnostic when investigating the failure.
 - Parse `--json`, not human output; printed next-step lines are evolving.
 - A lane's `HOME` is chosen during provider launch preparation: host access uses
   the native provider home by default, a selected account may use its own home, and

@@ -530,7 +530,9 @@ pub(crate) fn gc_worker(globals: &Globals, workers: &dyn WorkerObserver) -> u8 {
             Outcome::Error,
             "tick_gc",
             &error.to_string(),
-            "resolve the reported GC error and rerun `provenant tick`",
+            provenant_records::command_result::NextStep::condition(
+                "resolve the reported GC error and rerun `provenant tick`",
+            ),
             globals,
         ),
     }
@@ -910,6 +912,15 @@ fn reap_before_index<E>(
     index()
 }
 
+/// A host-wide nonblocking lock prevents overlapping scheduled tick processes.
+fn tick_lock(directory: &Directory) -> Result<Option<LockGuard>, provenant_os::fs::FsError> {
+    match directory.try_lock("tick.lock".as_ref(), LockMode::Exclusive) {
+        Ok(guard) => Ok(Some(guard)),
+        Err(provenant_os::fs::FsError::LockTimeout { .. }) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 fn tick(
     globals: &Globals,
     workers: &'static dyn WorkerObserver,
@@ -924,6 +935,17 @@ fn tick(
         crate::roots::Workspace::Home,
         crate::roots::Product::Required,
     )?;
+    let directory =
+        provenant_config::private_directory(&resolved.roots.state.as_path().join("tick"), true)?;
+    let single_flight = match tick_lock(&directory)? {
+        Some(lock) => Arc::new(lock),
+        None => {
+            return Ok(Tick {
+                graphs: Graphs::default(),
+                tasks: vec![Task::idle("tick", "busy")],
+            });
+        }
+    };
     let config = provenant_cli::config_reads::read_for(&resolved.roots, "tick")?;
     let clock = SystemClock;
     let now = clock.wall_now()?;
@@ -1098,7 +1120,7 @@ fn tick(
     let outcomes = registry::run_tasks(
         tasks,
         concurrency,
-        &TaskLeases::new(resolved.roots.state.as_path().to_owned()),
+        &TaskLeases::new(resolved.roots.state.as_path().to_owned()).with_tick_lock(single_flight),
         &clock,
         now,
         &holder,
@@ -1195,7 +1217,9 @@ pub(crate) fn run_selected(
             Outcome::Error,
             "tick",
             &error.to_string(),
-            "correct the reported tick error and rerun `provenant tick`",
+            provenant_records::command_result::NextStep::condition(
+                "correct the reported tick error and rerun `provenant tick`",
+            ),
             globals,
         ),
     }
@@ -1205,6 +1229,16 @@ pub(crate) fn run_selected(
 mod tests {
     #[allow(unused_imports)] // The worktree driver includes this module without libtest.
     use super::*;
+
+    #[test]
+    fn tick_lock_is_nonblocking_and_released_with_holder() {
+        let temp = tempfile::tempdir().unwrap();
+        let directory = Directory::open_anchor(temp.path()).unwrap();
+        let holder = tick_lock(&directory).unwrap().unwrap();
+        assert!(tick_lock(&directory).unwrap().is_none());
+        drop(holder);
+        assert!(tick_lock(&directory).unwrap().is_some());
+    }
 
     #[test]
     fn reaping_proceeds_when_indexing_fails() {

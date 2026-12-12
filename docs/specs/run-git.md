@@ -97,3 +97,8 @@ fall back, and token bytes are never recorded. Project GitHub policy is an advis
 security boundary; `lanes.pr` is likewise a tool-policy control on the lane's `gh`, not an
 authority boundary, and host-side publication after settlement is unaffected.
 - Why: a lane must not gain authority through an implicit credential fallback.
+
+Host maintenance Git operations run with hooks enabled and the host user's environment, including
+`GH_TOKEN` and `GITHUB_TOKEN`, exactly as a push the user runs. No lane is involved.
+- Why: hooks are the user's own configuration, and a remote that authenticates from those
+variables must keep working for cleanup.

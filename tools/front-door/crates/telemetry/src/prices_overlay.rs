@@ -104,18 +104,11 @@ pub fn load(
     let (layers, mut warnings) = provenant_config::overlays::read_layers(state, project, "prices");
     let mut sources = std::collections::BTreeMap::new();
     for layer in &layers {
-        let document: toml_edit::DocumentMut = match layer.text.parse() {
-            Ok(document) => document,
-            Err(error) => {
-                warnings.push(OverlayWarning::new(
-                    layer.source,
-                    "prices",
-                    format!("invalid TOML: {error}"),
-                ));
-                continue;
-            }
-        };
-        let Some(table) = document.get("prices").and_then(toml_edit::Item::as_table) else {
+        let Some(table) = layer
+            .document
+            .get("prices")
+            .and_then(toml_edit::Item::as_table)
+        else {
             continue;
         };
         let Some(rows) = table

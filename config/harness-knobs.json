@@ -66,7 +66,7 @@
       "domains.adapter.capabilities.measurement_samples",
       "domains.adapter.capabilities.measurement_records",
       "providers.codex.clean_config",
-      "gc.graph_checkpoint_days",
+      "domains.fabric.graph.retention_days",
       "session.digest.scope",
       "domains.tick.tasks.settlement.budget_seconds",
       "domains.tick.tasks.settlement.enabled",
@@ -93,7 +93,6 @@
       "domains.review.accept_below",
       "domains.review.evidence_retries",
       "domains.review.lens_retry",
-      "domains.review.acceptance",
       "routing.pin",
       "domains.cli.timeouts.status",
       "domains.cli.timeouts.output",
@@ -131,7 +130,6 @@
   "host_gc_settings": {
     "path": "gc",
     "settings": {
-      "graph_checkpoint_days": {"type": "int", "allowed": "1 to 3650 days", "default": "90", "effect": "Retain terminal graph checkpoints for at least this many days after their last save"},
       "discard_archive_retention": {"type": "duration", "allowed": "0 or whole seconds, minutes, hours, days or weeks", "default": "14d", "effect": "Retain explicit discard archives for at least this duration before GC sweep collection; 14 days provides a bounded recovery window for accidental discards without accumulating large archive stores"},
       "cargo_target_idle": {"type": "duration", "allowed": "0 or whole seconds, minutes, hours, days or weeks", "default": "30d", "effect": "Collect a managed Cargo target (target or target-lint in a legacy private lane cache or a shared cache) when nothing under it was written for this long, whatever lanes.cargo_cache_max allows; a target held by a Cargo lock or live lane is always kept. The value and source appear in GC output"},
       "schedule": {"type": "bool", "allowed": "true or false", "default": "true", "effect": "Run the daily scheduled sweep. false also skips admission collection; completion cleanup and landing cleanup still run"},
@@ -328,7 +326,7 @@
       "pr_ci.label": {"type": "string", "allowed": "label name", "default": "unset", "effect": "Opt-in label for pull request CI."},
       "publish": {"effect": "Publication strategy."},
       "method": {"effect": "Forge merge method."},
-      "admin_publication": {"effect": "Retry a review-requirement 405 with the owner's admin authority after land's gate passes; honoured only from the host layer, any other layer warns and is ignored."},
+      "admin_publication": {"host_only": true, "effect": "Retry a review-requirement 405 with the owner's admin authority after land's gate passes; honoured only from the host layer, any other layer warns and is ignored."},
       "post_merge.pool": {"type": "string", "allowed": "pool name", "default": "unset", "effect": "Pool for post-merge pricing."},
       "post_merge.timeout_seconds": {"type": "int", "allowed": "1 or more seconds", "default": "3600", "effect": "Maximum time to follow post-merge checks."},
       "post_merge.checks": {"type": "string_list", "allowed": "check names", "default": "empty", "effect": "Post-merge check plan."},
@@ -363,7 +361,7 @@
       "projects.{project}.pr_ci.label": {"type": "string", "allowed": "label name", "default": "inherited", "effect": "Override pr_ci.label for this project; omitted fields inherit lower layers."},
       "projects.{project}.publish": {"default": "inherited", "effect": "Override publish for this project; omitted fields inherit lower layers."},
       "projects.{project}.method": {"default": "inherited", "effect": "Override method for this project; omitted fields inherit lower layers."},
-      "projects.{project}.admin_publication": {"default": "inherited", "effect": "Ignored for admin publication: the grant is honoured only from the host layer; set it in [domains.pr.land]."},
+      "projects.{project}.admin_publication": {"default": "inherited", "host_only": true, "effect": "Ignored for admin publication: the grant is honoured only from the host layer; set it in [domains.pr.land]."},
       "projects.{project}.post_merge.pool": {"type": "string", "allowed": "pool name", "default": "inherited", "effect": "Override post_merge.pool for this project; omitted fields inherit lower layers."},
       "projects.{project}.post_merge.timeout_seconds": {"type": "int", "allowed": "1 or more seconds", "default": "inherited", "effect": "Override post_merge.timeout_seconds for this project; omitted fields inherit lower layers."},
       "projects.{project}.post_merge.checks": {"type": "string_list", "allowed": "check names", "default": "inherited", "effect": "Override post_merge.checks for this project; omitted fields inherit lower layers."},
@@ -398,7 +396,7 @@
       "tiers.{tier}.pr_ci.label": {"type": "string", "allowed": "label name", "default": "inherited", "effect": "Override pr_ci.label for this risk tier; omitted fields inherit lower layers."},
       "tiers.{tier}.publish": {"default": "inherited", "effect": "Override publish for this risk tier; omitted fields inherit lower layers."},
       "tiers.{tier}.method": {"default": "inherited", "effect": "Override method for this risk tier; omitted fields inherit lower layers."},
-      "tiers.{tier}.admin_publication": {"default": "inherited", "effect": "Ignored for admin publication: the grant is honoured only from the host layer; set it in [domains.pr.land]."},
+      "tiers.{tier}.admin_publication": {"default": "inherited", "host_only": true, "effect": "Ignored for admin publication: the grant is honoured only from the host layer; set it in [domains.pr.land]."},
       "tiers.{tier}.post_merge.pool": {"type": "string", "allowed": "pool name", "default": "inherited", "effect": "Override post_merge.pool for this risk tier; omitted fields inherit lower layers."},
       "tiers.{tier}.post_merge.timeout_seconds": {"type": "int", "allowed": "1 or more seconds", "default": "inherited", "effect": "Override post_merge.timeout_seconds for this risk tier; omitted fields inherit lower layers."},
       "tiers.{tier}.post_merge.checks": {"type": "string_list", "allowed": "check names", "default": "inherited", "effect": "Override post_merge.checks for this risk tier; omitted fields inherit lower layers."},
@@ -568,6 +566,7 @@
       "limits.concurrency": {"type": "int", "allowed": "0 or more", "default": "0", "effect": "Graph concurrency limit. Unset or zero uses host lane caps; the bundled configuration sets zero."},
       "launch_wait_seconds": {"type": "int", "allowed": "1 to 14400 seconds", "min": 1, "max": 14400, "default": "55", "effect": "General launch and read/wait allowance for a graph node."},
       "writer_provision_seconds": {"type": "int", "allowed": "1 to 14400 seconds", "min": 1, "max": 14400, "default": "120", "effect": "Independent allowance for provisioning each writer in a graph; also bounds how long a launch waits for a contended writer lock."},
+      "retention_days": {"type": "int", "allowed": "1 to 3650 days", "min": 1, "max": 3650, "default": "3", "effect": "Keep a settled graph journal and its derived files this many days after their last save. A live graph, or one a live lane still references, is never collected by age; unreadable graphs are collected too once they are this old."},
       "on_stop.<stop_cause>": {"type": "string", "allowed": "same_route, new_route, chair, or a step object", "default": "the stop table row", "effect": "Host default next step for one stop cause, resolved once at graph admission and sealed in the checkpoint. A node's own on_stop entry wins; a pinned cause ignores it and warns ON_STOP_PINNED_IGNORED."},
       "projects.{project}.on_stop.<stop_cause>": {"type": "string", "allowed": "same_route, new_route, chair, or a step object", "default": "the stop table row", "effect": "Project default next step for one stop cause, resolved once at graph admission and sealed in the checkpoint. A node's own on_stop entry wins; a pinned cause ignores it and warns ON_STOP_PINNED_IGNORED."}
     }
@@ -1262,17 +1261,17 @@
       "default": "allowed",
       "status": "wired",
       "reader": "tools/front-door/crates/config/src/pr_policy.rs",
-      "effect": "Pull-request policy enforced by the lane's provider `gh` tool before it forwards a command. never refuses `gh pr create|edit|close` and forge API writes; draft permits creation only as a draft (the wrapper adds `--draft`) and still refuses forge API writes; allowed forwards pull-request writes unchanged. A missing or unknown value falls back to allowed. The effective value and its source appear in the writer preamble, the launch receipt and `run --explain`. Set with `provenant config set lanes.pr draft` or under `[knobs]` in config.toml, or per launch with `--set lanes.pr=allowed`. Host-side publication after settlement is not a lane and is unaffected.",
+      "effect": "Pull-request policy enforced by the lane's provider `gh` tool before it forwards a command. never refuses `gh pr create|edit|close` and forge API writes; draft permits creation only as a draft (the wrapper adds `--draft`) and still refuses forge API writes; allowed forwards pull-request writes unchanged. A template's `pr_policy` supplies the default for its writer nodes; host config and explicit launch or node policy override it. A missing or unknown value falls back to allowed. The effective value and its source appear in the writer preamble, the launch receipt and `run --explain`. Set with `provenant config set lanes.pr draft` or under `[knobs]` in config.toml, or per launch with `--set attempt.pr=allowed`. Host-side publication after settlement is not a lane and is unaffected.",
       "trade_off": "never keeps PR creation with the chair so a leaf cannot open one against the wrong base; draft lets a lane propose work without publishing it; allowed forwards pull-request writes by default. The wrapper is a tool-policy control, not an authority boundary: a lane that invokes the real gh binary or another API client directly is outside it."
     },
-    "lanes.verification": {
+    "lanes.builds": {
       "type": "enum",
-      "values": ["check", "targeted", "full"],
+      "values": ["allowed", "targeted", "off"],
       "default": "targeted",
       "status": "wired",
       "reader": "tools/front-door/crates/run/src/verification.rs",
-      "effect": "Verification guidance in a writer lane's preamble. The lane formats only: it never compiles, seeds or admits a build. targeted (default) names the touched crates and their tests that the chair's integrated check compiles and lints; check narrows that to the touched crates; full names the whole workspace. CI runs the full suite in every case. A brief line `Verification scope: targeted` (or check or full) overrides the knob; the preamble then names source brief. Host and project [knobs] name source host or project. Set with `provenant config set lanes.verification targeted` or under [knobs] in config.toml.",
-      "trade_off": "Advisory guidance; a wider scope spends the chair's host build cap, never the lane's, because lanes do not build."
+      "effect": "Advisory lane build policy: targeted runs checks and generators needed by the change, allowed permits wider builds and off leaves builds and tests to the chair and CI. Set under [knobs] at host or project scope.",
+      "trade_off": "Targeted checks catch defects early while limiting host work; off reserves build capacity for the chair."
     },
     "lanes.brief_preamble": {
       "type": "string", "default": "", "status": "wired",
@@ -1574,40 +1573,38 @@
       "type": "enum",
       "values": ["delta", "full"],
       "default": "delta",
-      "status": "declared",
+      "status": "wired",
+      "reader": "tools/front-door/crates/cli/src/fabric/context.rs, tools/front-door/crates/fabric-runtime/src/graph/schedule.rs",
       "effect": "Review later rounds against the changed head and unresolved findings, or the full head."
     },
     "domains.review.adjudicator_route": {
       "type": "string",
       "default": "principal",
-      "status": "declared",
+      "status": "wired",
+      "reader": "tools/front-door/crates/cli/src/fabric/context.rs, tools/front-door/crates/fabric-runtime/src/graph/schedule.rs",
       "effect": "Route used for one adjudication lane when reviewers split on the same head."
     },
     "domains.review.accept_below": {
       "type": "enum",
       "values": ["off", "nit", "low", "medium", "high", "blocking"],
       "default": "high",
-      "status": "declared",
+      "status": "wired",
+      "reader": "tools/front-door/crates/cli/src/fabric/context.rs, tools/front-door/crates/fabric-runtime/src/graph/transitions.rs",
       "effect": "Exclusive severity ceiling for open findings after exact-head CI and review requirements pass; off accepts no open finding."
     },
     "domains.review.evidence_retries": {
       "type": "int",
       "default": 2,
-      "status": "declared",
+      "status": "wired",
+      "reader": "tools/front-door/crates/cli/src/fabric/context.rs, tools/front-door/crates/fabric-runtime/src/graph/schedule.rs",
       "effect": "Retries for missing or malformed review evidence on the same route and head."
     },
     "domains.review.lens_retry": {
       "type": "int",
       "default": 1,
-      "status": "declared",
+      "status": "wired",
+      "reader": "tools/front-door/crates/cli/src/fabric/context.rs, tools/front-door/crates/fabric-runtime/src/graph/schedule.rs",
       "effect": "Retries for an unavailable review lens on a later eligible route."
-    },
-    "domains.review.acceptance": {
-      "type": "enum",
-      "values": ["review", "ci"],
-      "default": "review",
-      "status": "declared",
-      "effect": "Evidence required for delivery acceptance."
     },
     "routing.pin": {
       "type": "enum",
@@ -1810,7 +1807,7 @@
       "type": "string",
       "default": "template",
       "status": "declared",
-      "effect": "Whether a lane runs inline or as a handle; template shape supplies the default."
+      "effect": "Whether a lane runs inline or as a handle; `--wait` and `--no-wait` win, then this setting, then template `launch_mode`, then the template shape."
     },
     "domains.run.launch_warn_ms": {
       "type": "int",

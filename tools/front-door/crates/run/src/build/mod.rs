@@ -340,6 +340,9 @@ pub struct RunContext {
     pub home: PathBuf,
     pub strategy: Strategy,
     pub cancel: CancelToken,
+    /// Source for build child identity and cleanup observations.
+    pub process_observer:
+        &'static (dyn provenant_supervisor::census::ProcessObserver + Send + Sync),
 }
 
 /// Result returned to an admit, verify or landing caller.

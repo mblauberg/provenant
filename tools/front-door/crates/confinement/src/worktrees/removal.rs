@@ -365,26 +365,35 @@ pub fn guard_destructive_branch(
         return Ok(());
     }
     let subject = Subject::new(SubjectKind::Branch, reference.as_str());
-    let unknown = |detail: &str| {
+    let unknown = |detail: String| {
         warn(
             Warning::new(
                 CUSTODY_CHANGED,
-                format!("{op} proceeds for {reference}: {detail} (source: worktree slot lease)"),
+                format!(
+                    "{op} skipped for {reference}: branch kept because writer custody could not be proven: {detail}"
+                ),
                 detected_source(CUSTODY_CHANGED),
             )
             .subject(reference.as_str()),
         );
+        WorktreeError::UnknownOccupancy {
+            detail,
+            path: project_state.anchored_path(),
+        }
     };
     let listing = match provenant_supervisor::custody::list_writer_reservations(project_state) {
         Ok(listing) => listing,
         Err(error) => {
-            unknown(&format!("writer custody could not be listed: {error}"));
-            return Ok(());
+            return Err(unknown(format!(
+                "writer custody could not be listed: {error}"
+            )));
         }
     };
     if !listing.issues.is_empty() {
-        unknown("writer custody contains unreadable reservation evidence");
-        return Ok(());
+        return Err(unknown(format!(
+            "writer custody contains unreadable reservation evidence: {}",
+            reservation_issues(&listing.issues)
+        )));
     }
     for reservation in listing
         .reservations
@@ -394,45 +403,46 @@ pub fn guard_destructive_branch(
         match reservation.live {
             Some(false) => continue,
             None => {
-                unknown(&format!(
+                return Err(unknown(format!(
                     "liveness of holder {} is unknown",
                     reservation.scope.attempt
-                ));
-                continue;
+                )));
             }
             Some(true) => {}
         }
 
         let Some(slot_name) = reservation.custody_directory().and_then(Path::file_name) else {
-            unknown("live branch holder has no worktree custody slot");
-            continue;
+            return Err(unknown(format!(
+                "live branch holder {} has no worktree custody slot",
+                reservation.scope.attempt
+            )));
         };
         let slot = match project_state.open_verified_directory(slot_name) {
             Ok(slot) => slot,
             Err(error) => {
-                unknown(&format!(
+                return Err(unknown(format!(
                     "live branch custody slot could not be opened: {error}"
-                ));
-                continue;
+                )));
             }
         };
         let bytes = match slot.read_stable(OsStr::new("lease.json"), 4096) {
             Ok(bytes) => bytes,
             Err(error) => {
-                unknown(&format!("live branch lease could not be read: {error}"));
-                continue;
+                return Err(unknown(format!(
+                    "live branch lease could not be read: {error}"
+                )));
             }
         };
         let lease: WorktreeLease = match serde_json::from_slice(&bytes) {
             Ok(lease) => lease,
             Err(error) => {
-                unknown(&format!("live branch lease is malformed: {error}"));
-                continue;
+                return Err(unknown(format!("live branch lease is malformed: {error}")));
             }
         };
         if lease.holder != reservation.scope.attempt {
-            unknown("live branch reservation does not match its slot lease");
-            continue;
+            return Err(unknown(
+                "live branch reservation does not match its slot lease".into(),
+            ));
         }
         provenant_records::custody::guard_destructive(
             op,
@@ -445,10 +455,178 @@ pub fn guard_destructive_branch(
     Ok(())
 }
 
+fn reservation_issues(issues: &[provenant_supervisor::custody::ReservationIssue]) -> String {
+    issues
+        .iter()
+        .map(|issue| format!("{}: {}", issue.reservation.display(), issue.reason))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+fn unreadable_branch_custody(
+    project_state: &Directory,
+    reference: &GitRefName,
+    op: &str,
+    detail: String,
+) -> WorktreeError {
+    warn(
+        Warning::new(
+            CUSTODY_CHANGED,
+            format!(
+                "{op} skipped for {reference}: branch kept because writer custody could not be proven: {detail}"
+            ),
+            detected_source(CUSTODY_CHANGED),
+        )
+        .subject(reference.as_str()),
+    );
+    WorktreeError::UnknownOccupancy {
+        detail,
+        path: project_state.anchored_path(),
+    }
+}
+
 /// Preserve a shared custody refusal as a typed command error, with its
 /// setting source and next command intact, at the worktree boundary.
 fn custody_command(error: provenant_records::CommandError) -> WorktreeError {
     WorktreeError::CustodyCommand(Box::new(error))
+}
+
+/// The branch slots a retirement holds while it checks and deletes one ref.
+/// Each held admission gate keeps a writer from acquiring the branch between
+/// the custody observation and the deletion, so the two are one step.
+#[must_use = "keep the branch custody held through the deletion"]
+pub struct BranchCustody {
+    _slots: Vec<(Directory, provenant_os::fs::LockGuard)>,
+    holder: Option<provenant_core::AttemptId>,
+}
+
+impl BranchCustody {
+    /// A writer observed under the held gates, if one acquired the branch
+    /// after the caller's earlier custody check.
+    pub fn holder(&self) -> Option<provenant_core::AttemptId> {
+        self.holder
+    }
+}
+
+/// Take the admission gate of every worktree slot registered on `reference`
+/// and read its lease again under the gate. A writer that acquires the branch
+/// after the caller's first observation is therefore either named here or
+/// blocked until the guard is dropped, never lost between check and deletion.
+/// Unreadable custody evidence refuses deletion. The caller keeps the branch
+/// and reports the warning's reason.
+pub fn lock_branch_custody(
+    project_state: &Directory,
+    reference: &GitRefName,
+    op: &str,
+) -> Result<BranchCustody, WorktreeError> {
+    let mut custody = BranchCustody {
+        _slots: Vec::new(),
+        holder: None,
+    };
+    if !reference.as_str().starts_with("refs/heads/") {
+        return Ok(custody);
+    }
+    let listing = match provenant_supervisor::custody::list_writer_reservations(project_state) {
+        Ok(listing) => listing,
+        Err(error) => {
+            return Err(unreadable_branch_custody(
+                project_state,
+                reference,
+                op,
+                format!("writer custody could not be listed: {error}"),
+            ));
+        }
+    };
+    if !listing.issues.is_empty() {
+        return Err(unreadable_branch_custody(
+            project_state,
+            reference,
+            op,
+            format!(
+                "writer custody contains unreadable reservation evidence: {}",
+                reservation_issues(&listing.issues)
+            ),
+        ));
+    }
+    for reservation in listing
+        .reservations
+        .iter()
+        .filter(|reservation| reservation.branch.as_deref() == Some(reference.as_str()))
+    {
+        let Some(slot_name) = reservation.custody_directory().and_then(Path::file_name) else {
+            return Err(unreadable_branch_custody(
+                project_state,
+                reference,
+                op,
+                format!(
+                    "reservation {} has no worktree custody slot",
+                    reservation.scope.attempt
+                ),
+            ));
+        };
+        let slot = match project_state.open_verified_directory(slot_name) {
+            Ok(slot) => slot,
+            Err(error) => {
+                return Err(unreadable_branch_custody(
+                    project_state,
+                    reference,
+                    op,
+                    format!(
+                        "custody slot for reservation {} could not be opened: {error}",
+                        reservation.scope.attempt
+                    ),
+                ));
+            }
+        };
+        let gate = match provenant_supervisor::custody::writer_admission_guard(&slot) {
+            Ok(gate) => gate,
+            Err(error) => {
+                return Err(unreadable_branch_custody(
+                    project_state,
+                    reference,
+                    op,
+                    format!(
+                        "custody admission gate for reservation {} could not be acquired: {error}",
+                        reservation.scope.attempt
+                    ),
+                ));
+            }
+        };
+        // Re-read under the gate: a writer that acquired after the caller's
+        // first observation is now visible, and no later one can slip in.
+        let local = provenant_supervisor::custody::list_writer_reservations_in_slot(&slot)
+            .map_err(|error| {
+                unreadable_branch_custody(
+                    project_state,
+                    reference,
+                    op,
+                    format!(
+                        "reservations in custody slot for {} could not be listed: {error}",
+                        reservation.scope.attempt
+                    ),
+                )
+            })?;
+        if !local.issues.is_empty() {
+            return Err(unreadable_branch_custody(
+                project_state,
+                reference,
+                op,
+                format!(
+                    "custody slot for reservation {} contains unreadable evidence: {}",
+                    reservation.scope.attempt,
+                    reservation_issues(&local.issues)
+                ),
+            ));
+        }
+        if let Some(acquired) = local.reservations.iter().find(|held| {
+            held.branch.as_deref() == Some(reference.as_str()) && held.live != Some(false)
+        }) {
+            custody.holder = Some(acquired.scope.attempt);
+            return Ok(custody);
+        }
+        custody._slots.push((slot, gate));
+    }
+    Ok(custody)
 }
 
 // The absence and exclusive occupancy proof stays held until the prepared ref
@@ -647,5 +825,44 @@ mod tests {
             .map(str::to_owned)
             .collect();
         assert_eq!(preserved.next[0].argv, expected_next);
+    }
+
+    #[test]
+    fn branch_custody_refuses_an_unreadable_reservation_listing() {
+        let temp = tempfile::tempdir().unwrap();
+        let project_state = Directory::open_anchor(temp.path()).unwrap();
+        project_state
+            .mkdir(OsStr::new("damaged-slot"), 0o700)
+            .unwrap();
+        let slot = project_state
+            .open_verified_directory(OsStr::new("damaged-slot"))
+            .unwrap();
+        slot.mkdir(OsStr::new("bad-attempt"), 0o700).unwrap();
+        std::fs::write(
+            temp.path()
+                .join("damaged-slot")
+                .join("bad-attempt")
+                .join("reservation.json"),
+            b"{",
+        )
+        .unwrap();
+        let reference = GitRefName::branch("lane/repair").unwrap();
+
+        let (result, warnings) = provenant_records::warning::capture(|| {
+            lock_branch_custody(&project_state, &reference, "remote branch delete")
+        });
+
+        assert!(matches!(
+            result,
+            Err(WorktreeError::UnknownOccupancy { .. })
+        ));
+        assert!(warnings.iter().any(|warning| {
+            warning
+                .message
+                .contains("branch kept because writer custody could not be proven")
+                && warning
+                    .message
+                    .contains("damaged-slot/bad-attempt/reservation.json")
+        }));
     }
 }

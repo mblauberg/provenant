@@ -634,7 +634,7 @@ fn branch_requirements_merge_protection_and_paginated_rulesets() {
         })
         .collect();
     let observation = summarise_ci(Some(checks), Some(("branch-required", &names)));
-    assert_eq!(observation.state, CiState::Unavailable);
+    assert_eq!(observation.state, CiState::Passed);
     assert!(observation.summary.contains("policy=branch-required"));
 }
 
@@ -707,6 +707,13 @@ fn gate_check_buckets_fail_closed() {
     assert_eq!(
         observe(&[("build", "skipping")], Some(&required)).state,
         CiState::Unavailable
+    );
+    // A concluded skipped required check cannot later pass; with the other
+    // required check passing, the head is verified instead of pending (#4205).
+    let both = vec!["build".to_owned(), "lint".to_owned()];
+    assert_eq!(
+        observe(&[("build", "pass"), ("lint", "skipping")], Some(&both)).state,
+        CiState::Passed
     );
     assert_eq!(
         observe(&[("lint", "pass")], Some(&required)).state,

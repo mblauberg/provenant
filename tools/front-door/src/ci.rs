@@ -25,12 +25,29 @@ const MAX_TESTS_PER_JOB: usize = 20;
 const MAX_LINES_PER_TEST: usize = 8;
 const MAX_ERROR_LINES: usize = 20;
 
+pub(crate) fn timeout_default(globals: &Globals) -> u64 {
+    roots::resolve(
+        globals,
+        roots::Workspace::Directory,
+        roots::Product::Optional,
+    )
+    .ok()
+    .and_then(|resolved| provenant_cli::config_reads::read_for(&resolved.roots, "ci").ok())
+    .and_then(|config| {
+        config
+            .knobs
+            .get("domains.cli.timeouts.ci")
+            .and_then(|knob| knob.value.as_u64())
+    })
+    .unwrap_or(120)
+}
+
 pub(crate) fn run(
     command: provenant_cli::Ci,
     globals: &Globals,
     timeout: Option<std::time::Duration>,
 ) -> u8 {
-    let read_budget = timeout.map_or(READ_BUDGET, |timeout| READ_BUDGET.min(timeout));
+    let read_budget = timeout.unwrap_or(READ_BUDGET);
     match command {
         provenant_cli::Ci::Failures { pr, target, .. } => {
             let target = match (pr.is_empty(), target) {
@@ -47,7 +64,9 @@ pub(crate) fn run(
                         Outcome::Error,
                         "CI_FAILURES",
                         "cannot specify both --pr and a run subcommand",
-                        "drop either --pr or the run subcommand and retry",
+                        provenant_records::command_result::NextStep::condition(
+                            "drop either --pr or the run subcommand and retry",
+                        ),
                         globals,
                     );
                 }
@@ -57,7 +76,9 @@ pub(crate) fn run(
                         Outcome::Error,
                         "CI_FAILURES",
                         "provide pull request numbers (`pr <N>...` or `--pr <N>`) or an Actions run id (`run <ID>`)",
-                        "rerun with `pr <N>...` or `run <ID>`",
+                        provenant_records::command_result::NextStep::condition(
+                            "rerun with `pr <N>...` or `run <ID>`",
+                        ),
                         globals,
                     );
                 }
@@ -1391,10 +1412,9 @@ fn emit(leaf: &str, result: Result<Report, Box<dyn std::error::Error>>, globals:
             // The rerun is advice shown to the chair; nothing executes it. It
             // travels as a typed step so JSON and the human line stay in step.
             let next = report.rerun.clone().map(|command| {
-                provenant_records::command_result::NextStep::from_command(
-                    &command,
-                    "rerun the failed jobs",
-                )
+                provenant_records::command_result::NextStep::condition(format!(
+                    "rerun the failed jobs with `{command}`"
+                ))
             });
             let summary = provenant_cli::Summary::new(headline, rows(&report));
             emit_summarised(
@@ -1410,7 +1430,9 @@ fn emit(leaf: &str, result: Result<Report, Box<dyn std::error::Error>>, globals:
             Outcome::Error,
             "CI_FAILURES",
             &error.to_string(),
-            "check the reported forge read error and credentials, then rerun `provenant ci failures`",
+            provenant_records::command_result::NextStep::condition(
+                "check the reported forge read error and credentials, then rerun `provenant ci failures`",
+            ),
             globals,
         ),
     }
@@ -1458,10 +1480,9 @@ fn emit_reports(
                 .iter()
                 .find_map(|report| report.rerun.clone())
                 .map(|command| {
-                    provenant_records::command_result::NextStep::from_command(
-                        &command,
-                        "rerun the failed jobs",
-                    )
+                    provenant_records::command_result::NextStep::condition(format!(
+                        "rerun the failed jobs with `{command}`"
+                    ))
                 });
             let summary = provenant_cli::Summary::new(headline, all_rows);
             emit_summarised(
@@ -1477,7 +1498,9 @@ fn emit_reports(
             Outcome::Error,
             "CI_FAILURES",
             &error.to_string(),
-            "check the reported forge read error and credentials, then rerun `provenant ci failures`",
+            provenant_records::command_result::NextStep::condition(
+                "check the reported forge read error and credentials, then rerun `provenant ci failures`",
+            ),
             globals,
         ),
     }
@@ -1868,6 +1891,63 @@ fn bounded_line(line: &str) -> String {
 )]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ci_timeout_uses_the_resolved_knob_and_keeps_explicit_timeout_precedence() {
+        use std::{ffi::OsString, fs, time::Duration};
+
+        let temp = tempfile::tempdir().unwrap();
+        let state = temp.path().join("state");
+        let project = temp.path().join("project");
+        fs::create_dir_all(&state).unwrap();
+        fs::create_dir_all(&project).unwrap();
+        fs::write(
+            state.join("config.toml"),
+            "[knobs.domains.cli.timeouts]\nci = 45\n",
+        )
+        .unwrap();
+        let parse = |timeout: Option<&str>| {
+            let mut args = vec![
+                OsString::from("--state-dir"),
+                state.as_os_str().to_owned(),
+                OsString::from("--project"),
+                project.as_os_str().to_owned(),
+            ];
+            if let Some(timeout) = timeout {
+                args.extend([OsString::from("--timeout"), OsString::from(timeout)]);
+            }
+            args.extend(
+                ["ci", "patch", "run", "123"]
+                    .into_iter()
+                    .map(OsString::from),
+            );
+            match provenant_cli::parse(args) {
+                provenant_cli::ParseOutcome::Invocation(invocation) => invocation,
+                other => panic!("expected ci patch invocation, got {other:?}"),
+            }
+        };
+        let configured = parse(None);
+        let default = crate::verb_default_timeout(&configured.leaf, &configured.globals);
+        assert_eq!(default, 45);
+        assert_eq!(
+            configured
+                .command
+                .resolve_common(Duration::from_secs(default))
+                .unwrap()
+                .deadline,
+            Duration::from_secs(45)
+        );
+        let explicit = parse(Some("12s"));
+        let default = crate::verb_default_timeout(&explicit.leaf, &explicit.globals);
+        assert_eq!(
+            explicit
+                .command
+                .resolve_common(Duration::from_secs(default))
+                .unwrap()
+                .deadline,
+            Duration::from_secs(12)
+        );
+    }
 
     // Spec: docs/specs/cli.md#ci-observations
     #[test]

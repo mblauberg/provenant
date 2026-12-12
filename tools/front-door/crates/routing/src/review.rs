@@ -725,7 +725,7 @@ impl ReviewConfig {
         policy
     }
     /// The configured minimum coverage for each changed path. Routine applies
-    /// only when no other class matches; unmatched paths use unknown.
+    /// only when no other class matches; unmatched paths have no floor.
     pub fn path_floors(&self, paths: &[String]) -> AppliedFloors {
         self.floors_matching(paths, false)
     }
@@ -772,16 +772,13 @@ impl ReviewConfig {
         for path in paths {
             let protected = self.floors.iter().any(|(name, floor)| {
                 name != "routine"
-                    && name != "unknown"
                     && floor
                         .paths
                         .iter()
                         .any(|pattern| path_matches(pattern, path))
             });
-            let mut matched = false;
             for (name, floor) in &self.floors {
-                if name == "unknown"
-                    || (only_hard && !floor.hard)
+                if (only_hard && !floor.hard)
                     || !floor
                         .paths
                         .iter()
@@ -790,30 +787,8 @@ impl ReviewConfig {
                 {
                     continue;
                 }
-                matched = true;
                 if !result.classes.contains(name) {
                     result.classes.push(name.clone());
-                }
-                if rank(&floor.tier) > 0
-                    && result
-                        .tier
-                        .as_deref()
-                        .is_none_or(|tier| rank(&floor.tier) > rank(tier))
-                {
-                    result.tier = Some(floor.tier.clone());
-                }
-                for lens in &floor.lenses {
-                    if !result.lenses.contains(lens) {
-                        result.lenses.push(lens.clone());
-                    }
-                }
-            }
-            if !matched
-                && !only_hard
-                && let Some(floor) = self.floors.get("unknown")
-            {
-                if !result.classes.iter().any(|name| name == "unknown") {
-                    result.classes.push("unknown".into());
                 }
                 if rank(&floor.tier) > 0
                     && result
@@ -841,14 +816,12 @@ impl ReviewConfig {
         review.select.by_paths.clear();
         review.lenses.by_paths.clear();
         let path = "__provenant_unreadable_paths__";
-        for special in ["unknown", "routine"] {
-            if let Some(floor) = review.floors.remove(special) {
-                let mut name = format!("unreadable-{special}");
-                while review.floors.contains_key(&name) {
-                    name.push('x');
-                }
-                review.floors.insert(name, floor);
+        if let Some(floor) = review.floors.remove("routine") {
+            let mut name = "unreadable-routine".to_owned();
+            while review.floors.contains_key(&name) {
+                name.push('x');
             }
+            review.floors.insert(name, floor);
         }
         for floor in review.floors.values_mut() {
             floor.paths.push(path.into());
@@ -1825,10 +1798,14 @@ mod tests {
                 .classes
                 .contains(&"security".to_owned())
         );
-        let unknown = review
+        let unmatched = review
             .resolve_panel(&request, None, &["src/widget.rs".into()], false)
             .unwrap();
-        assert_eq!(unknown.shape, "standard");
+        assert_eq!(unmatched.shape, "quick");
+        let floors = review.path_floors(&["src/widget.rs".into()]);
+        assert!(floors.classes.is_empty());
+        assert_eq!(floors.tier, None);
+        assert!(floors.lenses.is_empty());
         let docs = review
             .resolve_panel(&request, None, &["docs/guide.md".into()], false)
             .unwrap();

@@ -108,6 +108,9 @@ pub const GIT_OPERATION_RETAINED: WarningCode = WarningCode("GIT_OPERATION_RETAI
 /// A live provider emitted no output past its configured stall threshold.
 /// Reporting is read-only; an opt-in policy may act after this warning.
 pub const PROVIDER_STALLED: WarningCode = WarningCode("PROVIDER_STALLED");
+/// One provider capture frame carried tool activity the decoder could not
+/// represent (oversized or malformed). It was skipped and the rest replayed.
+pub const PROVIDER_CAPTURE_SKIPPED: WarningCode = WarningCode("PROVIDER_CAPTURE_SKIPPED");
 /// A lane declared done but its provider stayed alive and quiet past
 /// `lanes.done_exit_grace_seconds`, so the host stopped it and settled the
 /// attempt from its declaration.
@@ -163,6 +166,8 @@ pub const UNREADABLE_PROCESS_NON_OCCUPYING: WarningCode =
     WarningCode("UNREADABLE_PROCESS_NON_OCCUPYING");
 /// The stranded-work survey ran out of its allowance; some checkouts were not read.
 pub const STRANDED_WORK_PARTIAL: WarningCode = WarningCode("STRANDED_WORK_PARTIAL");
+/// The graph status listing ran out of its invocation budget.
+pub const STATUS_LISTING_PARTIAL: WarningCode = WarningCode("STATUS_LISTING_PARTIAL");
 /// The origin default branch was unavailable, so local HEAD was used.
 pub const DEFAULT_BASE_FALLBACK: WarningCode = WarningCode("DEFAULT_BASE_FALLBACK");
 /// A post-create check failed; the worktree remains usable at its path.
@@ -230,6 +235,9 @@ pub const ORPHAN_PROCESS_ATTRIBUTED: WarningCode = WarningCode("ORPHAN_PROCESS_A
 /// An abandoned lane left a stale Git worktree registration; the lane settled.
 pub const ABANDON_STALE_WORKTREE_REGISTRATION: WarningCode =
     WarningCode("ABANDON_STALE_WORKTREE_REGISTRATION");
+/// An abandoned lane's checkout was already removed; its recorded head was on
+/// a remote, so the abandonment released it.
+pub const ABANDON_WORKTREE_REMOVED: WarningCode = WarningCode("ABANDON_WORKTREE_REMOVED");
 /// A lane tool-state commit was refused by policy; settlement continues.
 pub const TOOL_STATE_COMMIT_FAILED: WarningCode = WarningCode("TOOL_STATE_COMMIT_FAILED");
 /// An admission receipt is visible but its durability is unconfirmed.
@@ -359,8 +367,9 @@ pub const SETTLEMENT_EVIDENCE_REDRIVE_DIFFERS: WarningCode =
 pub const SETTLEMENT_POLICY_INVALID: WarningCode = WarningCode("SETTLEMENT_POLICY_INVALID");
 /// The settlement backstop cursor was unreadable; a full pass ran and rewrote it.
 pub const SETTLEMENT_CURSOR_UNREADABLE: WarningCode = WarningCode("SETTLEMENT_CURSOR_UNREADABLE");
-/// A PR journal could not be read; reconciliation covers the gap.
-pub const PR_JOURNAL_UNAVAILABLE: WarningCode = WarningCode("PR_JOURNAL_UNAVAILABLE");
+/// A pull-request observation could not be read; the waiter keeps polling
+/// and reports the stall instead of blocking silently.
+pub const PR_OBSERVATION_UNAVAILABLE: WarningCode = WarningCode("PR_OBSERVATION_UNAVAILABLE");
 /// A build context, Git binding or repository was unavailable; build ran locally.
 pub const BUILD_CONTEXT_UNAVAILABLE: WarningCode = WarningCode("BUILD_CONTEXT_UNAVAILABLE");
 /// A chair switch proceeded on stale or unavailable quota.
@@ -461,8 +470,6 @@ pub const FORGE_SOURCE_UNRESOLVED: WarningCode = WarningCode("FORGE_SOURCE_UNRES
 pub const FORWARDER_UNAVAILABLE: WarningCode = WarningCode("FORWARDER_UNAVAILABLE");
 /// Retry admission skipped ambient credentials outside the bounded exact matcher.
 pub const RETRY_CREDENTIALS_SKIPPED: WarningCode = WarningCode("RETRY_CREDENTIALS_SKIPPED");
-/// A brief `Verification scope:` line overrode the `lanes.verification` knob; the brief wins.
-pub const VERIFICATION_BRIEF_OVERRIDES: WarningCode = WarningCode("VERIFICATION_BRIEF_OVERRIDES");
 /// A registered project's root has vanished; scheduled tasks skip it.
 pub const PROJECT_ROOT_VANISHED: WarningCode = WarningCode("PROJECT_ROOT_VANISHED");
 
@@ -539,10 +546,9 @@ impl Warning {
         self
     }
 
-    /// Add one command or condition that addresses this warning.
-    pub fn repair(mut self, repair: impl Into<String>) -> Self {
-        let repair: String = repair.into();
-        self.next.push(NextStep::from_text(&repair));
+    /// Add one typed command or condition that addresses this warning.
+    pub fn next_step(mut self, step: NextStep) -> Self {
+        self.next.push(step);
         self
     }
 

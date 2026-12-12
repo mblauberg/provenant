@@ -97,7 +97,7 @@ its reader because the locator names a project the peer can resolve.
 
 `provenant build` inspects and resets the host's build slots without reading
 their files, and `provenant verify` runs a tier through the chair's one
-host-owned warm check. Lanes never build. A skipped `build maintain` reports why
+host-owned warm check. Lanes may run targeted builds. A skipped `build maintain` reports why
 as a warning, never a failure, and a `build report` row whose affected-package
 selection cannot be computed stays unknown.
 
@@ -321,7 +321,20 @@ lane's children through the owner relay.
 
 ### Status selection
 
-Status lists all active graph work and counts omitted settled work; a settled
+Status lists all active graph work and counts omitted settled work by outcome;
+unreadable graphs are counted together, with details available through `--all`.
+The default overview reads each checkpoint's compact published summary before
+opening detail for active or possibly live work. A summary is part of the same
+atomic publication as its checkpoint; overview counts for settled summaries do
+not validate the detail or referenced text. Active rows, `--all`, targeted
+status, output and result reads validate detail. Checkpoints without summaries
+are counted as unindexed, with active work still shown, and remain accessible
+by name and through `--all`. If the
+invocation deadline cuts off the scan, `STATUS_LISTING_PARTIAL` marks its counts
+as partial.
+A session inventory stream accepts a `--limit` from 1 to 100 and reports a
+usage error before opening the store for other values; `--cursor` continues it.
+A settled
 graph with a live attempt is still listed. The headline leads with the live-lane
 count (`live_lanes` in JSON). One state vocabulary serves the summary, rows and
 `status NAME`: a live attempt is `running`, work waiting for admission or launch
@@ -395,9 +408,10 @@ text before the first `;`) inside that bound.
 operation and no live holder, with the `run implement --worktree` command that
 adopts it. A clean worktree, one with a live lane and one whose holder cannot be
 determined are not stranded. The section is advisory and never refuses a command
-or signals a process. `status` spends at most two seconds on it and on the
-checkout behind a repair hint; a survey that runs out of time reports the rows
-it read and warns `STRANDED_WORK_PARTIAL`.
+or signals a process. The graph overview allots 200 ms to this survey;
+targeted status allots two seconds to the checkout behind a repair hint.
+A survey that runs out of time reports the rows it read and warns
+`STRANDED_WORK_PARTIAL`.
 
 `adopt`, `release` and `fabric claim` share one subject spelling. Run launch,
 worktree creation, PR binding and landing, and cloud launch take custody
@@ -620,11 +634,16 @@ worktree links are read without following them through the host filesystem.
 ## CI observations
 
 One reader owns check state for a pull request or a candidate:
-`src/pr/observer.rs`. It reads the event journal when a current observation is
-available and the forge through the resolved `ForgeContext` otherwise, and it
-owns the bounded wait, cadence and sourced retry family. `pr status`, the landing
+`src/pr/observer.rs`. It reads the forge through the resolved `ci_observation`
+port (the GitHub App token path when a command adapter is configured) behind
+one shared cache and rate-limit hold-off, and it owns the bounded wait,
+cadence and sourced retry family. `wait --pr`, `pr status`, the landing
 gate's `await_pr_ci`, `ci failures` and review-subject selection call that one
-reader instead of running `gh` themselves. Retry and backoff values are one
+reader instead of running `gh` themselves, so concurrent waiters share one
+forge read per poll. The host poller still appends PR observations to the
+event journal for `events`, but no waiter reads check state back from it:
+`wait --pr` polls the observer directly, so a journal gap can no longer stall
+a wait silently. Retry and backoff values are one
 sourced family (`ci.retry.*`), registered in `config/harness-knobs.json` and
 set with `provenant config set` or under `[knobs]`, so a pause names the layer
 and place that set it.
@@ -695,10 +714,16 @@ observation method shows only under `--full` and in JSON.
 A head does not settle on whichever checks happen to exist. `wait --pr` reads
 the base branch's required-check policy through the same CI observer as the
 head's checks, and stays pending until every required check has been created
-and passed on that head. A pending selector job, a required check that has not
-been created, or an unreadable policy means wait; a failed required check
-settles a failure. The names come from branch protection and rulesets, so a
-change to the required set needs no code change. An unsuccessful wait names the
+and concluded on that head: passed, or concluded skipped or neutral as the
+forge treats it, with at least one check passing. A readable policy with no
+required checks completes the same way on the observed checks. A pending
+selector job, a required check that has not been created, an unreadable
+policy, or a head with no check reported at all means wait; a failed required
+check settles a failure. An unreadable policy still reports the observed
+checks and warns `PR_OBSERVATION_UNAVAILABLE`, so a stalled policy read is
+visible instead of looking like no CI ran. The names come from branch
+protection and rulesets, so a change to the required set needs no code change.
+An unsuccessful wait names the
 failed check in its output rather than returning exit 1 without a reason.
 
 `ci failures pr NUMBER` and `ci failures run ID` read each ended job's log from

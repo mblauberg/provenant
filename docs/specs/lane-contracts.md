@@ -78,6 +78,10 @@ Forge events may have no lane attempt, and unknown or partial coverage stays exp
 The shared stream indexes observations for replay and never replaces its source stores, which stay
 authoritative: the project event store (`crates/fabric-store/src/events.rs`), attempt settlement,
 the graph `*.events.jsonl` journal, append-only notes, and forge events from the host listener.
+The graph writer records a durable dirty marker before publishing a checkpoint; the host tick
+follows the committed checkpoint-event chain from its per-graph cursor and indexes each committed
+checkpoint once. A failed index keeps the marker, and a failed checkpoint publication leaves only
+an uncommitted event tail, which replay skips.
 `provenant events --from SEQ [--follow]` emits them as JSON lines. `--consumer NAME` resumes a
 stored cursor that advances after each line is flushed, so it records delivery to stdout, not the
 consumer's processing, and a crash before the cursor write can redeliver a line.

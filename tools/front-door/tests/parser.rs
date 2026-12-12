@@ -599,18 +599,17 @@ fn config_show_reads_typed_defaults_warns_on_unknown_keys_and_restricts_authorit
 }
 
 #[test]
-fn config_commands_report_graph_checkpoint_retention_and_source() -> Result {
-    let graph_checkpoint_days = provenant_config::GcSettings::default().graph_checkpoint_days;
+fn config_commands_report_graph_retention_and_source() -> Result {
     let rig = TestRig::new()?.without_state()?;
     let show = rig.command(&["config", "show", "--json"])?;
     assert_eq!(code(&show), 0);
     let show: serde_json::Value = serde_json::from_slice(&show.stdout.bytes)?;
     assert_eq!(
-        show["data"]["gc"]["graph_checkpoint_days"],
-        graph_checkpoint_days
+        show["data"]["domains"]["fabric"]["graph"]["retention_days"],
+        3
     );
     assert_eq!(
-        show["data"]["origins"]["gc.graph_checkpoint_days"]["kind"],
+        show["data"]["origins"]["domains.fabric.graph.retention_days"]["kind"],
         "compiled"
     );
     let schema = rig.command(&["config", "schema", "--json"])?;
@@ -668,22 +667,25 @@ fn config_commands_report_graph_checkpoint_retention_and_source() -> Result {
         .as_array()
         .ok_or("schema fields")?
         .iter()
-        .find(|field| field["path"] == "gc.graph_checkpoint_days")
+        .find(|field| field["path"] == "domains.fabric.graph.retention_days")
         .ok_or("retention field")?;
-    assert_eq!(field["default"], graph_checkpoint_days);
-    assert_eq!(field["value"], graph_checkpoint_days);
+    assert_eq!(field["default"], 3);
+    assert_eq!(field["value"], 3);
     assert_eq!(field["source"], "default");
     std::fs::create_dir_all(&rig.state)?;
     std::fs::write(
         rig.state.join("config.toml"),
-        "schema_version=1\n[gc]\ngraph_checkpoint_days=30\n",
+        "schema_version=1\n[domains.fabric.graph]\nretention_days=7\n",
     )?;
     let show = rig.command(&["config", "show", "--json"])?;
     assert_eq!(code(&show), 0);
     let show: serde_json::Value = serde_json::from_slice(&show.stdout.bytes)?;
-    assert_eq!(show["data"]["gc"]["graph_checkpoint_days"], 30);
     assert_eq!(
-        show["data"]["origins"]["gc.graph_checkpoint_days"]["kind"],
+        show["data"]["domains"]["fabric"]["graph"]["retention_days"],
+        7
+    );
+    assert_eq!(
+        show["data"]["origins"]["domains.fabric.graph.retention_days"]["kind"],
         "user"
     );
     rig.assert_v1_root_untouched()

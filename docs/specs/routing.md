@@ -103,8 +103,10 @@ probe's observation age to the snapshot.
 
 `quota tick` refreshes listings for installed adapters with a registered
 account and an enabled quota probe, concurrently within the tick's remaining
-budget. Low-power ticks run no discovery tool, and `quota.model_discovery`
-disables discovery globally.
+budget. A timer tick refreshes listings only when it probes a due quota account;
+other non-low-power triggers refresh listings even when no quota account is due.
+Low-power ticks run no discovery tool, and
+`quota.model_discovery` disables discovery globally.
 
 ## Provider model scope
 
@@ -158,7 +160,8 @@ from the diff between the merge base and the subject and passes both to
 `ReviewConfig::resolve_panel`. Configured path floors can raise the shape and
 add lenses; explicit request fields and layered review configuration keep their
 precedence. Bundled floors are repository-neutral, never select the deep shape
-and warn on coverage shortfalls. A floor with `hard = true` refuses a shortfall.
+and warn on coverage shortfalls. Unmatched paths have no extra floor. A project
+floor with `hard = true` refuses a shortfall.
 Runtime confinement is independent of review floors. Empty-diff size metadata
 proceeds with size unknown; incomplete path or size metadata applies the
 configured unreadable-path floors and warns in reviewer guidance.

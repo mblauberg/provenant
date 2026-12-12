@@ -35,8 +35,13 @@ mod tests {
         assert_eq!(report.changed.len(), 2);
         for path in [&host, &scoped] {
             let text = std::fs::read_to_string(path).unwrap();
+            let layers = provenant_config::read_config_layers(path.parent().unwrap(), None);
             assert_eq!(
-                provenant_config::read_source_value(&text).as_deref(),
+                layers
+                    .layers()
+                    .first()
+                    .and_then(|layer| layer.get_path("knobs.lanes.read_source"))
+                    .and_then(toml_edit::Item::as_str),
                 Some("live")
             );
             assert!(text.contains(if path == &host {
@@ -572,7 +577,9 @@ grants = ["postgres"]
                         provenant_records::warning::detected_source(MIGRATION_STEP_FAILED),
                     )
                     .subject("fixture")
-                    .repair("retry"),
+                    .next_step(
+                        provenant_records::command_result::NextStep::condition("retry"),
+                    ),
                 );
             }
             Ok(report)
@@ -635,6 +642,35 @@ grants = ["postgres"]
         assert!(warnings.is_empty(), "{warnings:?}");
         let receipt = read_receipt(path).expect("read").expect("receipt");
         assert_eq!(receipt.migrations, ["first", "second"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn config_cutover_preflight_refuses_an_unwritable_project_config_directory() {
+        use std::os::unix::fs::PermissionsExt;
+
+        if provenant_os::fs::effective_uid() == 0 {
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let state = std::fs::canonicalize(root.path()).unwrap();
+        let project = state.join("projects/one");
+        std::fs::create_dir_all(&project).unwrap();
+        let config = project.join("config.toml");
+        std::fs::write(&config, "[lanes]\nisolation = 'shared'\n").unwrap();
+        std::fs::set_permissions(&project, std::fs::Permissions::from_mode(0o500)).unwrap();
+
+        let result = super::preflight_config_cutover(&state);
+
+        std::fs::set_permissions(&project, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(
+            result.is_err(),
+            "unwritable config destination passed preflight"
+        );
+        assert_eq!(
+            std::fs::read_to_string(config).unwrap(),
+            "[lanes]\nisolation = 'shared'\n"
+        );
     }
 
     #[test]
@@ -836,6 +872,30 @@ leaf_source = "dispatch"
 
     /// Spec: docs/specs/agent-native.md#310-store-migrations
     #[test]
+    fn every_store_cutover_id_names_its_schema_version() {
+        let ids = [
+            (
+                provenant_fabric_runtime::graph::GRAPH_STORE_CUTOVER_ID,
+                provenant_fabric_runtime::graph::GRAPH_STORE_SCHEMA_VERSION,
+            ),
+            (
+                provenant_run::RUN_STORE_CUTOVER_ID,
+                provenant_run::RUN_STORE_SCHEMA_VERSION.unsigned_abs(),
+            ),
+            (
+                provenant_config::CONFIG_STORE_CUTOVER_ID,
+                provenant_config::CONFIG_SCHEMA_VERSION,
+            ),
+        ];
+        for (id, version) in ids {
+            assert!(
+                id.ends_with(&format!("-v{version}")),
+                "{id} must name schema version {version}"
+            );
+        }
+    }
+
+    #[test]
     fn store_cutover_records_each_store_id_and_resumes_a_marker() {
         let root = tempfile::tempdir().expect("tempdir");
         let path = root.path();
@@ -851,15 +911,27 @@ leaf_source = "dispatch"
 
         let applied = run(path).expect("cutover");
         assert!(applied.contains(&GRAPH_STORE_CUTOVER_ID.to_owned()));
-        assert!(applied.contains(&"batch1-run-store-cutover".to_owned()));
-        assert!(applied.contains(&"batch1-config-store-cutover".to_owned()));
+        assert!(applied.contains(&"run-store-cutover-v18".to_owned()));
+        assert!(applied.contains(&"config-store-cutover-v1".to_owned()));
         assert!(!path.join("migrating-4").exists());
         let text = std::fs::read_to_string(path.join("config.toml")).expect("read config");
         assert!(text.contains("read_source"), "{text}");
         let receipt = read_receipt(path).expect("read").expect("receipt");
-        assert!(receipt.migrations.contains(&GRAPH_STORE_CUTOVER_ID.to_owned()));
-        assert!(receipt.migrations.contains(&"batch1-run-store-cutover".to_owned()));
-        assert!(receipt.migrations.contains(&"batch1-config-store-cutover".to_owned()));
+        assert!(
+            receipt
+                .migrations
+                .contains(&GRAPH_STORE_CUTOVER_ID.to_owned())
+        );
+        assert!(
+            receipt
+                .migrations
+                .contains(&"run-store-cutover-v18".to_owned())
+        );
+        assert!(
+            receipt
+                .migrations
+                .contains(&"config-store-cutover-v1".to_owned())
+        );
 
         let again = run(path).expect("repeat cutover");
         assert_eq!(again, applied, "recorded steps are skipped");
@@ -879,19 +951,27 @@ leaf_source = "dispatch"
         let project = path.join("fabric/graphs/01010101010101010101010101010101");
         std::fs::create_dir_all(&project).expect("graph dir");
         let checkpoint = project.join("graph-g-old.json");
-        let bytes = br#"{"checkpoint":{},"digest":"sha256:stale","execution":{},"schema_version":3}"#;
+        let bytes =
+            br#"{"checkpoint":{},"digest":"sha256:stale","execution":{},"schema_version":3}"#;
         std::fs::write(&checkpoint, bytes).expect("write checkpoint");
 
-        let (applied, warnings) = provenant_records::warning::capture(|| run(path).expect("cutover"));
+        let (applied, warnings) =
+            provenant_records::warning::capture(|| run(path).expect("cutover"));
         assert!(applied.contains(&GRAPH_STORE_CUTOVER_ID.to_owned()));
         assert!(
-            warnings.iter().any(|warning| warning.message.contains("graph-g-old.json")
-                && warning.message.contains("bad_digest")),
+            warnings
+                .iter()
+                .any(|warning| warning.message.contains("graph-g-old.json")
+                    && warning.message.contains("bad_digest")),
             "{warnings:?}"
         );
         assert_eq!(std::fs::read(&checkpoint).expect("read checkpoint"), bytes);
         let receipt = read_receipt(path).expect("read").expect("receipt");
-        assert!(receipt.migrations.contains(&GRAPH_STORE_CUTOVER_ID.to_owned()));
+        assert!(
+            receipt
+                .migrations
+                .contains(&GRAPH_STORE_CUTOVER_ID.to_owned())
+        );
     }
 
     /// A receipt from an earlier graph cut-over does not satisfy the current
@@ -903,13 +983,18 @@ leaf_source = "dispatch"
         let path = root.path();
         write_receipt(
             path,
-            ["batch1-graph-store-cutover", "batch1-run-store-cutover", "batch1-config-store-cutover"]
-                .map(str::to_owned)
-                .to_vec(),
+            [
+                "batch1-graph-store-cutover",
+                "run-store-cutover-v18",
+                "config-store-cutover-v1",
+            ]
+            .map(str::to_owned)
+            .to_vec(),
         );
         let project = path.join("fabric/graphs/01010101010101010101010101010101");
         std::fs::create_dir_all(&project).expect("graph dir");
-        let bytes = br#"{"checkpoint":{},"digest":"sha256:stale","execution":{},"schema_version":4}"#;
+        let bytes =
+            br#"{"checkpoint":{},"digest":"sha256:stale","execution":{},"schema_version":4}"#;
         std::fs::write(project.join("graph-g-old.json"), bytes).expect("write checkpoint");
         let queue_lock = crate::fabric::queue_registry::registry_lock_path(path);
         std::fs::create_dir_all(queue_lock.parent().unwrap()).expect("queue dir");
@@ -919,10 +1004,16 @@ leaf_source = "dispatch"
             .expect("hold queue lock");
 
         assert!(cutover_pending(path).expect("pending"));
-        let (applied, warnings) = provenant_records::warning::capture(|| run(path).expect("cutover"));
-        assert!(applied.contains(&GRAPH_STORE_CUTOVER_ID.to_owned()), "{applied:?}");
+        let (applied, warnings) =
+            provenant_records::warning::capture(|| run(path).expect("cutover"));
         assert!(
-            warnings.iter().any(|warning| warning.message.contains("graph-g-old.json")),
+            applied.contains(&GRAPH_STORE_CUTOVER_ID.to_owned()),
+            "{applied:?}"
+        );
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| warning.message.contains("graph-g-old.json")),
             "the graph pass ran: {warnings:?}"
         );
         assert!(!cutover_pending(path).expect("pending"));
@@ -954,10 +1045,7 @@ leaf_source = "dispatch"
         );
 
         let error = run(path).expect_err("not quiescent");
-        assert!(
-            error.1.contains("UPGRADE_NOT_QUIESCENT"),
-            "{error:?}"
-        );
+        assert!(error.1.contains("UPGRADE_NOT_QUIESCENT"), "{error:?}");
         assert_eq!(std::fs::read(&config).expect("read config"), original);
         assert!(!path.join("migrating-4").exists(), "no marker was written");
     }
@@ -967,17 +1055,24 @@ leaf_source = "dispatch"
         let root = tempfile::tempdir().expect("tempdir");
         let path = root.path();
         let config = path.join("config.toml");
-        std::fs::write(&config, "[lanes]\nisolation = \"shared\"\n[domains.install]\nquiesce_seconds = 0\n")
-            .expect("write config");
+        std::fs::write(
+            &config,
+            "[lanes]\nisolation = \"shared\"\n[domains.install]\nquiesce_seconds = 0\n",
+        )
+        .expect("write config");
         let original = std::fs::read(&config).expect("read config");
         let slot = path.join("worktrees/project/slot");
         std::fs::create_dir_all(&slot).expect("create slot");
         let directory = Directory::open_anchor(&slot).expect("slot anchor");
-        let holder = directory.try_lock(OsStr::new("writer.lock"), LockMode::Exclusive)
+        let holder = directory
+            .try_lock(OsStr::new("writer.lock"), LockMode::Exclusive)
             .expect("hold slot lock");
         let error = run(path).expect_err("held slot blocks upgrade");
         assert!(error.1.contains("UPGRADE_NOT_QUIESCENT"), "{error:?}");
-        assert!(error.1.contains("worktrees/project/slot/writer.lock"), "{error:?}");
+        assert!(
+            error.1.contains("worktrees/project/slot/writer.lock"),
+            "{error:?}"
+        );
         assert_eq!(std::fs::read(&config).expect("read config"), original);
         assert!(!path.join("migrating-4").exists());
         drop(holder);

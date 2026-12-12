@@ -98,6 +98,18 @@ to classify a corrupt record as settled.
   another's review evidence or flood every tick with an unresolvable retry.
 - Owner: `crates/fabric-runtime/src/graph/journal.rs`, `src/pr/landing/adapters.rs`
 
+### Attempt inventory reads
+
+An attempt record that cannot be decoded identifies its SQLite database and
+attempt ID in the diagnostic; an unreadable delivery, terminal or budget
+artifact names its path and record type. Attempt and settlement rows are read in one
+snapshot so a concurrent terminal publication cannot mix their revisions. A
+session inventory stream reports an unreadable row and continues the page,
+then returns an error so callers can recognise the partial inventory.
+- Why: an inventory failure must identify the record, and concurrent publication
+  must not make a valid attempt look corrupt.
+- Owner: `crates/run/src/reader.rs`
+
 `GraphDocument.subject` is additive: the host writes the admitted `PinnedSubject`
 at admission and overwrites any caller-supplied value, and its serialisation is
 skipped when absent so older execution digests stay byte-identical. A document
@@ -137,6 +149,14 @@ is skipped by the rewrite and fails only its own decode, because one damaged row
 must not block every writable open. An additive optional attempt field such as
 `first_output_at` needs no base bump or migration: an older row decodes to `None`,
 which is the true value for a time nothing recorded.
+
+The run store's single supported base crossing is 17 to 18. It drops the unused
+`attempts.sealed`, `attempts.repository` and `attempts.head` columns while
+preserving every attempt row. Its install cut-over also renames persisted
+`handoff.*` attempt artifacts to `declaration.*`. Install applies the candidate
+migration to an online snapshot of the run database and exercises the other
+store transforms against stored content before publication, then rechecks
+immediately before activation; run-store bases below 17 remain refused.
 - Why: additive changes preserve stored state, while a single declared rewrite
   lets a vocabulary change reach existing rows without a permanent decoder
   shim.
@@ -166,6 +186,15 @@ Edge-built facts are `Serialize` only.
 - Lint: `scripts/check-extra-fields` rejects host literal and constant keys in
   non-test extension-map reads and writes, with no allowlist.
 - Owner: `crates/records/src/`
+
+### Graph status summary
+
+A graph checkpoint publishes its bounded `!status` projection in the same
+atomic file as its detail. The projection is outside the checkpoint digest;
+overview reads it without opening prompt blobs or validating detail. A detail
+read still validates the checkpoint and its referenced text. Checkpoints with
+no projection are not indexed or converted on overview reads.
+- Owner: `crates/fabric-runtime/src/graph/journal/status_summary.rs`
 
 ### One digest preimage
 
@@ -258,41 +287,17 @@ Every production resolver builds its candidates and merges them with its own
 const; the const is the single declaration of order, and a candidate from a
 layer the family does not list is ignored and warned with its source.
 
-The run store's base-13-to-14 migration (`crates/run/src/migration_13_14.sql`)
-is the one rewrite for these renames. On a writable open it rewrites each stored
-attempt record: `route_policy` becomes `route`, a sandbox `restriction` or
-`platform` becomes a `constraint` beside the `host` layer and a `knob` becomes
-`host`, a resource fact's `configuration` becomes `host` and `shipped_default`
-becomes `default`, and a port binding's `builtin` becomes `default`. The
-`lane_ports` and `pacing_reserve` facts are exceptions: their origins are a
-`PortSettingSource` (`configuration`, `shipped_default`, `recorded_plan`) and a
-`PacingSettingSource` (`configuration`, `shipped_default`, `unresolved`), not
-`Layer`s, so those names stay byte-identical. The same migration moves v2.8.2
-flat usage buckets (`uncached_input`,
-`output_excluding_reasoning`, `cache_read`, `cache_write`, `cache_write_1h`,
-`reasoning`, including a retained session total) under `tokens` and maps the old
-free-form source to the typed `stream` source, preserving every stated number.
-A malformed row is skipped so it fails only its own decode; a row already in the
-new shape is left byte-identical. No decoder accepts a retired spelling.
+Layered `config.toml` files are opened and parsed by the config resolver in
+`crates/config/src/config_layers.rs`. It retains host, host-project and project
+origins for family readers. `config explain KEY` uses those candidate sources,
+including project candidates, rather than inferring precedence from key names.
+Setting readers must select values from the resolver's layers instead of
+opening and parsing a config file themselves. Migration transforms and the
+comment-preserving config editor may parse documents to rewrite them.
 
-The run store's base-14-to-15 migration (`crates/run/src/migration_14_15.sql`)
-rewrites the retired empty local destination to JSON null in an attempt's
-stored delivery receipt and its integration. It leaves named remotes and
-already-current rows alone and skips malformed JSON. The terminal update trigger
-is restored in the migration transaction.
-
-The run store's base-15-to-16 migration (`crates/run/src/migration_15_16.sql`) is the one crossing
-for the settlement renames. On a writable open it renames `$.state.terminal_cause` to
-`$.state.cause`, rewriting the value `handoff_refused` to `launch_handoff_refused`, and renames
-`$.partial_signals` to `$.signals`, `$.terminal_evidence` to `$.terminal_basis`, and
-`$.settlement_reason` to `$.settlement_class`. Each walk is total and guarded by `json_valid`; a row
-already in the new shape stays byte-identical and a malformed row fails only its own decode. Because
-`AttemptState::Terminal` and `AttemptRecord` flatten `ExtraFields`, the migration test also asserts
-that no migrated row keeps an old key as an extra field. Other stores that persist one of these keys
-declare their own crossing in the same slice, and a versioned federation envelope is refused with a
-typed version error rather than decoded by an old peer.
-- Why: the wire spellings change once at one declared crossing, and no decoder keeps a retired key
-  alive.
+The run SQLite store accepts its current base schema and additive declarations.
+An earlier or unknown base is refused without rewriting its rows; use a fresh
+state root. Decoders do not accept retired spellings.
 
 The graph checkpoint moves from 2 to 3 through one declared step, `migrate_checkpoint_2_3`, which is
 the only v2 reader. It renames each node's `advance_error_code` to `advance_code` and `advance_error`
@@ -376,6 +381,21 @@ the name reservation survives. Removal records keep subject, tip, subsumed or
 landed predicate and evidence source; shallow history, conflicted merge trees,
 an offline forge and rewritten default branches stay typed kept outcomes.
 
+Graph journals are collected after `domains.fabric.graph.retention_days`
+(default 3) only when the run store proves no active or custody-pending attempt
+names the project and graph. A live graph or one a live lane references stays;
+the same proof is required for unreadable checkpoints, resumed sidecar cleanup
+and retired archives. If the run store cannot be read, GC keeps the files.
+Peer-hosted graphs also retain an origin reference on another host. The peer
+protocol has no durable origin-release receipt yet, so GC keeps graphs with a
+peer-origin binding, including after interrupted cleanup removes that sidecar.
+The `peer-` name prefix used for peer graphs remains a second identity signal;
+these graphs stay until origin release can be proved. The explicit command
+`provenant retire graph:ID` deletes a graph under its lock instead of archiving
+it, keeping the name reservation so an identity is never reused. Older
+`retired/` archives are collected at the same age only when every contained
+graph passes these reference checks.
+
 Scheduled collection runs daily from `provenant tick`, and the daily deadline
 advances only when a collection completes: launching a detached worker moves
 nothing. A worker that fails, cannot launch or is interrupted leaves the day due
@@ -389,7 +409,7 @@ writer does not round-trip fields it does not know.
 - Why: freeing space must not destroy evidence or a session in use, and one bad
   result must not block collection.
 - Owner: `crates/config/src/gc.rs`; `crates/confinement/src/worktrees.rs`;
-  `crates/run/src/retention.rs`
+  `crates/run/src/retention.rs`; `src/checkpoint_retention.rs`
 
 ## Release identity
 
@@ -464,18 +484,24 @@ recovers it, even with no receipt. There are no rollback journals.
 ### Format changes migrate once at install
 
 An install-time migration step owns a change to non-SQLite state: files,
-ledgers, receipts and metadata that no SQLite store owns. SQLite stores migrate
-themselves on writable open and are not wrapped here. Steps run in declaration order after
-the live-attempt advisory and before any release is swapped in, each only when
-the install receipt does not already record its id. An id is recorded only
-after that step succeeds; a failed step warns `MIGRATION_STEP_FAILED` with the
-state path, leaves the receipt unchanged, and the install proceeds. Every step
-is idempotent, so a rerun after a partial failure finishes the job, and a step
-is deleted in the release after the one that ships it. A first install has no
-state to migrate; the receipt it publishes records any later step's id.
+ledgers, receipts and metadata that no SQLite store owns. Store cut-overs may
+also coordinate SQLite schema changes with related file changes. Steps run in
+declaration order before any release is swapped in, each only when the install
+receipt does not already record its id. Store cut-over ids include the schema
+version they migrate to, so a later schema change runs a new cut-over. The run
+cut-over migrates its SQLite schema and renames persisted attempt artifacts from
+`handoff.*` to `declaration.*`; no reader accepts the old names. Install skips
+live-attempt enumeration while a store cut-over is pending because that store
+cannot reliably answer the new query. An id is recorded only after the step
+succeeds; a failed step warns `MIGRATION_STEP_FAILED` with the state path,
+leaves the receipt unchanged, and the install proceeds. Every step is
+idempotent, so a rerun after a partial failure finishes the job, and a step is
+deleted in the release after the one that ships it. A first install has no state
+to migrate; the receipt it publishes records any later step's id.
 - Why: state a store does not own still changes shape, and one recorded
   crossing keeps retries safe without a permanent decoder.
-- Owner: `crates/records/src/migrate.rs`, `src/install/migrations.rs`
+- Owner: `crates/records/src/migrate.rs`, `crates/run/src/schema.rs`,
+  `crates/run/src/lease_migrate.rs`, `src/install/migrations.rs`
 
 `ReadSourceLiveSpelling` (`read-source-live`) rewrites the retired
 `lanes.read_source` value `checkout` to `live` in the host and host-project

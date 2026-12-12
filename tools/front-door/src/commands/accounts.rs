@@ -100,10 +100,12 @@ fn run(inv: &Call) -> Result<Outcome, CommandError> {
                             kind.map_or("ACCOUNT", |kind| kind.code()),
                             message,
                             None,
-                            projection
-                                .as_ref()
-                                .and_then(|diagnostic| diagnostic.next.as_deref())
-                                .unwrap_or("run `provenant accounts sync` and retry"),
+                            vec![provenant_records::command_result::NextStep::condition(
+                                projection
+                                    .as_ref()
+                                    .and_then(|diagnostic| diagnostic.next.as_deref())
+                                    .unwrap_or("run `provenant accounts sync` and retry"),
+                            )],
                         );
                         error.set_diagnostic(projection.as_ref().map(Into::into));
                         result.error = Some(error);

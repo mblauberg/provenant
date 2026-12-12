@@ -3975,7 +3975,15 @@ impl RunStore {
                         input.prompt.as_bytes(),
                     ),
                     route: prior.requested_route.clone(),
-                    account: task.account.clone(),
+                    // A fresh continuation starts a new provider session but
+                    // stays the same lane: carry the account the predecessor
+                    // actually used so its authentication environment is not
+                    // lost to a default-account redraw (#4156).
+                    account: prior
+                        .applied_route
+                        .as_ref()
+                        .and_then(|route| route.account_key.clone())
+                        .or_else(|| task.account.clone()),
                     authority_digest: prior.authority_digest,
                     writer: writer
                         .map(|(writer, _)| writer.clone())

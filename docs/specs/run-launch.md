@@ -32,7 +32,13 @@ observed liveness.
 
 Nested sharing is authorised by the owning guardian's host-sealed worktree incarnation and a
 kernel-observed caller relationship. A nested writer may share that exact checkout; independent
-work provisions its own. Admission pins the shared checkout's directory identity, rechecked at
+work provisions its own. A read-only parent holds no sealed writer checkout, so it may still
+launch a writer that provisions a new checkout from the graph's integration branch and base; a
+writer that names an existing checkout without that authority is refused. A writer-parent
+refusal names its failing check (`identity_invalid`, `inspection_failed`, `incarnation_changed`,
+`no_parent_authority`, `not_owner_worktree`, `parent_path_differs`, `provision_flag` or
+`writer_resolve`) and the supported next step.
+Admission pins the shared checkout's directory identity, rechecked at
 dispatch and after acquiring occupancy, so a removed and recreated path cannot inherit the grant.
 Nested provisioning records its creating graph and node in the checkout's private Git directory,
 and recovery never reclaims a checkout without that receipt. Shared launches observe the live
@@ -191,6 +197,12 @@ provisioning, and provisioning verifies the exact branch and head.
 - Why: an owned writer must land in one project-owned location wherever the launch ran, and a
   failed bind must not leave a half-made worktree.
 
+A newly created worktree reports process occupancy as unknown. Its configured post-create command
+runs after the path appears, and an unrelated process may enter before creation returns; absence
+before creation cannot prove current non-occupancy. This advisory result does not decide custody,
+which remains with the writer slot and retained fences.
+- Why: occupancy observed before or during setup cannot establish custody after the setup command.
+
 A writer node that reuses an existing worktree declares its comparison `base`. When none is
 declared, the host resolves one from the worktree branch's upstream, else from its merge base
 with the default branch; `run --explain` reports each chosen commit and its source. The base is
@@ -239,10 +251,9 @@ names: writer, review or read-only. A missing or unreadable file warns with its 
 launch proceeds without it.
 Declared no-build checks from the port table appear under `Static checks:` in writer
 preambles, to run before pushing. Readers do not get the list.
-- A writer with valid `verify.lane` entries receives those tiers, commands, scopes and source as
-  its authoritative verification guidance; the legacy format-only scope does not also apply. The
-  launch receipt records the same effective entries and source. With no valid entries, the
-  resolved `lanes.verification` scope or formatter and hooks default remains in force.
+- A writer receives the `lanes.builds` policy and valid `verify.lane` entries,
+  including their tiers, commands, scopes and source. The launch receipt records
+  the effective entries and source.
 Project no-build checks are declared as `verify.static_checks` entries in `.provenant/ports.json` (or the host port
 table): each has an `argv`, a repository-relative `cwd` and a `timeout_seconds` cap. An absent
 or empty list adds no text and invents no tier for other stacks; an invalid entry warns and is
@@ -492,8 +503,13 @@ entry is filtered, copied or rewritten.
 ### Lane pull requests
 
 `lanes.pr` resolves to `never`, `draft` or `allowed` (the default), and every
-effective value names the layer that set it. The deliver template sets `never`
-so the chair owns publication after settlement. Host, launch and node settings may override it.
+effective value names the layer that set it. A template can declare
+`pr_policy = "never"|"draft"|"allowed"`; it supplies the default for writer
+nodes expanded from that template. `deliver` declares `never` so the chair owns
+publication after settlement. A node's `attempt.pr` and a launch's
+`--set attempt.pr=VALUE` take precedence. Host, launch and node settings may
+also override it; the sealed receipt reports `template` when the template value
+wins.
 Set `attempt.pr = "draft"` or `"allowed"` on a graph node, or pass
 `--set attempt.pr=draft` at launch; the node override is reported as the launch
 source and takes precedence over the host setting.

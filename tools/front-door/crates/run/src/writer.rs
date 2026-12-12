@@ -4130,7 +4130,8 @@ impl WriterLaunch {
     }
 
     /// A diagnostic naming the edits a writer left uncommitted, or `None` when
-    /// it committed or its tree is clean. Call it after `terminal` succeeds.
+    /// its tree is clean. A commit does not clean the tree. Call it after
+    /// `terminal` succeeds.
     pub(crate) fn uncommitted(
         &self,
         review_exempt: &provenant_confinement::review_exempt::ReviewExempt,

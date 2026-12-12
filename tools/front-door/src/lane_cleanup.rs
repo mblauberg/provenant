@@ -29,6 +29,28 @@ const REMOTE_WRITE: Duration = Duration::from_secs(60);
 /// Reason reported when the local retirement scope excludes a branch from GC.
 const EXCLUDED_REASON: &str = "excluded by gc retirement scope";
 
+#[cfg(test)]
+thread_local! {
+    /// Runs between the custody observation and the branch custody gate, so a
+    /// test can interleave a writer acquisition exactly where the race was.
+    static BEFORE_BRANCH_RETIREMENT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn set_before_branch_retirement(hook: impl FnOnce() + 'static) {
+    BEFORE_BRANCH_RETIREMENT.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+fn run_before_branch_retirement() {
+    #[cfg(test)]
+    BEFORE_BRANCH_RETIREMENT.with(|slot| {
+        if let Some(hook) = slot.borrow_mut().take() {
+            hook();
+        }
+    });
+}
+
 /// The policy one pass applies.
 #[derive(Clone, Copy)]
 pub(crate) struct Sweep<'a> {
@@ -1210,6 +1232,62 @@ fn remote_outcomes(
             }
         };
     }
+    // The custody check above and the remote deletion below are one step: hold
+    // each branch slot's admission gate across both, and read the lease again
+    // under it. A writer that acquired after the check is named and the branch
+    // survives; one that arrives later waits for the deletion to finish.
+    run_before_branch_retirement();
+    let custody = match worktrees::lock_branch_custody(
+        context.project_state,
+        &reference,
+        "remote branch delete",
+    ) {
+        Ok(custody) => custody,
+        Err(error) => {
+            return vec![
+                out(ArtefactState::Retained)
+                    .with_reason(format!("branch custody could not be held: {error}")),
+            ];
+        }
+    };
+    if let Some(holder) = custody.holder() {
+        warning::warn(
+            Warning::new(
+                provenant_records::warning::CUSTODY_CHANGED,
+                format!(
+                    "remote branch delete for {reference} skipped: writer {holder} acquired the branch"
+                ),
+                provenant_records::warning::detected_source(
+                    provenant_records::warning::CUSTODY_CHANGED,
+                ),
+            )
+            .subject(reference.as_str()),
+        );
+        return vec![
+            out(ArtefactState::Retained)
+                .with_reason(format!("writer {holder} acquired the branch"))
+                .with_head(tip),
+        ];
+    }
+    if let Err(error) = eligible() {
+        return match update_reference_step(
+            retirement,
+            &retirement_record,
+            RetirementStepState::Refused {
+                reason: error.to_string(),
+            },
+        ) {
+            Ok(record) => vec![
+                out(ArtefactState::Retained)
+                    .with_reason(error.to_string())
+                    .with_head(tip)
+                    .with_removal(record.removal()),
+            ],
+            Err(update_error) => {
+                vec![out(ArtefactState::Failed).with_reason(update_error.to_string())]
+            }
+        };
+    }
     let mut outcomes = Vec::new();
     match delete_remote(context, remote, push_url, &reference, tip) {
         Ok(()) => match update_reference_step(
@@ -1892,6 +1970,12 @@ pub(crate) fn settle_integrated(
 mod tests {
     use super::*;
 
+    #[path = "lane_cleanup_unreadable_reservation_test.rs"]
+    mod unreadable_reservation_test;
+
+    #[path = "remote_reference_retirement.rs"]
+    mod remote_reference_retirement;
+
     struct FreeWorkers;
 
     impl worktrees::WorkerObserver for FreeWorkers {
@@ -2556,220 +2640,6 @@ mod tests {
     }
 
     #[test]
-    fn cleanup_resolves_credentials_and_rejects_changed_endpoint()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let fixture = CleanupFixture::new()?;
-        let url = format!("file://user:secret@localhost{}", fixture.remote.display());
-        provenant_os::fixture::run_git(&fixture.project, &["remote", "set-url", "bound", &url])?;
-        let identity = provenant_records::custody::endpoint_identity(&url);
-        fixture.with_context(|context, _cancel| {
-            let reference = GitRefName::branch("lane/old").unwrap();
-            assert_eq!(
-                remote_tip(context, "bound", &identity, &reference).unwrap(),
-                Some(fixture.unlanded)
-            );
-            assert!(resolved_endpoint(context, "bound", "file://localhost/other.git").is_err());
-            Ok(())
-        })?;
-        Ok(())
-    }
-
-    #[test]
-    fn cleanup_keeps_a_distinct_ssh_destination_principal() -> Result<(), Box<dyn std::error::Error>>
-    {
-        use provenant_os::fixture::run_git;
-        let fixture = CleanupFixture::new()?;
-        let path = fixture.remote.to_string_lossy();
-        // Two SSH principals at one host and path that can select different
-        // repositories, both advertising the same branch and tip.
-        let alice = format!("ssh://alice@example.invalid{path}");
-        let bob = format!("ssh://bob@example.invalid{path}");
-        let alice_identity = provenant_records::custody::endpoint_identity(&alice);
-        let bob_identity = provenant_records::custody::endpoint_identity(&bob);
-        assert_ne!(alice_identity, bob_identity);
-        // Delivery bound the lane to alice; the named remote is later changed
-        // to bob, where a branch of the same name and tip is available.
-        run_git(&fixture.project, &["remote", "set-url", "bound", &alice])?;
-        fixture.with_context(|context, _cancel| {
-            assert_eq!(
-                resolved_endpoint(context, "bound", &alice_identity).unwrap(),
-                alice
-            );
-            Ok(())
-        })?;
-        run_git(&fixture.project, &["remote", "set-url", "bound", &bob])?;
-        fixture.with_context(|context, cancel| {
-            // The recorded identity no longer matches the resolved principal.
-            assert!(resolved_endpoint(context, "bound", &alice_identity).is_err());
-            assert_eq!(
-                resolved_endpoint(context, "bound", &bob_identity).unwrap(),
-                bob
-            );
-            let ledger = RefLedger::for_context(context)?;
-            let record = record_old_ref(
-                context,
-                &ledger,
-                RefEndpoint::Remote {
-                    remote: "bound".into(),
-                    push_url: alice_identity,
-                },
-                "lane/old",
-                fixture.unlanded,
-                cancel,
-            )?;
-            let target = LandingTarget {
-                reference: Some(GitRefName::branch("main").unwrap()),
-                tip: fixture.landed,
-            };
-            let outcomes = fixture.with_retirement(context, cancel, &record, |retirement| {
-                Ok(sweep_remote(
-                    context,
-                    &ledger,
-                    &record,
-                    Some(&target),
-                    &[],
-                    &remote_fixture_sweep(),
-                    retirement,
-                    cancel,
-                ))
-            })?;
-            let primary = outcomes
-                .iter()
-                .find(|outcome| outcome.artefact == Artefact::RemoteBranch)
-                .unwrap();
-            assert_eq!(primary.outcome, ArtefactState::Failed);
-            assert!(
-                primary
-                    .reason
-                    .as_deref()
-                    .is_some_and(|reason| reason.contains("remote endpoint changed since delivery")),
-                "{primary:?}"
-            );
-            Ok(())
-        })?;
-        Ok(())
-    }
-
-    #[test]
-    fn ancient_unlanded_local_and_remote_refs_survive_automatic_cleanup()
-    -> Result<(), Box<dyn std::error::Error>> {
-        use provenant_os::fixture::run_git;
-
-        let fixture = CleanupFixture::new()?;
-        // Keep the endpoint candidates distinct so one cannot serve as
-        // subsumption evidence for the other.
-        run_git(
-            &fixture.project,
-            &[
-                "checkout",
-                "-qb",
-                "lane/remote-old",
-                &fixture.base.to_string(),
-            ],
-        )?;
-        std::fs::write(
-            fixture.project.join("remote-unlanded-work.txt"),
-            "distinct remote-only unlanded work\n",
-        )?;
-        run_git(&fixture.project, &["add", "remote-unlanded-work.txt"])?;
-        run_git(
-            &fixture.project,
-            &["commit", "-qm", "distinct remote unlanded work"],
-        )?;
-        let remote_unlanded = GitOid::parse(
-            String::from_utf8(run_git(&fixture.project, &["rev-parse", "HEAD"])?)?.trim(),
-        )?;
-        run_git(&fixture.project, &["checkout", "-q", "main"])?;
-        run_git(&fixture.project, &["push", "bound", "lane/remote-old"])?;
-        run_git(&fixture.project, &["branch", "-D", "lane/remote-old"])?;
-        run_git(&fixture.project, &["push", "bound", ":refs/heads/lane/old"])?;
-        fixture.with_context(|context, cancel| {
-            let ledger = RefLedger::for_context(context)?;
-            assert_eq!(
-                worktrees::ref_tip(
-                    context,
-                    &GitRefName::branch("lane/remote-old").unwrap(),
-                    cancel,
-                )?,
-                None,
-                "remote-only branch must not have a local counterpart"
-            );
-            let target = LandingTarget {
-                reference: Some(GitRefName::branch("main").unwrap()),
-                tip: fixture.landed,
-            };
-            for (endpoint, branch, tip) in [
-                (RefEndpoint::Local, "lane/old", fixture.unlanded),
-                (fixture.endpoint(), "lane/remote-old", remote_unlanded),
-            ] {
-                let record =
-                    record_old_ref(context, &ledger, endpoint.clone(), branch, tip, cancel)?;
-                let outcomes = if endpoint == RefEndpoint::Local {
-                    vec![
-                        fixture.with_retirement(context, cancel, &record, |retirement| {
-                            Ok(sweep_local(
-                                context,
-                                &ledger,
-                                &record,
-                                std::slice::from_ref(&target),
-                                &remote_fixture_sweep(),
-                                retirement,
-                                cancel,
-                            ))
-                        })?,
-                    ]
-                } else {
-                    fixture.with_retirement(context, cancel, &record, |retirement| {
-                        Ok(sweep_remote(
-                            context,
-                            &ledger,
-                            &record,
-                            Some(&target),
-                            &[],
-                            &remote_fixture_sweep(),
-                            retirement,
-                            cancel,
-                        ))
-                    })?
-                };
-                let primary = outcomes
-                    .iter()
-                    .find(|outcome| {
-                        outcome.artefact
-                            == if endpoint == RefEndpoint::Local {
-                                Artefact::LocalBranch
-                            } else {
-                                Artefact::RemoteBranch
-                            }
-                    })
-                    .unwrap();
-                assert_eq!(primary.outcome, ArtefactState::Retained);
-                assert_eq!(primary.head, Some(tip));
-                assert_eq!(
-                    ledger.load(&endpoint, &GitRefName::branch(branch).unwrap())?,
-                    Some(record)
-                );
-            }
-            assert_eq!(
-                worktrees::ref_tip(context, &GitRefName::branch("lane/old").unwrap(), cancel)?,
-                Some(fixture.unlanded)
-            );
-            assert_eq!(
-                remote_tip(
-                    context,
-                    "bound",
-                    fixture.remote.to_str().unwrap(),
-                    &GitRefName::branch("lane/remote-old").unwrap()
-                )
-                .unwrap(),
-                Some(remote_unlanded)
-            );
-            Ok(())
-        })?;
-        Ok(())
-    }
-
-    #[test]
     fn human_changed_local_and_remote_tips_survive_even_when_landed()
     -> Result<(), Box<dyn std::error::Error>> {
         let fixture = CleanupFixture::new()?;
@@ -3035,6 +2905,127 @@ mod tests {
     }
 
     #[test]
+    // Spec: docs/specs/supervisor.md#pruning-and-gc-need-proof
+    fn a_writer_that_acquires_between_the_check_and_the_remote_delete_keeps_the_branch()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use provenant_records::custody::Scope;
+
+        let fixture = CleanupFixture::new()?;
+        // Land the old branch so retirement reaches the deletion step: merge it
+        // into the integration branch before recording the remote ref.
+        provenant_os::fixture::run_git(
+            &fixture.project,
+            &["merge", "--no-edit", "-q", "lane/old"],
+        )?;
+        let landed = GitOid::parse(
+            String::from_utf8(provenant_os::fixture::run_git(
+                &fixture.project,
+                &["rev-parse", "HEAD"],
+            )?)?
+            .trim(),
+        )?;
+        fixture.with_context(|context, cancel| {
+            let ledger = RefLedger::for_context(context)?;
+            let record = record_old_ref(
+                context,
+                &ledger,
+                fixture.endpoint(),
+                "lane/old",
+                fixture.unlanded,
+                cancel,
+            )?;
+            let target = LandingTarget {
+                reference: Some(GitRefName::branch("main").unwrap()),
+                tip: landed,
+            };
+            // Interleave a writer acquisition after the caller's custody check
+            // and before the branch custody gate: the gate must see it.
+            context
+                .project_state
+                .mkdir(std::ffi::OsStr::new("interleaved-writer"), 0o700)?;
+            let slot_path = context
+                .project_state
+                .current_path()?
+                .join("interleaved-writer");
+            let holder: std::rc::Rc<
+                std::cell::RefCell<Option<provenant_supervisor::custody::CustodyLease>>,
+            > = Default::default();
+            let hook_holder = holder.clone();
+            set_before_branch_retirement(move || {
+                use provenant_core::Clock;
+                let slot = provenant_os::fs::Directory::open_anchor(&slot_path).unwrap();
+                let clock = provenant_os::clock::SystemClock::new();
+                let scope = Scope {
+                    attempt: provenant_core::AttemptId::from_bytes([9; 16]),
+                    generation: 1,
+                };
+                let binding = provenant_supervisor::custody::WriterBinding::from_verified(
+                    &slot,
+                    &slot,
+                    "refs/heads/lane/old",
+                    GitOid::Sha1([0; 20]),
+                )
+                .unwrap();
+                let lease = provenant_supervisor::fixture::acquire_writer_with_binding(
+                    slot,
+                    scope,
+                    binding,
+                    provenant_core::WaitBudget::nonblocking(clock.mono_now()),
+                    &CancelToken::new(),
+                    &clock,
+                )
+                .unwrap();
+                *hook_holder.borrow_mut() = Some(lease);
+            });
+            let (outcomes, warnings) = provenant_records::warning::capture(|| {
+                fixture.with_retirement(context, cancel, &record, |retirement| {
+                    Ok(sweep_remote(
+                        context,
+                        &ledger,
+                        &record,
+                        Some(&target),
+                        &[],
+                        &remote_fixture_sweep(),
+                        retirement,
+                        cancel,
+                    ))
+                })
+            });
+            let outcomes = outcomes?;
+            let remote = outcomes
+                .iter()
+                .find(|outcome| outcome.artefact == Artefact::RemoteBranch)
+                .ok_or(worktrees::WorktreeError::InvalidRequest)?;
+            assert_eq!(remote.outcome, ArtefactState::Retained, "{remote:?}");
+            assert!(
+                remote.reason.as_deref().is_some_and(|reason| reason
+                    .contains(&provenant_core::AttemptId::from_bytes([9; 16]).to_string())),
+                "{remote:?}"
+            );
+            assert!(
+                warnings.iter().any(|warning| warning
+                    .message
+                    .contains(&provenant_core::AttemptId::from_bytes([9; 16]).to_string())),
+                "{warnings:?}"
+            );
+            assert_eq!(
+                remote_tip(
+                    context,
+                    "bound",
+                    fixture.remote.to_str().unwrap(),
+                    &GitRefName::branch("lane/old").unwrap()
+                )
+                .unwrap(),
+                Some(fixture.unlanded),
+                "the acquired branch survives"
+            );
+            drop(holder);
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    #[test]
     fn unowned_stale_tracking_ref_is_kept_after_the_remote_tip_disappears()
     -> Result<(), Box<dyn std::error::Error>> {
         let fixture = CleanupFixture::new()?;
@@ -3096,6 +3087,8 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let fixture = CleanupFixture::new()?;
         fixture.with_context(|context, cancel| {
+            // The fixture starts with an ancient remote-only observation of
+            // unlanded work. Without a landing target it must remain intact.
             let ledger = RefLedger::for_context(context)?;
             let record = record_old_ref(
                 context,

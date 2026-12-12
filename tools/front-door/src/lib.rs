@@ -122,7 +122,7 @@ fn control(
             Outcome::Error,
             "ROOT",
             &error.to_string(),
-            REPAIR_ROOT,
+            provenant_records::command_result::NextStep::condition(REPAIR_ROOT),
             globals,
         ),
     }
@@ -172,29 +172,29 @@ pub(crate) fn command_error(
     code: &str,
     message: &str,
     cause: Option<&str>,
-    repair: &str,
+    next: provenant_records::command_result::NextStep,
 ) -> CommandError {
-    CommandError::new(code, message, cause, repair)
+    CommandError::new(code, message, cause, vec![next])
 }
 fn fail(
     command: &str,
     status: Outcome,
     code: &str,
     message: &str,
-    repair: &str,
+    next: provenant_records::command_result::NextStep,
     globals: &provenant_cli::Globals,
 ) -> u8 {
-    fail_with_repair(command, status, code, message, repair, globals)
+    fail_with_repair(command, status, code, message, next, globals)
 }
 fn fail_with_repair(
     command: &str,
     status: Outcome,
     code: &str,
     message: &str,
-    repair: &str,
+    next: provenant_records::command_result::NextStep,
     globals: &provenant_cli::Globals,
 ) -> u8 {
-    fail_with_cause(command, status, code, message, None, repair, globals)
+    fail_with_cause(command, status, code, message, None, next, globals)
 }
 /// `fail_with_repair` with a cause the operator needs to see, such as the
 /// bounded output of a failing `build.prepare` command.
@@ -206,7 +206,7 @@ fn fail_with_cause(
     code: &str,
     message: &str,
     cause: Option<&str>,
-    repair: &str,
+    next: provenant_records::command_result::NextStep,
     globals: &provenant_cli::Globals,
 ) -> u8 {
     fail_with_cause_with_writers(
@@ -215,7 +215,7 @@ fn fail_with_cause(
         code,
         message,
         cause,
-        repair,
+        next,
         globals,
         &mut io::stdout().lock(),
         &mut io::stderr().lock(),
@@ -232,7 +232,7 @@ pub(crate) fn fail_with_cause_with_writers<Wout: Write, Werr: Write>(
     code: &str,
     message: &str,
     cause: Option<&str>,
-    repair: &str,
+    next: provenant_records::command_result::NextStep,
     globals: &provenant_cli::Globals,
     stdout: &mut Wout,
     stderr: &mut Werr,
@@ -240,7 +240,7 @@ pub(crate) fn fail_with_cause_with_writers<Wout: Write, Werr: Write>(
     fail_with_command_error_with_writers(
         command,
         status,
-        command_error(code, message, cause, repair),
+        command_error(code, message, cause, next),
         globals,
         stdout,
         stderr,
@@ -295,10 +295,12 @@ fn fail_with_diagnostic(
         code,
         &message,
         diagnostic.detail.as_deref(),
-        diagnostic
-            .next
-            .as_deref()
-            .unwrap_or("correct the reported condition and rerun the command"),
+        provenant_records::command_result::NextStep::condition(
+            diagnostic
+                .next
+                .as_deref()
+                .unwrap_or("correct the reported condition and rerun the command"),
+        ),
     );
     error.set_diagnostic(Some(diagnostic.into()));
     result.error = Some(error);
@@ -365,7 +367,7 @@ fn run_edge_emitting(
                 status,
                 "ROOT",
                 &error.to_string(),
-                REPAIR_ROOT,
+                provenant_records::command_result::NextStep::condition(REPAIR_ROOT),
                 globals,
             )
         }
@@ -535,7 +537,9 @@ fn sync_registered_account(
                 "ACCOUNT_SYNC",
                 format!("account registered, but syncing managed content failed: {message}"),
                 None,
-                "resolve the failure, then run `provenant accounts sync`",
+                vec![provenant_records::command_result::NextStep::condition(
+                    "resolve the failure, then run `provenant accounts sync`",
+                )],
             ));
         }
     }
@@ -1213,10 +1217,12 @@ fn config_command(command: &str, action: ConfigAction, globals: &provenant_cli::
                     projection.code.clone(),
                     error.to_string(),
                     projection.detail.as_deref(),
-                    projection
-                        .next
-                        .as_deref()
-                        .unwrap_or("run `provenant accounts sync`"),
+                    vec![provenant_records::command_result::NextStep::condition(
+                        projection
+                            .next
+                            .as_deref()
+                            .unwrap_or("run `provenant accounts sync`"),
+                    )],
                 );
                 error.set_diagnostic(Some((&projection).into()));
                 result.error = Some(error);
@@ -1227,7 +1233,7 @@ fn config_command(command: &str, action: ConfigAction, globals: &provenant_cli::
                 status,
                 code,
                 &error.to_string(),
-                REPAIR_CONFIG,
+                provenant_records::command_result::NextStep::condition(REPAIR_CONFIG),
                 globals,
             )
         }
@@ -1353,7 +1359,9 @@ fn supervise(descriptors: &[u64], globals: &provenant_cli::Globals, process: &dy
                     Outcome::Error,
                     "GRAPH_ADVANCE",
                     &error.to_string(),
-                    "run `provenant tick` after the reported cause is resolved",
+                    provenant_records::command_result::NextStep::condition(
+                        "run `provenant tick` after the reported cause is resolved",
+                    ),
                     globals,
                 ),
             },
@@ -1364,7 +1372,9 @@ fn supervise(descriptors: &[u64], globals: &provenant_cli::Globals, process: &dy
                     status,
                     code,
                     &error.to_string(),
-                    "rerun the command; if it persists, report its `--json` refusal",
+                    provenant_records::command_result::NextStep::condition(
+                        "rerun the command; if it persists, report its `--json` refusal",
+                    ),
                     globals,
                 )
             }
@@ -1405,7 +1415,7 @@ fn run(inv: provenant_cli::Invocation, process: &dyn Process) -> u8 {
             Outcome::Refused,
             "QUOTA_UNAVAILABLE_IN_LANE",
             "mutating quota commands are unavailable inside a lane; run them from the chair's session",
-            repair,
+            provenant_records::command_result::NextStep::condition(repair),
             globals,
         );
     }
@@ -1439,7 +1449,7 @@ fn run(inv: provenant_cli::Invocation, process: &dyn Process) -> u8 {
                 status,
                 code,
                 &error.to_string(),
-                REPAIR_ROOT,
+                provenant_records::command_result::NextStep::condition(REPAIR_ROOT),
                 globals,
             );
         }
@@ -1464,7 +1474,7 @@ fn run(inv: provenant_cli::Invocation, process: &dyn Process) -> u8 {
             status,
             code,
             &error.to_string(),
-            REPAIR_ROOT,
+            provenant_records::command_result::NextStep::condition(REPAIR_ROOT),
             globals,
         );
     }
@@ -1474,11 +1484,15 @@ fn run(inv: provenant_cli::Invocation, process: &dyn Process) -> u8 {
             Outcome::Error,
             "INTERNAL",
             "the parsed command has no registry verb",
-            "report this internal dispatch error; rerun the command",
+            provenant_records::command_result::NextStep::condition(
+                "report this internal dispatch error; rerun the command",
+            ),
             globals,
         );
     };
-    let mut common = command.resolve_common(Duration::from_secs(verb_default_timeout(&inv.leaf)));
+    let mut common = command.resolve_common(Duration::from_secs(verb_default_timeout(
+        &inv.leaf, globals,
+    )));
     if inv.leaf == "run"
         && common
             .as_ref()
@@ -1489,7 +1503,9 @@ fn run(inv: provenant_cli::Invocation, process: &dyn Process) -> u8 {
             Outcome::Invalid,
             "INVALID_HOST_SELECTION",
             "run requires exactly one host",
-            "select one host with `--host NAME` or omit `--host`",
+            provenant_records::command_result::NextStep::condition(
+                "select one host with `--host NAME` or omit `--host`",
+            ),
             globals,
         );
     }
@@ -1612,13 +1628,13 @@ mod session_warning_tests {
 
 /// Declared per-verb budget defaults from docs/specs/agent-native.md#34-consistent-verbs-and-flags.
 /// `wait` resolves its own default from `domains.wait.timeout_seconds` in its handler.
-fn verb_default_timeout(leaf: &str) -> u64 {
+fn verb_default_timeout(leaf: &str, globals: &provenant_cli::Globals) -> u64 {
     match leaf {
         "status" | "output" | "result" | "events" | "wait" => 30,
         "gc" => 300,
-        "ci" | "ci failures" | "ci patch" => 120,
         "run" => 1_800,
         "upgrade" => 1_200,
+        _ if leaf == "ci" || leaf.starts_with("ci ") => ci::timeout_default(globals),
         _ => 30,
     }
 }
@@ -1662,7 +1678,11 @@ pub fn dispatch(
     // A command admitted under an admission class runs directly under that slot:
     // it needs no roots, telemetry or result envelope, and ends with the command's exit code.
     if let ParseOutcome::Invocation(inv) = &parsed
-        && let Command::Admit { class, command } = &inv.command
+        && let Command::Admit {
+            class,
+            lock_only,
+            command,
+        } = &inv.command
     {
         let mut env: Vec<_> = std::env::vars_os().collect();
         if !env
@@ -1698,7 +1718,7 @@ pub fn dispatch(
                 }
             }
         }
-        return u8::try_from(admit::run(class, command, &env)).unwrap_or(1);
+        return u8::try_from(admit::run(class, command, &env, *lock_only)).unwrap_or(1);
     }
     // No product installation, Git probe or provider access is needed to count.
     // Read-only catalogue and checkpoint observation must not record demand
@@ -1769,9 +1789,11 @@ pub fn dispatch(
             Outcome::Invalid,
             "INVALID",
             &error.to_string(),
-            error
-                .repair()
-                .unwrap_or("correct the reported argument and rerun the command"),
+            provenant_records::command_result::NextStep::condition(
+                error
+                    .repair()
+                    .unwrap_or("correct the reported argument and rerun the command"),
+            ),
             &globals,
         ),
         ParseOutcome::Help {
@@ -1817,7 +1839,9 @@ pub fn dispatch(
                 Outcome::Error,
                 "IDENTITY",
                 &error.to_string(),
-                "report this identity error; rerun `provenant --version`",
+                provenant_records::command_result::NextStep::condition(
+                    "report this identity error; rerun `provenant --version`",
+                ),
                 &globals,
             ),
         },

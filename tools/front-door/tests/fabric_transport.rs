@@ -1280,7 +1280,9 @@ fn peer_dispatch_recovers_receipt_when_the_submit_reply_is_lost() -> Result {
             "codex/gpt-6-luna",
         ];
         if wait {
-            launch_named_and_wait(rig, &args, name, "15s")
+            // The test includes multiple real peer SSH processes and a due
+            // replay. Leave headroom for loaded CI runners.
+            launch_named_and_wait(rig, &args, name, "60s")
         } else {
             let mut argv = vec!["run"];
             argv.extend_from_slice(&args);

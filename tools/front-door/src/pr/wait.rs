@@ -541,10 +541,30 @@ mod tests {
     }
     #[test]
     fn a_skipped_required_check_has_not_verified_the_head() {
+        // Nothing passed: a skipped check alone verifies nothing.
+        assert_eq!(
+            state(&[check("build", "skipping")], &[]),
+            CiCompletion::Unavailable
+        );
+    }
+
+    /// A required check that concluded skipped cannot later pass, so holding
+    /// a passing head pending on it hangs the wait forever (#4205). With
+    /// every required check concluded and at least one pass, the head is
+    /// green; with no pass at all it stays unavailable.
+    #[test]
+    fn a_concluded_skipped_required_check_does_not_hold_a_passing_head_pending() {
         let required = vec![need("build"), need("lint")];
         assert_eq!(
             state(
                 &[check("build", "pass"), check("lint", "skipping")],
+                &required
+            ),
+            CiCompletion::Green
+        );
+        assert_eq!(
+            state(
+                &[check("build", "skipping"), check("lint", "skipping")],
                 &required
             ),
             CiCompletion::Unavailable

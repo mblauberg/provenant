@@ -153,6 +153,21 @@ pub(super) fn record(
     Ok(id)
 }
 
+/// Whether any stop request for `graph_id` is still waiting for the graph to
+/// acknowledge it. Reads the bounded sidecar without the graph journal lock, so
+/// an in-flight launch can forward cancellation into its own token.
+pub(super) fn requested(
+    root: &StateRoot,
+    project: ProjectId,
+    graph_id: &str,
+) -> Result<bool, JournalError> {
+    let directory = graph_directory(root, project)?;
+    Ok(read(&directory, graph_id)?
+        .requests
+        .iter()
+        .any(|request| request.graph_id == graph_id))
+}
+
 pub(super) fn pending(
     root: &StateRoot,
     project: ProjectId,
@@ -264,7 +279,10 @@ mod tests {
         let project = ProjectId::from_bytes([1; 16]);
         let clock = SystemClock::new();
         let cancel = CancelToken::new();
-        let budget = WaitBudget::cli(clock.mono_now(), 5).unwrap();
+        // File-backed journal operations can exceed a 5 ms CLI budget under
+        // parallel test load. The test checks lock-independent intent
+        // durability, not timeout behaviour.
+        let budget = WaitBudget::cli(clock.mono_now(), 30_000).unwrap();
         let fixture: serde_json::Value =
             serde_json::from_str(include_str!("../fixtures/graph-checkpoint.json")).unwrap();
         let execution: GraphExecution =

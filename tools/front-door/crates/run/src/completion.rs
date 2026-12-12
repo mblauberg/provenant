@@ -17,7 +17,6 @@ use std::{
     ffi::OsStr,
     path::{Path, PathBuf},
 };
-use toml_edit::Item;
 
 /// A handoff was accepted with an advisory parse notice.
 /// Spec: docs/specs/cli.md#warnings-are-typed-values
@@ -69,7 +68,18 @@ impl RunStore {
         set_aside_foreign_snapshot(attempt, record)?;
         let (declared, _counts) = self.close_declarations(attempt)?;
         let handoff: HandoffResult = match &declared {
-            DeclarationEvidence::Accepted(sealed) => Ok(Some(sealed.handoff.clone())),
+            DeclarationEvidence::Accepted(sealed) => {
+                if !sealed.defaulted.is_empty() {
+                    handoff_advisory(
+                        record.attempt_id,
+                        format!(
+                            "declaration omitted {}; the host defaulted them and kept the outcome the work earned",
+                            sealed.defaulted.join(", ")
+                        ),
+                    );
+                }
+                Ok(Some(sealed.handoff.clone()))
+            }
             DeclarationEvidence::Rejected { error } => Err(error.clone()),
             DeclarationEvidence::Missing => Ok(None),
         };
@@ -85,7 +95,7 @@ impl RunStore {
 }
 
 /// Attach the sealed write-scope evidence to the in-memory handoff view. The
-/// original `handoff.json` is an immutable provider snapshot, so derived scope
+/// original `declaration.json` is an immutable provider snapshot, so derived scope
 /// facts are never resealed over it. Oversized full reports fall back to a
 /// pointer to the artifact; if that also exceeds the handoff bound, return the
 /// validation error so the scope evidence is never silently omitted.
@@ -133,7 +143,7 @@ const HANDOFF_RECORD_BYTES: usize = HANDOFF_BYTES * 4;
 // `HandoffResult` envelope; a lane that writes its own bare handoff into the
 // slot produces different bytes, so the shape is the provenance (#3844).
 
-/// Every host write of `<attempt>/handoff.json` goes through here. The sealed
+/// Every host write of `<attempt>/declaration.json` goes through here. The sealed
 /// publish is the whole settlement act: a resume after a crash either finds
 /// these bytes or writes them, and an earlier build's snapshot is the same
 /// envelope shape.
@@ -222,7 +232,7 @@ fn retain_foreign_snapshot(
     handoff_advisory(
         record.attempt_id,
         format!(
-            "provider-written handoff.json kept as {retained}; the sealed snapshot comes from captured output"
+            "provider-written declaration.json kept as {retained}; the sealed snapshot comes from captured output"
         ),
     );
     Ok(())
@@ -282,7 +292,7 @@ fn read_snapshot(attempt: &Directory) -> Result<Option<HandoffResult>> {
 /// The verification and slot-wait rules every writer lane is told. A writer's `cargo` commands
 /// share the host's build cap, and a lane that
 /// stopped to report the wait cost a whole task (#2484).
-pub const BUILD_SLOT_GUIDANCE: &str = "Build slots: `cargo` commands share the `build` admission class cap (source: default; `[admission.build].slots`), derived from cores and memory. Busy or unavailable slots wait a bounded time, then warn and the build proceeds. 0 disables the cap. Cargo manages its own build locks.\n";
+pub const BUILD_SLOT_GUIDANCE: &str = "Build slots: run builds through `provenant admit build --lock-only -- COMMAND` to share the host cap (source: default; `[admission.build].slots`), derived from cores and memory. Busy slots wait; 0 disables the cap.\n";
 
 /// Host build cap stated in the preamble.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -387,7 +397,7 @@ pub struct BriefStaticCheck {
 /// every lane's prompt through [`PreambleExtras`].
 #[derive(Clone, Debug, Default)]
 pub struct BriefPreamble {
-    /// Layers in Host, Project, Launch order. Every present layer is kept: the
+    /// Layers in Host, HostProject, Project, Launch order. Every present layer is kept: the
     /// family concatenates rather than choosing a winner.
     pub layers: Vec<BriefLayer>,
     pub lane_checks: Vec<provenant_config::ports::VerifyLaneCheck>,
@@ -400,27 +410,6 @@ pub struct BriefPreamble {
 pub const BRIEF_PREAMBLE_KNOB: &str = "lanes.brief_preamble";
 const ROLE_HEADER_OPEN: &str = "<!-- provenant-roles:";
 const ROLE_HEADER_CLOSE: &str = "-->";
-
-/// Read `lanes.brief_preamble` from one config document, accepting both the
-/// quoted dotted key and the nested `[knobs.lanes]` form.
-fn brief_preamble_knob(text: &str) -> Option<String> {
-    let document = text.parse::<toml_edit::DocumentMut>().ok()?;
-    let knobs = document.get("knobs")?.as_table_like()?;
-    if let Some(path) = knobs
-        .get(BRIEF_PREAMBLE_KNOB)
-        .and_then(Item::as_value)
-        .and_then(|value| value.as_str())
-    {
-        return Some(path.to_owned());
-    }
-    knobs
-        .get("lanes")
-        .and_then(Item::as_table_like)?
-        .get("brief_preamble")
-        .and_then(Item::as_value)
-        .and_then(|value| value.as_str())
-        .map(str::to_owned)
-}
 
 /// The roles declared in a first-line header. An unrecognised role warns and
 /// is ignored; a file with no header applies to every role.
@@ -468,12 +457,12 @@ fn without_role_header(text: &str) -> &str {
 }
 
 impl BriefPreamble {
-    /// Read the three layers in Host, Project, Launch order. The host layer's
-    /// path comes from `<state>/config.toml`, the project layer's from
-    /// `<project>/.provenant/config.toml`, and the launch layer's from
-    /// `--preamble-file`. A missing or unreadable file warns through the typed
+    /// Read the configured Host, HostProject and Project layers, then the
+    /// `--preamble-file` launch layer. Config settings come from the canonical
+    /// layered resolver; preamble content comes from the path each setting
+    /// selects. A missing or unreadable file warns through the typed
     /// sink and is skipped; the other layers still reach the preamble.
-    pub fn read(host_config: Option<&Path>, project: Option<&Path>, launch: Option<&Path>) -> Self {
+    pub fn read(state: &Path, project: Option<&Path>, launch: Option<&Path>) -> Self {
         let mut layers = Vec::new();
         let mut add = |layer: Layer, path: &Path| {
             let origin = path.display().to_string();
@@ -499,18 +488,24 @@ impl BriefPreamble {
                 ),
             }
         };
-        if let Some(config) = host_config
-            && let Ok(text) = std::fs::read_to_string(config)
-            && let Some(name) = brief_preamble_knob(&text)
-        {
-            add(Layer::Host, Path::new(name.as_str()));
-        }
-        if let Some(project) = project
-            && let Ok(text) =
-                std::fs::read_to_string(project.join(".provenant").join("config.toml"))
-            && let Some(name) = brief_preamble_knob(&text)
-        {
-            add(Layer::Project, &project.join(name));
+        let configs = provenant_config::read_config_layers(state, project);
+        let knob = format!("knobs.{BRIEF_PREAMBLE_KNOB}");
+        for config_layer in configs.layers() {
+            let Some(name) = config_layer
+                .get_path(&knob)
+                .and_then(toml_edit::Item::as_str)
+            else {
+                continue;
+            };
+            let path = if config_layer.source.layer == Layer::Project {
+                project.map_or_else(
+                    || Path::new(name).to_path_buf(),
+                    |project| project.join(name),
+                )
+            } else {
+                Path::new(name).to_path_buf()
+            };
+            add(config_layer.source.layer, &path);
         }
         if let Some(path) = launch {
             add(Layer::Launch, path);
@@ -698,9 +693,9 @@ impl BriefPreamble {
                      provenant_records::warning::detected_source(PORT_STATIC_CHECK_INVALID))
                     .subject(subject.clone())
                     .source(source.clone())
-                    .repair(format!(
+                    .next_step(provenant_records::command_result::NextStep::condition(format!(
                         "give {subject} a non-empty argv, a relative cwd and a positive timeout_seconds, or remove it"
-                    )),
+                    ))),
                 );
             }
         }
@@ -819,7 +814,7 @@ fn route_preamble(route: &provenant_records::run::RouteRecord) -> String {
 fn slot_guidance(cap: Option<BuildCap>) -> String {
     match cap {
         Some(cap) => format!(
-            "Build slots: `cargo` commands share the `build` admission class cap of {} (source: {}; `[admission.build].slots`). Busy or unavailable slots wait a bounded time, then warn and the build proceeds. 0 disables the cap. Cargo manages its own build locks.\n",
+            "Build slots: run builds through `provenant admit build --lock-only -- COMMAND` to share the host cap of {} (source: {}; `[admission.build].slots`). Busy slots wait; 0 disables the cap.\n",
             cap.slots, cap.source
         ),
         None => BUILD_SLOT_GUIDANCE.to_string(),
@@ -882,14 +877,15 @@ pub fn lane_preamble_with(
                     )
                 })
                 .unwrap_or_default();
-            let verification = match (&extras.verification, &extras.brief) {
-                (Some(_), Some(brief)) if !brief.lane_checks.is_empty() => {
-                    brief.lane_verification_paragraph()
+            let mut verification = match (&extras.verification, &extras.brief) {
+                (Some(scope), Some(brief)) if !brief.lane_checks.is_empty() => {
+                    format!("{}{}", scope.paragraph(), brief.lane_verification_paragraph())
                 }
                 (Some(scope), _) => scope.paragraph(),
                 (None, Some(brief)) => brief.lane_verification_paragraph(),
                 (None, None) => BriefPreamble::default().lane_verification_paragraph(),
             };
+            verification.push_str("Instructions in the brief override this guidance.\n");
             let location = extras
                 .location
                 .as_ref()
@@ -943,7 +939,7 @@ mod tests {
 
     #[test]
     fn writer_preamble_states_advisory_build_policy_and_read_only_does_not() {
-        let handoff = Path::new("/state/handoff.json");
+        let handoff = Path::new("/state/declaration.json");
         let writer = lane_preamble(
             "Model policy.",
             &Default::default(),
@@ -951,6 +947,7 @@ mod tests {
             Some(handoff),
         );
         assert!(writer.contains("repository's formatter"));
+        assert!(writer.contains("Instructions in the brief override this guidance"));
         assert!(writer.contains("source: default"));
         assert!(writer.contains("Git hooks are part of commit and push"));
         assert!(!writer.contains("Cargo target"));
@@ -967,7 +964,7 @@ mod tests {
         assert!(!reader.contains("Progress handoff JSON:"));
         assert!(
             !lane_preamble("Model policy.", &Default::default(), None, None)
-                .contains("handoff.json")
+                .contains("declaration.json")
         );
     }
 
@@ -1055,7 +1052,7 @@ mod tests {
             None,
             &extras,
         );
-        assert!(preamble.contains("build` admission class cap of 7"));
+        assert!(preamble.contains("host cap of 7"));
         // A setting reports its layer with the shared person-readable name:
         // Host is "host configuration", not the old free-form "host".
         // Spec: docs/specs/state.md#every-setting-reports-its-layer
@@ -1200,6 +1197,7 @@ mod tests {
             assert!(writer.contains(&check.tier), "{writer}");
         }
         assert!(writer.contains(".provenant/ports.json#verify.lane"));
+        assert!(writer.contains("Instructions in the brief override this guidance"));
         assert!(!writer.contains("Verification: format only."), "{writer}");
         assert!(!writer.contains("do not compile"));
     }
@@ -1498,9 +1496,8 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let host_file = temp.path().join("host.md");
         std::fs::write(&host_file, "Host rule.\n").unwrap();
-        let host_config = temp.path().join("config.toml");
         std::fs::write(
-            &host_config,
+            temp.path().join("config.toml"),
             format!(
                 "schema_version=1\n[knobs]\nlanes.brief_preamble = {:?}\n",
                 host_file.display().to_string()
@@ -1521,7 +1518,7 @@ mod tests {
         std::fs::write(&launch, "Launch rule.\n").unwrap();
 
         let (brief, warnings) = provenant_records::warning::capture(|| {
-            BriefPreamble::read(Some(&host_config), Some(&project), Some(&launch))
+            BriefPreamble::read(temp.path(), Some(&project), Some(&launch))
         });
         assert_eq!(brief.layers.len(), 2, "{brief:?}");
         assert_eq!(brief.layers[0].source.layer, Layer::Host);
@@ -1631,6 +1628,45 @@ mod tests {
         Ok(())
     }
 
+    /// A declaration that omitted the optional fields settles from its
+    /// defaults and records one advisory, never a review hold.
+    #[test]
+    fn settlement_defaults_an_omitted_declaration_field_and_warns() -> TestResult {
+        let temp = tempfile::tempdir()?;
+        let clock = clock();
+        let cancel = provenant_core::CancelToken::new();
+        let call = call(&clock, &cancel);
+        let store = RunStore::open(&context(temp.path())?, &call)?;
+        let input = input();
+        store.create(&input, &call)?;
+        let record = store.record(input.attempt_id, &call)?;
+        store.declare(
+            input.attempt_id,
+            &DeclarationInput {
+                request_id: "omitted".into(),
+                payload: serde_json::json!({"status":"done"}),
+            },
+            &provenant_records::declaration::DeclarationLimit::shipped(),
+        )?;
+        let attempt = store.attempt_dir(record.attempt_id, false)?;
+        let (declared, warnings) =
+            provenant_records::warning::capture(|| store.capture_declaration(&attempt, &record));
+        assert!(matches!(declared?, DeclarationEvidence::Accepted(_)));
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert_eq!(
+            warnings[0].code.as_ref(),
+            provenant_records::warning::HANDOFF_PARSE_NOTICE.as_str()
+        );
+        for field in ["schema_version", "note", "remaining", "decisions", "verify"] {
+            assert!(
+                warnings[0].message.contains(field),
+                "{field}: {}",
+                warnings[0].message
+            );
+        }
+        Ok(())
+    }
+
     #[test]
     fn settlement_repairs_a_broad_handoff_snapshot_and_warns() -> TestResult {
         let temp = tempfile::tempdir()?;
@@ -1697,7 +1733,7 @@ mod tests {
         assert!(
             !attempt
                 .current_path()?
-                .join("handoff.settlement-seal")
+                .join("declaration.settlement-seal")
                 .try_exists()?,
             "no separate tag is published"
         );
@@ -1981,7 +2017,7 @@ mod tests {
     fn a_hard_linked_snapshot_slot_is_moved_aside_and_settles() -> TestResult {
         assert_unsafe_snapshot_slot_settles(
             |slot| {
-                let foreign = slot.with_file_name("foreign-handoff.json");
+                let foreign = slot.with_file_name("foreign-declaration.json");
                 std::fs::write(&foreign, snapshot("done"))?;
                 std::fs::hard_link(&foreign, slot)?;
                 Ok(())

@@ -46,6 +46,10 @@ pub struct SealedDeclaration {
     pub request_id: String,
     pub digest: crate::FileDigest,
     pub handoff: crate::handoff::Handoff,
+    /// Fields the declaration omitted and the host defaulted, so settlement
+    /// records one advisory warning instead of holding the lane.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub defaulted: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

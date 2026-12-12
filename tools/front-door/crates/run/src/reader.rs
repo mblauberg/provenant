@@ -9,6 +9,14 @@ use provenant_records::{AttemptFact, AttemptFile, OutputRef, ReviewerFact, Revie
 use rusqlite::{OptionalExtension, params};
 use std::collections::VecDeque;
 
+#[path = "reader_artifacts.rs"]
+mod reader_artifacts;
+#[path = "reader_graph_references.rs"]
+mod reader_graph_references;
+#[path = "reader_inventory.rs"]
+mod reader_inventory;
+pub use reader_inventory::{LANE_PAGE_MAX, LanePage, LaneQuery, LaneStreamEntry};
+
 type AttemptIndexKey = (String, String, u32);
 type AttemptIndexRow = (Vec<u8>, i64, i64, bool, AttemptIndexKey);
 
@@ -334,27 +342,6 @@ fn inventory_page_sql(all: bool, newest_first: bool, has_cursor: bool) -> String
     }
 }
 const UNSEEN_TARGET: &str = " AND (?5 IS NULL OR terminal=0 OR EXISTS(SELECT 1 FROM events WHERE attempt=attempts.id AND sequence>?5))";
-#[derive(Clone, Debug)]
-pub struct LaneQuery {
-    /// Exact selections include terminal lanes. Without them the page holds
-    /// active lanes, or every retained lane when `all` is set.
-    pub targets: Vec<AttemptId>,
-    pub all: bool,
-    pub limit: u64,
-    /// Exclusive attempt-sequence cursor.
-    pub after: u64,
-    /// Return highest sequence first; `after` then acts as an exclusive upper bound.
-    pub newest_first: bool,
-    /// Without targets, restrict the page to runs this actor submitted.
-    pub owner: Option<ActorId>,
-    /// Drop terminal lanes whose last event is at or before this cursor.
-    pub unseen_after: Option<u64>,
-}
-#[derive(Debug)]
-pub struct LanePage {
-    pub lanes: Vec<AttemptRecord>,
-    pub next: Option<u64>,
-}
 /// How a record read treats the sealed process checkpoint. The mode is chosen
 /// explicitly by the caller: mutations and recovery need a durable read, views
 /// only need to report what is already published.
@@ -935,7 +922,16 @@ impl RunStore {
         if let Some(hook) = AFTER_ATTEMPT_ROW.with(|hook| hook.borrow_mut().take()) {
             hook();
         }
-        let mut record: AttemptRecord = crate::db::decode_attempt(&raw)?;
+        let record_context = || {
+            (
+                self.context.state_root.as_path().join("run.sqlite3"),
+                format!("attempts.record for {id}"),
+            )
+        };
+        let mut record: AttemptRecord = crate::db::decode_attempt(&raw).map_err(|error| {
+            let (path, record_type) = record_context();
+            error.with_record_context(path, record_type)
+        })?;
         let index_key =
             provenant_records::WorkKey::new(self.context.project_id, key.0, key.1, key.2)
                 .map_err(|_| RunError::Validation("attempt work key"))?;
@@ -970,7 +966,12 @@ impl RunStore {
             {
                 return Err(RunError::Conflict);
             }
-            record.settlement_receipts = Some(crate::db::decode_column(&raw)?);
+            record.settlement_receipts = Some(crate::db::decode_column(&raw).map_err(|error| {
+                error.with_record_context(
+                    self.context.state_root.as_path().join("run.sqlite3"),
+                    format!("settlement_receipts.record for {id}"),
+                )
+            })?);
         }
         // Outcome-only terminal decisions are immutable. Once the deferred
         // Git import finishes, the writer terminal artifact supplies the
@@ -980,25 +981,38 @@ impl RunStore {
         if record.settlement_receipts.as_ref().is_some_and(|receipts| {
             receipts.git_import == provenant_records::run::EffectDisposition::Done
         }) && let Ok(attempt) = self.attempt_dir(id, false)
-            && let Some(raw) = match read {
-                RecordRead::Durable => {
-                    crate::artifacts::read_sealed(&attempt, "writer-terminal.json", RECORD_LIMIT)?
-                }
-                RecordRead::Observed => crate::artifacts::read_sealed_observed(
-                    &attempt,
-                    "writer-terminal.json",
-                    RECORD_LIMIT,
-                )?,
-            }
+            && let Some(raw) = reader_artifacts::read(
+                &attempt,
+                "writer-terminal.json",
+                "WriterTerminal",
+                read == RecordRead::Durable,
+            )?
         {
-            let writer: crate::writer::WriterTerminal = crate::db::decode(&raw)?;
+            let writer: crate::writer::WriterTerminal =
+                reader_artifacts::decode(&attempt, "writer-terminal.json", "WriterTerminal", &raw)?;
             if record.head.is_some_and(|head| head != writer.head) {
                 // An early outcome may still name the launch head. Only its
                 // sealed deferred-import disposition permits the later head.
-                let raw =
-                    crate::artifacts::read_sealed(&attempt, "terminal-effects.json", RECORD_LIMIT)?
-                        .ok_or(RunError::Conflict)?;
-                let effects: crate::store::TerminalEffects = crate::db::decode(&raw)?;
+                let raw = reader_artifacts::read(
+                    &attempt,
+                    "terminal-effects.json",
+                    "TerminalEffects",
+                    true,
+                )?
+                .ok_or_else(|| match read {
+                    RecordRead::Durable => RunError::Conflict,
+                    RecordRead::Observed => reader_artifacts::conflict(
+                        &attempt,
+                        "terminal-effects.json",
+                        "TerminalEffects",
+                    ),
+                })?;
+                let effects: crate::store::TerminalEffects = reader_artifacts::decode(
+                    &attempt,
+                    "terminal-effects.json",
+                    "TerminalEffects",
+                    &raw,
+                )?;
                 if effects.scope != Self::scope(&record)
                     || !effects.effects.iter().any(|(effect, disposition)| {
                         *effect == SettlementEffect::GitImport
@@ -1012,7 +1026,14 @@ impl RunStore {
                             )
                     })
                 {
-                    return Err(RunError::Conflict);
+                    return Err(match read {
+                        RecordRead::Durable => RunError::Conflict,
+                        RecordRead::Observed => reader_artifacts::conflict(
+                            &attempt,
+                            "terminal-effects.json",
+                            "TerminalEffects",
+                        ),
+                    });
                 }
             }
             record.head = Some(writer.head);
@@ -1026,17 +1047,15 @@ impl RunStore {
                 ..
             }
         ) && let Ok(attempt) = self.attempt_dir(id, false)
-            && let Some(raw) = match read {
-                RecordRead::Durable => {
-                    crate::artifacts::read_sealed(&attempt, "delivery.json", RECORD_LIMIT)?
-                }
-                // A view never pays a durable flush per settled writer.
-                RecordRead::Observed => {
-                    crate::artifacts::read_sealed_observed(&attempt, "delivery.json", RECORD_LIMIT)?
-                }
-            }
+            && let Some(raw) = reader_artifacts::read(
+                &attempt,
+                "delivery.json",
+                "WriterDeliveryReceipt",
+                read == RecordRead::Durable,
+            )?
         {
-            let delivery: WriterDeliveryReceipt = crate::db::decode(&raw)?;
+            let delivery: WriterDeliveryReceipt =
+                reader_artifacts::decode(&attempt, "delivery.json", "WriterDeliveryReceipt", &raw)?;
             // Only an integrate receipt may name a head other than the sealed
             // writer head: integration publishes the lane to its destination and
             // the receipt can carry the integrated tip. That exception holds only
@@ -1069,13 +1088,19 @@ impl RunStore {
         }
 
         if let Ok(attempt) = self.attempt_dir(id, false)
-            && let Some(raw) = crate::artifacts::read_sealed_observed(
+            && let Some(raw) = reader_artifacts::read(
                 &attempt,
                 provenant_records::AttemptFile::BudgetOverrun.name(),
-                RECORD_LIMIT,
+                "BudgetOverrun",
+                false,
             )?
         {
-            let overrun = crate::db::decode::<provenant_records::limit::BudgetOverrun>(&raw)?;
+            let overrun = reader_artifacts::decode::<provenant_records::limit::BudgetOverrun>(
+                &attempt,
+                provenant_records::AttemptFile::BudgetOverrun.name(),
+                "BudgetOverrun",
+                &raw,
+            )?;
             record.budget_overrun = Some(overrun.clone());
             if let Some(limit) = record
                 .limits
@@ -1086,13 +1111,19 @@ impl RunStore {
             }
         }
         if let Ok(attempt) = self.attempt_dir(id, false)
-            && let Some(raw) = crate::artifacts::read_sealed_observed(
+            && let Some(raw) = reader_artifacts::read(
                 &attempt,
                 provenant_records::AttemptFile::BudgetWrapUpRefused.name(),
-                RECORD_LIMIT,
+                "BudgetWrapUpRefused",
+                false,
             )?
         {
-            let refusal = crate::db::decode::<provenant_records::limit::BudgetWrapUpRefused>(&raw)?;
+            let refusal = reader_artifacts::decode::<provenant_records::limit::BudgetWrapUpRefused>(
+                &attempt,
+                provenant_records::AttemptFile::BudgetWrapUpRefused.name(),
+                "BudgetWrapUpRefused",
+                &raw,
+            )?;
             record.budget_wrap_up_refused = Some(refusal.clone());
             if let Some(limit) = record
                 .limits
@@ -1110,8 +1141,7 @@ impl RunStore {
             crate::done_exit::WARNING_FILE,
         ] {
             if let Ok(attempt) = self.attempt_dir(id, false)
-                && let Some(raw) =
-                    crate::artifacts::read_sealed_observed(&attempt, name, RECORD_LIMIT)?
+                && let Some(raw) = reader_artifacts::read(&attempt, name, "attempt warning", false)?
             {
                 let warning: String = provenant_records::decode_stored_record(
                     raw.as_slice(),
@@ -1408,7 +1438,19 @@ impl RunStore {
         call: &Request<'_>,
         report: impl FnMut(usize, Option<(u64, &AttemptRecord)>, Option<u64>),
     ) -> Result<LanePage> {
-        self.lanes_streaming_inner(query, call, || None, report)
+        let mut report = report;
+        self.lanes_streaming_inner(
+            query,
+            call,
+            || None,
+            |total, entry, next| match entry {
+                None => report(total, None, next),
+                Some(LaneStreamEntry::Lane(cursor, lane)) => {
+                    report(total, Some((cursor, lane)), next);
+                }
+                Some(LaneStreamEntry::Unreadable(..)) => {}
+            },
+        )
     }
 
     /// Stream lanes while refreshing the caller's remaining lock budget
@@ -1418,7 +1460,7 @@ impl RunStore {
         query: &LaneQuery,
         call: &Request<'_>,
         mut remaining: impl FnMut() -> std::time::Duration,
-        report: impl FnMut(usize, Option<(u64, &AttemptRecord)>, Option<u64>),
+        report: impl FnMut(usize, Option<LaneStreamEntry<'_>>, Option<u64>),
     ) -> Result<LanePage> {
         self.lanes_streaming_inner(query, call, || Some(remaining()), report)
     }
@@ -1428,9 +1470,9 @@ impl RunStore {
         query: &LaneQuery,
         call: &Request<'_>,
         mut remaining: impl FnMut() -> Option<std::time::Duration>,
-        mut report: impl FnMut(usize, Option<(u64, &AttemptRecord)>, Option<u64>),
+        mut report: impl FnMut(usize, Option<LaneStreamEntry<'_>>, Option<u64>),
     ) -> Result<LanePage> {
-        if !(1..=100).contains(&query.limit) || query.targets.len() > 100 {
+        if !(1..=LANE_PAGE_MAX).contains(&query.limit) || query.targets.len() > 100 {
             return Err(RunError::Validation("lane page bounds"));
         }
         let set_budget = |remaining: &mut dyn FnMut() -> Option<std::time::Duration>,
@@ -1508,25 +1550,62 @@ impl RunStore {
             report(total, None, next);
         }
         let mut lanes = Vec::with_capacity(total);
+        let mut unreadable = None;
         for (sequence, id) in rows {
             let lock_budget = set_budget(&mut remaining, call, &self.db)?;
             let id = AttemptId::parse(&id).map_err(|_| RunError::Validation("attempt index ID"))?;
             let lane = if let Some(timeout) = lock_budget {
-                provenant_sqlite::with_busy_timeout(timeout, || self.record_observed(id, call))?
+                provenant_sqlite::with_busy_timeout(timeout, || self.record_observed(id, call))
             } else {
-                self.record_observed(id, call)?
+                self.record_observed(id, call)
             };
             let cursor =
                 u64::try_from(sequence).map_err(|_| RunError::Validation("attempt sequence"))?;
+            let lane = match lane {
+                Ok(lane) => lane,
+                Err(error)
+                    if matches!(&error, RunError::StoredRecordRead { .. })
+                        || matches!(
+                            ErrorKind::from(&error),
+                            ErrorKind::StateCorrupt | ErrorKind::UpgradeRequired
+                        ) =>
+                {
+                    let (graph, node, attempt, terminal): (String, String, u32, bool) = self.db.query_row(
+                        "SELECT graph,node,attempt,terminal FROM attempts WHERE id=?1 AND project=?2",
+                        params![id.to_string(), project],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                    )?;
+                    let key = provenant_records::WorkKey::new(
+                        self.context.project_id,
+                        graph,
+                        node,
+                        attempt,
+                    )
+                    .map_err(|_| RunError::Validation("attempt work key"))?;
+                    report(
+                        total,
+                        Some(LaneStreamEntry::Unreadable(
+                            cursor, id, key, terminal, &error,
+                        )),
+                        next,
+                    );
+                    unreadable.get_or_insert(error);
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
             let report_budget = set_budget(&mut remaining, call, &self.db)?;
             if let Some(timeout) = report_budget {
                 provenant_sqlite::with_busy_timeout(timeout, || {
-                    report(total, Some((cursor, &lane)), next)
+                    report(total, Some(LaneStreamEntry::Lane(cursor, &lane)), next)
                 });
             } else {
-                report(total, Some((cursor, &lane)), next);
+                report(total, Some(LaneStreamEntry::Lane(cursor, &lane)), next);
             }
             lanes.push(lane);
+        }
+        if let Some(error) = unreadable {
+            return Err(error);
         }
         Ok(LanePage { lanes, next })
     }

@@ -150,6 +150,21 @@ trigger; `provenant tick` takes the same path.
 - A paused or pending graph older than `gc.stale_graph_age` whose branch has
   merged or whose PR is closed warns with its age and evidence. `gc --apply`
   stops it through the path `provenant stop` uses.
+- A settled graph journal is collected after
+  `domains.fabric.graph.retention_days` (default 3). Before deleting its
+  checkpoint or derived files, GC checks the run store for active and
+  custody-pending attempts for that project and graph. A matching attempt
+  keeps the graph, including an unreadable checkpoint and files resumed from a
+  partial cleanup. If the run store cannot prove a graph's references, GC
+  stops without deleting that graph's files. Archive directories left under
+  `retired/` by older releases are collected at the same age only when their
+  graph references can be checked. Peer-hosted graphs retain an origin
+  reference on another host. The current peer protocol has no durable origin
+  release receipt, so GC keeps graphs with a peer-origin binding, including
+  unreadable checkpoints, orphan sidecars and archived files. The `peer-`
+  graph-name prefix used for peer graphs preserves that protection if
+  interrupted cleanup removed the binding sidecar. These graphs remain until
+  the protocol can prove origin release.
 - After a merge, background cleanup removes only that branch's worktree and
   attempt scratch. At lane launch and at settlement, free space on the state
   volume below `gc.free_floor` starts one bounded best-effort sweep; no daemon
@@ -221,13 +236,15 @@ trigger; `provenant tick` takes the same path.
 ### Scheduling
 
 On macOS the tick agent schedules collection; other installs schedule
-`provenant tick`. A failed or interrupted sweep retries after 15 minutes, then
+`provenant tick`. If another tick is running, the invocation reports `tick=busy`
+and exits immediately. A failed or interrupted sweep retries after 15 minutes, then
 1, 4 and 16 hours (capped at the daily cadence); tick shows `gc=retry_pending`
 with the failure's age and next retry. A sweep that stopped at its budget ends
 as `partial` and counts as progress. Read the tick logs when a sweep fails.
 
 Port command receipts and graph checkpoints have their own classes. A
-collected graph name stays reserved so its identity is never reused, and an
+collected graph name stays reserved so its identity is never reused. A graph
+past its retention age is collected even when its checkpoint is unreadable; an
 unreadable receipt is reported and kept. An undecodable attempt record is likewise preserved under
 `quarantine/`; once supervisor evidence proves its owner quiescent, reconcile reclaims the writer
 lease with a typed warning naming the source, and neither collection nor release deletes the

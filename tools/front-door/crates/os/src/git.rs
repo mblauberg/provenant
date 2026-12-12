@@ -212,8 +212,8 @@ pub fn repository_path_with_cancel(
         OsStr::new("--no-optional-locks"),
         OsStr::new("-c"),
         OsStr::new("core.fsmonitor=false"),
-        OsStr::new("-c"),
-        OsStr::new("core.hooksPath=/dev/null"),
+        // rev-parse is read-only and does not run hooks. Keep the lane's
+        // hook policy intact so its Git wrapper can admit discovery.
         OsStr::new("rev-parse"),
         OsStr::new("--path-format=absolute"),
         OsStr::new(flag),
@@ -379,6 +379,12 @@ mod tests {
                     .argv
                     .contains(&OsString::from("--path-format=absolute"))
             );
+            assert!(options.argv.contains(&OsString::from("rev-parse")));
+            assert!(!options.argv.iter().any(|arg| {
+                arg.to_string_lossy()
+                    .to_ascii_lowercase()
+                    .contains("core.hookspath")
+            }));
             assert!(options.stop_on_output_limit);
             Ok(ExecOutcome {
                 termination: Termination::Exit(0),

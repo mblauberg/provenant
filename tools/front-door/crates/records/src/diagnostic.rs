@@ -708,6 +708,24 @@ impl Diagnostic {
         self.error_class = Some(value);
         self
     }
+}
+
+impl std::fmt::Display for Diagnostic {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.detail {
+            Some(detail) => write!(f, "{}: {}", self.code, detail),
+            None => write!(f, "{}", self.code),
+        }
+    }
+}
+
+impl std::error::Error for Diagnostic {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        None
+    }
+}
+
+impl Diagnostic {
     pub fn fact(mut self, fact: DiagnosticFact) -> Self {
         self.fact = Some(fact);
         self

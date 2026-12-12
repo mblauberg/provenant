@@ -448,7 +448,9 @@ impl LocalRetirementScope {
                         format!("forge context unavailable ({cause}); no branch will be retired"),
                         provenant_records::warning::detected_source(FORGE_CONTEXT_UNRESOLVED),
                     )
-                    .repair(repair)
+                    .next_step(provenant_records::command_result::NextStep::condition(
+                        repair,
+                    ))
                     .once_per_change(),
                 );
                 return Ok(Self {
@@ -2754,7 +2756,8 @@ fn clean_after_preview(
             }
             directory = directory.open_verified_directory(component.as_os_str())?;
         }
-        if !preview_directory_removed(&directory, &absolute, &planned, 0, preview_walk)? {
+        if !preview_directory_removed(&directory, &absolute, &planned, 0, &PreviewWalk::new(false))?
+        {
             return Ok(false);
         }
     }
@@ -2880,9 +2883,23 @@ fn walk_output(
                     .ancestors()
                     .any(|ancestor| protected.ignored.contains(ancestor))
             {
-                let bytes = prune_output(directory, &name, policy, preview_walk, should_stop)?;
+                let bytes = prune_output(directory, &name, policy, should_stop)?;
                 Ok(Some(bytes))
             } else {
+                // Ignored output is not reviewable work: walking it must not
+                // exhaust the preview budget and turn a refusal that names it
+                // into an entry-limit error. Removal still bounds every
+                // directory and proves the tree disposable before deleting it.
+                let ignored = path
+                    .ancestors()
+                    .any(|ancestor| protected.ignored.contains(ancestor));
+                let unbounded;
+                let walk = if ignored {
+                    unbounded = PreviewWalk::new(false);
+                    &unbounded
+                } else {
+                    preview_walk
+                };
                 walk_output(
                     &child,
                     root,
@@ -2892,7 +2909,7 @@ fn walk_output(
                     protected,
                     report,
                     depth + 1,
-                    preview_walk,
+                    walk,
                     should_stop,
                 )?;
                 Ok(None)
@@ -3058,19 +3075,23 @@ fn prune_output(
     parent: &Directory,
     name: &OsStr,
     policy: &WorktreeGcPolicy<'_>,
-    preview_walk: &PreviewWalk,
     should_stop: &mut dyn FnMut() -> bool,
 ) -> Result<u64, FsError> {
     let directory = parent.open_verified_directory(name)?;
     let identity = directory.metadata()?;
     if policy.dry_run {
-        let newest = preview_walk.newest(&directory, 0, true)?;
+        // A declared output tree is already proven disposable. Measure it with
+        // the same limits removal uses rather than the outer preview budget:
+        // ignored output (target/, node_modules/) must not exhaust a scan of
+        // the worktree that declared it.
+        let walk = PreviewWalk::new(false);
+        let newest = walk.newest(&directory, 0, true)?;
         if newest >= policy.written_before_ns {
             return Err(FsError::RaceRefused {
                 name: "recent output".into(),
             });
         }
-        return allocated_tree(&directory, 0, preview_walk);
+        return allocated_tree(&directory, 0, &walk);
     }
     check_output_before(&directory, policy.written_before_ns, should_stop)?;
     if should_stop() {
@@ -3412,5 +3433,42 @@ mod lapsed_retention_tests {
             retained_uncommitted_dir(root, holder(4)),
             retained_uncommitted_dir(root, attempt)
         );
+    }
+
+    #[test]
+    fn declared_output_is_measured_past_the_preview_budget() {
+        // One directory of ignored output with more entries than an outer
+        // preview scan allows. Declared output must still be measurable, or a
+        // merged worktree full of node_modules can never be removed.
+        let temp = tempfile::tempdir().unwrap();
+        let root = Directory::open_anchor(temp.path()).unwrap();
+        root.mkdir(OsStr::new("node_modules"), 0o700).unwrap();
+        let output = root
+            .open_verified_directory(OsStr::new("node_modules"))
+            .unwrap();
+        let path = output.current_path().unwrap();
+        for index in 0..20_001 {
+            std::fs::write(path.join(format!("entry-{index}")), b"x").unwrap();
+        }
+        let policy = WorktreeGcPolicy {
+            upstream: None,
+            mode: CollectionMode::Outputs,
+            proof: None,
+            upstream_reference: None,
+            terminal: &|_| true,
+            no_live_lanes: &|_| true,
+            regenerable: &[],
+            keep: &[],
+            written_before_ns: i128::MAX,
+            dry_run: true,
+            include_foreign: false,
+            retirement_port: None,
+            retirement_feeds: None,
+            integration_patterns: &[],
+            excluded_paths: &[],
+        };
+        let bytes = prune_output(&root, OsStr::new("node_modules"), &policy, &mut || false)
+            .expect("declared output is measurable");
+        assert!(bytes > 0);
     }
 }

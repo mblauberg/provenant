@@ -112,7 +112,9 @@ fn warn_fetch(error: &Error) {
                 provenant_records::warning::FORGE_CONTEXT_UNRESOLVED,
             ),
         )
-        .repair(error.repair()),
+        .next_step(provenant_records::command_result::NextStep::condition(
+            error.repair(),
+        )),
         _ => Warning::new(
             provenant_records::warning::REMOTE_FETCH_FAILED,
             format!("{error}; using the current integration resolution"),
@@ -245,7 +247,12 @@ impl Error {
             Self::Worktree(WorktreeError::WorktreeExists { reason, .. }) => Some(reason.as_str()),
             _ => None,
         };
-        crate::command_error(code, &self.local_message(), cause, self.repair())
+        crate::command_error(
+            code,
+            &self.local_message(),
+            cause,
+            provenant_records::command_result::NextStep::condition(self.repair()),
+        )
     }
 }
 
@@ -375,7 +382,9 @@ pub fn run(command: Worktree, globals: &Globals, workers: &dyn WorkerObserver) -
                 Outcome::Error,
                 "ENCODE",
                 "cannot encode worktree result",
-                "rerun the worktree command with `--json`, or report the encoding failure if it persists",
+                provenant_records::command_result::NextStep::condition(
+                    "rerun the worktree command with `--json`, or report the encoding failure if it persists",
+                ),
                 globals,
             ),
         },
@@ -876,6 +885,54 @@ fn gc_known_reclaimed_bytes(data: &GcData) -> u64 {
     .fold(0_u64, u64::saturating_add)
 }
 
+/// Only the retention leaf this sweep needs; other graph settings belong to
+/// their own readers, so an unrelated key never refuses collection.
+#[derive(serde::Deserialize)]
+struct GraphRetention {
+    #[serde(default = "default_graph_retention_days")]
+    retention_days: u64,
+}
+
+fn default_graph_retention_days() -> u64 {
+    provenant_fabric_runtime::config::GraphConfig::default().retention_days
+}
+
+impl Default for GraphRetention {
+    fn default() -> Self {
+        Self {
+            retention_days: default_graph_retention_days(),
+        }
+    }
+}
+
+fn graph_retention_days(state: &Path) -> u64 {
+    let fallback = GraphRetention::default().retention_days;
+    match provenant_config::read_domain::<GraphRetention>(state, "fabric.graph") {
+        Ok(settings) if (1..=3650).contains(&settings.retention_days) => settings.retention_days,
+        Ok(settings) => {
+            warn(Warning::new(
+                provenant_records::warning::CONFIG_KEY_IGNORED,
+                format!(
+                    "domains.fabric.graph.retention_days: {} is outside 1..=3650; using {fallback} days",
+                    settings.retention_days
+                ),
+                detected_source(provenant_records::warning::CONFIG_KEY_IGNORED),
+            ));
+            fallback
+        }
+        Err(error) => {
+            warn(Warning::new(
+                provenant_records::warning::CONFIG_KEY_IGNORED,
+                format!(
+                    "domains.fabric.graph.retention_days: cannot read graph retention ({error}); using {fallback} days"
+                ),
+                detected_source(provenant_records::warning::CONFIG_KEY_IGNORED),
+            ));
+            fallback
+        }
+    }
+}
+
 fn gc_retention_bytes(data: &GcData) -> Vec<provenant_config::RetentionBytes> {
     provenant_config::RETENTION_CLASSES
         .iter()
@@ -1146,7 +1203,9 @@ fn gc_failure<'a>(data: &'a GcData, message: &str, detailed: bool) -> CommandRes
         "GC",
         format!("{message}\n{}{GC_REPAIR}", gc_data_summary(data)),
         None,
-        GC_REPAIR,
+        vec![provenant_records::command_result::NextStep::condition(
+            GC_REPAIR,
+        )],
     ));
     result
 }
@@ -1304,7 +1363,12 @@ fn gc_peer_failure(
     let message = message.into();
     let mut result = CommandResult::new("gc", status, serde_json::Value::Null);
     result.error = Some(provenant_records::CommandError::new(
-        "GC", message, None, GC_REPAIR,
+        "GC",
+        message,
+        None,
+        vec![provenant_records::command_result::NextStep::condition(
+            GC_REPAIR,
+        )],
     ));
     result
 }
@@ -1387,7 +1451,9 @@ pub fn run_gc(command: Gc, globals: &Globals, workers: &dyn WorkerObserver) -> u
                 Outcome::Refused,
                 "GC",
                 "targeted scratch collection requires --apply and excludes --dry-run",
-                "pass --apply and drop --dry-run",
+                provenant_records::command_result::NextStep::condition(
+                    "pass --apply and drop --dry-run",
+                ),
                 globals,
             );
         }
@@ -1420,9 +1486,14 @@ pub fn run_gc(command: Gc, globals: &Globals, workers: &dyn WorkerObserver) -> u
                 globals.json,
             ) {
                 Ok(result) => emit(&result, globals, "", command.dry_run),
-                Err(error) => {
-                    crate::fail_with_repair("gc", Outcome::Error, "GC", &error, GC_REPAIR, globals)
-                }
+                Err(error) => crate::fail_with_repair(
+                    "gc",
+                    Outcome::Error,
+                    "GC",
+                    &error,
+                    provenant_records::command_result::NextStep::condition(GC_REPAIR),
+                    globals,
+                ),
             }
         }
         Err(error) => crate::fail_with_repair(
@@ -1430,7 +1501,7 @@ pub fn run_gc(command: Gc, globals: &Globals, workers: &dyn WorkerObserver) -> u
             error.outcome(),
             "GC",
             &error.local_message(),
-            GC_REPAIR,
+            provenant_records::command_result::NextStep::condition(GC_REPAIR),
             globals,
         ),
     }
@@ -1463,7 +1534,7 @@ fn run_gc_hosts(
                         Outcome::Error,
                         "GC",
                         &error.to_string(),
-                        GC_REPAIR,
+                        provenant_records::command_result::NextStep::condition(GC_REPAIR),
                         globals,
                     );
                 }
@@ -1475,7 +1546,7 @@ fn run_gc_hosts(
                 Outcome::Error,
                 "GC",
                 &error.to_string(),
-                GC_REPAIR,
+                provenant_records::command_result::NextStep::condition(GC_REPAIR),
                 globals,
             );
         }
@@ -1492,7 +1563,7 @@ fn run_gc_hosts(
                 Outcome::Error,
                 "GC",
                 &error.to_string(),
-                GC_REPAIR,
+                provenant_records::command_result::NextStep::condition(GC_REPAIR),
                 globals,
             );
         }
@@ -1509,7 +1580,9 @@ fn run_gc_hosts(
                 Outcome::Invalid,
                 "HOST",
                 &error,
-                "check the configured peer host name",
+                provenant_records::command_result::NextStep::condition(
+                    "check the configured peer host name",
+                ),
                 globals,
             );
         }
@@ -1525,7 +1598,7 @@ fn run_gc_hosts(
                 Outcome::Invalid,
                 "TIMEOUT",
                 &error.to_string(),
-                "pass a shorter --timeout",
+                provenant_records::command_result::NextStep::condition("pass a shorter --timeout"),
                 globals,
             );
         }
@@ -1538,7 +1611,7 @@ fn run_gc_hosts(
                 Outcome::Error,
                 "PEER",
                 &error.to_string(),
-                GC_REPAIR,
+                provenant_records::command_result::NextStep::condition(GC_REPAIR),
                 globals,
             );
         }
@@ -5060,6 +5133,7 @@ impl provenant_config::RetentionCollector for GcAdapters<'_> {
         if self.stop_at_resume()? {
             return Ok(());
         }
+        let retention_days = graph_retention_days(self.roots.state.as_path());
         let projects = self.project_ids.to_vec();
         let resume_detail = self.resume_detail().map(str::to_owned);
         let resuming_collection = resume_detail.as_deref().is_some_and(|detail| {
@@ -5102,7 +5176,7 @@ impl provenant_config::RetentionCollector for GcAdapters<'_> {
             crate::checkpoint_retention::collect(
                 &self.roots.state,
                 projects.iter().copied(),
-                self.config.gc.graph_checkpoint_days,
+                retention_days,
                 self.command.dry_run,
                 &SystemClock,
                 &control,

@@ -290,7 +290,9 @@ fn every_cause_takes_its_default_its_override_and_the_chair_without_custody() {
             };
             assert_eq!(
                 cause.next_step(&none, facts),
-                fresh,
+                NextStep::SameRoute {
+                    continuation: rule.retry_continuation
+                },
                 "{cause} retry {retries}"
             );
         }
@@ -419,7 +421,13 @@ fn transport_and_store_rows_hold_the_chair_without_released_custody() {
             )
         };
         if retried {
-            assert_eq!(released(0), fresh, "{cause}");
+            assert_eq!(
+                released(0),
+                NextStep::SameRoute {
+                    continuation: Continuation::Resume
+                },
+                "{cause}"
+            );
             assert_eq!(released(rule.retries), NextStep::NewRoute, "{cause}");
         } else {
             assert_eq!(released(0), NextStep::Chair, "{cause}");
@@ -522,6 +530,7 @@ fn accepted(handoff: Handoff) -> crate::declaration::DeclarationEvidence {
             sequence: 1,
             request_id: "format2".into(),
             digest: CanonicalV1::file_digest(b"format2"),
+            defaulted: Vec::new(),
             handoff,
         },
     ))

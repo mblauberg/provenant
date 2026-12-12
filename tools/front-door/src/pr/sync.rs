@@ -145,7 +145,7 @@ pub(crate) fn run(numbers: Vec<u64>, no_lane: bool, globals: &Globals) -> u8 {
                 Outcome::Error,
                 "PR_SYNC",
                 &error.to_string(),
-                crate::REPAIR_ROOT,
+                provenant_records::command_result::NextStep::condition(crate::REPAIR_ROOT),
                 globals,
             );
         }
@@ -159,7 +159,7 @@ pub(crate) fn run(numbers: Vec<u64>, no_lane: bool, globals: &Globals) -> u8 {
                     Outcome::Error,
                     "PR_SYNC",
                     &error.to_string(),
-                    crate::REPAIR_ROOT,
+                    provenant_records::command_result::NextStep::condition(crate::REPAIR_ROOT),
                     globals,
                 );
             }
@@ -173,7 +173,9 @@ pub(crate) fn run(numbers: Vec<u64>, no_lane: bool, globals: &Globals) -> u8 {
                 Outcome::Error,
                 "PR_SYNC",
                 &error.to_string(),
-                "register this project's binding, then rerun `provenant pr sync`",
+                provenant_records::command_result::NextStep::condition(
+                    "register this project's binding, then rerun `provenant pr sync`",
+                ),
                 globals,
             );
         }
@@ -187,7 +189,9 @@ pub(crate) fn run(numbers: Vec<u64>, no_lane: bool, globals: &Globals) -> u8 {
                     Outcome::Error,
                     "PR_SYNC",
                     &error.to_string(),
-                    "wait for the repository state to settle, then rerun `provenant pr sync`",
+                    provenant_records::command_result::NextStep::condition(
+                        "wait for the repository state to settle, then rerun `provenant pr sync`",
+                    ),
                     globals,
                 );
             }
@@ -200,7 +204,7 @@ pub(crate) fn run(numbers: Vec<u64>, no_lane: bool, globals: &Globals) -> u8 {
                 Outcome::Error,
                 "PR_SYNC",
                 &error.to_string(),
-                crate::REPAIR_IO,
+                provenant_records::command_result::NextStep::condition(crate::REPAIR_IO),
                 globals,
             );
         }
@@ -249,7 +253,9 @@ pub(crate) fn run(numbers: Vec<u64>, no_lane: bool, globals: &Globals) -> u8 {
             "PR_SYNC",
             errors.join("; "),
             None,
-            "resolve the reported per-PR sync errors and rerun `provenant pr sync`",
+            vec![provenant_records::command_result::NextStep::condition(
+                "resolve the reported per-PR sync errors and rerun `provenant pr sync`",
+            )],
         ));
     }
     emit(&report, globals, &lines, true)

@@ -274,11 +274,6 @@ impl ActionsGrace {
             .map(|end| end.saturating_duration_since(Instant::now()))
     }
 
-    /// Whether a held reading's grace period has ended and it needs a fresh read.
-    fn is_due(&self) -> bool {
-        self.due_in().is_some_and(|left| left.is_zero())
-    }
-
     fn apply(&mut self, reading: Reading, label: &str, complete: bool) -> Reading {
         self.held_until = None;
         let Ok(mut line) = serde_json::from_value::<crate::pr::status::Line>(reading.data.clone())
@@ -879,80 +874,6 @@ fn read(
                 Err(error) => Reading::unavailable(&label, &error.to_string()),
             }
         }
-    }
-}
-
-/// Render a PR journal event as a reading, applying the same subject policy
-/// as a forge read. The label is derived from the PR number so event readings
-/// agree with direct readings in the wait's per-target rows.
-pub(crate) fn reading_pr_event(
-    subject: &mut Option<Box<PinnedSubject>>,
-    pinned_head_seen: &mut bool,
-    sample: &PrSample<'_>,
-    complete: bool,
-    detail: Value,
-) -> Reading {
-    let label = format!("#{}", sample.number);
-    let status = &detail["status"];
-    let malformed: Vec<_> = [
-        "draft",
-        "checks_passed",
-        "checks_total",
-        "checks_failed",
-        "checks_pending",
-        "failing_checks",
-        "pending_checks",
-        "merge",
-        "review",
-        "error",
-    ]
-    .into_iter()
-    .filter(|field| {
-        status.get(*field).is_some_and(|value| match *field {
-            "draft" => !value.is_boolean(),
-            "checks_passed" | "checks_total" | "checks_failed" | "checks_pending" => {
-                !value.is_null()
-                    && value
-                        .as_u64()
-                        .and_then(|n| usize::try_from(n).ok())
-                        .is_none()
-            }
-            "failing_checks" | "pending_checks" => !value
-                .as_array()
-                .is_some_and(|items| items.iter().all(Value::is_string)),
-            "error" => !value.is_null() && !value.is_string(),
-            _ => !value.is_string(),
-        })
-    })
-    .collect();
-    match serde_json::from_value::<crate::pr::status::Line>(status.clone()) {
-        Ok(mut line) => {
-            let mut head_check_seen = None;
-            let head_moved = apply_subject_sample(
-                subject,
-                pinned_head_seen,
-                &mut head_check_seen,
-                &mut line,
-                sample,
-            );
-            let mut reading = pr_reading(
-                &label,
-                subject,
-                &head_check_seen,
-                line,
-                complete,
-                head_moved,
-            );
-            if !malformed.is_empty() {
-                reading.line = format!(
-                    "{} warning: invalid display fields {}",
-                    reading.line,
-                    malformed.join(",")
-                );
-            }
-            reading
-        }
-        Err(error) => Reading::unavailable(&label, &format!("invalid PR journal status: {error}")),
     }
 }
 
@@ -1756,7 +1677,9 @@ fn emit_child_wait(
             Outcome::Error,
             "IO",
             &error.to_string(),
-            "check the reported output path and its permissions, then rerun `provenant wait`",
+            provenant_records::command_result::NextStep::condition(
+                "check the reported output path and its permissions, then rerun `provenant wait`",
+            ),
             globals,
         );
     }
@@ -1791,7 +1714,9 @@ fn preflight_error(
             Outcome::Cancelled,
             "CANCELLED",
             "wait cancelled; the work continues",
-            "run `provenant status` to see the work, then rerun `provenant wait` to resume observing",
+            provenant_records::command_result::NextStep::condition(
+                "run `provenant status` to see the work, then rerun `provenant wait` to resume observing",
+            ),
             globals,
         )
     } else if Instant::now() >= deadline {
@@ -1800,7 +1725,9 @@ fn preflight_error(
             Outcome::Timeout,
             "TIMEOUT",
             "wait timed out; the work continues",
-            "rerun `provenant wait` with a longer `--timeout`, or check `provenant status`; the work continues",
+            provenant_records::command_result::NextStep::condition(
+                "rerun `provenant wait` with a longer `--timeout`, or check `provenant status`; the work continues",
+            ),
             globals,
         )
     } else {
@@ -1823,7 +1750,9 @@ pub(crate) fn run(
                 Outcome::Error,
                 "ROOT",
                 &error.to_string(),
-                "run from a project checkout or pass `--project PATH`",
+                provenant_records::command_result::NextStep::condition(
+                    "run from a project checkout or pass `--project PATH`",
+                ),
                 globals,
             );
         }
@@ -1836,7 +1765,9 @@ pub(crate) fn run(
                 Outcome::Error,
                 "CONFIG",
                 &error.to_string(),
-                "run `provenant check config --json` and correct the reported wait setting",
+                provenant_records::command_result::NextStep::condition(
+                    "run `provenant check config --json` and correct the reported wait setting",
+                ),
                 globals,
             );
         }
@@ -2081,7 +2012,9 @@ pub(crate) fn run(
                         Outcome::Cancelled,
                         "CANCELLED",
                         "wait cancelled; the work continues",
-                        "run `provenant status` to see the children, then rerun `provenant wait`",
+                        provenant_records::command_result::NextStep::condition(
+                            "run `provenant status` to see the children, then rerun `provenant wait`",
+                        ),
                         globals,
                     ),
                     "timeout" => crate::fail(
@@ -2089,7 +2022,9 @@ pub(crate) fn run(
                         Outcome::Timeout,
                         "TIMEOUT",
                         "wait timed out; the work continues",
-                        "rerun `provenant wait` with a longer `--timeout` or check `provenant status`",
+                        provenant_records::command_result::NextStep::condition(
+                            "rerun `provenant wait` with a longer `--timeout` or check `provenant status`",
+                        ),
                         globals,
                     ),
                     _ => crate::fail(
@@ -2097,7 +2032,9 @@ pub(crate) fn run(
                         Outcome::Error,
                         "CHILD_WAIT",
                         &format!("cannot wait on this lane's children: {error}"),
-                        "check the lane relay and rerun `provenant wait`",
+                        provenant_records::command_result::NextStep::condition(
+                            "check the lane relay and rerun `provenant wait`",
+                        ),
                         globals,
                     ),
                 },
@@ -2127,6 +2064,7 @@ pub(crate) fn run(
     prs.sort_unstable();
     prs.dedup();
     let pr_read_timeout = Duration::from_secs(settings.pr_read_timeout_seconds);
+    let pr_poll = Duration::from_millis(settings.pr_interval_ms);
     let actions_grace = Duration::from_secs(settings.actions_grace_seconds);
     // One resolution per wait: the project row the wait resolves its
     // repository from beats the host section, and every sourced report cites
@@ -2149,7 +2087,9 @@ pub(crate) fn run(
             Outcome::Invalid,
             "TOO_MANY_TARGETS",
             &format!("wait takes at most {} targets", settings.max_targets),
-            "remove targets or raise `domains.wait.max_targets`, then rerun `provenant wait`",
+            provenant_records::command_result::NextStep::condition(
+                "remove targets or raise `domains.wait.max_targets`, then rerun `provenant wait`",
+            ),
             globals,
         );
     }
@@ -2579,55 +2519,30 @@ pub(crate) fn run(
             let sender = sender.clone();
             let edge = &edge;
             let stop = &stop;
-            let interval = Duration::from_secs(60);
             scope.spawn(move || {
-                // Own the source so the subject and `pinned_head_seen` survive across
-                // samples: they are the wait's one pinned decision.
+                // Own the source so the subject and `pinned_head_seen` survive
+                // across samples: they are the wait's one pinned decision.
+                // Every sample reads through the one CI observer transport
+                // the landing gate uses; its shared cache and rate-limit
+                // hold-off mean concurrent waiters share one forge read.
                 let mut source = (*source).clone();
-                let (number, repository, complete, policy_source) = match &source {
-                    Source::Pr {
-                        number,
-                        repository,
-                        complete,
-                        policy_source,
-                        ..
-                    } => (
-                        *number,
-                        repository.clone(),
-                        *complete,
-                        policy_source.clone(),
-                    ),
+                let complete = match &source {
+                    Source::Pr { complete, .. } => *complete,
                     _ => return,
                 };
                 let label = source.label();
                 let mut session = None;
-                // Each subscription owns its replay cursor. No target can
-                // consume another target's events from a shared cursor.
-                let setup =
-                    (|| -> Result<crate::pr::observer::journal::PrJournal, Box<dyn std::error::Error>> {
-                        // The observer module owns both transports: this journal
-                        // supplies a current PR observation when one exists, and
-                        // `read_pr` falls back to the forge through the observer.
-                        let journal = crate::pr::observer::journal::PrJournal::open(
-                            edge.roots.state.as_path(),
-                            edge.cwd,
-                        )?;
-                        if let Ok(repository) = &repository {
-                            journal.register(repository, number, None)?;
-                        }
-                        Ok(journal)
-                    })();
-                let mut event_reader = match setup {
-                    Ok(journal) => Some(journal),
-                    Err(error) => {
-                        provenant_records::warning::warn(provenant_records::warning::Warning::new(
-                            provenant_records::warning::PR_JOURNAL_UNAVAILABLE,
-                            format!("PR journal unavailable; reconciling after gaps: {error}"),
-                         provenant_records::warning::detected_source(provenant_records::warning::PR_JOURNAL_UNAVAILABLE)));
-                        None
+                let mut grace = ActionsGrace::new(actions_grace);
+                let mut stalled_line: Option<String> = None;
+                let mut announce_stall = |reading: &Reading| {
+                    if reading.data.is_null()
+                        && reading.settle == Settle::Pending
+                        && stalled_line.as_deref() != Some(reading.line.as_str())
+                    {
+                        stalled_line = Some(reading.line.clone());
+                        warn(warning::PR_OBSERVATION_UNAVAILABLE, reading.line.clone());
                     }
                 };
-                let mut grace = ActionsGrace::new(actions_grace);
                 let initial = grace.apply(
                     read_pr(
                         &mut source,
@@ -2640,6 +2555,7 @@ pub(crate) fn run(
                     &label,
                     complete,
                 );
+                announce_stall(&initial);
                 let done = initial.done();
                 if sender
                     .send(Update {
@@ -2651,125 +2567,31 @@ pub(crate) fn run(
                 {
                     return;
                 }
-                let mut last_reconcile = Instant::now();
                 loop {
                     if stop.cancel.is_cancelled()
                         || deadline.saturating_duration_since(Instant::now()).is_zero()
                     {
                         break;
                     }
-                    let reading = match (event_reader.as_mut(), repository.as_ref()) {
-                        (Some(journal), Ok(repository_ref)) => {
-                            match journal.next(
-                                repository_ref,
-                                number,
-                                Duration::from_secs(60)
-                                    .saturating_sub(last_reconcile.elapsed())
-                                    .min(deadline.saturating_duration_since(Instant::now()))
-                                    .min(grace.due_in().unwrap_or(Duration::MAX)),
-                                &stop.cancel,
-                            ) {
-                            Ok(Some(detail)) => {
-                                last_reconcile = Instant::now();
-                                if detail["status"].is_object() {
-                                    let event = match &mut source {
-                                        Source::Pr { subject, pinned_head_seen, .. } => reading_pr_event(
-                                            subject,
-                                            pinned_head_seen,
-                                            &PrSample {
-                                                number,
-                                                repository: &repository,
-                                                policy: pr_head_policy,
-                                                policy_source: &policy_source,
-                                                now: wall_now(),
-                                            },
-                                            complete,
-                                            detail,
-                                        ),
-                                        _ => unreachable!("checked above"),
-                                    };
-                                    if complete || event.settle == Settle::Succeeded {
-                                        // Journal records are bounded and omit Actions runs.
-                                        // Reconcile through the observer before settling.
-                                        read_pr(
-                                            &mut source,
-                                            edge,
-                                            &mut session,
-                                            deadline,
-                                            pr_read_timeout,
-                                            &stop.cancel,
-                                        )
-                                    } else {
-                                        event
-                                    }
-                                } else {
-                                    // Webhook records carry identifiers only;
-                                    // fetch the authoritative PR status now.
-                                    read_pr(
-                                        &mut source,
-                                        edge,
-                                        &mut session,
-                                        deadline,
-                                        pr_read_timeout,
-                                        &stop.cancel,
-                                    )
-                                }
-                            }
-                            Ok(None)
-                                if last_reconcile.elapsed() >= Duration::from_secs(60)
-                                    || grace.is_due() =>
-                            {
-                                last_reconcile = Instant::now();
-                                // A held reading whose grace period ended needs a
-                                // fresh read even when the journal is current:
-                                // nothing else would settle it.
-                                if !grace.is_due()
-                                    && journal
-                                        .source_current(repository_ref, number, None)
-                                        .unwrap_or(false)
-                                {
-                                    continue;
-                                }
-                                read_pr(
-                                    &mut source,
-                                    edge,
-                                    &mut session,
-                                    deadline,
-                                    pr_read_timeout,
-                                    &stop.cancel,
-                                )
-                            }
-                            Ok(None) => continue,
-                            Err(error) => {
-                                event_reader = None;
-                                Reading::unavailable(
-                                    &label,
-                                    &format!("PR event journal failed: {error}"),
-                                )
-                            }
-                            }
-                        }
-                        _ => {
-                            if !stop.pause(
-                                interval
-                                    .saturating_sub(last_reconcile.elapsed())
-                                    .min(deadline.saturating_duration_since(Instant::now()))
-                                    .min(grace.due_in().unwrap_or(Duration::MAX)),
-                            ) {
-                                break;
-                            }
-                            last_reconcile = Instant::now();
-                            read_pr(
-                                &mut source,
-                                edge,
-                                &mut session,
-                                deadline,
-                                pr_read_timeout,
-                                &stop.cancel,
-                            )
-                        }
-                    };
-                    let reading = grace.apply(reading, &label, complete);
+                    let pause = pr_poll
+                        .min(deadline.saturating_duration_since(Instant::now()))
+                        .min(grace.due_in().unwrap_or(Duration::MAX));
+                    if !stop.pause(pause) {
+                        break;
+                    }
+                    let reading = grace.apply(
+                        read_pr(
+                            &mut source,
+                            edge,
+                            &mut session,
+                            deadline,
+                            pr_read_timeout,
+                            &stop.cancel,
+                        ),
+                        &label,
+                        complete,
+                    );
+                    announce_stall(&reading);
                     let finished = reading.done();
                     if sender
                         .send(Update {
@@ -2805,7 +2627,9 @@ pub(crate) fn run(
                 Outcome::Error,
                 "IO",
                 &error.to_string(),
-                "check system thread resources, then rerun `provenant wait`; the work continues",
+                provenant_records::command_result::NextStep::condition(
+                    "check system thread resources, then rerun `provenant wait`; the work continues",
+                ),
                 globals,
             );
         }
@@ -2827,7 +2651,9 @@ pub(crate) fn run(
             Outcome::Error,
             "IO",
             &error.to_string(),
-            "check the reported output path and its permissions, then rerun `provenant wait`",
+            provenant_records::command_result::NextStep::condition(
+                "check the reported output path and its permissions, then rerun `provenant wait`",
+            ),
             globals,
         );
     }

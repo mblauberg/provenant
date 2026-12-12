@@ -70,9 +70,12 @@ take snapshots in and return decisions out; `src/` performs the effects.
   private SQLite opened through `sqlite`; files are versioned records written
   by atomic publish; digests come from `records::canonical`. A mutation and its
   event commit together.
-- **Events.** The Fabric event journal is the source for waits and
+- **Events.** The Fabric event journal is the source for graph waits and
   subscribers (`provenant events --follow --consumer`); the `os::changes`
   generation signal is a cheap hint that something changed, never data.
+  Pull-request waits poll the one CI observer directly
+  ([CI observations](specs/cli.md#ci-observations)) instead of reading check
+  state back from the journal.
 - **Lane to host.** Lanes open stores read-only and reach the host only
   through their attempt-bound relay. A lane's result is its handoff record.
 - **Host to host.** The fixed SSH peer protocol in `fabric-runtime::hosts`;

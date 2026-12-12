@@ -953,7 +953,9 @@ pub(crate) mod peer_tests {
         host: provenant_core::HostId,
         project: provenant_fabric_runtime::identity::CrossHostProjectKey,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        use provenant_fabric_runtime::hosts::{PeerHealth, PeerReadiness, PeerResponse, PeerResult};
+        use provenant_fabric_runtime::hosts::{
+            PeerHealth, PeerReadiness, PeerResponse, PeerResult,
+        };
         let reply = PeerResponse {
             extra: Default::default(),
             version: 1,
@@ -1056,6 +1058,14 @@ pub(crate) mod peer_tests {
 
     mod tick_tests {
         include!("tick_tests.rs");
+    }
+
+    mod tick_profile_tests {
+        include!("tick_scale_tests.rs");
+    }
+
+    mod quota_tick_profile_tests {
+        include!("quota_tick_profile_tests.rs");
     }
 
     mod peer_graph_tests {

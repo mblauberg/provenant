@@ -70,6 +70,11 @@ later bind of the same location.
   stack detection supplies a write-mode default and the carry receipt names
   whether the command came from `detected` or from a configured layer. The
   literal string `"none"` turns format carry off and says so in the warning.
+- `generated.entries` declares generated artefact commands, their working
+  directories, output globs and whether the outputs are tracked. It is an
+  ordinary layered port, so the same declaration is known to the config reader
+  and can be overridden by a higher layer. The repository's
+  `scripts/check-generated` reads the registry entries from `config/ports.json`.
 
 This repository keeps its ports at `config/ports.json` and links the optional
 `.provenant/ports.json` to it, so direct CI reads it without Provenant. Put
@@ -172,13 +177,26 @@ step. A worktree it did not prepare gets the install when it has a pnpm lockfile
 
 ## Lane verification
 
-Writer lanes run the commands and scopes declared in the project's `verify.lane`
-port. A valid declaration is authoritative over the resolved legacy
-`lanes.verification` format-only scope; its tiers, commands, scopes and source
-also appear in the launch receipt. With no valid declaration writers run the
-repository formatter and declared pre-commit hooks. Git hooks are part of
-commit and push. Build admission and shared caches remain subject to host
-policy.
+Writer lanes run the checks and generators their change needs. The advisory
+`[knobs] lanes.builds` policy is `targeted` by default; `allowed` permits wider
+builds and `off` leaves builds and tests to the chair and CI. The project's
+`verify.lane` port supplies commands, scopes and their source in the preamble
+and launch receipt. Git hooks remain part of commit and push.
+
+Projects can export cache variables to every lane by setting literal values in
+`domains.lanes.projects.<project>.cache_env`:
+
+```toml
+[domains.lanes.projects."<project-id>".cache_env]
+CARGO_TARGET_DIR = "/shared/build/target"
+build_cache = "/shared/build"
+```
+
+Each value is an absolute path to an existing cache directory. Provenant gives
+that directory a scoped read, write and execute grant, so a read-only lane can
+reuse the cache and run binaries built there without gaining write access to
+the project tree. Keep cache directories dedicated to generated build and
+package data; existing credential and protected-path checks still apply.
 
 ## Lane history
 
@@ -343,7 +361,10 @@ trim_action = "cargo clean --package test-artifacts"
   auto`, waiters queue until a slot frees or the job is cancelled. No saturated
   class refuses a command.
 
-`provenant admit <CLASS> -- <COMMAND> [ARGS...]` takes a slot by hand for a
-host job such as the chair's warm check; lanes never call it. A nested call
-inside an admitted command passes through on the inherited lease.
+`provenant admit <CLASS> -- <COMMAND> [ARGS...]` takes a slot for a host job.
+Lanes use `provenant admit build --lock-only -- <COMMAND> [ARGS...]` to run a
+build in their own worktree under the same host cap. The lock-only path waits
+while all slots are busy; if admission is unavailable it warns and runs the
+command. A nested call inside an admitted command passes through on the
+inherited lease.
 `provenant status` shows holders, waiters, wait times and classes.

@@ -128,7 +128,7 @@ fn prepare_refusal_is_terminal_without_custody() -> TestResult {
     // The brief now directs the lane to the declaration journal instead of a
     // progress handoff file; prose and fenced blocks are never parsed.
     assert!(prompt.contains(
-        "Provider history is kept. The harness writes the attempt's own records, including the sealed handoff.json in the attempt directory, and the lane never writes them. Declare your result with `provenant declare --stdin`"
+        "Provider history is kept. The harness writes the attempt's own records, including the sealed declaration.json in the attempt directory, and the lane never writes them. Declare your result with `provenant declare --stdin`"
     ));
     assert!(prompt.contains(
         "The last accepted declaration settles the lane; prose and fenced blocks are not read."

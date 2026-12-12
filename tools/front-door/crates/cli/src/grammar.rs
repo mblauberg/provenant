@@ -413,6 +413,10 @@ pub enum Command {
     Admit {
         /// Admission class name (e.g. `build`)
         class: String,
+        /// Acquire only the shared host lock, wait until it is free, and run
+        /// the command in place without build interception
+        #[arg(long)]
+        lock_only: bool,
         /// The command to execute under the admission slot
         #[arg(last = true, required = true, allow_hyphen_values = true)]
         command: Vec<OsString>,
@@ -1550,7 +1554,9 @@ pub(crate) fn duration_seconds(value: &str) -> Result<u64, &'static str> {
                     provenant_records::warning::WAIT_BUDGET_CLAMPED,
                 ),
             )
-            .repair("Request a smaller wait budget."),
+            .next_step(provenant_records::command_result::NextStep::condition(
+                "Request a smaller wait budget.",
+            )),
         );
     }
     Ok(seconds.min(maximum))

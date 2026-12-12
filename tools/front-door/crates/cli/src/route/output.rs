@@ -391,7 +391,14 @@ pub fn run(
                     };
                     next.to_owned()
                 });
-            let mut command_error = CommandError::new(code, error.to_string(), None, repair);
+            let mut command_error = CommandError::new(
+                code,
+                error.to_string(),
+                None,
+                vec![provenant_records::command_result::NextStep::condition(
+                    repair,
+                )],
+            );
             command_error.set_diagnostic(diagnostic);
             result.error = Some(command_error);
             result
@@ -593,9 +600,8 @@ pub fn run(
                     ),
                     rows,
                 )),
-                Some(provenant_records::command_result::NextStep::from_command(
-                    "provenant route resolve MODEL",
-                    "inspect a resolved model route",
+                Some(provenant_records::command_result::NextStep::condition(
+                    "inspect a model with `provenant route resolve MODEL`, replacing MODEL",
                 )),
             )
         }
@@ -659,10 +665,16 @@ pub fn run(
                         .chain(report.notes.iter().map(|note| format!("note: {note}")))
                         .collect(),
                 )),
-                Some(provenant_records::command_result::NextStep::from_command(
-                    next,
-                    "manage the scheduling overrides",
-                )),
+                Some(if next.contains("ADAPTER/ID") || next.contains("ACCOUNT") {
+                    provenant_records::command_result::NextStep::condition(format!(
+                        "manage scheduling overrides with `{next}`, replacing the placeholders"
+                    ))
+                } else {
+                    provenant_records::command_result::NextStep::from_command(
+                        next,
+                        "manage the scheduling overrides",
+                    )
+                }),
             )
         }
         _ => (None, None),

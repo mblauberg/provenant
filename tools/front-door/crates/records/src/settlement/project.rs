@@ -23,6 +23,12 @@ pub fn graph_outcome(record: &AttemptRecord) -> Option<GraphAttemptOutcome> {
     let cause = *cause;
     let launched = record.provider_launched.unwrap_or(true);
 
+    // A diagnostic preparation failure must not turn a cancelled attempt into
+    // a route fallback. Keep the detail on the record for the caller.
+    if outcome == Outcome::Cancelled {
+        return Some(GraphAttemptOutcome::OtherFailure);
+    }
+
     // A refusal happened before custody, so it describes route policy, not the
     // cause (for example an unregistered account).
     if !launched

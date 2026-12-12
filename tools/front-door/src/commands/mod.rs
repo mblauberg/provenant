@@ -160,7 +160,9 @@ pub(crate) fn mismatched() -> Result<Outcome, CommandError> {
         "INTERNAL",
         "the command registry dispatched a command to the wrong domain",
         None,
-        "report this internal dispatch error; rerun the command",
+        vec![provenant_records::command_result::NextStep::condition(
+            "report this internal dispatch error; rerun the command",
+        )],
     ))
 }
 
@@ -171,6 +173,8 @@ pub(crate) fn not_implemented(path: &str) -> Result<Outcome, CommandError> {
         "CONTRACT_NOT_IMPLEMENTED",
         format!("`{path}` is declared but its execution path has not landed"),
         None,
-        "continue after the command implementation is available",
+        vec![provenant_records::command_result::NextStep::condition(
+            "continue after the command implementation is available",
+        )],
     ))
 }

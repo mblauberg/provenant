@@ -197,11 +197,13 @@ pub(crate) fn run(
                     code
                 },
                 &error.to_string(),
-                landing_repair(if unavailable {
-                    "LAND_PORT_UNAVAILABLE"
-                } else {
-                    code
-                }),
+                provenant_records::command_result::NextStep::condition(landing_repair(
+                    if unavailable {
+                        "LAND_PORT_UNAVAILABLE"
+                    } else {
+                        code
+                    },
+                )),
                 globals,
             )
         }
@@ -332,7 +334,14 @@ fn batch_response(
     }
     let mut response = CommandResult::new("land", status, value);
     if let Some(error) = failure {
-        response.error = Some(CommandError::new(code, error.to_string(), cause, &repair));
+        response.error = Some(CommandError::new(
+            code,
+            error.to_string(),
+            cause,
+            vec![provenant_records::command_result::NextStep::condition(
+                &repair,
+            )],
+        ));
     }
     response
 }

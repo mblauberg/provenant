@@ -67,6 +67,7 @@ pub struct AdmittedCandidate {
     pub(super) source: GraphDocument,
     pub(super) checkpoint: Option<GraphCheckpoint>,
     pub(super) review_policy: ReviewPolicy,
+    pub(super) requested_review_policy: ReviewPolicy,
     pub(super) extensions: Vec<String>,
     pub(super) expanded: GraphDocument,
     pub(super) plan: PlannedGraph,
@@ -320,6 +321,7 @@ fn admit(
         source: document.clone(),
         checkpoint: checkpoint.cloned(),
         review_policy,
+        requested_review_policy: requested_review_policy.clone(),
         extensions: extensions.to_vec(),
         expanded,
         plan,
@@ -340,7 +342,7 @@ fn scope_allows_review_setting(layer: provenant_records::Layer, field: &str) -> 
     match layer {
         Layer::Template => true,
         Layer::Route => matches!(field, "adjudicator_route" | "lens_retry"),
-        Layer::Launch => field != "lens_retry",
+        Layer::Launch => true,
         _ => false,
     }
 }

@@ -43,13 +43,12 @@ data.
 
 ## Lane verification
 
-Writer lanes run the commands and scopes declared in the project's `verify.lane`
-port. A valid declaration is authoritative over the resolved legacy
-`lanes.verification` format-only scope; its tiers, commands, scopes and source
-also appear in the launch receipt. With no valid declaration writers run the
-repository formatter and declared pre-commit hooks. Git hooks are part of
-commit and push. Build admission and shared caches remain subject to host
-policy.
+Writer lanes run the checks and generators their change needs. The advisory
+`[knobs] lanes.builds` policy is `targeted` by default; `allowed` permits wider
+builds and `off` leaves builds and tests to the chair and CI. The project's
+`verify.lane` port supplies commands, scopes and their source in the preamble
+and launch receipt. Instructions in the brief override this generated guidance.
+Git hooks remain part of commit and push.
 
 ## Publication order
 
@@ -98,6 +97,8 @@ and a nonzero `slot_changes` count is reported on stderr. Stream output maps slo
 the worktree; no `--message-format` flag is injected. A slot job's `TMPDIR` is the short
 alias to the slot's real `tmp` in the host cache, so a socket path under it fits `sun_path`;
 only that env string uses the alias, and it is unlinked when a full reset frees `tmp`.
+Unix socket path checks use the `sun_path` field offset in `sockaddr_un` to
+derive capacity on each platform, reserving one byte for the terminating NUL.
 
 The slot's Cargo target uses `build.target` (default `toolchain,worktree`).
 `toolchain` is derived from the compiler selected by Cargo, including an
@@ -144,8 +145,7 @@ and never fails the tick.
 
 A writer preamble renders the project's `verify.lane` entries with their tier,
 argv, scope and source. Invalid entries warn and are omitted; without a usable
-entry the resolved `lanes.verification` scope or formatter and declared
-pre-commit hooks remain in force. The launch receipt records the same effective
+entry the resolved `lanes.builds` guidance remains in force. The launch receipt records the same effective
 valid entries and source as the writer preamble.
 
 Admission attribution has host scope and serves the chair's host-owned warm
@@ -212,7 +212,10 @@ index Provenant left, advanced under a per-worktree lock (never the admission ga
 each publication and on every settlement or resume until it matches the tip. The advance is
 advisory and never fails settlement. If Git refuses it, or the index or record changed or
 cannot be read, both are left unchanged and status reports `index_out_of_sync` with the reason,
-the paths and one command that resets them together.
+the paths and one command that resets them together. A commit made through a private index
+converges the checkout's own index to the new commit when that index still holds exactly the
+commit's parent tree, so a later host-side commit cannot revert the lane's work; an index with
+the host's own staged changes is left alone.
 
 Import retention refs belong to each attempt, even for an identical commit. Settlement clears
 an attempt's import pins on every terminal outcome, and GC removes the pins of any settled or
@@ -230,7 +233,7 @@ withholds host token variables, `injected` passes only the selected token, `ambi
 preserves the host environment and pins `GH_CONFIG_DIR` to the host's gh directory (as gh
 resolves it) in the lane environment and `gh` shim, because an adapter may re-point the
 lane's `XDG_CONFIG_HOME`. The receipt's `detail` names the directory and the setting that
-chose it. A lane's pull requests follow `lanes.pr` (default `allowed`; the deliver template sets `never`): the provider's `gh` tool refuses PR writes
+chose it. A lane's pull requests follow `lanes.pr` (default `allowed`; the deliver template declares `pr_policy = "never"` for its writers): the provider's `gh` tool refuses PR writes
 and mutating forge calls under `never`, forces drafts under `draft`, and only
 forwards unchanged under `allowed`. The value and its source appear in the
 preamble and launch receipt. `provenant pr open` needs a settled attempt and is

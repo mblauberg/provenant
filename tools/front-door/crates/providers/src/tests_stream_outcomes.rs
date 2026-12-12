@@ -728,6 +728,56 @@ fn codex_oversized_command_output_is_skipped_but_other_oversize_fails_closed()
 }
 
 #[test]
+fn codex_mcp_tool_item_is_skipped_with_a_capture_warning() -> Result<(), ProviderError> {
+    // Shape of #4142: an item.completed mcp_tool_call whose result nests a
+    // whole JSON payload as text, so the frame passes the line limit.
+    let filler = "x".repeat(1_100_000);
+    let item = format!(
+        "{{\"type\":\"item.completed\",\"item\":{{\"id\":\"item_12\",\"type\":\"mcp_tool_call\",\"server\":\"codex_apps\",\"tool\":\"github.fetch_pr\",\"result\":{{\"content\":[{{\"type\":\"text\",\"text\":\"{filler}\"}}]}}}}}}\n"
+    );
+    let stream = format!(
+        "{{\"type\":\"thread.started\",\"thread_id\":\"t1\"}}\n{item}{{\"type\":\"item.completed\",\"item\":{{\"type\":\"agent_message\",\"text\":\"the review survives\"}}}}\n{{\"type\":\"turn.completed\",\"usage\":{{\"input_tokens\":1,\"output_tokens\":2}}}}\n"
+    );
+    let (events, outcome) = replay(&codex::Codex, &stream, EXIT)?;
+    assert_eq!(outcome.status(), OutcomeStatus::Success);
+    assert!(events.contains(&ProviderEvent::CaptureSkipped {
+        line: 2,
+        kind: "mcp_tool_call".into()
+    }));
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, ProviderEvent::Text(text) if text == "the review survives"))
+    );
+    Ok(())
+}
+
+#[test]
+fn malformed_tool_item_is_skipped_but_a_malformed_answer_is_not() -> Result<(), ProviderError> {
+    let stream = concat!(
+        "{\"type\":\"thread.started\",\"thread_id\":\"t1\"}\n",
+        "{\"type\":\"item.completed\",\"item\":{\"id\":\"i\",\"type\":\"mcp_tool_call\",\"result\":{broken}\n",
+        "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"kept\"}}\n",
+        "{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":1,\"output_tokens\":2}}\n",
+    );
+    let (events, outcome) = replay(&codex::Codex, stream, EXIT)?;
+    assert_eq!(outcome.status(), OutcomeStatus::Success);
+    assert!(events.contains(&ProviderEvent::CaptureSkipped {
+        line: 2,
+        kind: "mcp_tool_call".into()
+    }));
+    let answer = concat!(
+        "{\"type\":\"thread.started\",\"thread_id\":\"t1\"}\n",
+        "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\n",
+    );
+    assert!(matches!(
+        replay(&codex::Codex, answer, EXIT),
+        Err(ProviderError::MalformedFrame { line: 2 })
+    ));
+    Ok(())
+}
+
+#[test]
 fn malformed_partial_duplicate_overflow_and_identity_conflict_fail_closed()
 -> Result<(), ProviderError> {
     for raw in [

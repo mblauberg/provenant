@@ -147,7 +147,9 @@ fn retry_error(retries: u32, detail: &str) -> CommandError {
         "INDEX_LOCK_RETRY_EXHAUSTED",
         format!("commit could not complete after {retries} index-lock/compare-and-swap retries"),
         Some(detail),
-        "provenant wait the holder, then retry the launch",
+        vec![provenant_records::command_result::NextStep::condition(
+            "wait for the lock holder, then retry the launch",
+        )],
     )
     .with_class(ErrorClass::Transient { retry_at: None })
 }
@@ -186,20 +188,26 @@ pub fn commit_own_paths(
                 "GIT_UNAVAILABLE",
                 "git executable unavailable",
                 None,
-                "install git, then retry the launch",
+                vec![provenant_records::command_result::NextStep::condition(
+                    "install git, then retry the launch",
+                )],
             ),
             CommitOwnError::TimedOut { operation } => CommandError::new(
                 "COMMIT_TIMEOUT",
                 format!("git {operation} timed out"),
                 None,
-                "retry with a longer --timeout",
+                vec![provenant_records::command_result::NextStep::condition(
+                    "retry with a longer --timeout",
+                )],
             )
             .with_class(ErrorClass::Transient { retry_at: None }),
             other => CommandError::new(
                 "COMMIT_OWN_FAILED",
                 "could not commit the lane's own paths",
                 Some(other.to_string().as_str()),
-                "inspect the worktree, then retry the launch",
+                vec![provenant_records::command_result::NextStep::condition(
+                    "inspect the worktree, then retry the launch",
+                )],
             ),
         }
     };
@@ -246,7 +254,9 @@ pub fn commit_own_paths(
                     "COMMIT_OWN_PATH_INVALID",
                     "could not commit the lane's own paths",
                     Some(detail.as_str()),
-                    "inspect the requested paths, then retry the launch",
+                    vec![provenant_records::command_result::NextStep::condition(
+                        "inspect the requested paths, then retry the launch",
+                    )],
                 )
             })?;
             let pathspecs = path_strings
@@ -285,7 +295,9 @@ pub fn commit_own_paths(
                         "COMMIT_OWN_PATH_INVALID",
                         "could not commit the lane's own paths",
                         Some(detail.as_str()),
-                        "inspect the requested paths, then retry the launch",
+                        vec![provenant_records::command_result::NextStep::condition(
+                            "inspect the requested paths, then retry the launch",
+                        )],
                     )
                 })?;
             (path_strings, Vec::new(), Some(bytes))
@@ -306,7 +318,9 @@ pub fn commit_own_paths(
                 "LAUNCH_CANCELLED",
                 "commit cancelled before completion",
                 None,
-                "relaunch the lane",
+                vec![provenant_records::command_result::NextStep::condition(
+                    "relaunch the lane",
+                )],
             )
             .with_class(ErrorClass::Transient { retry_at: None }));
         }
@@ -424,6 +438,12 @@ pub fn commit_own_paths(
             )
             .map_err(to_error)?;
         if update.ok {
+            // The branch moved through a private index, so the checkout's own
+            // index still names the old tree. Converge it when it holds
+            // exactly the tree this commit started from, so a later host-side
+            // commit cannot revert the lane's work. A host's staged changes
+            // leave it untouched.
+            sync_worktree_index(&git, env, &expected_text, &new_text);
             return Ok(OwnCommit {
                 head: new,
                 ref_name: ref_name.to_owned(),
@@ -456,6 +476,61 @@ pub fn commit_own_paths(
             operation: "update-ref",
             detail: update.stderr,
         }));
+    }
+}
+
+/// Point the checkout's own index at a commit made through a private index.
+/// Only an index that still holds exactly `expected` is converged: `read-tree
+/// -m` then preserves unrelated entries and refuses rather than clobbers a
+/// host's staged changes. Any other index is left alone.
+fn sync_worktree_index(
+    git: &GitOwnContext<'_>,
+    env: &[(OsString, OsString)],
+    expected: &str,
+    new: &str,
+) {
+    let shared_env: Vec<(OsString, OsString)> = env
+        .iter()
+        .filter(|(key, _)| key != "GIT_INDEX_FILE")
+        .cloned()
+        .collect();
+    let shared = GitOwnContext {
+        env: &shared_env,
+        ..*git
+    };
+    // `diff-index --quiet` exits 0 only when the index holds exactly the
+    // expected tree; 1 means a host staged or committed something of its own.
+    let Ok(observed) = shared.run(
+        &["diff-index", "--cached", "--quiet", expected, "--"],
+        "diff-index",
+    ) else {
+        return;
+    };
+    if !observed.ok {
+        use provenant_records::warning::{NATIVE_INDEX_SYNC_FAILED, Warning, warn};
+        // Spec: docs/specs/cli.md#warnings-are-typed-values
+        warn(Warning::new(
+            NATIVE_INDEX_SYNC_FAILED,
+            format!(
+                "checkout index not advanced to {new}: it holds changes of its own; commit or reset them"
+            ),
+            provenant_records::warning::detected_source(NATIVE_INDEX_SYNC_FAILED),
+        ));
+        return;
+    }
+    if let Ok(synced) = shared.run(&["read-tree", "-m", expected, new], "read-tree index sync")
+        && !synced.ok
+    {
+        use provenant_records::warning::{NATIVE_INDEX_SYNC_FAILED, Warning, warn};
+        // Spec: docs/specs/cli.md#warnings-are-typed-values
+        warn(Warning::new(
+            NATIVE_INDEX_SYNC_FAILED,
+            format!(
+                "checkout index not advanced to {new}: {}",
+                synced.stderr.trim()
+            ),
+            provenant_records::warning::detected_source(NATIVE_INDEX_SYNC_FAILED),
+        ));
     }
 }
 
@@ -903,7 +978,7 @@ impl Drop for PreparedStart {
 
 fn output_prompt(directory: &std::path::Path, prompt: &str) -> String {
     format!(
-        "Durable output for this attempt: {result} (your final answer); {exit}, {stdout}, {stderr} (harness evidence). These are the only durable outputs. Put your report and evidence in your final answer; the harness writes these files. Keep scratch files under the provided $TMPDIR, not in the worktree. Files in $TMPDIR are discarded when the attempt ends. Provider history is kept. The harness writes the attempt's own records, including the sealed handoff.json in the attempt directory, and the lane never writes them. Declare your result with `provenant declare --stdin` (schema v2 JSON; see STATUS_GUIDANCE). Field errors come back at once; fix and call again. The last accepted declaration settles the lane; prose and fenced blocks are not read. To stop early, declare `stopped_early` or `blocked`. Files left in $TMPDIR are not deliverables.\n\n{handoff}\n\n{prompt}",
+        "Durable output for this attempt: {result} (your final answer); {exit}, {stdout}, {stderr} (harness evidence). These are the only durable outputs. Put your report and evidence in your final answer; the harness writes these files. Keep scratch files under the provided $TMPDIR, not in the worktree. Files in $TMPDIR are discarded when the attempt ends. Provider history is kept. The harness writes the attempt's own records, including the sealed declaration.json in the attempt directory, and the lane never writes them. Declare your result with `provenant declare --stdin` (schema v2 JSON; see STATUS_GUIDANCE). Field errors come back at once; fix and call again. The last accepted declaration settles the lane; prose and fenced blocks are not read. To stop early, declare `stopped_early` or `blocked`. Files left in $TMPDIR are not deliverables.\n\n{handoff}\n\n{prompt}",
         handoff = crate::completion::guidance(),
         result = directory.join("result.md").display(),
         exit = directory.join("process-exit.json").display(),
@@ -3018,16 +3093,26 @@ impl RunStore {
                         };
                         // The terminal cause retains the independent failure,
                         // but cancellation must not authorise route fallback.
-                        let cancelled = self.attempt_dir(id, false).is_ok_and(|attempt| {
-                            crate::store::cancel_requested(&attempt, Self::scope(&record))
-                        });
-                        let (outcome, reason) = if cancelled {
+                        // A forwarded graph stop cancels the caller's token
+                        // before the attempt's stop marker is published, so
+                        // either witness is a cancellation, never a refusal.
+                        let cancelled = call.cancel.is_cancelled()
+                            || self.attempt_dir(id, false).is_ok_and(|attempt| {
+                                crate::store::cancel_requested(&attempt, Self::scope(&record))
+                            });
+                        let cancellation_only = matches!(
+                            &error,
+                            HandOff::Local(message)
+                                if message == &format!("launch: {}", hand_off::CANCELLED_BEFORE_LAUNCH)
+                        );
+                        let (outcome, reason, cause) = if cancelled {
                             (
                                 Outcome::Cancelled,
                                 format!("cancelled before launch; {reason}"),
+                                if cancellation_only { None } else { cause },
                             )
                         } else {
-                            (Outcome::Rejected, reason.clone())
+                            (Outcome::Rejected, reason.clone(), cause)
                         };
                         let (preparation_failure, preparation_note) =
                             handoff_preparation(&error, &reason);

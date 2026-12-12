@@ -27,7 +27,7 @@ pub(crate) fn warn_vanished(binding: &ProjectBinding) {
             detected_source(provenant_records::warning::PROJECT_ROOT_VANISHED),
         )
         .subject(project.to_string())
-        .repair("run `provenant gc --apply` to unregister the vanished project")
+        .next_step(provenant_records::command_result::NextStep::condition("run `provenant gc --apply` to unregister the vanished project"))
         .once_per_change(),
     );
 }

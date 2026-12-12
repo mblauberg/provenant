@@ -3,7 +3,6 @@
 use provenant_core::{CancelToken, Clock, ProjectId, Roots, WallTime};
 use provenant_fabric_store::{Request, Store};
 use provenant_os::{
-    changes::watch::Watcher,
     clock::SystemClock,
     fs::{Directory, LockMode, PublishMode},
 };
@@ -16,17 +15,13 @@ use provenant_records::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{
-    path::Path,
-    time::{Duration, Instant},
-};
+use std::{path::Path, time::Duration};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const LIMIT: u64 = 4 * 1024 * 1024;
-const REPLAY_PAGE: u64 = 100;
 const LABEL_BYTES: usize = 128;
-/// Failed checks a journal event keeps so a wait that settles from it can
-/// still name them; names and links are already bounded at the source.
+/// Failed checks a journal event keeps for consumers of the projection;
+/// names and links are already bounded at the source.
 const MAX_FAILURE_DETAILS: usize = 16;
 const MAX_PR_ASSOCIATIONS: usize = 128;
 const GAP: Duration = Duration::from_secs(60);
@@ -71,170 +66,6 @@ struct Subscription {
     repository: String,
     number: u64,
     head: Option<String>,
-}
-
-pub(crate) struct Journal {
-    roots: Roots,
-    project: ProjectId,
-    store: Store,
-    cursor: i64,
-}
-impl Journal {
-    pub(crate) fn open(state: &Path, project: &Path) -> Result<Self> {
-        let home = crate::roots::home()?;
-        let mut inputs = provenant_core::RootInputs::new(home.clone(), project.to_owned());
-        inputs.state_dir = Some(state.to_owned());
-        inputs.workspaces.push(project.to_owned());
-        let roots = inputs.resolve(&provenant_os::fs::SystemPathResolver)?;
-        let context = provenant_cli::fabric::Context::open(roots.clone(), &home, project)?;
-        Self::for_project(roots, context.identity.project)
-    }
-    pub(crate) fn for_project(roots: Roots, project: ProjectId) -> Result<Self> {
-        let clock = SystemClock;
-        let cancel = CancelToken::new();
-        let request = Request {
-            clock: &clock,
-            cancel: &cancel,
-        };
-        let store = Store::open(&roots.state, &request)?;
-        let cursor = store.observation_tip(project, &request)?;
-        Ok(Self {
-            roots,
-            project,
-            store,
-            cursor,
-        })
-    }
-    pub(crate) fn register_pr(
-        &self,
-        repository: &str,
-        number: u64,
-        head: Option<&str>,
-    ) -> Result<()> {
-        if !valid_repository(repository) || number == 0 {
-            return Err("invalid forge subscription identity".into());
-        }
-        let subscription = Subscription {
-            repository: repository.into(),
-            number,
-            head: head.map(str::to_owned),
-        };
-        let name = format!("pr-{}.json", key(&subscription)?);
-        let dir = directory(&self.roots, self.project)?;
-        save(&dir, &name, &subscription)
-    }
-    /// An unchanged conditional host read is still a healthy source. Its
-    /// local receipt prevents every quiet waiter starting its own forge poll.
-    pub(crate) fn source_current(
-        &self,
-        repository: &str,
-        number: u64,
-        head: Option<&str>,
-    ) -> Result<bool> {
-        self.source_current_at(
-            repository,
-            number,
-            head,
-            SystemClock.wall_now()?.as_micros(),
-        )
-    }
-    fn source_current_at(
-        &self,
-        repository: &str,
-        number: u64,
-        head: Option<&str>,
-        now: i64,
-    ) -> Result<bool> {
-        let subscription = Subscription {
-            repository: repository.into(),
-            number,
-            head: head.map(str::to_owned),
-        };
-        let dir = directory(&self.roots, self.project)?;
-        let progress: PollProgress =
-            read(&dir, &format!("progress-pr-{}.json", key(&subscription)?))?;
-        let age = now.saturating_sub(progress.last_success_micros);
-        // Allow one missed host tick before declaring a source gap. Poller
-        // cadence is bounded by the installed scheduler, not a chair timer.
-        let freshness = i64::from(crate::tick_agent::INTERVAL) * 2_000_000;
-        Ok(progress.failures == 0
-            && !progress.closed
-            && progress.last_success_micros > 0
-            && (0..=freshness).contains(&age))
-    }
-    /// Replays all intervening records before waiting. Hints never advance a cursor.
-    /// None marks a gap/expiry: the caller reconciles its authoritative source.
-    pub(crate) fn next_pr(
-        &mut self,
-        repository: &str,
-        number: u64,
-        maximum: Duration,
-        cancel: &CancelToken,
-    ) -> Result<Option<Value>> {
-        let deadline = Instant::now() + maximum;
-        // Subscribe before the first replay so an append cannot fall between them.
-        let mut watcher = Watcher::subscribe(&[provenant_os::changes::observed::runs(
-            self.roots.state.as_path(),
-        )])?;
-        loop {
-            if cancel.is_cancelled() {
-                return Ok(None);
-            }
-            let clock = SystemClock;
-            let request = Request {
-                clock: &clock,
-                cancel,
-            };
-            let page = self
-                .store
-                .observations(self.project, self.cursor, REPLAY_PAGE, &request)?;
-            let full = page.items.len() == REPLAY_PAGE as usize;
-            for event in page.items {
-                self.cursor = event.cursor.seq;
-                let detail = &event.detail;
-                let webhook = detail["source"] == "webhook";
-                let mentions_pr = detail["number"].as_u64() == Some(number)
-                    || detail["pull_requests"].as_array().is_some_and(|pulls| {
-                        pulls.iter().any(|pull| pull.as_u64() == Some(number))
-                    });
-                if detail["repository"].as_str() == Some(repository)
-                    && mentions_pr
-                    && (webhook || detail["status"].is_object())
-                {
-                    // Webhooks are change hints, not authoritative state. Keep
-                    // the local marker to the identifiers needed for a targeted
-                    // read; the source store remains authoritative.
-                    return if webhook {
-                        Ok(Some(json!({"repository":repository,"number":number})))
-                    } else {
-                        Ok(Some(event.detail))
-                    };
-                }
-            }
-            if page.truncated || full {
-                continue;
-            }
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() || cancel.is_cancelled() {
-                return Ok(None);
-            }
-            // Cancellation checkpoints do not trigger database rereads.
-            loop {
-                if cancel.is_cancelled() {
-                    return Ok(None);
-                }
-                let left = deadline.saturating_duration_since(Instant::now());
-                if left.is_zero() {
-                    return Ok(None);
-                }
-                match watcher.wait(left.min(Duration::from_millis(250)))? {
-                    provenant_os::changes::watch::WaitOutcome::Changed => break,
-                    provenant_os::changes::watch::WaitOutcome::Woken => break,
-                    provenant_os::changes::watch::WaitOutcome::TimedOut => {}
-                }
-            }
-        }
-    }
 }
 
 fn valid_repository(repository: &str) -> bool {
@@ -789,9 +620,8 @@ fn poll_detail(
         projected_checks.push(json!({"bucket":bucket}));
     }
     let mut projected_status = serde_json::to_value(status)?;
-    // Keep a bounded set of failure details so a default wait that settles
-    // from this event still names the failed checks. Full details are re-read
-    // from the observer at completion; capping the count keeps a large check
+    // Keep a bounded set of failure details so consumers of this projection
+    // still name the failed checks; capping the count keeps a large check
     // matrix from overflowing the event journal. Names and links are bounded
     // when the status line is built, so only the count needs bounding here.
     if let Some(details) = projected_status
@@ -1212,32 +1042,10 @@ pub(crate) fn ingest_lifecycle(
     Ok(())
 }
 
-const GRAPH_INDEX: &str = "graphs-indexed-through.json";
-/// A checkpoint's file time can precede its publication by the length of a
-/// durable write, and wall clocks step. Re-indexing a graph is idempotent.
-const GRAPH_INDEX_OVERLAP_MICROS: i64 = 10 * 60 * 1_000_000;
-
-/// The oldest file time a pass must cover. A clock that stepped back makes the
-/// saved time meaningless, so that pass covers every graph.
-fn index_graphs_since(covered: i64, started: i64) -> i64 {
-    if covered > started {
-        return 0;
-    }
-    covered.saturating_sub(GRAPH_INDEX_OVERLAP_MICROS)
-}
-
 fn index_graphs(roots: &Roots, project: ProjectId) -> Result<()> {
     use provenant_fabric_runtime::graph::FileJournal;
-    // Saving a checkpoint indexes it; this pass only repairs an index lost to a
-    // crash. A checkpoint unchanged since a completed pass was covered by it.
-    let dir = directory(roots, project)?;
-    let started = SystemClock.wall_now()?.as_micros();
-    let covered: i64 = read(&dir, GRAPH_INDEX)?;
-    let since = index_graphs_since(covered, started);
-    for graph in FileJournal::graph_ids_modified_since(&roots.state, project, since)? {
-        FileJournal::index_observation(&roots.state, project, &graph)?;
-    }
-    save(&dir, GRAPH_INDEX, &started)
+    FileJournal::index_pending_observations(&roots.state, project)?;
+    Ok(())
 }
 
 /// Reconcile immutable note files into the shared stream. The source-local

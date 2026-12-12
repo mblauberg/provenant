@@ -2096,7 +2096,7 @@ impl Factory {
             "status" if input["stats"] == true => self.graph_stats(&input),
             "status" => {
                 let target = self
-                    .graph_target(required(&input, "id")?)?
+                    .graph_status_target(required(&input, "id")?)?
                     .ok_or(FacadeError::NotFound)?;
                 let run = self.graph(
                     GraphInput::Status {
@@ -2930,7 +2930,7 @@ impl Factory {
                 }
                 let spec = node.attempt.clone().unwrap_or_default();
                 let profile = config
-                    .dispatch_profile(&spec.lane_knobs())
+                    .dispatch_profile_with_template(&spec.lane_knobs(), spec.template_pr_policy)
                     .map_err(|error| FacadeError::DispatchRefused {
                         fact: None,
                         disk: None,

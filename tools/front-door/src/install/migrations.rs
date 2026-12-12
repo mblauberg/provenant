@@ -11,7 +11,7 @@
 //! state path and the install proceeds; the id stays unrecorded so the next
 //! install retries the idempotent step.
 use provenant_config::PortEvidenceError;
-use provenant_os::fs::{Directory, ForeignLock, FsError, LockMode, PublishMode};
+use provenant_os::fs::{Directory, FileKind, ForeignLock, FsError, LockMode, PublishMode};
 use provenant_records::migrate::{Migration, MigrationError, MigrationReport};
 use provenant_records::warning::{self, MIGRATION_STEP_FAILED, Warning};
 use provenant_records::{InstallReceipt, Limits};
@@ -92,13 +92,13 @@ fn host_project_clash(source: &Path, target: &Path) -> Warning {
         ),
      provenant_records::warning::detected_source(MIGRATION_STEP_FAILED))
     .subject(source.display().to_string())
-    .repair(format!(
+    .next_step(provenant_records::command_result::NextStep::condition(format!(
         "compare {} with {}, copy the values you need into {}, then remove {} and rerun `provenant install`",
         source.display(),
         target.display(),
         target.display(),
         source.display()
-    ))
+    )))
 }
 
 /// Move one directory entry to `target`, never replacing an existing entry.
@@ -283,7 +283,7 @@ impl Migration for AttemptScratchMove {
                         ),
                      provenant_records::warning::detected_source(MIGRATION_STEP_FAILED))
                     .subject(source.display().to_string())
-                    .repair("inspect the entry, move any objects you need, then rerun `provenant install`"),
+                    .next_step(provenant_records::command_result::NextStep::condition("inspect the entry, move any objects you need, then rerun `provenant install`")),
                 );
                 continue;
             }
@@ -305,11 +305,11 @@ impl Migration for AttemptScratchMove {
                         ),
                      provenant_records::warning::detected_source(MIGRATION_STEP_FAILED))
                     .subject(source.display().to_string())
-                    .repair(format!(
+                    .next_step(provenant_records::command_result::NextStep::condition(format!(
                         "compare {} with {}, keep the objects you need, remove the stale path, then rerun `provenant install`",
                         source.display(),
                         target.display()
-                    )),
+                    ))),
                 );
             }
         }
@@ -365,9 +365,11 @@ fn rewrite_json_or_warn(
                 provenant_records::warning::detected_source(MIGRATION_STEP_FAILED),
             )
             .subject(path.display().to_string())
-            .repair(format!(
-                "repair {}, then rerun `provenant install`; the step is idempotent",
-                path.display()
+            .next_step(provenant_records::command_result::NextStep::condition(
+                format!(
+                    "repair {}, then rerun `provenant install`; the step is idempotent",
+                    path.display()
+                ),
             )),
         ),
     }
@@ -434,7 +436,7 @@ impl Migration for PortSourceSpellings {
                                 format!("port receipt {} is busy; its source spellings were not migrated", path.display()),
                              provenant_records::warning::detected_source(MIGRATION_STEP_FAILED))
                             .subject(path.display().to_string())
-                            .repair("stop the publisher, then rerun `provenant install`; the step is idempotent"),
+                            .next_step(provenant_records::command_result::NextStep::condition("stop the publisher, then rerun `provenant install`; the step is idempotent")),
                         );
                         continue;
                     }
@@ -694,9 +696,9 @@ impl Migration for ProjectGrantKeys {
                             provenant_records::warning::detected_source(MIGRATION_STEP_FAILED),
                         )
                         .subject(path.display().to_string())
-                        .repair(format!(
+                        .next_step(provenant_records::command_result::NextStep::condition(format!(
                             "keep the value to use under domains.lanes.projects.{name}.grants, remove its capabilities key, then rerun `provenant install`; the step is idempotent"
-                        )),
+                        ))),
                     );
                 }
             }
@@ -707,9 +709,11 @@ impl Migration for ProjectGrantKeys {
                     provenant_records::warning::detected_source(MIGRATION_STEP_FAILED),
                 )
                 .subject(path.display().to_string())
-                .repair(format!(
-                    "repair {}, then rerun `provenant install`; the step is idempotent",
-                    path.display()
+                .next_step(provenant_records::command_result::NextStep::condition(
+                    format!(
+                        "repair {}, then rerun `provenant install`; the step is idempotent",
+                        path.display()
+                    ),
                 )),
             ),
         }
@@ -774,7 +778,9 @@ impl Migration for UsageLedgerV4 {
                     provenant_records::warning::detected_source(MIGRATION_STEP_FAILED),
                 )
                 .subject(unmapped.segment.clone())
-                .repair("inspect the .v3-unmapped sidecar; no value was guessed"),
+                .next_step(provenant_records::command_result::NextStep::condition(
+                    "inspect the .v3-unmapped sidecar; no value was guessed",
+                )),
             );
         }
         Ok(report)
@@ -784,19 +790,11 @@ impl Migration for UsageLedgerV4 {
 /// The bounded wait comes from `domains.install.quiesce_seconds`; an absent or
 /// malformed value keeps the 300 second default.
 fn quiesce_seconds(state_root: &Path) -> u64 {
-    let Ok(text) = std::fs::read_to_string(state_root.join("config.toml")) else {
-        return DEFAULT_QUIESCE_SECONDS;
-    };
-    let Ok(document) = text.parse::<toml_edit::DocumentMut>() else {
-        return DEFAULT_QUIESCE_SECONDS;
-    };
-    document
-        .get("domains")
-        .and_then(|item| item.get("install"))
-        .and_then(|item| item.get("quiesce_seconds"))
-        .and_then(toml_edit::Item::as_integer)
-        .filter(|seconds| *seconds >= 0)
-        .map(|seconds| seconds as u64)
+    provenant_config::read_config_layers(state_root, None)
+        .candidates("domains.install.quiesce_seconds")
+        .into_iter()
+        .rev()
+        .find_map(|setting| setting.value.as_u64())
         .unwrap_or(DEFAULT_QUIESCE_SECONDS)
 }
 
@@ -987,7 +985,7 @@ fn rewrite_config_knobs(document: &mut toml_edit::DocumentMut) -> bool {
 
 /// Edit one config file structurally, preserving comments and unrelated keys,
 /// and publish it atomically at mode 0600 like a normal config write.
-fn rewrite_config_file(path: &Path) -> Result<bool, MigrationError> {
+fn parse_config_rewrite(path: &Path) -> Result<Option<Vec<u8>>, MigrationError> {
     let parent = path
         .parent()
         .ok_or_else(|| MigrationError::new(format!("{}: no parent", path.display())))?;
@@ -1006,13 +1004,28 @@ fn rewrite_config_file(path: &Path) -> Result<bool, MigrationError> {
         MigrationError::new(format!("{}: invalid TOML: {error}", path.display()))
     })?;
     if !rewrite_config_knobs(&mut document) {
-        return Ok(false);
+        return Ok(None);
     }
+    Ok(Some(document.to_string().into_bytes()))
+}
+
+fn rewrite_config_file(path: &Path) -> Result<bool, MigrationError> {
+    let Some(bytes) = parse_config_rewrite(path)? else {
+        return Ok(false);
+    };
+    let parent = path
+        .parent()
+        .ok_or_else(|| MigrationError::new(format!("{}: no parent", path.display())))?;
+    let directory = Directory::open_anchor(parent)
+        .map_err(|error| MigrationError::new(format!("{}: {error}", parent.display())))?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| MigrationError::new(format!("{}: no file name", path.display())))?;
     directory
         .atomic_write_with_permissions(
             name,
             ".config-migrate.",
-            document.to_string().as_bytes(),
+            &bytes,
             0o600,
             PublishMode::Replace,
         )
@@ -1045,8 +1058,19 @@ impl Migration for ConfigKnobRewrite {
                 }
             }
         }
-        let marker = state_root.join(migrating_marker(CONFIG_KNOB_VERSION));
-        std::fs::write(&marker, b"")?;
+        let state_directory = Directory::open_anchor(state_root)
+            .map_err(|error| MigrationError::new(error.to_string()))?;
+        let marker = migrating_marker(CONFIG_KNOB_VERSION);
+        state_directory
+            .atomic_write(
+                OsStr::new(&marker),
+                ".migrating-",
+                b"",
+                PublishMode::Replace,
+            )
+            .map_err(|error| MigrationError::new(error.to_string()))?
+            .require_durable()
+            .map_err(|error| MigrationError::new(error.to_string()))?;
         for path in paths {
             if !path.exists() {
                 continue;
@@ -1064,15 +1088,22 @@ impl Migration for ConfigKnobRewrite {
                         provenant_records::warning::detected_source(MIGRATION_STEP_FAILED),
                     )
                     .subject(path.display().to_string())
-                    .repair(format!(
-                        "repair {}, then rerun `provenant install`; the step is idempotent",
-                        path.display()
-                    )),
+                    .next_step(
+                        provenant_records::command_result::NextStep::condition(format!(
+                            "repair {}, then rerun `provenant install`; the step is idempotent",
+                            path.display()
+                        )),
+                    ),
                 ),
             }
         }
         if report.warnings.is_empty() {
-            std::fs::remove_file(&marker)?;
+            state_directory
+                .unlink(OsStr::new(&marker))
+                .map_err(|error| MigrationError::new(error.to_string()))?;
+            state_directory
+                .sync()
+                .map_err(|error| MigrationError::new(error.to_string()))?;
         }
         report.changed.sort();
         Ok(report)
@@ -1087,6 +1118,65 @@ enum StoreCutover {
     Config,
 }
 
+fn preflight_config_cutover(state_root: &Path) -> Result<(), MigrationError> {
+    let state_directory = match Directory::open_anchor(state_root) {
+        Ok(directory) => directory,
+        Err(error) if error.is_not_found() => return Ok(()),
+        Err(error) => return Err(MigrationError::new(error.to_string())),
+    };
+    let marker = migrating_marker(CONFIG_KNOB_VERSION);
+    match state_directory.metadata_at(OsStr::new(&marker), false) {
+        Ok(metadata) if metadata.kind == FileKind::Regular => {}
+        Ok(_) => {
+            return Err(MigrationError::new(format!(
+                "{marker} is not a regular migration marker"
+            )));
+        }
+        Err(error) if error.is_not_found() => {}
+        Err(error) => return Err(MigrationError::new(error.to_string())),
+    }
+    state_directory
+        .probe_writable()
+        .map_err(|error| MigrationError::new(format!("{}: {error}", state_root.display())))?;
+    let mut paths = vec![state_root.join("config.toml")];
+    let projects = state_root.join("projects");
+    match std::fs::read_dir(&projects) {
+        Ok(entries) => {
+            for entry in entries {
+                let entry = entry?;
+                let path = entry.path().join("config.toml");
+                match std::fs::symlink_metadata(&path) {
+                    Ok(_) => paths.push(path),
+                    Err(error) if error.kind() == ErrorKind::NotFound => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    for path in paths {
+        match std::fs::symlink_metadata(&path) {
+            Ok(_) => {
+                if parse_config_rewrite(&path)?.is_some() {
+                    let parent = path.parent().ok_or_else(|| {
+                        MigrationError::new(format!("{}: no parent", path.display()))
+                    })?;
+                    Directory::open_anchor(parent)
+                        .and_then(|directory| directory.probe_writable())
+                        .map_err(|error| {
+                            MigrationError::new(format!("{}: {error}", parent.display()))
+                        })?;
+                }
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    crate::pr::landing::receipt::preflight_pending(state_root)
+        .map_err(|error| MigrationError::new(error.to_string()))
+}
+
 impl StoreCutover {
     /// Run and config cut-overs rewrite shared stores, so they wait for every
     /// store lock to clear. The graph cut-over locks one graph at a time and
@@ -1098,8 +1188,20 @@ impl StoreCutover {
     fn id(&self) -> &'static str {
         match self {
             Self::Graph => provenant_fabric_runtime::graph::GRAPH_STORE_CUTOVER_ID,
-            Self::Run => "batch1-run-store-cutover",
-            Self::Config => "batch1-config-store-cutover",
+            Self::Run => provenant_run::RUN_STORE_CUTOVER_ID,
+            Self::Config => provenant_config::CONFIG_STORE_CUTOVER_ID,
+        }
+    }
+
+    fn preflight(&self, state_root: &Path) -> Result<(), MigrationError> {
+        match self {
+            Self::Graph => provenant_fabric_runtime::graph::preflight_store(state_root)
+                .map_err(|error| MigrationError::new(format!("graph store cut-over: {error}"))),
+            Self::Run => {
+                provenant_run::lease_migrate::preflight_database(state_root)?;
+                provenant_run::lease_migrate::preflight_store(state_root)
+            }
+            Self::Config => preflight_config_cutover(state_root),
         }
     }
 
@@ -1162,13 +1264,32 @@ fn pending_cutovers(state_root: &Path) -> Result<Vec<StoreCutover>, String> {
     Ok(
         [StoreCutover::Graph, StoreCutover::Run, StoreCutover::Config]
             .into_iter()
-            .filter(|step| !applied.iter().any(|id| id == step.id()))
+            .filter(|step| {
+                let id = step.id();
+                !applied.iter().any(|applied| applied.as_str() == id)
+            })
             .collect(),
     )
 }
 
 pub(super) fn cutover_pending(state_root: &Path) -> Result<bool, String> {
     Ok(!pending_cutovers(state_root)?.is_empty())
+}
+
+/// Exercise every pending store transform using this build before install
+/// publishes its binary or stops an agent. The activation path repeats this
+/// check immediately before publication.
+pub(super) fn preflight_stores(state_root: &Path) -> Result<(), String> {
+    let pending = pending_cutovers(state_root)?;
+    if !pending.iter().any(|step| matches!(step, StoreCutover::Run)) {
+        provenant_run::lease_migrate::preflight_database(state_root)
+            .map_err(|error| error.to_string())?;
+    }
+    for step in pending {
+        step.preflight(state_root)
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(())
 }
 
 /// Run every pending step against the state root and return every recorded id.
@@ -1220,7 +1341,9 @@ pub(super) fn record(state_root: &Path, applied: &[String]) {
                 provenant_records::warning::detected_source(MIGRATION_STEP_FAILED),
             )
             .subject(state_root.display().to_string())
-            .repair("rerun `provenant install`; the steps are idempotent"),
+            .next_step(provenant_records::command_result::NextStep::condition(
+                "rerun `provenant install`; the steps are idempotent",
+            )),
         );
     }
 }
@@ -1240,7 +1363,9 @@ fn run_steps(state_root: &Path, steps: &[&dyn Migration]) -> Vec<String> {
                     provenant_records::warning::detected_source(MIGRATION_STEP_FAILED),
                 )
                 .subject(state_root.display().to_string())
-                .repair("repair or remove the install receipt, then rerun `provenant install`"),
+                .next_step(provenant_records::command_result::NextStep::condition(
+                    "repair or remove the install receipt, then rerun `provenant install`",
+                )),
             );
             Vec::new()
         }
@@ -1272,7 +1397,7 @@ fn run_steps(state_root: &Path, steps: &[&dyn Migration]) -> Vec<String> {
                             ),
                          provenant_records::warning::detected_source(MIGRATION_STEP_FAILED))
                         .subject(state_root.display().to_string())
-                        .repair("rerun `provenant install`; the step is idempotent"),
+                        .next_step(provenant_records::command_result::NextStep::condition("rerun `provenant install`; the step is idempotent")),
                     );
                 }
             }
@@ -1288,7 +1413,11 @@ fn run_steps(state_root: &Path, steps: &[&dyn Migration]) -> Vec<String> {
                         provenant_records::warning::detected_source(MIGRATION_STEP_FAILED),
                     )
                     .subject(state_root.display().to_string())
-                    .repair("rerun `provenant install`; the step is idempotent"),
+                    .next_step(
+                        provenant_records::command_result::NextStep::condition(
+                            "rerun `provenant install`; the step is idempotent",
+                        ),
+                    ),
                 );
             }
         }

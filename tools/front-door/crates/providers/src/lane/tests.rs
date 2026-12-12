@@ -1,0 +1,2450 @@
+use super::*;
+
+/// Mirror the host's linked-worktree registration for a private Git store
+/// that a fixture initialises directly.
+fn lane_registration(common: &Path, worktree: &Path) -> std::io::Result<()> {
+    let registration = common
+        .join(provenant_core::LANE_GIT_WORKTREES_DIR)
+        .join(provenant_core::LANE_GIT_REGISTRATION);
+    std::fs::create_dir_all(&registration)?;
+    std::fs::copy(common.join("HEAD"), registration.join("HEAD"))?;
+    std::fs::write(registration.join("commondir"), b"../..\n")?;
+    std::fs::write(
+        registration.join("gitdir"),
+        format!("{}\n", worktree.join(".git").display()),
+    )?;
+    Ok(())
+}
+
+fn test_hooks_path_reader(directory: &Path) -> std::io::Result<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let reader = directory.join("hooks-path-reader");
+    std::fs::write(
+        &reader,
+        "#!/bin/sh\ncase \"$HOOKS_PATH_RESULT\" in\n  __missing__|\"\") exit 1 ;;\n  __error__) exit 2 ;;\n  *) printf '%s\\n' \"$HOOKS_PATH_RESULT\" ;;\nesac\n",
+    )?;
+    std::fs::set_permissions(&reader, std::fs::Permissions::from_mode(0o700))?;
+    Ok(reader)
+}
+
+#[test]
+fn shell_quote_os_preserves_non_utf8_path_bytes() -> Result<(), Box<dyn std::error::Error>> {
+    use provenant_os::exec::{ExecOptions, Executor, SystemExecutor, Termination};
+    use std::{os::unix::ffi::OsStrExt, time::Duration};
+
+    let value = std::ffi::OsStr::from_bytes(b"/tmp/quote'\xff");
+    let argv = [
+        OsString::from("/bin/sh"),
+        OsString::from("-c"),
+        OsString::from(format!("printf %s {}", quote_os(value)?)),
+    ];
+    let output = SystemExecutor::new(1)?.execute(ExecOptions::new(
+        &argv,
+        &std::env::current_dir()?,
+        Duration::from_secs(5),
+    ))?;
+    assert_eq!(output.termination, Termination::Exit(0));
+    assert_eq!(output.stdout.bytes, value.as_bytes());
+    Ok(())
+}
+
+#[test]
+fn provider_registry_covers_declared_local_harnesses() {
+    use provenant_records::NamedEntry;
+    use std::collections::BTreeSet;
+
+    let implemented: BTreeSet<_> = crate::REGISTRY
+        .iter()
+        .map(|registration| registration.adapter.id())
+        .collect();
+    let declared: BTreeSet<_> = provenant_records::ADAPTER_SPECS
+        .iter()
+        .filter(|spec| spec.install.is_some() || spec.identity.named_entry == NamedEntry::Command)
+        .map(|spec| spec.identity.name)
+        .collect();
+    assert_eq!(implemented, declared);
+}
+
+#[test]
+fn exec_path_probe_requires_a_complete_successful_capture() {
+    use provenant_os::exec::{
+        CapturedStream, ExecError, ExecOptions, ExecOutcome, Executor, Termination,
+    };
+
+    #[derive(Debug, Clone, Copy)]
+    enum CaptureFailure {
+        NonZeroExit,
+        TimedOut,
+        Cancelled,
+        DrainTruncated,
+        OverflowStopped,
+        StdoutTruncated,
+        StdoutReadFailed,
+        StderrTruncated,
+        StderrReadFailed,
+    }
+
+    impl CaptureFailure {
+        fn apply(self, output: &mut ExecOutcome) {
+            match self {
+                Self::NonZeroExit => output.termination = Termination::Exit(1),
+                Self::TimedOut => output.timed_out = true,
+                Self::Cancelled => output.cancelled = true,
+                Self::DrainTruncated => output.drain_truncated = true,
+                Self::OverflowStopped => output.overflow_stopped = true,
+                Self::StdoutTruncated => output.stdout.truncated = true,
+                Self::StdoutReadFailed => output.stdout.read_failed = true,
+                Self::StderrTruncated => output.stderr.truncated = true,
+                Self::StderrReadFailed => output.stderr.read_failed = true,
+            }
+        }
+    }
+
+    struct Probe(ExecOutcome);
+    impl Executor for Probe {
+        fn execute(&self, _: ExecOptions<'_>) -> Result<ExecOutcome, ExecError> {
+            Ok(self.0.clone())
+        }
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let good = ExecOutcome {
+        termination: Termination::Exit(0),
+        stdout: CapturedStream {
+            bytes: [directory.path().as_os_str().as_encoded_bytes(), b"\n"].concat(),
+            ..CapturedStream::default()
+        },
+        stderr: CapturedStream::default(),
+        timed_out: false,
+        drain_truncated: false,
+        overflow_stopped: false,
+        cancelled: false,
+        elapsed_micros: 0,
+    };
+    let probe = |output| {
+        probe_host_exec_path(
+            &Probe(output),
+            Path::new("/fixture/git"),
+            directory.path(),
+            &[],
+        )
+    };
+    assert_eq!(probe(good.clone()), Some(directory.path().to_owned()));
+    for failure in [
+        CaptureFailure::NonZeroExit,
+        CaptureFailure::TimedOut,
+        CaptureFailure::Cancelled,
+        CaptureFailure::DrainTruncated,
+        CaptureFailure::OverflowStopped,
+        CaptureFailure::StdoutTruncated,
+        CaptureFailure::StdoutReadFailed,
+        CaptureFailure::StderrTruncated,
+        CaptureFailure::StderrReadFailed,
+    ] {
+        let mut output = good.clone();
+        failure.apply(&mut output);
+        assert_eq!(probe(output), None, "capture failure {failure:?}");
+    }
+    for (outcome, invalid) in [
+        ("relative path", b"relative\n".as_slice()),
+        ("missing path", b"/missing/exec-path\n"),
+        ("NUL path", b"/tmp\0tail\n"),
+    ] {
+        let mut output = good.clone();
+        output.stdout.bytes = invalid.to_vec();
+        assert_eq!(probe(output), None, "invalid {outcome}");
+    }
+}
+
+#[test]
+fn wrapper_pins_the_hosts_exec_path_and_answers_credentials_from_the_token() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let core = dir.path().join("dev/usr/libexec/git-core");
+    std::fs::create_dir_all(&core).unwrap();
+    let developer_git = dir.path().join("dev/usr/bin/git");
+    std::fs::create_dir_all(developer_git.parent().unwrap()).unwrap();
+    std::fs::write(&developer_git, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&developer_git, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // Homebrew's opt path crosses a symlink. Make this the path Git reports
+    // before generating the wrapper, just as the host probe does.
+    let link = dir.path().join("opt/git");
+    std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(dir.path().join("dev"), &link).unwrap();
+    let linked = link.join("usr/libexec/git-core");
+    let git = dir.path().join("git");
+    std::fs::write(&git, format!("#!/bin/sh\necho '{}'\n", linked.display())).unwrap();
+    std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let text = String::from_utf8(git_wrapper(&git, &GitWrapper::default()).unwrap()).unwrap();
+    let canonical = std::fs::canonicalize(&core).unwrap();
+    assert!(text.contains(&format!("GIT_EXEC_PATH='{}'", canonical.display())));
+    assert_eq!(host_exec_path(&git), Some(canonical.clone()));
+    assert_eq!(
+        developer_git_for_exec_path(&linked),
+        Some(std::fs::canonicalize(developer_git).unwrap())
+    );
+    assert_eq!(resolve_exec_path(&dir.path().join("absent")), None);
+    assert!(!text.contains("secret"));
+    let missing = git_wrapper(Path::new("/fixture/git"), &GitWrapper::default()).unwrap();
+    assert!(
+        !String::from_utf8(missing)
+            .unwrap()
+            .contains("GIT_EXEC_PATH")
+    );
+}
+
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn git_wrapper_keeps_hooks_enabled_and_rejects_bypass_options()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir()?;
+    let git = dir.path().join("git");
+    let wrapper = dir.path().join("git-wrapper");
+    std::fs::write(&git, b"#!/bin/sh\nprintf '%s\\n' \"${LEFTHOOK-unset}\"\n")?;
+    std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o700))?;
+    std::fs::write(&wrapper, git_wrapper(&git, &GitWrapper::default())?)?;
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700))?;
+
+    let run = |args: &[&str]| {
+        provenant_os::fixture::git_command_at(&wrapper)
+            .args(args)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("LEFTHOOK", "1")
+            .output()
+    };
+    let allowed = run(&["version"])?;
+    assert!(allowed.status.success());
+    assert_eq!(allowed.stdout, b"unset\n");
+    let pathspec = run(&["commit", "--", "--no-verify"])?;
+    assert!(pathspec.status.success());
+
+    for args in [
+        vec!["--no-verify", "commit"],
+        vec!["push", "--no-verify"],
+        vec!["-c", "core.hooksPath=/tmp/hooks", "status"],
+        vec!["-ccore.hooksPath=/tmp/hooks", "status"],
+        vec!["--config-env=core.hooksPath=HOOKS", "status"],
+    ] {
+        let refused = run(&args)?;
+        assert_eq!(refused.status.code(), Some(2), "{args:?}");
+        let stderr = String::from_utf8_lossy(&refused.stderr);
+        let warning = stderr
+            .find("Warning: Git hook bypass requested")
+            .ok_or("missing hook bypass warning")?;
+        let refusal = stderr
+            .find("rule: hooks-are-part-of-push")
+            .ok_or("missing hook bypass rule")?;
+        assert!(warning < refusal, "warning must precede refusal: {stderr}");
+    }
+    Ok(())
+}
+
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn git_wrapper_scans_a_trailing_config_option_without_aborting()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir()?;
+    let git = dir.path().join("git");
+    let wrapper = dir.path().join("git-wrapper");
+    std::fs::write(&git, b"#!/bin/sh\nprintf '%s\\n' \"$*\"\n")?;
+    std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o700))?;
+    std::fs::write(&wrapper, git_wrapper(&git, &GitWrapper::default())?)?;
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700))?;
+    let run = |args: &[&str]| {
+        provenant_os::fixture::git_command_at(&wrapper)
+            .args(args)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .output()
+    };
+    // A value-taking option with no value still reaches Git: the scan must
+    // stop, not shift past the end of the argument list (dash exits there).
+    for args in [vec!["-c"], vec!["--config-env"]] {
+        let output = run(&args)?;
+        assert!(output.status.success(), "{args:?}");
+        assert_eq!(output.stdout, format!("{}\n", args.join(" ")).into_bytes());
+    }
+    // Consuming a real value must not skip a later bypass flag.
+    let refused = run(&["-c", "a=b", "--no-verify", "commit"])?;
+    assert_eq!(refused.status.code(), Some(2));
+    Ok(())
+}
+
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn wrapper_preserves_inherited_git_config_and_supplies_github_credentials()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Stdio;
+
+    let dir = tempfile::tempdir()?;
+    let wrapper = dir.path().join("git");
+    let git = provenant_os::git::resolve_git_executable(None).ok_or("Git unavailable")?;
+    std::fs::write(&wrapper, git_wrapper(&git, &GitWrapper::default())?)?;
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700))?;
+    let command = || {
+        let mut command = provenant_os::fixture::git_command_at(&wrapper);
+        command
+            .current_dir(dir.path())
+            .env_clear()
+            .envs(provenant_os::fixture::fixture_git_settings())
+            .env("PATH", "/usr/bin:/bin");
+        command
+    };
+    for (key, value) in [
+        ("user.name", "Fixture"),
+        ("user.email", "fixture@example.invalid"),
+        ("commit.gpgsign", "false"),
+        ("core.hooksPath", "/dev/null"),
+    ] {
+        let output = command().args(["config", "--get", key]).output()?;
+        assert!(output.status.success(), "inherited setting {key} missing");
+        assert_eq!(output.stdout, format!("{value}\n").as_bytes(), "{key}");
+    }
+    // Synthetic credentials exercise the real helper without network access.
+    // Never include the captured credential response in assertion output.
+    let token = "fixture-token";
+    let fill = |request: &[u8]| -> Result<std::process::Output, Box<dyn std::error::Error>> {
+        let mut child = command()
+            .args(["credential", "fill"])
+            .env("GH_TOKEN", token)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        child
+            .stdin
+            .take()
+            .ok_or("credential stdin")?
+            .write_all(request)?;
+        Ok(child.wait_with_output()?)
+    };
+    let password = format!("password={token}");
+    let output = fill(b"protocol=https\nhost=github.com\n\n")?;
+    assert!(output.status.success(), "credential helper failed");
+    assert!(
+        output
+            .stdout
+            .split(|byte| *byte == b'\n')
+            .any(|line| line == b"username=x-access-token")
+    );
+    assert!(
+        output
+            .stdout
+            .split(|byte| *byte == b'\n')
+            .any(|line| line == password.as_bytes())
+    );
+    // Userinfo is not the destination host: an unrelated username at
+    // GitHub is safe, while a GitHub-looking username at another host is not.
+    let output = fill(b"url=https://fixture-user@github.com/project/repo.git\n\n")?;
+    assert!(output.status.success(), "GitHub userinfo request failed");
+    assert!(
+        output
+            .stdout
+            .split(|byte| *byte == b'\n')
+            .any(|line| line == password.as_bytes())
+    );
+    for request in [
+        b"url=https://github.com.evil.example/project/repo.git\n\n".as_slice(),
+        b"url=https://notgithub.com/project/repo.git\n\n",
+        b"url=https://example.com/project/repo.git\n\n",
+        b"url=http://github.com/project/repo.git\n\n",
+        b"url=https://github.com@evil.example/project/repo.git\n\n",
+        b"protocol=https\nhost=github.com@evil.example\n\n",
+    ] {
+        let output = fill(request)?;
+        assert!(
+            !output.status.success(),
+            "credential request outside GitHub HTTPS succeeded"
+        );
+        assert!(
+            output.stdout.is_empty(),
+            "unexpected credential response outside GitHub HTTPS"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn writer_token_precedes_host_helper_for_wrapped_and_absolute_git()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::{io::Write, os::unix::fs::PermissionsExt, process::Stdio};
+    let dir = tempfile::tempdir()?;
+    let config = dir.path().join("host-config");
+    let host_helper = dir.path().join("host-helper");
+    std::fs::write(
+        &host_helper,
+        "#!/bin/sh\nprintf 'username=hostuser\\npassword=HOST-CRED\\n'\n",
+    )?;
+    std::fs::set_permissions(&host_helper, std::fs::Permissions::from_mode(0o700))?;
+    std::fs::write(
+        &config,
+        format!("[credential]\n helper = !{}\n", host_helper.display()),
+    )?;
+    let git = provenant_os::git::resolve_git_executable(None).ok_or("Git unavailable")?;
+    let wrapper = dir.path().join("git");
+    std::fs::write(&wrapper, git_wrapper(&git, &GitWrapper::default())?)?;
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700))?;
+    let mut env = vec![
+        ("GIT_CONFIG_COUNT".into(), "1".into()),
+        ("GIT_CONFIG_KEY_0".into(), "fixture.setting".into()),
+        ("GIT_CONFIG_VALUE_0".into(), "kept".into()),
+    ];
+    install_token_config(&mut env)?;
+    for (case, executable, with_config, token) in [
+        ("native without lane token", &git, false, false),
+        ("native with lane token", &git, true, true),
+        ("wrapper with config and token", &wrapper, true, true),
+        ("wrapper with token", &wrapper, false, true),
+    ] {
+        let mut child = provenant_os::fixture::git_command_at(executable)
+            .args(["credential", "fill"])
+            .env_clear()
+            .envs(env.iter().filter(|_| with_config).cloned())
+            .env("GIT_CONFIG_GLOBAL", &config)
+            .env("GIT_CONFIG_SYSTEM", &config)
+            .env("GH_TOKEN", if token { "fixture-token" } else { "" })
+            .env("PATH", "/usr/bin:/bin")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        child
+            .stdin
+            .take()
+            .ok_or("stdin")?
+            .write_all(b"protocol=https\nhost=github.com\n\n")?;
+        let output = child.wait_with_output()?;
+        assert!(
+            output.status.success(),
+            "credential fill failed for {case}; stderr={:?}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            output.stdout.split(|b| *b == b'\n').any(|line| line
+                == if token {
+                    b"username=x-access-token".as_slice()
+                } else {
+                    b"username=hostuser".as_slice()
+                }),
+            "credential username mismatch for {case}"
+        );
+        assert!(
+            output.stdout.split(|b| *b == b'\n').any(|line| line
+                == if token {
+                    b"password=fixture-token".as_slice()
+                } else {
+                    b"password=HOST-CRED".as_slice()
+                }),
+            "credential password mismatch for {case}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn lane_command_config_appends_the_token_helper_to_host_entries() {
+    let get = |env: &[(OsString, OsString)], name: &str| {
+        env.iter()
+            .filter(|(key, _)| key == name)
+            .map(|(_, value)| value.to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+    };
+    let mut env = vec![
+        ("PATH".into(), "/usr/bin".into()),
+        ("GIT_CONFIG_COUNT".into(), "1".into()),
+        ("GIT_CONFIG_KEY_0".into(), "fixture.setting".into()),
+        ("GIT_CONFIG_VALUE_0".into(), "kept".into()),
+        (
+            "GIT_CONFIG_PARAMETERS".into(),
+            "'credential.helper=osxkeychain'".into(),
+        ),
+    ];
+    install_token_config(&mut env).unwrap();
+    assert_eq!(get(&env, "PATH"), ["/usr/bin"]);
+    assert_eq!(get(&env, "GIT_CONFIG_COUNT"), ["3"]);
+    // The host's own command-scope configuration survives verbatim.
+    assert_eq!(get(&env, "GIT_CONFIG_KEY_0"), ["fixture.setting"]);
+    assert_eq!(get(&env, "GIT_CONFIG_VALUE_0"), ["kept"]);
+    assert_eq!(
+        get(&env, "GIT_CONFIG_PARAMETERS"),
+        ["'credential.helper=osxkeychain'"]
+    );
+    // The lane's helper is appended on top, resetting the helper list
+    // before selecting the token helper.
+    assert_eq!(get(&env, "GIT_CONFIG_KEY_1"), ["credential.helper"]);
+    assert_eq!(get(&env, "GIT_CONFIG_VALUE_1"), [""]);
+    assert_eq!(
+        get(&env, "GIT_CONFIG_KEY_2"),
+        ["credential.https://github.com.helper"]
+    );
+    assert_eq!(get(&env, "GIT_CONFIG_VALUE_2"), [TOKEN_HELPER]);
+}
+
+#[test]
+fn git_wrapper_does_not_force_system_config_off() {
+    for identity_config in [None, Some(PathBuf::from("/fixture/identity"))] {
+        let wrapper = git_wrapper(
+            Path::new("/usr/bin/git"),
+            &GitWrapper {
+                scrub: true,
+                identity_config,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let text = String::from_utf8(wrapper).unwrap();
+        assert!(!text.contains("GIT_CONFIG_NOSYSTEM"), "{text}");
+        assert!(text.contains("GIT_CONFIG_GLOBAL="), "{text}");
+    }
+}
+
+#[test]
+fn unbound_git_launcher_is_omitted_when_path_cannot_encode_it() {
+    let bin = Path::new("/fixture/scratch:other/bin");
+    for scrub in [false, true] {
+        let mut env = vec![("PATH".into(), "/usr/bin:/bin".into())];
+        let mut setup = Vec::new();
+        let options = GitWrapper {
+            scrub,
+            ..Default::default()
+        };
+        install_git(
+            bin,
+            Path::new("/fixture/git"),
+            &mut env,
+            &mut setup,
+            &options,
+            scrub,
+            crate::tests::fixture_policy(),
+        )
+        .unwrap();
+        assert_eq!(env[0].1, "/usr/bin:/bin");
+        assert!(setup.is_empty());
+    }
+}
+
+#[test]
+fn bound_git_launcher_refuses_an_unencodable_path() {
+    let bin = Path::new("/fixture/scratch:other/bin");
+    let mut env = vec![("PATH".into(), "/usr/bin:/bin".into())];
+    let mut setup = Vec::new();
+    let options = GitWrapper {
+        scrub: true,
+        bound: Some(BoundGit {
+            worktree: "/fixture/repo".into(),
+            env: vec![],
+        }),
+        ..Default::default()
+    };
+    assert!(matches!(
+        install_git(
+            bin,
+            Path::new("/fixture/git"),
+            &mut env,
+            &mut setup,
+            &options,
+            true,
+            crate::tests::fixture_policy(),
+        ),
+        Err(ProviderError::InvalidPath)
+    ));
+}
+
+#[test]
+fn missing_search_path_uses_git_wrapper_and_system_defaults() {
+    let mut env = Vec::new();
+    let mut setup = Vec::new();
+    let bin = Path::new("/fixture/scratch/bin");
+    install_git(
+        bin,
+        Path::new("/fixture/git"),
+        &mut env,
+        &mut setup,
+        &GitWrapper::default(),
+        false,
+        crate::tests::fixture_policy(),
+    )
+    .unwrap();
+    let path = env.iter().find(|(key, _)| key == "PATH").unwrap();
+    assert_eq!(
+        std::env::split_paths(&path.1).collect::<Vec<_>>(),
+        vec![
+            bin.to_owned(),
+            Path::new("/usr/bin").to_owned(),
+            Path::new("/bin").to_owned()
+        ]
+    );
+    assert!(setup.contains(&SetupStep::Symlink {
+        link: bin.join("git"),
+        target: "/fixture/git".into()
+    }));
+}
+
+#[allow(clippy::disallowed_methods)] // Exercise real subprocess environment clearing.
+fn adapter_private_git(adapter: &str) -> Result<(), Box<dyn std::error::Error>> {
+    use provenant_confinement::{CodexPolicy, ConfinedPlan, ExtensionPolicy, PlanRequest};
+    use std::{
+        fs,
+        io::Write,
+        os::unix::fs::PermissionsExt,
+        process::{Command, Stdio},
+    };
+
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?;
+    let repo = root.join("repo");
+    let scratch = root.join("scratch");
+    let home = root.join("home");
+    fs::create_dir_all(&repo)?;
+    fs::create_dir_all(&scratch)?;
+    fs::create_dir_all(home.join(".config/gh"))?;
+    let real_git = provenant_os::git::resolve_git_executable(None)
+        .ok_or("Git unavailable")?
+        .canonicalize()?;
+    let init = |path: &Path, bare: bool| -> Result<(), Box<dyn std::error::Error>> {
+        let mut command = Command::new(&real_git);
+        command.arg("init");
+        if bare {
+            command.arg("--bare");
+        }
+        assert!(
+            command
+                .arg(path)
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .output()?
+                .status
+                .success()
+        );
+        Ok(())
+    };
+    init(&repo, false)?;
+    init(&scratch.join("git-common"), true)?;
+    lane_registration(&scratch.join("git-common"), &repo)?;
+    fs::create_dir_all(scratch.join("git-objects"))?;
+    {
+        use std::io::Write as _;
+        let mut config = fs::OpenOptions::new()
+            .append(true)
+            .open(repo.join(".git/config"))?;
+        writeln!(config, "[fixture]\n poison = host-only")?;
+    }
+    let host_head = fs::read(repo.join(".git/HEAD"))?;
+    let host_config = fs::read(repo.join(".git/config"))?;
+    fs::write(
+        home.join(".gitconfig"),
+        "[user]\n name = Host Name\n email = host@example.com\n[url \"https://rewritten.example/\"]\n insteadOf = fixture://\n",
+    )?;
+    let marker = root.join("pinned-called");
+    let git = root.join("selected-git");
+    fs::write(
+        &git,
+        format!(
+            "#!/bin/sh\nGIT_CONFIG_GLOBAL={}; export GIT_CONFIG_GLOBAL\nGIT_CONFIG_NOSYSTEM=1; export GIT_CONFIG_NOSYSTEM\nprintf called > {}\nexec {} \"$@\"\n",
+            quote(home.join(".gitconfig").to_str().ok_or("global config")?),
+            quote(marker.to_str().ok_or("marker")?),
+            quote(real_git.to_str().ok_or("git")?)
+        ),
+    )?;
+    fs::set_permissions(&git, fs::Permissions::from_mode(0o700))?;
+    let gh = root.join("gh");
+    fs::write(
+        &gh,
+        "#!/bin/sh\nprintf 'username=fixture\\npassword=fixture-secret\\n'\n",
+    )?;
+    fs::set_permissions(&gh, fs::Permissions::from_mode(0o700))?;
+    let registration = crate::REGISTRY
+        .iter()
+        .find(|entry| entry.adapter.id() == adapter)
+        .ok_or("adapter")?;
+    let base = crate::tests::fixture_access_plan(
+        crate::Access::WorktreeWrite,
+        provenant_records::AdapterSpec::get(adapter).and_then(|s| s.login.authentication),
+        false,
+    );
+    let mut permissions = base.permissions().clone();
+    permissions.scratch.path = scratch.clone();
+    let mut mode = serde_json::to_value(&permissions.mode)?;
+    mode["authority"]["git_state"] = serde_json::json!({"path": scratch, "scope": "subtree"});
+    permissions.mode = serde_json::from_value(mode)?;
+    let plan = ConfinedPlan::new(PlanRequest {
+        policy: provenant_records::policy::Policy::default(),
+        scope: base.scope(),
+        permissions,
+        codex: CodexPolicy::Clean,
+        extensions: ExtensionPolicy::Deny,
+        agy_state: None,
+    })?;
+    let mut route = crate::tests::route(adapter, "fixture-model");
+    route.account_key = None;
+    let prompt = crate::Prompt::new("fixture".into());
+    let token = crate::tests::fixture_token();
+    let mut input = crate::tests::fixture_input(
+        &route,
+        &plan,
+        &prompt,
+        &repo,
+        (adapter == "claude").then_some(&token),
+    );
+    input.provenant.git = &git;
+    input.home = &home;
+    input.credential_roots = provenant_core::CredentialRoots::for_home(&home);
+    let mut spec = registration.adapter.prepare(input)?;
+    spec.configure_publishing(&scratch, &git, &gh, &home, &Default::default())?;
+    for step in &spec.setup {
+        match step {
+            SetupStep::CreateDir(path) if path.starts_with(&scratch) => fs::create_dir_all(path)?,
+            SetupStep::WriteFile { path, bytes } if path.starts_with(&scratch) => {
+                fs::write(path, bytes)?
+            }
+            SetupStep::WriteExecutable { path, bytes } if path.starts_with(&scratch) => {
+                fs::write(path, bytes)?;
+                fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+            }
+            SetupStep::Symlink { link, target } if link.starts_with(&scratch) => {
+                std::os::unix::fs::symlink(target, link)?
+            }
+            _ => {}
+        }
+    }
+    let identity_config = spec
+        .env
+        .iter()
+        .find(|(key, _)| key == "GIT_CONFIG_GLOBAL")
+        .map(|(_, value)| PathBuf::from(value))
+        .ok_or("lane Git identity config")?;
+    let use_config_only = Command::new(&real_git)
+        .args(["config", "--file"])
+        .arg(&identity_config)
+        .args(["--get", "user.useConfigOnly"])
+        .output()?;
+    assert_eq!(use_config_only.stdout, b"true\n");
+
+    // Absolute Git receives the same host identity from the lane config,
+    // including from a subdirectory. A repository-local identity remains
+    // higher priority, and an empty lane identity cannot synthesise one.
+    let absolute_repo = root.join("absolute-git-repo");
+    let nested = absolute_repo.join("nested");
+    fs::create_dir_all(&nested)?;
+    let absolute = |args: &[&str], cwd: &Path| {
+        Command::new(&real_git)
+            .args(args)
+            .current_dir(cwd)
+            .env_clear()
+            .envs(spec.env.iter().cloned())
+            .output()
+    };
+    let rewrite = absolute(
+        &["ls-remote", "--get-url", "fixture://project"],
+        &absolute_repo,
+    )?;
+    assert!(rewrite.status.success());
+    assert_eq!(rewrite.stdout, b"https://rewritten.example/project\n");
+    assert!(absolute(&["init", "-q"], &absolute_repo)?.status.success());
+    fs::write(nested.join("file"), "absolute Git identity")?;
+    assert!(absolute(&["add", "file"], &nested)?.status.success());
+    let host_commit = absolute(&["commit", "-m", "absolute Git"], &nested)?;
+    assert!(
+        host_commit.status.success(),
+        "{}",
+        String::from_utf8_lossy(&host_commit.stderr)
+    );
+    let host_commit_identity = absolute(&["log", "-1", "--format=%an <%ae>"], &nested)?;
+    assert_eq!(
+        host_commit_identity.stdout,
+        b"Host Name <host@example.com>\n"
+    );
+
+    assert!(
+        absolute(&["config", "user.name", "Repository Identity"], &nested)?
+            .status
+            .success()
+    );
+    assert!(
+        absolute(
+            &["config", "user.email", "repository@example.test"],
+            &nested
+        )?
+        .status
+        .success()
+    );
+    fs::write(nested.join("local"), "repository identity")?;
+    assert!(absolute(&["add", "local"], &nested)?.status.success());
+    assert!(
+        absolute(&["commit", "-m", "local identity"], &nested)?
+            .status
+            .success()
+    );
+    let local_identity = absolute(&["log", "-1", "--format=%an <%ae>"], &nested)?;
+    assert_eq!(
+        local_identity.stdout,
+        b"Repository Identity <repository@example.test>\n"
+    );
+
+    let unbound_repo = root.join("unbound-wrapper-repo");
+    fs::create_dir(&unbound_repo)?;
+    let unbound_path = format!("{}:/usr/bin:/bin", scratch.join("bin").display());
+    let unbound = |script: &str| -> Result<std::process::Output, Box<dyn std::error::Error>> {
+        Ok(Command::new("/bin/sh")
+            .args(["-c", script])
+            .current_dir(&unbound_repo)
+            .env_clear()
+            .env("HOME", &home)
+            .env("PATH", &unbound_path)
+            .output()?)
+    };
+    assert!(unbound("git init -q")?.status.success());
+    fs::write(unbound_repo.join("file"), "unbound wrapper identity")?;
+    assert!(
+        unbound("git add file && git commit -qm wrapper")?
+            .status
+            .success()
+    );
+    let unbound_identity = unbound("git log -1 --format='%an <%ae>'")?;
+    assert_eq!(unbound_identity.stdout, b"Host Name <host@example.com>\n");
+
+    // Exercise the config generated by a second launch with no host identity.
+    fs::write(home.join(".gitconfig"), "[fixture]\n empty = true\n")?;
+    let mut empty_input = crate::tests::fixture_input(
+        &route,
+        &plan,
+        &prompt,
+        &repo,
+        (adapter == "claude").then_some(&token),
+    );
+    empty_input.provenant.git = &git;
+    empty_input.home = &home;
+    empty_input.credential_roots = provenant_core::CredentialRoots::for_home(&home);
+    let empty_spec = registration.adapter.prepare(empty_input)?;
+    let generated = empty_spec
+        .setup
+        .iter()
+        .find_map(|step| match step {
+            SetupStep::WriteFile { path, bytes } if path == &identity_config => Some(bytes),
+            _ => None,
+        })
+        .ok_or("generated empty identity config")?;
+    let saved_config = fs::read(&identity_config)?;
+    fs::write(&identity_config, generated)?;
+    let no_identity = root.join("no-identity-repo");
+    fs::create_dir(&no_identity)?;
+    let no_identity_env = empty_spec
+        .env
+        .iter()
+        .filter(|(key, _)| key != "GIT_CONFIG_GLOBAL")
+        .cloned()
+        .collect::<Vec<_>>();
+    let init_output = Command::new(&real_git)
+        .args(["init", "-q"])
+        .current_dir(&no_identity)
+        .env_clear()
+        .envs(no_identity_env.iter().cloned())
+        .env("GIT_CONFIG_GLOBAL", &identity_config)
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .output()?;
+    assert!(init_output.status.success());
+    fs::write(no_identity.join("file"), "missing identity")?;
+    let add = Command::new(&real_git)
+        .args(["add", "file"])
+        .current_dir(&no_identity)
+        .env_clear()
+        .envs(no_identity_env.iter().cloned())
+        .env("GIT_CONFIG_GLOBAL", &identity_config)
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .output()?;
+    assert!(add.status.success());
+    let refused_commit = Command::new(&real_git)
+        .args(["commit", "-m", "must refuse"])
+        .current_dir(&no_identity)
+        .env_clear()
+        .envs(no_identity_env.iter().cloned())
+        .env("GIT_CONFIG_GLOBAL", &identity_config)
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .output()?;
+    assert!(!refused_commit.status.success());
+    assert!(String::from_utf8_lossy(&refused_commit.stderr).contains("auto-detection is disabled"));
+    fs::write(&identity_config, saved_config)?;
+    for value in ["Ann\rLee", "Ann\n", "Ann\u{000c}Lee"] {
+        assert!(
+            Command::new(&real_git)
+                .args(["config", "--file"])
+                .arg(home.join(".gitconfig"))
+                .args(["user.name", value])
+                .status()?
+                .success()
+        );
+        let mut bad_input = crate::tests::fixture_input(
+            &route,
+            &plan,
+            &prompt,
+            &repo,
+            (adapter == "claude").then_some(&token),
+        );
+        bad_input.provenant.git = &git;
+        bad_input.home = &home;
+        bad_input.credential_roots = provenant_core::CredentialRoots::for_home(&home);
+        assert!(matches!(
+            registration.adapter.prepare(bad_input),
+            Err(ProviderError::InvalidPath)
+        ));
+    }
+    fs::write(
+        home.join(".gitconfig"),
+        "[user]\n name = Host Name\n email = host@example.com\n[url \"https://rewritten.example/\"]\n insteadOf = fixture://\n",
+    )?;
+
+    let lane_subdir = repo.join("nested");
+    fs::create_dir(&lane_subdir)?;
+    fs::write(lane_subdir.join("file"), "lane object")?;
+    let run_at =
+        |cwd: &Path, args: &[&str]| -> Result<std::process::Output, Box<dyn std::error::Error>> {
+            Ok(Command::new("/bin/sh")
+                .args(["-c", "exec git \"$@\"", "sh"])
+                .args(args)
+                .current_dir(cwd)
+                .env_clear()
+                .env("HOME", &home)
+                .env(
+                    "PATH",
+                    format!("{}:/usr/bin:/bin", scratch.join("bin").display()),
+                )
+                .output()?)
+        };
+    let run = |args: &[&str]| run_at(&repo, args);
+
+    // Model a second attempt on the same checkout. Its worktree is the
+    // same, but every Git selector, including the index, points at its own
+    // private scratch tree.
+    let sibling_scratch = root.join(format!("scratch-sibling-{adapter}"));
+    let mut sibling_permissions = plan.permissions().clone();
+    sibling_permissions.scratch.path = sibling_scratch.clone();
+    let mut sibling_mode = serde_json::to_value(&sibling_permissions.mode)?;
+    sibling_mode["authority"]["git_state"]["path"] = serde_json::to_value(&sibling_scratch)?;
+    sibling_permissions.mode = serde_json::from_value(sibling_mode)?;
+    let sibling_plan = ConfinedPlan::new(PlanRequest {
+        policy: provenant_records::policy::Policy::default(),
+        scope: plan.scope(),
+        permissions: sibling_permissions,
+        codex: CodexPolicy::Clean,
+        extensions: ExtensionPolicy::Deny,
+        agy_state: None,
+    })?;
+    let mut sibling_input = crate::tests::fixture_input(
+        &route,
+        &sibling_plan,
+        &prompt,
+        &repo,
+        (adapter == "claude").then_some(&token),
+    );
+    sibling_input.provenant.git = &git;
+    sibling_input.home = &home;
+    sibling_input.credential_roots = provenant_core::CredentialRoots::for_home(&home);
+    let sibling_spec = registration.adapter.prepare(sibling_input)?;
+    for step in &sibling_spec.setup {
+        match step {
+            SetupStep::CreateDir(path) if path.starts_with(&sibling_scratch) => {
+                fs::create_dir_all(path)?
+            }
+            SetupStep::WriteFile { path, bytes } if path.starts_with(&sibling_scratch) => {
+                fs::create_dir_all(path.parent().ok_or("Git setup parent")?)?;
+                fs::write(path, bytes)?
+            }
+            SetupStep::WriteExecutable { path, bytes } if path.starts_with(&sibling_scratch) => {
+                fs::create_dir_all(path.parent().ok_or("Git setup parent")?)?;
+                fs::write(path, bytes)?;
+                fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+            }
+            SetupStep::Symlink { link, target } if link.starts_with(&sibling_scratch) => {
+                fs::create_dir_all(link.parent().ok_or("Git setup parent")?)?;
+                std::os::unix::fs::symlink(target, link)?
+            }
+            _ => {}
+        }
+    }
+    init(&sibling_scratch.join("git-common"), true)?;
+    lane_registration(&sibling_scratch.join("git-common"), &repo)?;
+    fs::create_dir_all(sibling_scratch.join("git-objects/info"))?;
+    fs::write(
+        sibling_scratch.join("git-objects/info/alternates"),
+        format!("{}\n", repo.join(".git/objects").display()),
+    )?;
+    let sibling_run = |args: &[&str]| -> Result<std::process::Output, Box<dyn std::error::Error>> {
+        Ok(Command::new("/bin/sh")
+            .args(["-c", "exec git \"$@\"", "sh"])
+            .args(args)
+            .current_dir(&repo)
+            .env_clear()
+            .env("HOME", &home)
+            .env(
+                "PATH",
+                format!("{}:/usr/bin:/bin", sibling_scratch.join("bin").display()),
+            )
+            .envs(sibling_spec.env.iter().cloned())
+            .output()?)
+    };
+    fs::write(repo.join("sibling-staged"), "belongs to sibling attempt\n")?;
+    assert!(
+        sibling_run(&["add", "--", "sibling-staged"])?
+            .status
+            .success()
+    );
+    for args in [&["add", "file"][..], &["commit", "-m", "lane"][..]] {
+        let output = run_at(&lane_subdir, args)?;
+        assert!(
+            output.status.success(),
+            "{adapter}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    assert!(marker.exists(), "{adapter}: pinned Git was not invoked");
+    let sibling_commit = run(&["cat-file", "-e", "HEAD:sibling-staged"])?;
+    assert!(
+        !sibling_commit.status.success(),
+        "{adapter}: a plain commit included the sibling attempt's staged path"
+    );
+    assert_eq!(
+        sibling_run(&["diff", "--cached", "--name-only"])?.stdout,
+        b"sibling-staged
+",
+        "{adapter}: the sibling's staged snapshot must survive the first commit"
+    );
+    assert!(sibling_run(&["commit", "-m", "sibling"])?.status.success());
+    assert!(
+        sibling_run(&["cat-file", "-e", "HEAD:sibling-staged"])?
+            .status
+            .success()
+    );
+    let sibling_index = sibling_scratch.join("git-common/index");
+    assert!(
+        sibling_index.is_file(),
+        "{adapter}: sibling index was not created"
+    );
+    assert!(scratch.join("git-common/index").exists());
+    assert!(
+        scratch
+            .join("git-common/refs/heads")
+            .read_dir()?
+            .next()
+            .is_some()
+    );
+    assert!(scratch.join("git-objects").read_dir()?.next().is_some());
+    let author = run(&["log", "-1", "--format=%an <%ae>"])?;
+    assert_eq!(author.stdout, b"Host Name <host@example.com>\n");
+    let lane_head = run(&["rev-parse", "HEAD"])?.stdout;
+    let lane_index = fs::read(scratch.join("git-common/index"))?;
+    let fixture = scratch.join("fixture-repo");
+    fs::create_dir(&fixture)?;
+    fs::write(repo.join("unstaged-lane-file"), "lane content")?;
+    let fixture_commit = Command::new("/bin/sh")
+            .args([
+                "-c",
+                "set -e; git init -q; printf fixture > file; git add -A; git -c user.name=Fixture -c user.email=fixture@example.test commit -qm base; git log -1 --format=%an",
+            ])
+            .current_dir(&fixture)
+            .env_clear()
+            .envs(spec.env.iter().cloned())
+            .output()?;
+    assert!(
+        fixture_commit.status.success(),
+        "{adapter}: {}",
+        String::from_utf8_lossy(&fixture_commit.stderr)
+    );
+    assert!(fixture.join(".git").is_dir(), "{adapter}");
+    assert_eq!(fixture_commit.stdout, b"Fixture\n", "{adapter}");
+    assert_eq!(run(&["rev-parse", "HEAD"])?.stdout, lane_head, "{adapter}");
+    assert_eq!(
+        fs::read(scratch.join("git-common/index"))?,
+        lane_index,
+        "{adapter}"
+    );
+    assert!(
+        !run(&["config", "--get", "fixture.poison"])?
+            .status
+            .success()
+    );
+    let helper = run(&["config", "--get-all", "credential.helper"])?;
+    assert!(String::from_utf8_lossy(&helper.stdout).contains("auth git-credential"));
+    let mut credential = Command::new(scratch.join("bin/git"))
+        .args(["credential", "fill"])
+        .current_dir(&repo)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    credential
+        .stdin
+        .take()
+        .ok_or("stdin")?
+        .write_all(b"protocol=https\nhost=github.com\n\n")?;
+    let credential = credential.wait_with_output()?;
+    assert!(credential.status.success());
+    assert!(String::from_utf8_lossy(&credential.stdout).contains("password=fixture-secret"));
+    assert_eq!(fs::read(repo.join(".git/HEAD"))?, host_head);
+    assert_eq!(fs::read(repo.join(".git/config"))?, host_config);
+    assert!(!repo.join(".git/index").exists());
+    assert!(repo.join(".git/refs/heads").read_dir()?.next().is_none());
+    Ok(())
+}
+
+macro_rules! adapter_git_test {
+    ($name:ident, $adapter:literal) => {
+        #[test]
+        fn $name() -> Result<(), Box<dyn std::error::Error>> {
+            adapter_private_git($adapter)
+        }
+    };
+}
+adapter_git_test!(private_git_claude, "claude");
+adapter_git_test!(private_git_codex, "codex");
+adapter_git_test!(private_git_cursor, "cursor");
+adapter_git_test!(private_git_agy, "agy");
+adapter_git_test!(private_git_opencode, "opencode");
+
+/// OpenCode re-points `XDG_CONFIG_HOME` at private state. An unsandboxed
+/// lane must still resolve the host's gh configuration, through the lane
+/// environment and through the shim, and the shim directory must lead
+/// `PATH` ahead of every system bin directory.
+#[test]
+fn opencode_gh_shim_pins_the_host_config_and_leads_path() -> Result<(), Box<dyn std::error::Error>>
+{
+    use crate::{Access, Adapter, Prompt, opencode::OpenCode};
+    use provenant_os::exec::{ExecOptions, Executor, SystemExecutor, Termination};
+    use std::{fs, os::unix::fs::PermissionsExt, time::Duration};
+
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?;
+    let scratch = root.join("scratch");
+    let host_gh = root.join("host-xdg/gh");
+    fs::create_dir_all(&host_gh)?;
+    fs::write(host_gh.join("hosts.yml"), "github.com:\n  user: fixture\n")?;
+    // The fixture gh succeeds only when pointed at the host directory.
+    let gh = root.join("real-gh");
+    fs::write(
+        &gh,
+        "#!/bin/sh\n[ \"$GH_CONFIG_DIR\" = \"$EXPECTED_GH_CONFIG_DIR\" ] && [ -f \"$GH_CONFIG_DIR/hosts.yml\" ] || exit 1\nprintf 'authenticated\\n'\n",
+    )?;
+    fs::set_permissions(&gh, fs::Permissions::from_mode(0o700))?;
+
+    let plan = crate::tests::fixture_access_plan(Access::WorktreeWrite, Some("login"), false);
+    let route = crate::tests::route("opencode", "fixture-model");
+    let prompt = Prompt::new("fixture".into());
+    let mut spec = OpenCode.prepare(crate::tests::fixture_input(
+        &route, &plan, &prompt, &root, None,
+    ))?;
+    let value = |spec: &crate::LaunchSpec, name: &str| {
+        spec.env
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.clone())
+    };
+    let private_xdg = value(&spec, "XDG_CONFIG_HOME").ok_or("private XDG_CONFIG_HOME")?;
+    assert_ne!(Path::new(&private_xdg), root.join("host-xdg"));
+    assert_eq!(value(&spec, "GH_CONFIG_DIR"), None);
+
+    spec.configure_gh_shim(&scratch, &gh, &host_gh, &Default::default())?;
+
+    // The adapter's private XDG_CONFIG_HOME is untouched; gh is pinned.
+    assert_eq!(value(&spec, "XDG_CONFIG_HOME"), Some(private_xdg.clone()));
+    assert_eq!(
+        value(&spec, "GH_CONFIG_DIR"),
+        Some(host_gh.as_os_str().to_owned())
+    );
+    let path = value(&spec, "PATH").ok_or("PATH")?;
+    let entries: Vec<_> = std::env::split_paths(&path).collect();
+    assert_eq!(entries.first(), Some(&scratch.join("bin")));
+    for system in ["/usr/bin", "/bin", "/opt/homebrew/bin", "/usr/local/bin"] {
+        if let Some(index) = entries.iter().position(|entry| entry == Path::new(system)) {
+            assert!(index > 0, "{system} precedes the shim directory");
+        }
+    }
+    // The wrapper carries the pin even if the caller's environment does not.
+    for step in &spec.setup {
+        match step {
+            SetupStep::CreateDir(path) if path.starts_with(&scratch) => fs::create_dir_all(path)?,
+            SetupStep::WriteExecutable { path, bytes } if path.starts_with(&scratch) => {
+                fs::write(path, bytes)?;
+                fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+            }
+            _ => {}
+        }
+    }
+    let shim = scratch.join("bin/gh");
+    assert!(fs::read_to_string(&shim)?.contains("export GH_CONFIG_DIR"));
+    let argv = [shim.into_os_string(), "auth".into(), "status".into()];
+    let environment = [
+        ("PATH".into(), "/usr/bin:/bin".into()),
+        ("XDG_CONFIG_HOME".into(), private_xdg),
+        ("EXPECTED_GH_CONFIG_DIR".into(), host_gh.into_os_string()),
+    ];
+    let mut options = ExecOptions::new(&argv, &root, Duration::from_secs(5));
+    options.env = Some(&environment);
+    let outcome = SystemExecutor::new(1)?.execute(options)?;
+    assert_eq!(outcome.termination, Termination::Exit(0));
+    assert_eq!(outcome.stdout.bytes, b"authenticated\n");
+    Ok(())
+}
+
+#[test]
+fn private_git_command_writer_is_unsupported() {
+    assert!(
+        !provenant_records::AdapterSpec::get("command")
+            .expect("command")
+            .capabilities
+            .launch
+            .write
+            .value
+    );
+}
+
+#[test]
+fn github_policy_warns_and_preserves_invocations() -> Result<(), Box<dyn std::error::Error>> {
+    use provenant_os::exec::{ExecOptions, Executor, SystemExecutor, Termination};
+    use std::{fs, os::unix::fs::PermissionsExt, time::Duration};
+    let temp = tempfile::tempdir()?;
+    let shim = temp.path().join("gh");
+    let real_gh = temp.path().join("real-gh");
+    fs::write(&real_gh, "#!/bin/sh\nprintf '<%s>\\n' \"$@\"\n")?;
+    fs::set_permissions(&real_gh, fs::Permissions::from_mode(0o700))?;
+    let policy = provenant_config::GithubPolicy {
+        deny_verbs: vec!["release create".into()],
+        deny_labels: vec![" ci ".into(), "".into(), "needs review".into()],
+        extra: Default::default(),
+    };
+    let counter = temp.path().join("count");
+    fs::write(
+        &shim,
+        gh_wrapper(
+            real_gh.to_str().unwrap(),
+            Some("'/tmp'"),
+            &quote(counter.to_str().unwrap()),
+            &GhShim {
+                policy: &policy,
+                budget: 0,
+                budget_source: "default",
+                label_ci_warning: false,
+                pr_policy: provenant_config::PrPolicy::Allowed,
+                pr_source: "default",
+            },
+        ),
+    )?;
+    fs::set_permissions(&shim, fs::Permissions::from_mode(0o700))?;
+    let executor = SystemExecutor::new(1)?;
+    let run = |args: &[&str]| {
+        let argv: Vec<_> = std::iter::once(shim.as_os_str().to_owned())
+            .chain(args.iter().map(OsString::from))
+            .collect();
+        executor.execute(ExecOptions::new(&argv, temp.path(), Duration::from_secs(5)))
+    };
+    for args in [
+        vec!["pr", "edit", "42", "--add-label", "ci"],
+        vec!["pr", "create", "--label=docs,ci"],
+        vec!["issue", "edit", "42", "--add-label=ci"],
+        vec!["issue", "create", "--label", "ci"],
+        vec!["pr", "create", "-l", "ci"],
+        vec!["pr", "create", "-l=ci"],
+        vec!["issue", "create", "-lci"],
+        vec!["issue", "edit", "42", "--add-label", "docs, ci"],
+        vec!["pr", "create", "--label", "docs, needs review "],
+    ] {
+        let output = run(&args)?;
+        assert_eq!(output.termination, Termination::Exit(0));
+        let forwarded = args
+            .iter()
+            .map(|arg| format!("<{arg}>\n"))
+            .collect::<String>();
+        assert_eq!(output.stdout.bytes, forwarded.as_bytes());
+        assert_eq!(
+            output.stderr.bytes,
+            b"warning: github.deny_labels (advisory)\n"
+        );
+    }
+    let output = run(&["release", "create", "v1"])?;
+    assert_eq!(output.termination, Termination::Exit(0));
+    assert_eq!(
+        output.stderr.bytes,
+        b"warning: github.deny_verbs (advisory)\n"
+    );
+    let output = run(&["pr", "create", "--title", "hello world", "-l", "docs"])?;
+    assert_eq!(output.termination, Termination::Exit(0));
+    assert_eq!(
+        output.stdout.bytes,
+        b"<pr>\n<create>\n<--title>\n<hello world>\n<-l>\n<docs>\n"
+    );
+    assert!(run(&["pr", "create", "--title", "docs"])?.termination == Termination::Exit(0));
+    assert!(run(&["release", "view"])?.termination == Termination::Exit(0));
+    Ok(())
+}
+
+#[test]
+fn gh_budget_warns_and_calls_continue_after_the_threshold() -> Result<(), Box<dyn std::error::Error>>
+{
+    use provenant_os::exec::{ExecOptions, Executor, SystemExecutor, Termination};
+    use std::{fs, os::unix::fs::PermissionsExt, time::Duration};
+    let temp = tempfile::tempdir()?;
+    let real_gh = temp.path().join("real-gh");
+    fs::write(&real_gh, "#!/bin/sh\nexit 0\n")?;
+    fs::set_permissions(&real_gh, fs::Permissions::from_mode(0o700))?;
+    let policy = provenant_config::GithubPolicy::default();
+    let executor = SystemExecutor::new(1)?;
+    let shim = temp.path().join("gh");
+    let counter = temp.path().join("gh.count");
+    fs::write(
+        &shim,
+        gh_wrapper(
+            real_gh.to_str().unwrap_or_default(),
+            None,
+            &quote(counter.to_str().unwrap_or_default()),
+            &GhShim {
+                policy: &policy,
+                budget: 2,
+                budget_source: "launch",
+                label_ci_warning: false,
+                pr_policy: provenant_config::PrPolicy::Allowed,
+                pr_source: "default",
+            },
+        ),
+    )?;
+    fs::set_permissions(&shim, fs::Permissions::from_mode(0o700))?;
+    let run = |args: &[&str]| {
+        let argv: Vec<_> = std::iter::once(shim.as_os_str().to_owned())
+            .chain(args.iter().map(OsString::from))
+            .collect();
+        executor.execute(ExecOptions::new(&argv, temp.path(), Duration::from_secs(5)))
+    };
+    let mut warned_over_budget = false;
+    for _ in 0..5 {
+        let output = run(&["pr", "edit", "1"])?;
+        assert_eq!(output.termination, Termination::Exit(0));
+        warned_over_budget |= !output.stderr.bytes.is_empty();
+    }
+    assert!(warned_over_budget);
+    Ok(())
+}
+
+#[test]
+fn github_label_warning_follows_the_launch_setting() -> Result<(), Box<dyn std::error::Error>> {
+    use provenant_os::exec::{ExecOptions, Executor, SystemExecutor, Termination};
+    use std::{fs, os::unix::fs::PermissionsExt, time::Duration};
+    let temp = tempfile::tempdir()?;
+    let real_gh = temp.path().join("real-gh");
+    fs::write(&real_gh, "#!/bin/sh\nexit 0\n")?;
+    fs::set_permissions(&real_gh, fs::Permissions::from_mode(0o700))?;
+    let policy = provenant_config::GithubPolicy::default();
+    let executor = SystemExecutor::new(1)?;
+    let run = |name: &str,
+               label_ci_warning: bool,
+               args: &[&str]|
+     -> Result<_, Box<dyn std::error::Error>> {
+        let shim = temp.path().join(name);
+        let counter = temp.path().join(format!("{name}.count"));
+        fs::write(
+            &shim,
+            gh_wrapper(
+                real_gh.to_str().unwrap_or_default(),
+                None,
+                &quote(counter.to_str().unwrap_or_default()),
+                &GhShim {
+                    policy: &policy,
+                    budget: 0,
+                    budget_source: "launch",
+                    label_ci_warning,
+                    pr_policy: provenant_config::PrPolicy::Allowed,
+                    pr_source: "default",
+                },
+            ),
+        )?;
+        fs::set_permissions(&shim, fs::Permissions::from_mode(0o700))?;
+        let argv: Vec<_> = std::iter::once(shim.as_os_str().to_owned())
+            .chain(args.iter().map(OsString::from))
+            .collect();
+        Ok(executor.execute(ExecOptions::new(&argv, temp.path(), Duration::from_secs(5)))?)
+    };
+    let output = run("labelled", true, &["pr", "edit", "1", "--add-label", "x"])?;
+    assert_eq!(output.termination, Termination::Exit(0));
+    assert!(!output.stderr.bytes.is_empty());
+    let output = run(
+        "unlabelled",
+        false,
+        &["pr", "edit", "1", "--add-label", "x"],
+    )?;
+    assert_eq!(output.termination, Termination::Exit(0));
+    assert!(output.stderr.bytes.is_empty());
+    let output = run("read-only-action", true, &["pr", "view", "1"])?;
+    assert_eq!(output.termination, Termination::Exit(0));
+    assert!(output.stderr.bytes.is_empty());
+    Ok(())
+}
+
+#[test]
+fn publishing_setup_supports_every_adapter_read_only_included() -> Result<(), ProviderError> {
+    let prompt = crate::Prompt::new("fixture".into());
+    let token = crate::tests::fixture_token();
+    for (entry, access) in crate::REGISTRY.iter().flat_map(|entry| {
+        [crate::Access::ReadOnly, crate::Access::WorktreeWrite].map(|access| (entry, access))
+    }) {
+        let id = entry.adapter.id();
+        if id == "command" {
+            if access == crate::Access::ReadOnly {
+                continue;
+            }
+            assert!(
+                !provenant_records::AdapterSpec::get(id)
+                    .expect("registered adapter spec")
+                    .capabilities
+                    .launch
+                    .write
+                    .value
+            );
+            continue;
+        }
+        let mut route = crate::tests::route(id, "fixture-model");
+        route.account_key = None;
+        let plan = crate::tests::fixture_access_plan(
+            access,
+            provenant_records::AdapterSpec::get(id).and_then(|spec| spec.login.authentication),
+            false,
+        );
+        let mut spec = entry.adapter.prepare(crate::tests::fixture_input(
+            &route,
+            &plan,
+            &prompt,
+            Path::new("/fixture/repo"),
+            (id == "claude").then_some(&token),
+        ))?;
+        // The host token reaches only the live environment: never argv,
+        // prompts or any generated setup file.
+        spec.env
+            .push(("GH_TOKEN".into(), "fixture-host-token".into()));
+        let result = spec.configure_publishing(
+            &plan.permissions().scratch.path,
+            Path::new("/fixture/git/bin/git"),
+            Path::new("/fixture/gh"),
+            Path::new("/fixture/home"),
+            &GhShim {
+                policy: &provenant_config::GithubPolicy::default(),
+                budget: 100,
+                budget_source: "default",
+                label_ci_warning: false,
+                pr_policy: provenant_config::PrPolicy::Allowed,
+                pr_source: "default",
+            },
+        );
+        assert!(
+            result.is_ok(),
+            "publishing setup for {id} ({access:?}): {result:?}"
+        );
+        let wrapper = plan.permissions().scratch.path.join("bin/git");
+        let bytes = spec
+            .setup
+            .iter()
+            .find_map(|step| match step {
+                SetupStep::WriteExecutable { path, bytes } if path == &wrapper => Some(bytes),
+                _ => None,
+            })
+            .ok_or(ProviderError::InvalidPath)?;
+        let wrapper_text = String::from_utf8_lossy(bytes);
+        assert!(wrapper_text.contains("include.path="));
+        // `git push` reads its credential from the gh helper in the
+        // included config; `gh` itself is on the lane's PATH.
+        let config_bytes = spec.setup.iter().find_map(|step| match step {
+            SetupStep::WriteFile { path, bytes } if path.ends_with("publishing.gitconfig") => {
+                Some(bytes)
+            }
+            _ => None,
+        });
+        let config_text = String::from_utf8_lossy(config_bytes.ok_or(ProviderError::Malformed)?);
+        assert!(config_text.contains("auth git-credential"), "{id}");
+        assert!(config_text.contains("interactive = false"), "{id}");
+        assert!(
+            spec.setup.iter().any(|step| matches!(step,
+                    SetupStep::WriteExecutable { path, .. }
+                        if path == &plan.permissions().scratch.path.join("bin/gh"))),
+            "{id} has a gh shim"
+        );
+        assert!(
+            spec.env
+                .iter()
+                .any(|(key, value)| key == "GH_TOKEN" && value == "fixture-host-token")
+        );
+        let leaked = |bytes: &[u8]| String::from_utf8_lossy(bytes).contains("fixture-host-token");
+        assert!(
+            !spec.argv.iter().any(|arg| leaked(arg.as_encoded_bytes())),
+            "{id}"
+        );
+        for step in &spec.setup {
+            let bytes = match step {
+                SetupStep::WriteFile { bytes, .. } | SetupStep::WriteExecutable { bytes, .. } => {
+                    bytes
+                }
+                _ => continue,
+            };
+            assert!(!leaked(bytes), "{id} setup carries the token");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn claude_shell_restores_jobs_after_scrub() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("prefix");
+    std::fs::write(
+        &path,
+        claude_shell(&[
+            ("PATH".into(), "/lane/bin:/usr/bin".into()),
+            ("CARGO_BUILD_JOBS".into(), "4".into()),
+            ("CARGO_INCREMENTAL".into(), "0".into()),
+            ("CARGO_PROFILE_DEV_DEBUG".into(), "line-tables-only".into()),
+            ("GIT_CONFIG_GLOBAL".into(), "/lane/gitconfig".into()),
+            ("GIT_CONFIG_NOSYSTEM".into(), "1".into()),
+        ]),
+    )
+    .unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let result = std::process::Command::new(path)
+            .env_clear()
+            .arg("printf '%s\\n' \"$PATH\" \"$CARGO_BUILD_JOBS\" \"$CARGO_INCREMENTAL\" \"$CARGO_PROFILE_DEV_DEBUG\" \"$GIT_CONFIG_GLOBAL\" \"$GIT_CONFIG_NOSYSTEM\" 'quoted argument'")
+            .output()
+            .unwrap();
+    assert!(result.status.success());
+    assert_eq!(
+        result.stdout,
+        b"/lane/bin:/usr/bin\n4\n0\nline-tables-only\n/lane/gitconfig\n1\nquoted argument\n"
+    );
+}
+
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn claude_shell_preserves_non_utf8_and_quotes() -> Result<(), Box<dyn std::error::Error>> {
+    use std::os::unix::ffi::OsStringExt;
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir()?;
+    let script = dir.path().join("prefix");
+    let value = vec![b'a', 0xff, b'\'', b'$', b'\n', b'z'];
+    std::fs::write(
+        &script,
+        claude_shell(&[("CARGO_BUILD_JOBS".into(), OsString::from_vec(value.clone()))]),
+    )?;
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))?;
+    let output = std::process::Command::new(script)
+        .env_clear()
+        .arg("printf %s \"$CARGO_BUILD_JOBS\"")
+        .output()?;
+    assert!(output.status.success());
+    assert_eq!(output.stdout, value);
+    Ok(())
+}
+
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn wrapper_binds_the_worktree_only() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let worktree = root.join("work tree");
+    let nested = worktree.join("a");
+    let sibling = root.join("work tree2");
+    let outside = root.join("outside");
+    // A repository created under the checkout, and a plain directory in it.
+    let inner = nested.join("fixture");
+    let inner_deep = inner.join("sub/deeper");
+    let inner_file = nested.join("gitfile");
+    for path in [&inner_deep, &sibling, &outside, &inner_file] {
+        std::fs::create_dir_all(path).unwrap();
+    }
+    std::fs::write(worktree.join(".git"), "gitdir: /host/admin\n").unwrap();
+    std::fs::create_dir(inner.join(".git")).unwrap();
+    std::fs::write(inner_file.join(".git"), "gitdir: /elsewhere\n").unwrap();
+    let git = root.join("git");
+    std::fs::write(
+            &git,
+            "#!/bin/sh\nprintf '%s|%s|%s|%s\\n' \"$GIT_DIR\" \"$GIT_AUTHOR_NAME\" \"$GIT_INDEX_FILE\" \"$*\"\n",
+        )
+        .unwrap();
+    std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let wrapper = root.join("wrapper");
+    std::fs::write(
+        &wrapper,
+        git_wrapper(
+            &git,
+            &GitWrapper {
+                scrub: true,
+                bound: Some(BoundGit {
+                    worktree: worktree.clone(),
+                    env: vec![
+                        ("GIT_DIR".into(), "/private/it's".into()),
+                        ("GIT_AUTHOR_NAME".into(), "Lane".into()),
+                    ],
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // Bound commands replace inherited selectors; unrelated commands keep theirs.
+    let run = |cwd: &Path, args: &[&str]| {
+        let output = std::process::Command::new(&wrapper)
+            .env_clear()
+            .env("GIT_DIR", "/inherited")
+            .env("GIT_AUTHOR_NAME", "Inherited")
+            .env("GIT_INDEX_FILE", "/inherited/index")
+            .current_dir(cwd)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let bound = |args: &str| format!("/private/it's|Lane||{args}\n");
+    let unbound = |args: &str| format!("/inherited|Inherited|/inherited/index|{args}\n");
+    assert_eq!(run(&worktree, &["status"]), bound("status"));
+    assert_eq!(run(&nested, &["status"]), bound("status"));
+    for cwd in [&outside, &sibling] {
+        assert_eq!(run(cwd, &["status"]), unbound("status"), "{cwd:?}");
+    }
+    // A repository nested in the checkout is not the lane's.
+    for cwd in [&inner, &inner.join("sub"), &inner_deep, &inner_file] {
+        assert_eq!(run(cwd, &["commit"]), unbound("commit"), "{cwd:?}");
+    }
+    // `init` and `clone` create a repository, so they never bind.
+    let plain = nested.join("plain");
+    std::fs::create_dir(&plain).unwrap();
+    assert_eq!(run(&plain, &["status"]), bound("status"));
+    assert_eq!(run(&plain, &["init", "-q"]), unbound("init -q"));
+    assert_eq!(
+        run(&plain, &["-C", ".", "clone", "x"]),
+        unbound("-C . clone x")
+    );
+    let inside = nested.to_str().unwrap();
+    let outside_path = outside.to_str().unwrap();
+    assert_eq!(
+        run(&outside, &["-c", "a=b", "-C", inside, "log"]),
+        bound(&format!("-c a=b -C {inside} log"))
+    );
+    // Explicit repository selectors never inherit the lane binding, even
+    // when a later -C points back into the checkout.
+    for option in ["--git-dir", "--work-tree"] {
+        for cwd in [&worktree, &outside] {
+            assert_eq!(
+                run(cwd, &[option, "v", "-C", inside, "log"]),
+                unbound(&format!("{option} v -C {inside} log"))
+            );
+            let option = format!("{option}=v");
+            assert_eq!(
+                run(cwd, &[&option, "-C", inside, "log"]),
+                unbound(&format!("{option} -C {inside} log"))
+            );
+        }
+    }
+    // Options with a separate value do not hide a later -C.
+    for option in [
+        "--namespace",
+        "--config-env",
+        "--attr-source",
+        "--super-prefix",
+    ] {
+        assert_eq!(
+            run(&outside, &[option, "v", "-C", inside, "log"]),
+            bound(&format!("{option} v -C {inside} log"))
+        );
+    }
+    let fixture = inner.to_str().unwrap();
+    assert_eq!(
+        run(&worktree, &["--config-env", "x=Y", "-C", fixture, "commit"]),
+        unbound(&format!("--config-env x=Y -C {fixture} commit"))
+    );
+    assert_eq!(
+        run(&outside, &["--config-env", "x=Y", "-C", inside, "commit"]),
+        bound(&format!("--config-env x=Y -C {inside} commit"))
+    );
+    // Known valueless and `=` options are skipped; unknown ones do not bind.
+    assert_eq!(
+        run(&worktree, &["--no-pager", "--namespace=v", "-p", "log"]),
+        bound("--no-pager --namespace=v -p log")
+    );
+    for args in [&["--future-option", "log"][..], &["-X", "log"], &["-c"]] {
+        assert_eq!(run(&worktree, args), unbound(&args.join(" ")), "{args:?}");
+    }
+    assert_eq!(
+        run(&worktree, &["-C", outside_path, "log"]),
+        unbound(&format!("-C {outside_path} log"))
+    );
+    let nested_repo = inner.to_str().unwrap();
+    assert_eq!(
+        run(&worktree, &["-C", nested_repo, "log"]),
+        unbound(&format!("-C {nested_repo} log"))
+    );
+    // A symlink into the worktree is judged by its physical path.
+    let link = outside.join("link");
+    std::os::unix::fs::symlink(&worktree, &link).unwrap();
+    assert_eq!(run(&link, &["status"]), bound("status"));
+}
+
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn wrapper_imports_into_an_unrelated_repository_from_lane_cwd()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().canonicalize()?;
+    let lane = root.join("lane");
+    let source = root.join("source");
+    let destination = root.join("destination.git");
+    std::fs::create_dir(&lane)?;
+    std::fs::create_dir(&source)?;
+    for (cwd, args) in [
+        (&lane, vec!["init", "-q"]),
+        (&source, vec!["init", "-q"]),
+        (&source, vec!["commit", "--allow-empty", "-qm", "fixture"]),
+        (
+            &root,
+            vec!["init", "--bare", "-q", destination.to_str().ok_or("path")?],
+        ),
+    ] {
+        assert!(
+            provenant_os::fixture::git_command()
+                .current_dir(cwd)
+                .args(args)
+                .status()?
+                .success()
+        );
+    }
+    let git = provenant_os::git::resolve_git_executable(None).ok_or("git")?;
+    let wrapper = root.join("wrapper");
+    std::fs::write(
+        &wrapper,
+        git_wrapper(
+            &git,
+            &GitWrapper {
+                scrub: true,
+                bound: Some(BoundGit {
+                    worktree: lane.clone(),
+                    env: vec![
+                        ("GIT_DIR".into(), lane.join(".git").into_os_string()),
+                        ("GIT_COMMON_DIR".into(), lane.join(".git").into_os_string()),
+                        ("GIT_WORK_TREE".into(), lane.clone().into_os_string()),
+                    ],
+                }),
+                ..Default::default()
+            },
+        )?,
+    )?;
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700))?;
+    let output = provenant_os::fixture::git_command_at(&wrapper)
+        .current_dir(&lane)
+        .args([
+            "--git-dir",
+            source.join(".git").to_str().ok_or("path")?,
+            "-c",
+            "protocol.file.allow=always",
+            "push",
+        ])
+        .arg(format!(
+            "--receive-pack={} receive-pack",
+            quote_os(wrapper.as_os_str()).map_err(|_| ProviderError::InvalidPath)?
+        ))
+        .arg(&destination)
+        .arg("HEAD:refs/heads/imported")
+        .output()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        provenant_os::fixture::git_command()
+            .arg("--git-dir")
+            .arg(destination)
+            .args(["rev-parse", "--verify", "refs/heads/imported"])
+            .status()?
+            .success()
+    );
+    assert!(!lane.join(".git/refs/heads/imported").exists());
+    Ok(())
+}
+
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn git_wrapper_preserves_native_executable_path() -> Result<(), Box<dyn std::error::Error>> {
+    use std::os::unix::{
+        ffi::{OsStrExt, OsStringExt},
+        fs::PermissionsExt,
+    };
+    let dir = tempfile::tempdir()?;
+    let git = PathBuf::from(OsString::from_vec(b"/fixture/git-\xff-'\n".to_vec()));
+    let mut script = git_wrapper(
+        &git,
+        &GitWrapper {
+            scrub: true,
+            ..Default::default()
+        },
+    )?;
+    let retry_gate = b"if ! _provenant_git_retry_safe \"$@\"; then\n";
+    let gate_end = script
+        .windows(retry_gate.len())
+        .position(|window| window == retry_gate)
+        .ok_or("missing retry gate")?
+        + retry_gate.len();
+    let direct_exec = b"    exec \"$_provenant_git_program\" \"$@\"\n";
+    let exec_offset = script[gate_end..]
+        .windows(direct_exec.len())
+        .position(|window| window == direct_exec)
+        .ok_or("missing direct Git exec")?
+        + gate_end;
+    script.splice(
+        exec_offset..exec_offset + direct_exec.len(),
+        b"    printf '%s\\000' \"$_provenant_git_program\" \"$@\"\n    exit 0\n"
+            .iter()
+            .copied(),
+    );
+    let wrapper = dir.path().join("git-wrapper");
+    std::fs::write(&wrapper, script)?;
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700))?;
+    let output = provenant_os::fixture::git_command_at(&wrapper)
+        .env_clear()
+        .args(["status", "argument with spaces"])
+        .output()?;
+    assert!(output.status.success());
+    let expected = [
+        git.as_os_str().as_bytes(),
+        b"status",
+        b"argument with spaces",
+    ]
+    .into_iter()
+    .flat_map(|arg| arg.iter().copied().chain(std::iter::once(0)))
+    .collect::<Vec<_>>();
+    assert_eq!(output.stdout, expected);
+    Ok(())
+}
+
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn git_wrapper_retries_real_index_and_ref_locks_and_keeps_pathspec_commits()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::{
+        io::{BufRead, BufReader, Read},
+        os::unix::fs::PermissionsExt,
+        process::Stdio,
+    };
+
+    let dir = tempfile::tempdir()?;
+    let repo = dir.path().join("repo");
+    let home = dir.path().join("home");
+    let bin = dir.path().join("bin");
+    std::fs::create_dir_all(&repo)?;
+    std::fs::create_dir_all(&home)?;
+    std::fs::create_dir_all(&bin)?;
+    let git = provenant_os::git::resolve_git_executable(None).ok_or("Git unavailable")?;
+    let hooks_path_reader = test_hooks_path_reader(dir.path())?;
+    let base = || {
+        let mut command = provenant_os::fixture::git_command_at(&git);
+        command
+            .current_dir(&repo)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", &home)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null");
+        command
+    };
+    assert!(base().args(["init", "-q"]).status()?.success());
+    for (key, value) in [
+        ("user.name", "Fixture"),
+        ("user.email", "fixture@example.test"),
+        ("core.hooksPath", "/dev/null"),
+    ] {
+        assert!(base().args(["config", key, value]).status()?.success());
+    }
+    let wrapper = bin.join("git");
+    std::fs::write(
+        &wrapper,
+        git_wrapper(
+            &git,
+            &GitWrapper {
+                hooks_path_reader: Some(hooks_path_reader.clone()),
+                ..Default::default()
+            },
+        )?,
+    )?;
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700))?;
+    let wrapped = |args: &[&str]| {
+        let mut command = provenant_os::fixture::git_command_at(&wrapper);
+        command
+            .args(args)
+            .current_dir(&repo)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", &home)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("HOOKS_PATH_RESULT", "/dev/null");
+        command
+    };
+
+    std::fs::write(repo.join("one"), "first path\n")?;
+    std::fs::write(repo.join("two"), "second path\n")?;
+    assert!(
+        wrapped(&["add", "--", "one", "two"])
+            .output()?
+            .status
+            .success()
+    );
+    // Forwarding must not reopen and truncate the caller's output files.
+    let stdout_path = dir.path().join("stdout");
+    let stderr_path = dir.path().join("stderr");
+    std::fs::write(&stdout_path, b"existing stdout\n")?;
+    std::fs::write(&stderr_path, b"existing stderr\n")?;
+    let stdout_file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&stdout_path)?;
+    let stderr_file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&stderr_path)?;
+    assert!(
+        wrapped(&["add", "--", "one"])
+            .stdout(Stdio::from(stdout_file))
+            .stderr(Stdio::from(stderr_file))
+            .status()?
+            .success()
+    );
+    assert_eq!(std::fs::read(&stdout_path)?, b"existing stdout\n");
+    assert_eq!(std::fs::read(&stderr_path)?, b"existing stderr\n");
+    assert!(
+        wrapped(&["commit", "-m", "first", "--", "one"])
+            .output()?
+            .status
+            .success()
+    );
+    assert!(
+        !base()
+            .args(["cat-file", "-e", "HEAD:two"])
+            .status()?
+            .success()
+    );
+    assert!(
+        wrapped(&["commit", "-m", "second", "--", "two"])
+            .output()?
+            .status
+            .success()
+    );
+    assert!(
+        base()
+            .args(["cat-file", "-e", "HEAD:two"])
+            .status()?
+            .success()
+    );
+
+    std::fs::write(repo.join("transient"), "retry once\n")?;
+    let index_lock = repo.join(".git/index.lock");
+    std::fs::write(&index_lock, "held by another Git process")?;
+    let mut child = wrapped(&["add", "--", "transient"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let stderr = child.stderr.take().ok_or("Git stderr")?;
+    let release_lock = index_lock.clone();
+    let stderr_reader = std::thread::spawn(move || -> Result<Vec<u8>, std::io::Error> {
+        let mut reader = BufReader::new(stderr);
+        let mut captured = Vec::new();
+        let mut line = String::new();
+        loop {
+            line.clear();
+            if reader.read_line(&mut line)? == 0 {
+                break;
+            }
+            if line.contains("Unable to create '") && line.contains("File exists.") {
+                let _ = std::fs::remove_file(&release_lock);
+            }
+            captured.extend_from_slice(line.as_bytes());
+        }
+        Ok(captured)
+    });
+    let status = child.wait()?;
+    let stderr = stderr_reader
+        .join()
+        .map_err(|_| "stderr reader panicked")??;
+    let mut stdout = Vec::new();
+    child
+        .stdout
+        .take()
+        .ok_or("Git stdout")?
+        .read_to_end(&mut stdout)?;
+    assert!(status.success(), "transient lock did not retry: {stderr:?}");
+    assert!(String::from_utf8_lossy(&stderr).contains("File exists."));
+    assert!(stdout.is_empty());
+    assert!(
+        !base()
+            .args(["diff", "--cached", "--quiet", "--", "transient"])
+            .status()?
+            .success()
+    );
+
+    std::fs::write(repo.join("stale"), "bounded retries\n")?;
+    std::fs::write(&index_lock, "stale")?;
+    let stale = wrapped(&["add", "--", "stale"]).output()?;
+    assert!(!stale.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&stale.stderr)
+            .matches("Unable to create '")
+            .count(),
+        5,
+        "stale index lock should reach the retry limit"
+    );
+    std::fs::remove_file(&index_lock)?;
+
+    let head = base().args(["rev-parse", "HEAD"]).output()?;
+    assert!(head.status.success());
+    let head = String::from_utf8(head.stdout)?.trim().to_owned();
+    let ref_lock = repo.join(".git/refs/heads/blocked.lock");
+    std::fs::write(&ref_lock, "stale")?;
+    let ref_result = wrapped(&["update-ref", "refs/heads/blocked", &head]).output()?;
+    assert!(!ref_result.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&ref_result.stderr)
+            .matches("Unable to create '")
+            .count(),
+        5,
+        "stale ref lock should reach the retry limit"
+    );
+    std::fs::remove_file(&ref_lock)?;
+    assert!(
+        !base()
+            .args(["show-ref", "--verify", "refs/heads/blocked"])
+            .status()?
+            .success()
+    );
+
+    let cas = wrapped(&[
+        "update-ref",
+        "HEAD",
+        &head,
+        "0000000000000000000000000000000000000000",
+    ])
+    .output()?;
+    assert!(!cas.status.success());
+    assert!(!String::from_utf8_lossy(&cas.stderr).contains("Unable to create '"));
+    Ok(())
+}
+
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn git_wrapper_checks_common_hooks_for_linked_worktrees() -> Result<(), Box<dyn std::error::Error>>
+{
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir()?;
+    let common_git_dir = dir.path().join("repo/.git");
+    let worktree_git_dir = common_git_dir.join("worktrees/linked");
+    let hooks = common_git_dir.join("hooks");
+    std::fs::create_dir_all(&worktree_git_dir)?;
+    std::fs::create_dir_all(&hooks)?;
+    let hook = hooks.join("reference-transaction");
+    std::fs::write(&hook, "#!/bin/sh\nexit 0\n")?;
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o700))?;
+
+    let fake_git = dir.path().join("git");
+    std::fs::write(
+            &fake_git,
+            b"#!/bin/sh\ncase \"$1\" in\n  --exec-path) exit 1 ;;\n  rev-parse)\n    case \"$2\" in\n      --git-path) printf '%s\\n' \"$HOOKS_PATH\" ;;\n      --absolute-git-dir) printf '%s\\n' \"$WORKTREE_GIT_DIR\" ;;\n      --git-common-dir) printf '%s\\n' \"$COMMON_GIT_DIR\" ;;\n      *) exit 1 ;;\n    esac\n    exit 0 ;;\n  update-ref)\n    printf x >> \"$INVOCATION_COUNT\"\n    printf \"fatal: update_ref failed for ref 'refs/heads/contended': cannot lock ref 'refs/heads/contended': Unable to create '%s/refs/heads/contended.lock': File exists.\\n\" \"$COMMON_GIT_DIR\" >&2\n    exit 128 ;;\nesac\nexit 1\n",
+        )?;
+    std::fs::set_permissions(&fake_git, std::fs::Permissions::from_mode(0o700))?;
+    let wrapper = dir.path().join("git-wrapper");
+    let hooks_path_reader = test_hooks_path_reader(dir.path())?;
+    std::fs::write(
+        &wrapper,
+        git_wrapper(
+            &fake_git,
+            &GitWrapper {
+                hooks_path_reader: Some(hooks_path_reader),
+                ..Default::default()
+            },
+        )?,
+    )?;
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700))?;
+    let count = dir.path().join("invocation-count");
+    let output = provenant_os::fixture::git_command_at(&wrapper)
+        .args([
+            "update-ref",
+            "refs/heads/contended",
+            "0000000000000000000000000000000000000000",
+        ])
+        .current_dir(dir.path())
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOOKS_PATH", &hooks)
+        .env("HOOKS_PATH_RESULT", &hooks)
+        .env("WORKTREE_GIT_DIR", &worktree_git_dir)
+        .env("COMMON_GIT_DIR", &common_git_dir)
+        .env("INVOCATION_COUNT", &count)
+        .output()?;
+    assert_eq!(output.status.code(), Some(128));
+    assert_eq!(std::fs::read(&count)?, b"x".to_vec());
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr)
+            .matches("Unable to create '")
+            .count(),
+        1
+    );
+    Ok(())
+}
+
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn hooks_path_reader_error_runs_git_once_without_retry() -> Result<(), Box<dyn std::error::Error>> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir()?;
+    let git = dir.path().join("git");
+    let count = dir.path().join("invocations");
+    std::fs::write(
+            &git,
+            b"#!/bin/sh\ncase \"$1\" in\n  --exec-path) exit 1 ;;\n  commit) printf x >> \"$INVOCATION_COUNT\"; exit 17 ;;\nesac\nexit 1\n",
+        )?;
+    std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o700))?;
+    let helper = test_hooks_path_reader(dir.path())?;
+    let wrapper = dir.path().join("git-wrapper");
+    std::fs::write(
+        &wrapper,
+        git_wrapper(
+            &git,
+            &GitWrapper {
+                hooks_path_reader: Some(helper),
+                ..Default::default()
+            },
+        )?,
+    )?;
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700))?;
+    let output = provenant_os::fixture::git_command_at(&wrapper)
+        .args(["commit", "-m", "fixture"])
+        .current_dir(dir.path())
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOOKS_PATH_RESULT", "__error__")
+        .env("INVOCATION_COUNT", &count)
+        .output()?;
+    assert_eq!(output.status.code(), Some(17));
+    assert_eq!(std::fs::read(count)?, b"x");
+    Ok(())
+}
+
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn git_wrapper_cancellation_does_not_wait_for_fifo_descendants()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::{
+        io::{BufRead, BufReader},
+        os::unix::fs::PermissionsExt,
+        process::{Command, Stdio},
+        sync::mpsc,
+        time::{Duration, Instant},
+    };
+
+    let dir = tempfile::tempdir()?;
+    let fake_git = dir.path().join("git");
+    let sleeper_pid = dir.path().join("sleeper-pid");
+    std::fs::write(
+            &fake_git,
+            b"#!/bin/sh\nif [ \"$1\" = --exec-path ]; then exit 1; fi\nif [ \"$1\" = add ]; then sleep 5 & printf '%s\\n' \"$!\" > \"$SLEEPER_PID\"; printf 'started\\n'; wait \"$!\"; exit $?; fi\nexit 1\n",
+        )?;
+    std::fs::set_permissions(&fake_git, std::fs::Permissions::from_mode(0o700))?;
+    let wrapper = dir.path().join("git-wrapper");
+    std::fs::write(&wrapper, git_wrapper(&fake_git, &GitWrapper::default())?)?;
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700))?;
+    let mut child = provenant_os::fixture::git_command_at(&wrapper)
+        .args(["add", "--", "file"])
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("SLEEPER_PID", &sleeper_pid)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let stdout = child.stdout.take().ok_or("wrapper stdout")?;
+    let (started_tx, started_rx) = mpsc::channel();
+    let (eof_tx, eof_rx) = mpsc::channel();
+    let stdout_reader = std::thread::spawn(move || {
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        let read = reader.read_line(&mut line);
+        let _ = started_tx.send(line.clone());
+        let drained = std::io::copy(&mut reader, &mut std::io::sink());
+        let _ = eof_tx.send(());
+        read.and(drained.map(|_| ())).map(|_| line)
+    });
+    let started = started_rx.recv_timeout(Duration::from_secs(2));
+    let sleeper = std::fs::read_to_string(&sleeper_pid)
+        .ok()
+        .and_then(|pid| pid.trim().parse::<u32>().ok());
+    let wrapper_pid = child.id().to_string();
+    let began = Instant::now();
+    let signal = Command::new("/bin/kill")
+        .args(["-TERM", &wrapper_pid])
+        .status();
+    let eof_before_cleanup = eof_rx.recv_timeout(Duration::from_secs(2));
+    // The child deliberately keeps the wrapper's output FIFO open. Always
+    // clean it up after observing whether the wrapper closed its own pipe.
+    if let Some(sleeper) = sleeper {
+        let _ = Command::new("/bin/kill")
+            .args(["-TERM", &sleeper.to_string()])
+            .status();
+    }
+    let status = child.wait()?;
+    let elapsed = began.elapsed();
+    let line = stdout_reader
+        .join()
+        .map_err(|_| "stdout reader panicked")??;
+    assert_eq!(started?, line);
+    assert_eq!(line, "started\n");
+    assert!(signal?.success());
+    assert!(
+        eof_before_cleanup.is_ok(),
+        "wrapper stdout remained open until test cleanup killed the FIFO descendant"
+    );
+    assert_eq!(status.code(), Some(143));
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "wrapper waited for a child holding a capture FIFO: {elapsed:?}"
+    );
+    Ok(())
+}
+
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn git_wrapper_does_not_replay_hook_output_or_stdin_consumers()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::{io::Write, os::unix::fs::PermissionsExt, process::Stdio};
+
+    let dir = tempfile::tempdir()?;
+    let repo = dir.path().join("repo");
+    let home = dir.path().join("home");
+    let bin = dir.path().join("bin");
+    let hooks = dir.path().join("hooks");
+    std::fs::create_dir_all(&repo)?;
+    std::fs::create_dir_all(&home)?;
+    std::fs::create_dir_all(&bin)?;
+    std::fs::create_dir_all(&hooks)?;
+    let git = provenant_os::git::resolve_git_executable(None).ok_or("Git unavailable")?;
+    let hooks_path_reader = test_hooks_path_reader(dir.path())?;
+    let base = || {
+        let mut command = provenant_os::fixture::git_command_at(&git);
+        command
+            .current_dir(&repo)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", &home)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null");
+        command
+    };
+    assert!(base().args(["init", "-q"]).status()?.success());
+    for (key, value) in [
+        ("user.name", "Fixture"),
+        ("user.email", "fixture@example.test"),
+    ] {
+        assert!(base().args(["config", key, value]).status()?.success());
+    }
+    let wrapper = bin.join("git");
+    std::fs::write(
+        &wrapper,
+        git_wrapper(
+            &git,
+            &GitWrapper {
+                hooks_path_reader: Some(hooks_path_reader.clone()),
+                ..Default::default()
+            },
+        )?,
+    )?;
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700))?;
+    std::fs::write(repo.join("file"), "hook check\n")?;
+    assert!(
+        provenant_os::fixture::git_command_at(&wrapper)
+            .args(["add", "--", "file"])
+            .current_dir(&repo)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", &home)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .output()?
+            .status
+            .success()
+    );
+
+    let hook_count = dir.path().join("hook-count");
+    let hook = hooks.join("pre-commit");
+    std::fs::write(
+        &hook,
+        format!(
+            "#!/bin/sh\nprintf x >> {}\nprintf \"fatal: Unable to create '%s/.git/index.lock': File exists.\\n\" \"$PWD\" >&2\nexit 128\n",
+            quote(hook_count.to_str().ok_or("hook marker path")?)
+        ),
+    )?;
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o700))?;
+    assert!(
+        base()
+            .args([
+                "config",
+                "core.hooksPath",
+                hooks.to_str().ok_or("hook path")?
+            ])
+            .status()?
+            .success()
+    );
+    let hook_result = provenant_os::fixture::git_command_at(&wrapper)
+        .args(["commit", "-m", "hook failure", "--", "file"])
+        .current_dir(&repo)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", &home)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .env("HOOKS_PATH_RESULT", &hooks)
+        .output()?;
+    assert!(!hook_result.status.success());
+    assert!(String::from_utf8_lossy(&hook_result.stderr).contains("Unable to create '"));
+    assert_eq!(std::fs::read(&hook_count)?, b"x".to_vec());
+
+    let fake_git = dir.path().join("fake-git");
+    let invocation_count = dir.path().join("invocation-count");
+    let stdin_capture = dir.path().join("stdin-capture");
+    std::fs::write(
+            &fake_git,
+            b"#!/bin/sh\nif [ \"$1\" = --exec-path ]; then exit 1; fi\nif [ \"$1\" = rev-parse ]; then printf '%s/.git\\n' \"$PWD\"; exit 0; fi\nprintf x >> \"$INVOCATION_COUNT\"\ncat > \"$STDIN_CAPTURE\"\nprintf \"fatal: update_ref failed for ref 'refs/heads/main': cannot lock ref 'refs/heads/main': Unable to create '%s/.git/refs/heads/main.lock': File exists.\\n\" \"$PWD\" >&2\nexit 128\n",
+        )?;
+    std::fs::set_permissions(&fake_git, std::fs::Permissions::from_mode(0o700))?;
+    let stdin_wrapper = dir.path().join("stdin-git");
+    std::fs::write(
+        &stdin_wrapper,
+        git_wrapper(
+            &fake_git,
+            &GitWrapper {
+                hooks_path_reader: Some(hooks_path_reader),
+                ..Default::default()
+            },
+        )?,
+    )?;
+    std::fs::set_permissions(&stdin_wrapper, std::fs::Permissions::from_mode(0o700))?;
+    let mut child = provenant_os::fixture::git_command_at(&stdin_wrapper)
+        .args(["update-ref", "--stdin", "-z"])
+        .current_dir(&repo)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOOKS_PATH_RESULT", "__missing__")
+        .env("INVOCATION_COUNT", &invocation_count)
+        .env("STDIN_CAPTURE", &stdin_capture)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    child
+        .stdin
+        .take()
+        .ok_or("Git stdin")?
+        .write_all(b"start\nprepare\ncommit\n")?;
+    let stdin_result = child.wait_with_output()?;
+    assert!(!stdin_result.status.success());
+    assert_eq!(stdin_result.status.code(), Some(128));
+    assert_eq!(std::fs::read(&invocation_count)?, b"x".to_vec());
+    assert_eq!(
+        std::fs::read(&stdin_capture)?,
+        b"start\nprepare\ncommit\n".to_vec()
+    );
+    Ok(())
+}
+
+fn fixture_lane<'a>(git: &'a Path, byte: u8) -> LaneRuntime<'a> {
+    LaneRuntime {
+        executable: Path::new("/fixture/provenant"),
+        git,
+        state: Path::new("/fixture/state"),
+        project: Path::new("/fixture/project"),
+        home: Path::new("/fixture/home"),
+        depth: 1,
+        attempt: AttemptId::from_bytes([byte; 16]),
+        assets: Path::new("/fixture/assets"),
+    }
+}
+
+#[test]
+fn unrepresentable_git_paths_are_rejected() -> Result<(), ProviderError> {
+    use std::os::unix::ffi::OsStringExt;
+    let nul = PathBuf::from(OsString::from_vec(b"/fixture/git\0".to_vec()));
+    let error = git_wrapper(&nul, &GitWrapper::default()).unwrap_err();
+    assert!(matches!(error, ProviderError::InvalidInvocation(_)));
+    assert_eq!(
+        error.boundary_class(),
+        provenant_records::policy::Boundary::None
+    );
+    let bad = PathBuf::from(OsString::from_vec(b"/fixture/\xff".to_vec()));
+    assert!(matches!(
+        fixture_lane(&bad, 1).pinned_environment(),
+        Err(ProviderError::InvalidPath)
+    ));
+    Ok(())
+}
+
+#[test]
+fn pinned_environments_have_attempt_unique_agent_labels() -> Result<(), ProviderError> {
+    let label = |byte| {
+        fixture_lane(Path::new("/fixture/git"), byte)
+            .pinned_environment()
+            .map(|env| {
+                env.into_iter()
+                    .find_map(|(key, value)| (key == "PROVENANT_AGENT_LABEL").then_some(value))
+            })
+    };
+    assert_ne!(label(1)?, label(2)?);
+    assert!(label(1)?.is_some());
+    Ok(())
+}
+
+#[test]
+fn required_lane_context_paths_preserve_authority_errors() {
+    use std::os::unix::ffi::OsStringExt;
+    let bad = PathBuf::from(OsString::from_vec(b"/fixture/\xff".to_vec()));
+    let lane = LaneRuntime {
+        executable: &bad,
+        git: Path::new("/fixture/git"),
+        state: Path::new("/fixture/state"),
+        project: Path::new("/fixture/project"),
+        home: Path::new("/fixture/home"),
+        depth: 1,
+        attempt: AttemptId::from_bytes([1; 16]),
+        assets: Path::new("/fixture/assets"),
+    };
+    let policy = crate::tests::fixture_policy();
+
+    let rule = &policy.rule("LANE_LANERUNTIME_ENVIRONMENT_AUTHORITY").rule;
+    assert_eq!(
+        rule.boundary,
+        provenant_records::policy::Boundary::Operation
+    );
+    assert_eq!(rule.strength, provenant_records::policy::Strength::Refuse);
+    assert!(rule.knob.is_none());
+
+    let mut env = Vec::new();
+    let mut setup = Vec::new();
+    let error = lane
+        .launcher(Path::new("/fixture/scratch"), &mut env, &mut setup, policy)
+        .expect_err("the required command context cannot encode the selected executable");
+    assert_eq!(
+        error.boundary_class(),
+        provenant_records::policy::Boundary::Authority
+    );
+    assert!(matches!(error, ProviderError::InvalidPath));
+}

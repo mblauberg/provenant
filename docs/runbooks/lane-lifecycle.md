@@ -25,6 +25,9 @@ A refusal names its cause and repair. These rules sit behind them.
 - `write_scope` path claims are advisory: they warn the owning lane about
   overlaps and refuse nothing. Commit only owned paths with
   `git commit -- <owned paths>`; Git serialises commits through `index.lock`.
+  For a shared child with `--commit own`, the observer leaves ambiguous edits
+  for the parent and emits `OWN_COMMIT_AMBIGUOUS`. A path claim alone does not
+  establish which writer made an edit.
 - Removal and GC need exclusive occupancy with no live holders. Never discard a
   live holder's worktree or delete its lease to bypass custody.
 - Linux has no enforcing sandbox backend, so a selected enforcing profile fails
@@ -54,7 +57,7 @@ refs intact. Failed and cancelled lanes keep their worktrees.
   `projects/PROJECT_ID/github.json` under the state root; matching calls warn
   and continue. The lane's `gh` warns every `lanes.gh_budget` calls and never
   stops one.
-- A lane's pull requests follow `lanes.pr` (default `allowed`; the deliver template sets `never`). `never` makes the lane's `gh`
+- A lane's pull requests follow `lanes.pr` (default `allowed`; the deliver template declares `pr_policy = "never"` for its writers). `never` makes the lane's `gh`
   refuse PR mutations and forge writes; `draft` adds `--draft` to `pr create`,
   permits edit, close, comment and review, and refuses other PR writes and forge
   writes. Both refuse unknown PR subcommands until classified; `allowed` forwards
@@ -73,19 +76,18 @@ refs intact. Failed and cancelled lanes keep their worktrees.
 
 ## Lane verification
 
-Writer lanes run the commands and scopes declared in the project's `verify.lane`
-port. A valid declaration is authoritative over the resolved legacy
-`lanes.verification` format-only scope; its tiers, commands, scopes and source
-also appear in the launch receipt. With no valid declaration writers run the
-repository formatter and declared pre-commit hooks. Git hooks are part of
-commit and push. Build admission and shared caches remain subject to host
-policy.
+Writer lanes run the checks and generators their change needs. The advisory
+`[knobs] lanes.builds` policy is `targeted` by default; `allowed` permits wider
+builds and `off` leaves builds and tests to the chair and CI. The project's
+`verify.lane` port supplies commands, scopes and their source in the preamble
+and launch receipt. Git hooks remain part of commit and push.
 
 ## Recovery
 
 Read `status TARGET`, `output TARGET` and `trace TARGET` before replacing work,
 address the recorded cause, and never launch a second writer while custody is
-uncertain or reset a worktree with edits.
+uncertain or reset a worktree with edits. Inspect the persisted queue and graph
+before retrying: a saved graph may already own the claimed item.
 
 | Intent | Command |
 | --- | --- |

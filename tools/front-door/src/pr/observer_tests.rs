@@ -1420,8 +1420,12 @@ printf '%s\n' '{"status":200,"headers":{},"body":"{\"full_name\":\"owner/repo\"}
         );
     }
 
+    /// A readable empty required policy completes on the observed checks:
+    /// with no required identity to wait for, every concluded check is the
+    /// whole verdict. Before this, such a head stayed pending forever even
+    /// after every check concluded (the `wait --pr` hang, #4205).
     #[test]
-    fn an_empty_required_set_cannot_complete_a_reading() {
+    fn a_known_empty_required_set_completes_on_concluded_checks() {
         let shared = Shared::new();
         seed_head(&shared, HEAD, run("build", "completed", Some("success")));
         shared.with(|world| {
@@ -1431,13 +1435,28 @@ printf '%s\n' '{"status":200,"headers":{},"body":"{\"full_name\":\"owner/repo\"}
         });
         let dir = state();
         let reading = read_head(&shared, dir.path(), &|| None);
-        assert!(!reading.complete);
+        assert!(reading.complete, "{:?}", reading.pending_reason);
         assert!(reading.required.is_empty());
+        assert_eq!(reading.observed.len(), 1);
+        assert_eq!(reading.observed[0].name, "build");
+
+        // A still-running observed check keeps the same head pending.
+        shared.with(|world| {
+            world.runs.insert(
+                HEAD.into(),
+                page(vec![run("build", "in_progress", None)]),
+            );
+        });
+        let dir = state();
+        let pending = read_head(&shared, dir.path(), &|| None);
+        assert!(!pending.complete);
         assert!(
-            reading
+            pending
                 .pending_reason
                 .as_deref()
-                .is_some_and(|reason| reason.contains("no required checks"))
+                .is_some_and(|reason| reason.contains("queued or in progress")),
+            "{:?}",
+            pending.pending_reason
         );
     }
 
