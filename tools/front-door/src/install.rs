@@ -969,6 +969,9 @@ fn warn_live_record_change(
     destination: &provenant_core::Roots,
     context: &InstallContext<'_>,
 ) -> Option<String> {
+    if migrations::cutover_pending(destination.state.as_path()).unwrap_or(true) {
+        return None;
+    }
     let receipt = read_receipt_at(destination.state.as_path())
         .ok()
         .flatten()?;

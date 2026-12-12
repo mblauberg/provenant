@@ -4893,7 +4893,7 @@ mod budget_result_tests {
         });
         let provider_bytes = serde_json::to_vec(&provider)?;
         std::fs::write(
-            attempt.current_path()?.join("handoff.json"),
+            attempt.current_path()?.join("declaration.json"),
             &provider_bytes,
         )?;
         let declared = serde_json::json!({

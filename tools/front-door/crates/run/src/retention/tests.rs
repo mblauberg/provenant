@@ -1693,7 +1693,7 @@ fn released_read_only_scratch_uses_idle_age_independent_of_graph_and_checkout() 
     fs::write(temporary.join("artifact"), b"scratch target")?;
     let durable = [
         (
-            attempt.join("provider-state/handoff.json"),
+            attempt.join("provider-state/declaration.json"),
             b"handoff".as_slice(),
         ),
         (attempt.join("stdout.log"), b"log".as_slice()),

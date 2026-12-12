@@ -13,7 +13,8 @@ pub use guidance::{
 /// Stored execution/checkpoint contract; older duplicate-pin records are rejected.
 /// Version 4 typed progress warnings and renamed sealed settings; the pure
 /// transform lives in [`migrate`] and runs once under the store's lock.
-pub(super) const CHECKPOINT_SCHEMA_VERSION: u64 = 5;
+pub const GRAPH_STORE_SCHEMA_VERSION: u64 = 5;
+pub(super) const CHECKPOINT_SCHEMA_VERSION: u64 = GRAPH_STORE_SCHEMA_VERSION;
 
 /// Digest of a validated plan. Writers and readers share the domain and version.
 pub(super) fn plan_digest(plan: &PlannedGraph) -> Result<provenant_core::Digest, CanonicalError> {

@@ -85,7 +85,7 @@ impl RunStore {
 }
 
 /// Attach the sealed write-scope evidence to the in-memory handoff view. The
-/// original `handoff.json` is an immutable provider snapshot, so derived scope
+/// original `declaration.json` is an immutable provider snapshot, so derived scope
 /// facts are never resealed over it. Oversized full reports fall back to a
 /// pointer to the artifact; if that also exceeds the handoff bound, return the
 /// validation error so the scope evidence is never silently omitted.
@@ -133,7 +133,7 @@ const HANDOFF_RECORD_BYTES: usize = HANDOFF_BYTES * 4;
 // `HandoffResult` envelope; a lane that writes its own bare handoff into the
 // slot produces different bytes, so the shape is the provenance (#3844).
 
-/// Every host write of `<attempt>/handoff.json` goes through here. The sealed
+/// Every host write of `<attempt>/declaration.json` goes through here. The sealed
 /// publish is the whole settlement act: a resume after a crash either finds
 /// these bytes or writes them, and an earlier build's snapshot is the same
 /// envelope shape.
@@ -222,7 +222,7 @@ fn retain_foreign_snapshot(
     handoff_advisory(
         record.attempt_id,
         format!(
-            "provider-written handoff.json kept as {retained}; the sealed snapshot comes from captured output"
+            "provider-written declaration.json kept as {retained}; the sealed snapshot comes from captured output"
         ),
     );
     Ok(())
@@ -943,7 +943,7 @@ mod tests {
 
     #[test]
     fn writer_preamble_states_advisory_build_policy_and_read_only_does_not() {
-        let handoff = Path::new("/state/handoff.json");
+        let handoff = Path::new("/state/declaration.json");
         let writer = lane_preamble(
             "Model policy.",
             &Default::default(),
@@ -967,7 +967,7 @@ mod tests {
         assert!(!reader.contains("Progress handoff JSON:"));
         assert!(
             !lane_preamble("Model policy.", &Default::default(), None, None)
-                .contains("handoff.json")
+                .contains("declaration.json")
         );
     }
 
@@ -1697,7 +1697,7 @@ mod tests {
         assert!(
             !attempt
                 .current_path()?
-                .join("handoff.settlement-seal")
+                .join("declaration.settlement-seal")
                 .try_exists()?,
             "no separate tag is published"
         );
@@ -1981,7 +1981,7 @@ mod tests {
     fn a_hard_linked_snapshot_slot_is_moved_aside_and_settles() -> TestResult {
         assert_unsafe_snapshot_slot_settles(
             |slot| {
-                let foreign = slot.with_file_name("foreign-handoff.json");
+                let foreign = slot.with_file_name("foreign-declaration.json");
                 std::fs::write(&foreign, snapshot("done"))?;
                 std::fs::hard_link(&foreign, slot)?;
                 Ok(())

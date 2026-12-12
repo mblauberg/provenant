@@ -30,6 +30,10 @@ pub use launch::{OwnCommit, OwnCommitInput, OwnCommitRequest, commit_own_paths};
 pub mod worktree_carry;
 pub use worktree_carry::{CarryError, CarrySnapshot};
 pub mod lease_migrate;
+
+/// Run-store schema version; install cut-over receipts are bound to this value.
+pub const RUN_STORE_SCHEMA_VERSION: u64 = 18;
+pub const RUN_STORE_CUTOVER_ID: &str = "run-store-cutover-v18";
 mod ledger;
 mod objects;
 mod overview;

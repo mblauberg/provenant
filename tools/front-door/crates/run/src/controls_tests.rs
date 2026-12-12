@@ -2602,7 +2602,12 @@ fn stop_settles_a_sealed_running_attempt_without_a_holder() -> TestResult {
             .ok_or("attempt not admitted")?;
         let attempt = store.attempt_dir(id, false)?;
         crate::artifacts::seal(&attempt, "stdout.log", b"captured answer", CAPTURE_LIMIT)?;
-        crate::artifacts::seal(&attempt, "handoff.json", b"captured handoff", RECORD_LIMIT)?;
+        crate::artifacts::seal(
+            &attempt,
+            "declaration.json",
+            b"captured handoff",
+            RECORD_LIMIT,
+        )?;
         if let Some(answer) = sealed_answer {
             crate::artifacts::seal(&attempt, "result.md", answer.as_bytes(), RESULT_LIMIT)?;
         }
@@ -2656,7 +2661,7 @@ fn stop_settles_a_sealed_running_attempt_without_a_holder() -> TestResult {
             Some(b"captured answer".as_slice())
         );
         assert_eq!(
-            crate::artifacts::read_sealed(&attempt, "handoff.json", RECORD_LIMIT)?.as_deref(),
+            crate::artifacts::read_sealed(&attempt, "declaration.json", RECORD_LIMIT)?.as_deref(),
             Some(b"captured handoff".as_slice())
         );
         assert!(

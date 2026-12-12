@@ -361,6 +361,7 @@ pub use release::{Release, package_release};
 
 /// Schema version accepted by the single-file configuration owner.
 pub const CONFIG_SCHEMA_VERSION: u64 = 1;
+pub const CONFIG_STORE_CUTOVER_ID: &str = "config-store-cutover-v1";
 
 pub use managed::HookRegistration;
 

@@ -246,7 +246,7 @@ fn a_closed_journal_refuses_every_later_declaration() -> Result {
 #[test]
 fn outside_a_lane_the_command_reports_not_in_lane() -> Result {
     let rig = TestRig::new()?;
-    let file = rig.root.join("handoff.json");
+    let file = rig.root.join("declaration.json");
     std::fs::write(&file, serde_json::to_vec(&payload("outside"))?)?;
     let output = rig.command(&["declare", "--file", file.to_str().ok_or("file path")?])?;
     assert_eq!(code(&output), 2);

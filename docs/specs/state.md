@@ -464,18 +464,24 @@ recovers it, even with no receipt. There are no rollback journals.
 ### Format changes migrate once at install
 
 An install-time migration step owns a change to non-SQLite state: files,
-ledgers, receipts and metadata that no SQLite store owns. SQLite stores migrate
-themselves on writable open and are not wrapped here. Steps run in declaration order after
-the live-attempt advisory and before any release is swapped in, each only when
-the install receipt does not already record its id. An id is recorded only
-after that step succeeds; a failed step warns `MIGRATION_STEP_FAILED` with the
-state path, leaves the receipt unchanged, and the install proceeds. Every step
-is idempotent, so a rerun after a partial failure finishes the job, and a step
-is deleted in the release after the one that ships it. A first install has no
-state to migrate; the receipt it publishes records any later step's id.
+ledgers, receipts and metadata that no SQLite store owns. Store cut-overs may
+also coordinate SQLite schema changes with related file changes. Steps run in
+declaration order before any release is swapped in, each only when the install
+receipt does not already record its id. Store cut-over ids include the schema
+version they migrate to, so a later schema change runs a new cut-over. The run
+cut-over migrates its SQLite schema and renames persisted attempt artifacts from
+`handoff.*` to `declaration.*`; no reader accepts the old names. Install skips
+live-attempt enumeration while a store cut-over is pending because that store
+cannot reliably answer the new query. An id is recorded only after the step
+succeeds; a failed step warns `MIGRATION_STEP_FAILED` with the state path,
+leaves the receipt unchanged, and the install proceeds. Every step is
+idempotent, so a rerun after a partial failure finishes the job, and a step is
+deleted in the release after the one that ships it. A first install has no state
+to migrate; the receipt it publishes records any later step's id.
 - Why: state a store does not own still changes shape, and one recorded
   crossing keeps retries safe without a permanent decoder.
-- Owner: `crates/records/src/migrate.rs`, `src/install/migrations.rs`
+- Owner: `crates/records/src/migrate.rs`, `crates/run/src/schema.rs`,
+  `crates/run/src/lease_migrate.rs`, `src/install/migrations.rs`
 
 `ReadSourceLiveSpelling` (`read-source-live`) rewrites the retired
 `lanes.read_source` value `checkout` to `live` in the host and host-project
