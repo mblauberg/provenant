@@ -10,7 +10,7 @@ mod target;
 use provenant_core::Clock;
 use provenant_os::fs::{Directory, FsError, LockGuard, LockMode};
 use provenant_os::git_config::{ConfigContext, ConfigMutation, StoreSetting};
-use provenant_supervisor::census::{ProcessObservation, SystemProcessObserver};
+use provenant_supervisor::census::{ProcessObservation, ProcessObserver, SystemProcessObserver};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::{
@@ -266,8 +266,14 @@ pub fn stage(job: &Job, context: &RunContext, index: u64) -> Result<PreparedSlot
     // reap an orphaned build group, so the live-child probe is not repeated
     // here; the guards are held through every reset below.
     let custody = SlotCustody::from_guards(slot_lock, intent_lease);
-    let orphan_killed = reap_orphan(&paths.job, &custody, &context.home, &context.state)
-        .map_err(|_| Exception::PoolUnavailable)?;
+    let orphan_killed = reap_orphan(
+        &paths.job,
+        &custody,
+        &context.home,
+        &context.state,
+        context.process_observer,
+    )
+    .map_err(|_| Exception::PoolUnavailable)?;
     let mut record = SlotRecord::read(&paths.record)
         .map_err(|_| Exception::PoolUnavailable)?
         .unwrap_or_else(|| SlotRecord {
@@ -653,6 +659,7 @@ pub fn execute_staged(
         &staged.custody,
         &context.home,
         &context.state,
+        context.process_observer,
     ) {
         Ok(true) => {
             outcome.infra = Some(super::InfraKind::SlotLayout);
@@ -1268,6 +1275,7 @@ fn reap_orphan(
     _custody: &SlotCustody,
     home: &Path,
     state: &Path,
+    observer: &dyn ProcessObserver,
 ) -> std::io::Result<bool> {
     let marker: JobMarker = match fs::read(path) {
         Ok(bytes) => serde_json::from_slice(&bytes).map_err(std::io::Error::other)?,
@@ -1287,7 +1295,7 @@ fn reap_orphan(
     let slot_root = path
         .parent()
         .ok_or_else(|| std::io::Error::other("job marker has no slot root"))?;
-    let scoped = census::ScopedCensus::new(home, state, slot_root);
+    let scoped = census::ScopedCensus::new(home, state, slot_root, observer);
     let killed = census::terminate_recorded_group(&marker, &scoped)?;
     fs::remove_file(path)?;
     Ok(killed)
@@ -1543,7 +1551,7 @@ mod tests {
         mark_job(&paths.job, child.id(), "test-owner", &SystemProcessObserver)
             .unwrap()
             .unwrap();
-        reap_orphan(&paths.job, &custody, &home, &state).unwrap();
+        reap_orphan(&paths.job, &custody, &home, &state, &SystemProcessObserver).unwrap();
         let status = child.wait().unwrap();
         assert!(!status.success());
         assert!(!paths.job.exists());
@@ -1605,7 +1613,7 @@ mod tests {
             slot_lock(&paths.lock).unwrap(),
             acquire_intent_lease(&paths.root).unwrap(),
         );
-        assert!(!reap_orphan(&paths.job, &custody, &home, &state).unwrap());
+        assert!(!reap_orphan(&paths.job, &custody, &home, &state, &SystemProcessObserver).unwrap());
         assert!(!paths.job.exists());
     }
 }

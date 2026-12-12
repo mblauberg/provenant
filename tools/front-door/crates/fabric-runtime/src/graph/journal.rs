@@ -2165,7 +2165,7 @@ impl GraphJournal for FileJournal {
                 execution: execution.clone(),
             };
             let inline = CanonicalV1::bytes(&stored)?;
-            decode_checkpoint_limited(
+            let validated = decode_checkpoint_limited(
                 inline.as_bytes(),
                 &self.graph_id,
                 inline.as_bytes().len() as u64,

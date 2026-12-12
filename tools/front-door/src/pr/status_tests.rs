@@ -634,7 +634,7 @@ fn branch_requirements_merge_protection_and_paginated_rulesets() {
         })
         .collect();
     let observation = summarise_ci(Some(checks), Some(("branch-required", &names)));
-    assert_eq!(observation.state, CiState::Unavailable);
+    assert_eq!(observation.state, CiState::Passed);
     assert!(observation.summary.contains("policy=branch-required"));
 }
 

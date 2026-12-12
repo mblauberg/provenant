@@ -25,7 +25,8 @@ trait ScopedOccupancyObserver {
 /// A policy-aware occupancy query for one slot root. The shared host census
 /// may be partial when unrelated processes deny inspection; this query decides
 /// whether those gaps could affect the slot's files.
-pub(super) struct ScopedCensus {
+pub(super) struct ScopedCensus<'a> {
+    observer: &'a dyn ProcessObserver,
     root: PathBuf,
     home: PathBuf,
     state: PathBuf,
@@ -33,9 +34,15 @@ pub(super) struct ScopedCensus {
         OnceLock<Result<provenant_confinement::worktrees::CensusPolicyWorkers<'static>, String>>,
 }
 
-impl ScopedCensus {
-    pub(super) fn new(home: &Path, state: &Path, root: &Path) -> Self {
+impl<'a> ScopedCensus<'a> {
+    pub(super) fn new(
+        home: &Path,
+        state: &Path,
+        root: &Path,
+        observer: &'a dyn ProcessObserver,
+    ) -> Self {
         Self {
+            observer,
             root: root.to_path_buf(),
             home: home.to_path_buf(),
             state: state.to_path_buf(),
@@ -64,7 +71,7 @@ impl ScopedCensus {
     }
 }
 
-impl ScopedOccupancyObserver for ScopedCensus {
+impl ScopedOccupancyObserver for ScopedCensus<'_> {
     fn observe_scope(&self) -> io::Result<ScopedOccupancy> {
         use provenant_confinement::worktrees::{Occupancy, WorkerObserver};
 
@@ -187,7 +194,7 @@ fn same_identity(left: &ProcessIdentity, right: &ProcessIdentity) -> bool {
 }
 
 fn group_members(marker: &JobMarker, scoped: &ScopedCensus) -> io::Result<Vec<ProcessIdentity>> {
-    let observer = SystemProcessObserver;
+    let observer = scoped.observer;
     let current_boot = observer.boot_identity().map_err(io::Error::other)?;
     if !marker.boot.is_empty() && marker.boot != current_boot {
         return Ok(Vec::new());
@@ -229,7 +236,7 @@ fn group_members(marker: &JobMarker, scoped: &ScopedCensus) -> io::Result<Vec<Pr
                 &marker.boot,
                 marker.session_id,
                 &census,
-                &observer,
+                observer,
                 scoped,
             )?;
             if !members.is_empty() {
@@ -251,7 +258,7 @@ fn group_members(marker: &JobMarker, scoped: &ScopedCensus) -> io::Result<Vec<Pr
     let census = observer
         .census(MAX_CENSUS_ENTRIES)
         .map_err(io::Error::other)?;
-    group_members_from_census(marker, &boot, session_id, &census, &observer, scoped)
+    group_members_from_census(marker, &boot, session_id, &census, observer, scoped)
 }
 
 /// Reobserve a group only after its original leader and members were verified
@@ -260,7 +267,7 @@ fn group_members_after_signal(
     marker: &JobMarker,
     scoped: &ScopedCensus,
 ) -> io::Result<Vec<ProcessIdentity>> {
-    let observer = SystemProcessObserver;
+    let observer = scoped.observer;
     let current_boot = observer.boot_identity().map_err(io::Error::other)?;
     if marker.boot != current_boot || marker.session_id <= 0 {
         return Ok(Vec::new());
@@ -291,7 +298,7 @@ fn group_members_after_signal(
         &marker.boot,
         marker.session_id,
         &census,
-        &observer,
+        observer,
         scoped,
     )
 }
@@ -384,7 +391,7 @@ pub(super) fn terminate_untracked_group(
     home: &Path,
     state: &Path,
 ) -> io::Result<()> {
-    let scoped = ScopedCensus::new(home, state, root);
+    let scoped = ScopedCensus::new(home, state, root, &SystemProcessObserver);
     let identity = match SystemProcessObserver.observe(i64::from(pid)) {
         ProcessObservation::Present(fact) => fact.identity,
         _ => return Err(io::Error::other("spawned process identity unavailable")),

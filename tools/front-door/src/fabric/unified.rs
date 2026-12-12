@@ -2746,7 +2746,12 @@ fn collect_graph_listing(
                         "graph listing stopped at the invocation deadline; counts are partial",
                         provenant_records::warning::detected_source(STATUS_LISTING_PARTIAL),
                     )
-                    .repair("provenant status --all"),
+                    .next_step(
+                        provenant_records::command_result::NextStep::from_command(
+                            "provenant status --all",
+                            "",
+                        ),
+                    ),
                 );
                 let now = factory.clock.wall_now()?.as_micros();
                 return Ok(finish_listing(
@@ -2907,7 +2912,12 @@ fn collect_graph_listing(
                     "graph listing exceeded the invocation deadline; evidence may be partial",
                     provenant_records::warning::detected_source(STATUS_LISTING_PARTIAL),
                 )
-                .repair("provenant status --all"),
+                .next_step(
+                    provenant_records::command_result::NextStep::from_command(
+                        "provenant status --all",
+                        "",
+                    ),
+                ),
             );
         }
         if root.as_path().exists() {
