@@ -140,8 +140,8 @@ pub(crate) fn resolve_child_launch(
         }
     }
     // Placement and claims are the only decisions made here. `request.commit`
-    // is applied when the shared child settles: the graph owner commits only
-    // its claimed paths once custody is released (`commit_own`).
+    // is applied when the shared child settles; ambiguous shared edits stay
+    // with the parent (`commit_own`).
     Ok(placement)
 }
 
@@ -1396,7 +1396,7 @@ pub(crate) fn recovered_attempt_spec(
         sealed_profile: Some(task.profile.clone()),
         provider_timeout: Some(task.provider_timeout_seconds),
         // Node-level choices the task request does not carry: a recovered
-        // shared child still commits only its claims, and a recovered writer
+        // shared child retains its commit choice, and a recovered writer
         // keeps its carry setting.
         commit: original.and_then(|spec| spec.commit.clone()),
         carry_uncommitted: original.and_then(|spec| spec.carry_uncommitted),
@@ -3588,9 +3588,8 @@ impl BoundGraphOwner<'_> {
                 }
                 let own_head = if !remote && launched_for_own_commit(&attempt, own_commit.as_ref())
                 {
-                    // The commit is idempotent by its attempt marker. A failure
-                    // keeps this attempt observed, with its cause, instead of
-                    // aborting the whole advance; the next observation retries.
+                    // Never infer ownership from advisory path claims. A failure
+                    // to inspect the shared checkout is retried on observation.
                     match commit_own::commit_shared_child(self, &store, &call, &attempt) {
                         Ok(head) => head,
                         Err(error) => {
