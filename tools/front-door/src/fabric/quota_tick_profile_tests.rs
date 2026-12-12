@@ -206,6 +206,11 @@ fn quota_tick_idle_timer_cpu_with_fake_model_listing_provider()
     );
     assert_eq!(status, 0, "current in-process quota timer tick failed");
     assert_eq!(effects.0.load(std::sync::atomic::Ordering::SeqCst), 0);
+    let inherited_invocations = std::fs::read_to_string(&model_log_base).unwrap_or_default();
+    assert!(
+        inherited_invocations.is_empty(),
+        "current in-process idle timer used the inherited model-list log: {inherited_invocations:?}"
+    );
     let mut after_samples = Vec::new();
     for _ in 0..4 {
         let cpu_before = provenant_os::sys::resources::cpu_millis();
