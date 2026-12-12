@@ -7,10 +7,10 @@ use super::{
 };
 mod census;
 mod target;
-use provenant_core::{Clock, MonoTime};
+use provenant_core::Clock;
 use provenant_os::fs::{Directory, FsError, LockGuard, LockMode};
 use provenant_os::git_config::{ConfigContext, ConfigMutation, StoreSetting};
-use provenant_supervisor::census::{ProcessObservation, ProcessObserver, SystemProcessObserver};
+use provenant_supervisor::census::{ProcessObservation, SystemProcessObserver};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::{

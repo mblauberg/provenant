@@ -1,7 +1,7 @@
 use super::*;
 use std::{
     os::unix::fs::PermissionsExt,
-    path::{Path, PathBuf},
+    path::PathBuf,
 };
 
 #[test]
@@ -26,7 +26,7 @@ fn lane_build_lock_is_pinned_and_readable_but_not_writable() -> Result<(), Provi
     let mut route = route("codex", "fixture-model");
     route.account_key = None;
     let plan = fixture_access_plan(Access::WorktreeWrite, Some("login"), false);
-    let mut input = fixture_input(&route, &plan, &prompt, Path::new("/fixture/repo"), None);
+    let mut input = fixture_input(&route, &plan, &prompt, std::path::Path::new("/fixture/repo"), None);
     input.provenant.state = state.path();
     input.provenant.project = project.path();
 
