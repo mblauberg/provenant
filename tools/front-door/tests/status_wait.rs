@@ -377,6 +377,14 @@ fn status_many_settled_graphs_timing() -> Result {
     };
     let rig = TestRig::new()?;
     let (state, project) = graph_identity(&rig)?;
+    let empty_start = std::time::Instant::now();
+    let empty = fixture_cli(&rig, &["status"])?;
+    assert!(empty.status.success(), "{empty:?}");
+    eprintln!(
+        "empty status: {:?}, {} output bytes",
+        empty_start.elapsed(),
+        empty.stdout.len()
+    );
     let clock = provenant_os::clock::SystemClock::new();
     let cancel = provenant_core::CancelToken::new();
     for i in 0..450 {
@@ -525,6 +533,8 @@ fn overview_uses_published_summary_without_validating_detail() -> Result {
     std::fs::write(path, serde_json::to_vec(&record)?)?;
     let overview = envelope(&rig.command(&["status", "--json"])?)?;
     assert_eq!(overview["data"]["omitted"]["succeeded"], 1, "{overview}");
+    let detail = envelope(&rig.command(&["status", "summary-corrupt", "--json"])?)?;
+    assert_eq!(detail["data"]["rows"][0]["state"], "unreadable", "{detail}");
     assert!(
         provenant_fabric_runtime::graph::FileJournal::read_status_checkpoint(
             &state,
@@ -601,6 +611,35 @@ fn active_overview_keeps_summary_when_detail_cannot_decode() -> Result {
         )
         .is_err()
     );
+    Ok(())
+}
+
+#[test]
+fn overview_keeps_cancelled_graph_with_possible_live_attempt_when_detail_is_damaged() -> Result {
+    let rig = TestRig::new()?;
+    seed_graph(&rig, "cancelled-uncertain")?;
+    let (state, project) = graph_identity(&rig)?;
+    let path = state
+        .as_path()
+        .join("fabric/graphs")
+        .join(project.to_string())
+        .join("graph-cancelled-uncertain.json");
+    let mut record: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+    record["!status"]["state"] = json!("cancelled");
+    record["!status"]["settled"] = json!(true);
+    record["!status"]["possible_live"] = json!(true);
+    record["checkpoint"]["nodes"] = json!("invalid");
+    std::fs::write(path, serde_json::to_vec(&record)?)?;
+    let overview = envelope(&rig.command(&["status", "--json"])?)?;
+    assert!(
+        overview["data"]["graphs"]
+            .as_array()
+            .is_some_and(|graphs| graphs.iter().any(|graph| graph["name"]
+                == "cancelled-uncertain"
+                && graph["state"] == "cancelled")),
+        "{overview}"
+    );
+    assert_eq!(overview["data"]["live_lanes"], 0, "{overview}");
     Ok(())
 }
 

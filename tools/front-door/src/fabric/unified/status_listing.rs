@@ -37,7 +37,9 @@ pub(super) fn published_graph(
     Some(ListedGraph {
         name: name.to_owned(),
         state: summary.state,
-        settled: summary.settled,
+        // A failed detail read cannot prove that a possible live attempt has
+        // stopped, so keep the graph on the page without claiming liveness.
+        settled: summary.settled && !summary.possible_live,
         nodes: summary.nodes,
         template: None,
         created_micros: None,
@@ -123,5 +125,34 @@ pub(super) fn listing_summary(
             .chain(summary_lines(&listing.stranded_work))
             .collect(),
         omitted,
+    }
+}
+
+impl Factory {
+    /// A published whole-graph summary proves the exact name exists. Detail is
+    /// validated once by the subsequent status read, after any wake.
+    pub(crate) fn graph_status_target(
+        &self,
+        selector: &str,
+    ) -> Result<Option<GraphTarget>, FacadeError> {
+        let target = provenant_cli::Target::parse(selector)
+            .map_err(|_| FacadeError::invalid(InvalidInputDetail::Field("id".into())))?;
+        if target.node.is_none()
+            && FileJournal::read_status_summary(
+                &self.context.roots.state,
+                self.context.identity.project,
+                &target.name,
+            )
+            .ok()
+            .flatten()
+            .is_some()
+        {
+            return Ok(Some(GraphTarget {
+                graph: target.name,
+                node: None,
+                attempt: None,
+            }));
+        }
+        self.graph_target(selector)
     }
 }

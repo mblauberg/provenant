@@ -1958,6 +1958,19 @@ fn graph_command_read(
         let mut cross_project = vec![None; targets.len().max(1)];
         if let Some(factory) = factory.as_ref().filter(|factory| !factory.context.in_lane) {
             for (index, target) in targets.iter().enumerate() {
+                if matches!(command, GraphCommand::Status)
+                    && target.node.is_none()
+                    && FileJournal::read_status_summary(
+                        &factory.context.roots.state,
+                        factory.context.identity.project,
+                        &target.name,
+                    )
+                    .ok()
+                    .flatten()
+                    .is_some()
+                {
+                    continue;
+                }
                 match resolve(
                     &factory.context.roots.state,
                     factory.context.identity.project,
@@ -2156,7 +2169,7 @@ fn graph_command_read(
             )?;
             if matches!(command, GraphCommand::Status)
                 && !selector.is_empty()
-                && let Some(target) = reader.graph_target(&selector)?
+                && let Some(target) = reader.graph_status_target(&selector)?
             {
                 let _ = graph_wait::wake_graph_for_reader(
                     reader,

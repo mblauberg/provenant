@@ -687,7 +687,12 @@ fn assert_fits_with_repair_metadata(document: GraphDocument, tier: &str, grew: b
     };
     let stored = StoredCheckpoint {
         extra: Default::default(),
-        status_summary: None,
+        status_summary: Some(StatusSummary {
+            state: "succeeded".into(),
+            settled: true,
+            possible_live: true,
+            nodes: usize::MAX,
+        }),
         schema_version: 1,
         digest: checkpoint_digest(&checkpoint, &execution)
             .unwrap()
@@ -1210,7 +1215,12 @@ fn ci_failed_checks_and_findings_fit_the_configured_envelope() {
             };
             let stored = StoredCheckpoint {
                 extra: Default::default(),
-                status_summary: None,
+                status_summary: Some(StatusSummary {
+                    state: "succeeded".into(),
+                    settled: true,
+                    possible_live: true,
+                    nodes: usize::MAX,
+                }),
                 schema_version: 1,
                 digest: "sha256:".to_owned() + &"f".repeat(64),
                 checkpoint,
@@ -1290,7 +1300,12 @@ fn disposition_checkpoint_fits_its_reduced_bound() {
     let size = |checkpoint: &GraphCheckpoint| {
         persisted_len(&StoredCheckpoint {
             extra: Default::default(),
-            status_summary: None,
+            status_summary: Some(StatusSummary {
+                state: "succeeded".into(),
+                settled: true,
+                possible_live: true,
+                nodes: usize::MAX,
+            }),
             schema_version: 1,
             digest: "d".repeat(80),
             checkpoint: checkpoint.clone(),
