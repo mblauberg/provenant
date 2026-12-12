@@ -187,6 +187,19 @@ fn structured_http_auth_failure_is_not_generic_error_or_success() -> Result<(), 
         claude::Claude.finish(state, EXIT)?.status(),
         OutcomeStatus::Refused
     );
+    // The observed failure shape has no HTTP status: a success subtype with
+    // is_error and a login message. It is still an auth cause, not a generic
+    // provider error that blocks settlement.
+    let mut state = claude::Claude.stream(None, &provenant_records::policy::Policy::default())?;
+    claude::Claude.observe(&mut state, b"{\"type\":\"result\",\"session_id\":\"fixture\",\"subtype\":\"success\",\"is_error\":true,\"terminal_reason\":\"api_error\",\"result\":\"Not logged in \u{b7} Please run /login\"}\n")?;
+    assert_eq!(
+        claude::Claude.account(&state)?,
+        AccountDetection::AuthRequired
+    );
+    assert_eq!(
+        claude::Claude.finish(state, EXIT)?.status(),
+        OutcomeStatus::Refused
+    );
     Ok(())
 }
 

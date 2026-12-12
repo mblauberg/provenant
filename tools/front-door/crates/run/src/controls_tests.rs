@@ -862,6 +862,7 @@ fn steered_claude_without_a_session_starts_a_fresh_turn() -> TestResult {
     let mut route = crate::tests::route();
     route.provider = Some("claude".into());
     route.model = Some("claude/claude-sonnet-5-5".into());
+    route.account_key = Some("work".into());
     let id = run.attempt_id;
     store.create(&run, &call)?;
     store.mark_starting(
@@ -913,6 +914,12 @@ fn steered_claude_without_a_session_starts_a_fresh_turn() -> TestResult {
         .ok_or("fresh successor")?;
     let child_record = store.record(child, &call)?;
     assert_eq!(child_record.continuation.as_deref(), Some("fresh"));
+    // A fresh session is still the same lane: it keeps the account the
+    // predecessor used, so its authentication environment is not lost.
+    assert_eq!(
+        store.request(child, &call)?.task.account.as_deref(),
+        Some("work")
+    );
     let prompt = store.artifact_bytes(&child_record.prompt, RECORD_LIMIT)?;
     assert!(
         String::from_utf8(prompt)?

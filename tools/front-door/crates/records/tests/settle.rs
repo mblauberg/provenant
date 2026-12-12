@@ -57,6 +57,7 @@ fn accepted(handoff: Handoff) -> DeclarationEvidence {
         sequence: 1,
         request_id: "request".into(),
         digest: CanonicalV1::file_digest(b"payload"),
+        defaulted: Vec::new(),
         handoff,
     }))
 }

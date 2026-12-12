@@ -369,6 +369,7 @@ mod tests {
                     sequence: 1,
                     request_id: "r".into(),
                     digest: provenant_records::CanonicalV1::file_digest(b"r"),
+                    defaulted: Vec::new(),
                     handoff: Handoff {
                         schema_version: 2,
                         status,

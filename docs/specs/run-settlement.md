@@ -262,7 +262,7 @@ event stating success and outranks a clean exit, `weak` requires the provider's 
 `absent` (raw command output) accepts a clean exit. A complete read-only answer can
 succeed without a handoff. A valid complete handoff before a host token-budget stop also succeeds
 when no unfinished-work signal remains, retaining the typed host stop and releasing dependants. A
-writer with non-exempt uncommitted work does not deliver it.
+writer with non-exempt uncommitted work does not deliver it, whether or not it also committed: a commit does not clean the tree.
 - Why: a crash, truncation or wrong identity must not read as success.
 
 A declared stop or a model writer with no accepted declaration makes an otherwise successful
@@ -355,7 +355,12 @@ declared with `provenant declare` into `declarations.jsonl`. Provider scratch an
   left it cannot clear it.
 - Owner: `crates/run/src/completion.rs`, `crates/run/src/artifacts.rs`, `crates/run/src/launch.rs`
 
-`crates/records/src/handoff.rs` owns the fields, decoding and bounds. A valid JSON object keeps
+`crates/records/src/handoff.rs` owns the fields, decoding and bounds. A declaration that omits
+`schema_version`, `note`, `remaining`, `decisions` or `verify` is accepted: the host defaults the
+version to 2, the note to one derived from the status and the lists to empty, and records one
+`HANDOFF_PARSE_NOTICE` advisory naming the defaulted fields. `status` is never defaulted, because it
+is the lane's own intent, and a field that is present but invalid still drops the declaration. A
+valid JSON object keeps
 independently valid and forward fields and drops an invalid declared field whole; the diagnostic
 lists dropped paths. Retained fields are evidence for the chair and never turn a malformed
 declaration into completion or continuation authority. `blocked_on` is additive
@@ -523,7 +528,11 @@ abandonment proceeds; otherwise it refuses and names the blocker, including any 
 unidentifiable PID or omitted descendants. A terminal writer attempt whose retained fence is
 absent is different: it is still abandonable. Abandon completes the journal, retains the
 worktree and its uncommitted work, and warns with the custody slot that was to hold the fence
-instead of treating the record as corrupt.
+instead of treating the record as corrupt. A checkout already removed from disk cannot hold
+uncommitted work, so its census is free once the recorded writer head is reachable from a
+remote-tracking ref: abandon releases the attempt and warns
+`ABANDON_WORKTREE_REMOVED` naming the missing path and the ref. With no recorded head, no
+host repository, or a head no remote carries, it refuses and names that reason instead.
 
 Once the loss commits, an absent checkout whose
 registration proves this attempt's lane ownership is pruned by removing only that Git admin

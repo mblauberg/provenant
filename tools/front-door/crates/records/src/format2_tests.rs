@@ -522,6 +522,7 @@ fn accepted(handoff: Handoff) -> crate::declaration::DeclarationEvidence {
             sequence: 1,
             request_id: "format2".into(),
             digest: CanonicalV1::file_digest(b"format2"),
+            defaulted: Vec::new(),
             handoff,
         },
     ))

@@ -69,7 +69,18 @@ impl RunStore {
         set_aside_foreign_snapshot(attempt, record)?;
         let (declared, _counts) = self.close_declarations(attempt)?;
         let handoff: HandoffResult = match &declared {
-            DeclarationEvidence::Accepted(sealed) => Ok(Some(sealed.handoff.clone())),
+            DeclarationEvidence::Accepted(sealed) => {
+                if !sealed.defaulted.is_empty() {
+                    handoff_advisory(
+                        record.attempt_id,
+                        format!(
+                            "declaration omitted {}; the host defaulted them and kept the outcome the work earned",
+                            sealed.defaulted.join(", ")
+                        ),
+                    );
+                }
+                Ok(Some(sealed.handoff.clone()))
+            }
             DeclarationEvidence::Rejected { error } => Err(error.clone()),
             DeclarationEvidence::Missing => Ok(None),
         };
