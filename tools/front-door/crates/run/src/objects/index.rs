@@ -6,7 +6,8 @@ use provenant_os::fs::FileHandle;
 use std::io::Write;
 
 const LIMIT: u64 = 64 * 1024 * 1024;
-pub(crate) const NATIVE_INDEX_REMEDY: &str = "git reset -q";
+const INDEX_LOCK: &str = "index.lock";
+const LOCK_NOTICE: &str = "Git index.lock is present. Wait for its owner to finish or confirm the lock is stale before clearing it";
 
 pub(crate) struct IndexUpdate {
     directory: Directory,
@@ -23,7 +24,7 @@ impl IndexUpdate {
         merge: impl FnOnce(&Path, &[&str]) -> Result<()>,
     ) -> Result<Self> {
         let mut update = Self {
-            lock: directory.create_new(OsStr::new("index.lock"))?,
+            lock: directory.create_new(OsStr::new(INDEX_LOCK))?,
             directory,
         };
         let directory = &update.directory;
@@ -174,7 +175,8 @@ fn finish(
         .map(|path| String::from_utf8_lossy(path).into_owned())
         .collect())
     };
-    let (reason, paths) = match prepared {
+    // No ref move, including resume, means no authority to install anything.
+    let failure = match prepared {
         Some(update) => {
             let result = update.and_then(|update| {
                 let head = run(&["rev-parse", "--verify", "--end-of-options", "HEAD^{commit}"])?;
@@ -187,23 +189,29 @@ fn finish(
             });
             match result {
                 Ok(()) => return IndexSync::Synced,
-                Err(error) => (error.to_string(), differences().unwrap_or_default()),
+                Err(error) => Some(error),
             }
         }
-        // No ref move, including resume. There is no authority to write.
-        None => match differences() {
-            Ok(paths) if paths.is_empty() => return IndexSync::Synced,
-            Ok(paths) => (
-                "index differs from the published tip and may contain host staging".into(),
-                paths,
-            ),
-            Err(error) => (error.to_string(), Vec::new()),
-        },
+        None => None,
+    };
+    // A killed publisher can leave Git’s lock behind. On resume its owner
+    // cannot be proven, even if the bytes match the planned tree.
+    let lock = repo
+        .private_dir()
+        .metadata_at(OsStr::new(INDEX_LOCK), false);
+    let paths = differences();
+    let reason = match (lock, failure, &paths) {
+        (Ok(_), _, _) => LOCK_NOTICE.into(),
+        (Err(error), _, _) if !error.is_not_found() => error.to_string(),
+        (_, Some(error), _) => error.to_string(),
+        (_, None, Err(error)) => error.to_string(),
+        (_, None, Ok(paths)) if paths.is_empty() => return IndexSync::Synced,
+        _ => "index differs from the published tip and may contain host staging".into(),
     };
     IndexSync::OutOfSync(IndexOutOfSync {
         followed: (published.previous != published.tip).then_some(published.previous),
         target: Some(published.tip),
-        paths,
+        paths: paths.unwrap_or_default(),
         reason,
     })
 }

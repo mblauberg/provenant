@@ -219,8 +219,10 @@ the two trees into a copy of the native index. Only a successful ref update can
 install that copy. Disjoint host staging survives. A busy index, conflicting
 staging or failed advance leaves the index alone and raises an advisory
 `index_out_of_sync`. A no-op or resume never replays an index change. After an
-interruption, inspect staged changes first. Run `git reset -q` only if there is
-no staging to keep.
+interruption, status reports any remaining `index.lock`. Settlement never
+removes a lock whose ownership it cannot prove. Wait for its owner to finish
+or verify that it is stale before clearing it. Inspect `git diff --cached`
+and run `git reset -q` only if there is no staging to keep.
 - Why: after a ref move, a stale index and an intentional staged undo can have
   identical contents.
 

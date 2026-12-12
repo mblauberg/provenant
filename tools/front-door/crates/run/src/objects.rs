@@ -21,7 +21,7 @@ mod index;
 mod proof;
 mod view;
 pub(crate) mod worktree;
-pub(crate) use index::{IndexSync, IndexUpdate, NATIVE_INDEX_REMEDY, publish_checkout};
+pub(crate) use index::{IndexSync, IndexUpdate, publish_checkout};
 pub(crate) use proof::{ViewState, view_holds_only};
 #[cfg(test)]
 use view::object_binding;

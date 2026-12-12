@@ -3402,6 +3402,13 @@ fn native_index_held_by_host_stays_untouched_through_publish_and_resume() -> Tes
     let (published, sync) = publish_indexed(&fixture, fixture.head, fixture.import_attempt)?;
     assert_eq!(published.tip, fixture.head);
     assert!(matches!(sync, super::IndexSync::OutOfSync(_)));
+    // A crash after CAS also leaves a lock with no provable owner.
+    // A resume must still report it, never clear or install its payload.
+    let (_, resumed) = publish_indexed(&fixture, fixture.head, fixture.import_attempt)?;
+    let super::IndexSync::OutOfSync(notice) = resumed else {
+        return Err("missing interrupted index warning".into());
+    };
+    assert!(notice.reason.contains("index.lock"));
     assert_eq!(fs::read(&lock)?, b"host pending write");
     assert_eq!(fs::read(&index)?, before);
     fs::remove_file(lock)?;
