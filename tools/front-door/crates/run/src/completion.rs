@@ -282,7 +282,7 @@ fn read_snapshot(attempt: &Directory) -> Result<Option<HandoffResult>> {
 /// The verification and slot-wait rules every writer lane is told. A writer's `cargo` commands
 /// share the host's build cap, and a lane that
 /// stopped to report the wait cost a whole task (#2484).
-pub const BUILD_SLOT_GUIDANCE: &str = "Build slots: `cargo` commands share the `build` admission class cap (source: default; `[admission.build].slots`), derived from cores and memory. Busy or unavailable slots wait a bounded time, then warn and the build proceeds. 0 disables the cap. Cargo manages its own build locks.\n";
+pub const BUILD_SLOT_GUIDANCE: &str = "Build slots: run builds through `provenant admit build --lock-only -- COMMAND` to share the host cap (source: default; `[admission.build].slots`), derived from cores and memory. Busy slots wait; 0 disables the cap.\n";
 
 /// Host build cap stated in the preamble.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -819,7 +819,7 @@ fn route_preamble(route: &provenant_records::run::RouteRecord) -> String {
 fn slot_guidance(cap: Option<BuildCap>) -> String {
     match cap {
         Some(cap) => format!(
-            "Build slots: `cargo` commands share the `build` admission class cap of {} (source: {}; `[admission.build].slots`). Busy or unavailable slots wait a bounded time, then warn and the build proceeds. 0 disables the cap. Cargo manages its own build locks.\n",
+            "Build slots: run builds through `provenant admit build --lock-only -- COMMAND` to share the host cap of {} (source: {}; `[admission.build].slots`). Busy slots wait; 0 disables the cap.\n",
             cap.slots, cap.source
         ),
         None => BUILD_SLOT_GUIDANCE.to_string(),
@@ -883,8 +883,8 @@ pub fn lane_preamble_with(
                 })
                 .unwrap_or_default();
             let verification = match (&extras.verification, &extras.brief) {
-                (Some(_), Some(brief)) if !brief.lane_checks.is_empty() => {
-                    brief.lane_verification_paragraph()
+                (Some(scope), Some(brief)) if !brief.lane_checks.is_empty() => {
+                    format!("{}{}", scope.paragraph(), brief.lane_verification_paragraph())
                 }
                 (Some(scope), _) => scope.paragraph(),
                 (None, Some(brief)) => brief.lane_verification_paragraph(),
@@ -1055,7 +1055,7 @@ mod tests {
             None,
             &extras,
         );
-        assert!(preamble.contains("build` admission class cap of 7"));
+        assert!(preamble.contains("host cap of 7"));
         // A setting reports its layer with the shared person-readable name:
         // Host is "host configuration", not the old free-form "host".
         // Spec: docs/specs/state.md#every-setting-reports-its-layer

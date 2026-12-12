@@ -239,10 +239,9 @@ names: writer, review or read-only. A missing or unreadable file warns with its 
 launch proceeds without it.
 Declared no-build checks from the port table appear under `Static checks:` in writer
 preambles, to run before pushing. Readers do not get the list.
-- A writer with valid `verify.lane` entries receives those tiers, commands, scopes and source as
-  its authoritative verification guidance; the legacy format-only scope does not also apply. The
-  launch receipt records the same effective entries and source. With no valid entries, the
-  resolved `lanes.verification` scope or formatter and hooks default remains in force.
+- A writer receives the `lanes.builds` policy and valid `verify.lane` entries,
+  including their tiers, commands, scopes and source. The launch receipt records
+  the effective entries and source.
 Project no-build checks are declared as `verify.static_checks` entries in `.provenant/ports.json` (or the host port
 table): each has an `argv`, a repository-relative `cwd` and a `timeout_seconds` cap. An absent
 or empty list adds no text and invents no tier for other stacks; an invalid entry warns and is

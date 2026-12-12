@@ -174,7 +174,7 @@ A failed transfer is `Transient{retry_at}`. A verification mismatch is `operatio
 
 **Other residue.**
 - `lanes.pr` default changes from `never` to `allow`. The deliver template sets `never` at the template layer, because the queue owns publishing.
-- `VerificationResolution.conflict` (`run/src/verification.rs:47`) is deleted. The brief wins with `VERIFICATION_BRIEF_OVERRIDES`.
+- Lane build guidance is advisory and resolves through `lanes.builds`; a brief can specify checks for its task.
 - `lanes.sandbox` keeps its default `auto`, unchanged.
 - `LANE_DEPTH` already warns, so nothing changes.
 - **#4103:**

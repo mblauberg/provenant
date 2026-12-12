@@ -941,6 +941,8 @@ pub struct LaneRuntime<'a> {
     /// Canonical host-selected Git, also pinned in the launcher and hook environments.
     pub git: &'a Path,
     pub state: &'a Path,
+    /// Project checkout used to resolve project-specific admission settings.
+    pub project: &'a Path,
     pub home: &'a Path,
     pub depth: u64,
     pub attempt: AttemptId,
@@ -972,12 +974,21 @@ impl LaneRuntime<'_> {
                 .ok_or(ProviderError::InvalidPath)
         };
         path(self.executable)?;
+        let build_admission = provenant_config::ResolvedAdmissionClass::resolve(
+            "build",
+            self.state,
+            Some(self.project),
+        );
+        let build_admission_json =
+            serde_json::to_string(&build_admission).map_err(|_| ProviderError::InvalidPath)?;
         Ok(vec![
             (consumer_env::AGENT_LABEL, format!("lane-{}", self.attempt)),
             (consumer_env::LANE_DEPTH, self.depth.to_string()),
             (consumer_env::PARENT_ATTEMPT_ID, self.attempt.to_string()),
             (RUN_STATE_DIRECTORY_ENV, path(self.state)?),
             (STATE_DIRECTORY_ENV, path(self.state)?),
+            (consumer_env::ADMISSION_SLOT_STATE, path(self.state)?),
+            ("PROVENANT_ADMISSION_CONFIG", build_admission_json),
             (consumer_env::HOME, path(self.home)?),
             (consumer_env::ROOT, path(self.assets)?),
             (consumer_env::GIT, path(self.git)?),
@@ -1123,6 +1134,32 @@ impl LaneRuntime<'_> {
         setup: &mut Vec<SetupStep>,
         hooks: bool,
     ) {
+        let build_admission = provenant_config::ResolvedAdmissionClass::resolve(
+            "build",
+            self.state,
+            Some(self.project),
+        );
+        let build_slots_ready = self.state.is_dir()
+            && match provenant_os::admission::AdmissionSlots::provision(
+                self.state,
+                "build",
+                build_admission.slots,
+            ) {
+                Ok(()) => true,
+                Err(error) => {
+                    provenant_records::warning::warn(
+                        provenant_records::warning::Warning::new(
+                            provenant_records::warning::ADMISSION_SLOTS_UNAVAILABLE,
+                            format!("build admission slots unavailable to lanes: {error}"),
+                            provenant_records::warning::detected_source(
+                                provenant_records::warning::ADMISSION_SLOTS_UNAVAILABLE,
+                            ),
+                        )
+                        .once_per_change(),
+                    );
+                    false
+                }
+            };
         profile
             .process_executables
             .extend([exact(self.executable), exact(self.git)]);
@@ -1140,6 +1177,9 @@ impl LaneRuntime<'_> {
             exact(self.state.join("ports.json")),
             subtree(self.state.join("projects")),
         ];
+        if build_slots_ready {
+            fabric_reads.push(subtree(self.state.join("admission/build")));
+        }
         for name in [
             "fabric/fabric.sqlite3",
             "fabric/fabric.sqlite3-wal",
@@ -3659,6 +3699,7 @@ mod tests {
             executable: Path::new("/fixture/provenant"),
             git,
             state: Path::new("/fixture/state"),
+            project: Path::new("/fixture/project"),
             home: Path::new("/fixture/home"),
             depth: 1,
             attempt: AttemptId::from_bytes([byte; 16]),
@@ -3707,6 +3748,7 @@ mod tests {
             executable: &bad,
             git: Path::new("/fixture/git"),
             state: Path::new("/fixture/state"),
+            project: Path::new("/fixture/project"),
             home: Path::new("/fixture/home"),
             depth: 1,
             attempt: AttemptId::from_bytes([1; 16]),

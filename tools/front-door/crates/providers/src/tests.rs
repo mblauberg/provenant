@@ -6,3 +6,4 @@ include!("tests_lane_toolchains.rs");
 include!("tests_accounts_and_limits.rs");
 include!("tests_skills_and_discovery.rs");
 include!("tests_lane_parity.rs");
+include!("tests_lane_build_admission.rs");

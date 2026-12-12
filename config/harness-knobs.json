@@ -1265,14 +1265,14 @@
       "effect": "Pull-request policy enforced by the lane's provider `gh` tool before it forwards a command. never refuses `gh pr create|edit|close` and forge API writes; draft permits creation only as a draft (the wrapper adds `--draft`) and still refuses forge API writes; allowed forwards pull-request writes unchanged. A missing or unknown value falls back to allowed. The effective value and its source appear in the writer preamble, the launch receipt and `run --explain`. Set with `provenant config set lanes.pr draft` or under `[knobs]` in config.toml, or per launch with `--set lanes.pr=allowed`. Host-side publication after settlement is not a lane and is unaffected.",
       "trade_off": "never keeps PR creation with the chair so a leaf cannot open one against the wrong base; draft lets a lane propose work without publishing it; allowed forwards pull-request writes by default. The wrapper is a tool-policy control, not an authority boundary: a lane that invokes the real gh binary or another API client directly is outside it."
     },
-    "lanes.verification": {
+    "lanes.builds": {
       "type": "enum",
-      "values": ["check", "targeted", "full"],
+      "values": ["allowed", "targeted", "off"],
       "default": "targeted",
       "status": "wired",
       "reader": "tools/front-door/crates/run/src/verification.rs",
-      "effect": "Verification guidance in a writer lane's preamble. The lane formats only: it never compiles, seeds or admits a build. targeted (default) names the touched crates and their tests that the chair's integrated check compiles and lints; check narrows that to the touched crates; full names the whole workspace. CI runs the full suite in every case. A brief line `Verification scope: targeted` (or check or full) overrides the knob; the preamble then names source brief. Host and project [knobs] name source host or project. Set with `provenant config set lanes.verification targeted` or under [knobs] in config.toml.",
-      "trade_off": "Advisory guidance; a wider scope spends the chair's host build cap, never the lane's, because lanes do not build."
+      "effect": "Advisory lane build policy: targeted runs checks and generators needed by the change, allowed permits wider builds and off leaves builds and tests to the chair and CI. Set under [knobs] at host or project scope.",
+      "trade_off": "Targeted checks catch defects early while limiting host work; off reserves build capacity for the chair."
     },
     "lanes.brief_preamble": {
       "type": "string", "default": "", "status": "wired",

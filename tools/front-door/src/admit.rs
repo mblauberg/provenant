@@ -448,7 +448,12 @@ fn check_memory_and_trim(memory_limit: Option<u64>, trim_action: Option<&str>, c
     }
 }
 
-pub fn run(class: &str, command: &[OsString], env: &[(OsString, OsString)]) -> i32 {
+pub fn run(
+    class: &str,
+    command: &[OsString],
+    env: &[(OsString, OsString)],
+    lock_only: bool,
+) -> i32 {
     if let Err(error) = provenant_os::admission::validate_class_name(class) {
         return report(&error.to_string());
     }
@@ -505,6 +510,18 @@ pub fn run(class: &str, command: &[OsString], env: &[(OsString, OsString)]) -> i
     let wait_duration = Duration::from_secs(wait_seconds);
 
     let is_nested = nested_for_class(class, &env, &SystemProcessObserver);
+
+    if lock_only {
+        return run_lock_only(
+            class,
+            program,
+            args,
+            &mut env,
+            state_buf.as_deref(),
+            slots_count,
+            is_nested,
+        );
+    }
 
     // Disk & Memory checks with trim
     let requires_disk_check =
@@ -718,6 +735,68 @@ pub fn run(class: &str, command: &[OsString], env: &[(OsString, OsString)]) -> i
         warn_readonly_sources(&env);
     }
 
+    code
+}
+
+/// Acquire a host slot and run the command against its own working tree. This
+/// path is intentionally generic: it does not inspect or rewrite the command.
+fn run_lock_only(
+    class: &str,
+    program: &OsStr,
+    args: &[OsString],
+    env: &mut Vec<(OsString, OsString)>,
+    state: Option<&Path>,
+    limit: u64,
+    nested: bool,
+) -> i32 {
+    if nested || limit == 0 {
+        return execute_and_forward(program, args, env);
+    }
+    let Some(state) = state else {
+        say("admission state is unavailable; running command without a slot");
+        return execute_and_forward(program, args, env);
+    };
+    let slots = match provenant_os::admission::AdmissionSlots::open(state, class) {
+        Ok(slots) => slots,
+        Err(error) => {
+            say(&format!(
+                "{class} slot unavailable, running command without one: {error}"
+            ));
+            return execute_and_forward(program, args, env);
+        }
+    };
+    let guard = match slots.acquire(limit) {
+        Ok(Some(guard)) => guard,
+        Ok(None) => return execute_and_forward(program, args, env),
+        Err(error) => {
+            say(&format!(
+                "{class} slot unavailable, running command without one: {error}"
+            ));
+            return execute_and_forward(program, args, env);
+        }
+    };
+
+    if let Some((holder, _)) = own(&SystemProcessObserver) {
+        let marker = holder.marker();
+        let upper = format!("PROVENANT_ADMISSION_SLOT_{}", class.to_ascii_uppercase());
+        let lower = format!("PROVENANT_ADMISSION_SLOT_{}", class.to_ascii_lowercase());
+        env.retain(|(name, _)| {
+            name != OsStr::new(&upper)
+                && name != OsStr::new(&lower)
+                && name != OsStr::new(ADMISSION_SLOT)
+        });
+        env.extend([
+            (upper.into(), marker.clone().into()),
+            (lower.into(), marker.clone().into()),
+            (ADMISSION_SLOT.into(), format!("{class}:{marker}").into()),
+            (ADMISSION_CLASS.into(), class.into()),
+        ]);
+    } else {
+        say("could not identify admission holder; nested commands may wait for another slot");
+    }
+
+    let code = execute_and_forward(program, args, env);
+    drop(guard);
     code
 }
 

@@ -989,6 +989,21 @@ impl AdmissionSlots {
         }
     }
 
+    /// Wait until one of the first `limit` slots is free. A zero limit is an
+    /// explicit uncapped setting and returns `Ok(None)` immediately.
+    #[allow(clippy::disallowed_methods)]
+    pub fn acquire(&self, limit: u64) -> Result<Option<SlotGuard>> {
+        if limit == 0 {
+            return Ok(None);
+        }
+        loop {
+            if let Some(guard) = self.try_acquire(limit)? {
+                return Ok(Some(guard));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+    }
+
     /// How many of the first `limit` slots are held now.
     pub fn held(&self, limit: u64) -> u64 {
         if self.class == "ci" {
@@ -1108,6 +1123,40 @@ mod tests {
         drop(first);
         assert_eq!(slots.held(2), 1);
         assert!(slots.try_acquire(2).unwrap().is_some());
+    }
+
+    #[test]
+    fn next_slot_waits_until_one_of_the_configured_slots_is_released() {
+        let _serial = serial();
+        let (state, slots) = provisioned("build", 2);
+        let first = slots.try_acquire(2).unwrap().unwrap();
+        let second = slots.try_acquire(2).unwrap().unwrap();
+        let state_path = state.path().to_path_buf();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (acquired_tx, acquired_rx) = std::sync::mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            let slots = AdmissionSlots::open(&state_path, "build").unwrap();
+            started_tx.send(()).unwrap();
+            let guard = slots.acquire(2).unwrap();
+            acquired_tx.send(guard.is_some()).unwrap();
+            drop(guard);
+        });
+
+        started_rx
+            .recv_timeout(std::time::Duration::from_secs(1))
+            .unwrap();
+        assert!(matches!(
+            acquired_rx.recv_timeout(std::time::Duration::from_millis(75)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ));
+        drop(first);
+        assert!(
+            acquired_rx
+                .recv_timeout(std::time::Duration::from_secs(1))
+                .unwrap()
+        );
+        drop(second);
+        waiter.join().unwrap();
     }
 
     #[test]

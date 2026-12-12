@@ -461,8 +461,6 @@ pub const FORGE_SOURCE_UNRESOLVED: WarningCode = WarningCode("FORGE_SOURCE_UNRES
 pub const FORWARDER_UNAVAILABLE: WarningCode = WarningCode("FORWARDER_UNAVAILABLE");
 /// Retry admission skipped ambient credentials outside the bounded exact matcher.
 pub const RETRY_CREDENTIALS_SKIPPED: WarningCode = WarningCode("RETRY_CREDENTIALS_SKIPPED");
-/// A brief `Verification scope:` line overrode the `lanes.verification` knob; the brief wins.
-pub const VERIFICATION_BRIEF_OVERRIDES: WarningCode = WarningCode("VERIFICATION_BRIEF_OVERRIDES");
 /// A registered project's root has vanished; scheduled tasks skip it.
 pub const PROJECT_ROOT_VANISHED: WarningCode = WarningCode("PROJECT_ROOT_VANISHED");
 

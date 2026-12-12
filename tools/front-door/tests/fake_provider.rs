@@ -268,6 +268,7 @@ fn account_placement() -> Result {
                     provenant_os::git::git_executable().ok_or("Git unavailable")?,
                 )?,
                 state: &rig.state,
+                project: &rig.project,
                 home: &rig.home,
                 depth: 1,
                 attempt: provenant_core::AttemptId::from_bytes([1; 16]),

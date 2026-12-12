@@ -3,11 +3,9 @@ Owner: repository maintainers
 Anchor: scripts/verify-tier
 
 The tiers describe what each place runs; they are not a checklist for a lane.
-A lane runs formatting only: it never compiles, seeds or admits a build. The
-chair merges slices into one integration worktree and runs one warm host-owned
-integrated check per epic. CI runs clippy and the tests on the integration pull
-request. `.worktrees/.cargo/config.toml` is the single mechanism that disables
-lane cargo.
+A lane runs the targeted checks and generators its change needs, using the
+project's declared shared cache. The chair runs an integrated check and CI runs
+the full suite on the integration pull request.
 
 `provenant verify` runs the tiers below through the chair's one host-owned
 build slot; the host cap and slot hygiene are in
