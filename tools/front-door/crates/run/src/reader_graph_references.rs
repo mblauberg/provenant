@@ -6,6 +6,65 @@ use provenant_core::AttemptId;
 use rusqlite::params;
 
 impl RunStore {
+    /// Check that unresolved attempts' indexed work keys still agree with
+    /// their records across the database. A corrupt project or graph index
+    /// cannot hide a record that names this project from its candidate lookup.
+    pub fn validate_unresolved_graph_references(&self, call: &Request<'_>) -> Result<()> {
+        call.check()?;
+        let project = self.context.project_id;
+        let mut statement = self.db.prepare(
+            "SELECT id,record,number,revision,project,graph,node,attempt,terminal FROM attempts \
+             WHERE refused=0 ORDER BY project,sequence",
+        )?;
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            call.check()?;
+            let raw = row.get::<_, String>(0)?;
+            let bytes = row.get::<_, Vec<u8>>(1)?;
+            let number = row.get::<_, i64>(2)?;
+            let revision = row.get::<_, i64>(3)?;
+            let indexed_project = row.get::<_, String>(4)?;
+            let indexed_graph = row.get::<_, String>(5)?;
+            let node = row.get::<_, String>(6)?;
+            let attempt = row.get::<_, i64>(7)?;
+            let indexed_terminal = row.get::<_, bool>(8)?;
+
+            // A damaged terminal record could have custody_pending set, so it
+            // cannot be treated as settled merely because its index says so.
+            let id =
+                AttemptId::parse(&raw).map_err(|_| RunError::Validation("attempt index ID"))?;
+            let record: AttemptRecord = crate::db::decode_attempt(&bytes)?;
+            let record_terminal = matches!(&record.state, AttemptState::Terminal { .. });
+            let unresolved =
+                !indexed_terminal || !record_terminal || record.custody_pending == Some(true);
+            if !unresolved {
+                continue;
+            }
+            if indexed_project != project.to_string() && record.project_id != project {
+                continue;
+            }
+
+            let attempt =
+                u32::try_from(attempt).map_err(|_| RunError::Validation("attempt index number"))?;
+            let indexed_project = provenant_core::ProjectId::parse(&indexed_project)
+                .map_err(|_| RunError::Validation("attempt index project"))?;
+            let key =
+                provenant_records::WorkKey::new(indexed_project, indexed_graph, node, attempt)
+                    .map_err(|_| RunError::Validation("attempt work key"))?;
+            if record.attempt_id != id
+                || record.project_id != indexed_project
+                || u64::try_from(number).ok() != Some(record.attempt_number)
+                || u64::try_from(revision).ok() != Some(record.revision)
+                || indexed_terminal != record_terminal
+                || record.key != key
+            {
+                return Err(RunError::Validation("attempt index identity"));
+            }
+            validate_attempt(&record)?;
+        }
+        Ok(())
+    }
+
     /// Whether this project's graph is still named by an active or
     /// custody-pending attempt. Graph retention uses this before deleting
     /// checkpoint files, including unreadable ones.

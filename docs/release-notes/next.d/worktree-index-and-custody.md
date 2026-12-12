@@ -11,5 +11,8 @@
 - Remote branch retirement holds the branch slot gate across its custody check
   and delete, so a writer that acquires the branch in between is named and the
   branch is kept. (#4133)
+- Host cleanup Git no longer forwards `GH_TOKEN` or `GITHUB_TOKEN` to Git or its
+  hooks; configured helpers and SSH agent authentication remain available to Git.
+  A remote that relies only on those environment tokens stays pending for retry. (#4252)
 - Graph stop now cancels a node that is still preparing its launch, including a
   held Git fetch, instead of waiting out its timeout. (#4149)

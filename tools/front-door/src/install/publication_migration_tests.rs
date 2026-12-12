@@ -185,3 +185,76 @@ fn actual_install_preflight_refuses_incompatible_store_before_install_work() {
     let db = provenant_sqlite::open_connection(&path, true).unwrap();
     assert_eq!(provenant_sqlite::stored_version(&db).unwrap(), 19);
 }
+
+#[test]
+fn actual_install_preflight_refuses_read_only_run_store_before_publication() {
+    use std::os::unix::fs::PermissionsExt;
+
+    if provenant_os::fs::effective_uid() == 0 {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    let project = root.path().join("project");
+    let state = root.path().join("state");
+    let publication = root.path().join("published/bin");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::create_dir_all(&state).unwrap();
+    let state = std::fs::canonicalize(state).unwrap();
+    std::fs::File::create(state.join("run.sqlite3")).unwrap();
+    provenant_run::lease_migrate::migrate_database(&state).unwrap();
+
+    let mut inputs = provenant_core::RootInputs::new(home.clone(), project.clone());
+    inputs.state_dir = Some(state.clone());
+    let roots = inputs
+        .resolve(&provenant_os::fs::SystemPathResolver)
+        .unwrap();
+    let environment = crate::roots::Resolved {
+        assets: root.path().to_path_buf(),
+        home,
+        project,
+        roots: roots.clone(),
+        claude_config: None,
+        codex_home: None,
+    };
+    let args = cli::Install {
+        source: root.path().join("candidate"),
+        harness: Vec::new(),
+        bin_dir: Some(publication.clone()),
+        hooks: None,
+        adopt_existing: false,
+        dry_run: false,
+        upgrade_preflight: false,
+    };
+    let clock = SystemClock::new();
+    let cancel = CancelToken::new();
+    let context = InstallContext {
+        clock: &clock,
+        budget: WaitBudget::cli(clock.mono_now(), 30).unwrap(),
+        cancel: &cancel,
+    };
+    let smoke = SystemSmoke::new(None).unwrap();
+
+    std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let result = super::preflight_install(
+        &environment,
+        &roots,
+        &args,
+        super::SyncOptions::default(),
+        &context,
+        &smoke,
+    );
+    std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    assert!(matches!(
+        result,
+        Err(super::Refused::Fail(_, "UPGRADE_MIGRATION_FAILED", _))
+    ));
+    assert!(!publication.exists(), "install publication occurred");
+    let db = provenant_sqlite::open_connection(&state.join("run.sqlite3"), true).unwrap();
+    assert_eq!(
+        provenant_sqlite::stored_version(&db).unwrap(),
+        provenant_run::RUN_STORE_SCHEMA_VERSION
+    );
+}

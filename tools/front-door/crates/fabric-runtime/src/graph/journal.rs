@@ -127,6 +127,8 @@ pub enum JournalError {
     Decode(#[from] DecodeError),
     #[error("checkpoint file read failed")]
     Io(#[from] std::io::Error),
+    #[error("run-store graph reference proof unavailable: {detail}")]
+    RunStoreReferenceProof { detail: String },
     #[error("unsupported graph checkpoint envelope")]
     BadEnvelope,
     #[error("graph checkpoint digest does not match its contents")]
@@ -193,6 +195,7 @@ impl JournalError {
             Self::Canonical(_) => "canonical",
             Self::Decode(_) => "decode",
             Self::Io(_) => "io",
+            Self::RunStoreReferenceProof { .. } => "run_store_reference_proof",
             Self::BadEnvelope => "bad_envelope",
             Self::BadDigest => "bad_digest",
             Self::InvalidTopology => "invalid_topology",
@@ -241,6 +244,14 @@ impl<'a> GraphAttemptReferences<'a> {
         };
         let store = provenant_run::RunStore::open_disk_read_only(&context, &request)
             .map_err(run_reference_error)?;
+        if let Some(store) = &store {
+            // Audit unresolved index/record identities across projects once
+            // per collection pass. Candidate lookups below remain fresh per
+            // graph while locked, so this does not cache liveness decisions.
+            store
+                .validate_unresolved_graph_references(&request)
+                .map_err(run_reference_error)?;
+        }
         Ok(Self { store, request })
     }
 
@@ -254,9 +265,9 @@ impl<'a> GraphAttemptReferences<'a> {
 }
 
 fn run_reference_error(error: impl std::fmt::Display) -> JournalError {
-    JournalError::Io(std::io::Error::other(format!(
-        "run-store graph reference proof unavailable: {error}"
-    )))
+    JournalError::RunStoreReferenceProof {
+        detail: error.to_string(),
+    }
 }
 
 /// Peer graphs remain referenced by an origin on another host. The retained

@@ -30,6 +30,16 @@ fn symlink_unlink_checks_identity_and_preserves_targets_even_for_lock_names() {
 }
 
 #[test]
+fn writable_probe_leaves_the_directory_unchanged() {
+    let temp = tempfile::tempdir().unwrap();
+    let directory = Directory::open_anchor(temp.path()).unwrap();
+
+    directory.probe_writable().unwrap();
+
+    assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);
+}
+
+#[test]
 fn retired_owner_lock_refuses_stale_and_shared_guards() {
     let temp = tempfile::tempdir().unwrap();
     let directory = Directory::open_anchor(temp.path()).unwrap();

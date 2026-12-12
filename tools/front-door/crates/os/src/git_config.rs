@@ -323,6 +323,11 @@ pub enum ConfigMutation {
         setting: StoreSetting,
         value: String,
     },
+    /// Remove local store values matching one Git extended regular expression.
+    RemoveStoreMatchingValue {
+        setting: StoreSetting,
+        value_regex: String,
+    },
     /// `git config --local [--replace-all] branch.<branch>.<field> <value>`.
     SetBranchTracking {
         branch: String,
@@ -375,6 +380,12 @@ pub fn write<T, E>(
         ConfigMutation::SetStore { setting, value } => {
             args.extend(["--", setting.key(), &value].map(OsString::from))
         }
+        ConfigMutation::RemoveStoreMatchingValue {
+            setting,
+            value_regex,
+        } => args.extend(
+            ["--local", "--unset-all", "--", setting.key(), &value_regex].map(OsString::from),
+        ),
         ConfigMutation::SetBranchTracking {
             branch,
             field,
@@ -608,6 +619,20 @@ mod tests {
                     value: "false".into(),
                 },
                 vec!["config", "--", "receive.denyDeletes", "false"],
+            ),
+            (
+                ConfigMutation::RemoveStoreMatchingValue {
+                    setting: StoreSetting::HooksPath,
+                    value_regex: "^/dev/null$".into(),
+                },
+                vec![
+                    "config",
+                    "--local",
+                    "--unset-all",
+                    "--",
+                    "core.hooksPath",
+                    "^/dev/null$",
+                ],
             ),
             (
                 ConfigMutation::SetBranchTracking {

@@ -876,13 +876,11 @@ fn ensure_slot_repo(paths: &SlotPaths, store: &Path) -> Result<(), Exception> {
             return Err(Exception::PoolUnavailable);
         }
     }
-    for (setting, value) in [
-        (StoreSetting::HooksPath, "/dev/null"),
-        (StoreSetting::GcAuto, "0"),
-    ] {
-        if !git_config_status(&paths.repo, setting, value) {
-            return Err(Exception::PoolUnavailable);
-        }
+    if !remove_legacy_hooks_path(&paths.repo) {
+        return Err(Exception::PoolUnavailable);
+    }
+    if !git_config_status(&paths.repo, StoreSetting::GcAuto, "0") {
+        return Err(Exception::PoolUnavailable);
     }
     Ok(())
 }
@@ -994,6 +992,31 @@ fn git_config_status(repo: &Path, setting: StoreSetting, value: &str) -> bool {
             value: value.into(),
         },
         |args| git_status_os(repo, args),
+    )
+    .is_ok_and(|success| success)
+}
+
+fn remove_legacy_hooks_path(repo: &Path) -> bool {
+    let context = ConfigContext::new(
+        "remove the legacy slot hook override",
+        repo.join(".git/config"),
+        Some(StoreSetting::HooksPath.key()),
+    );
+    provenant_os::git_config::write(
+        context,
+        ConfigMutation::RemoveStoreMatchingValue {
+            setting: StoreSetting::HooksPath,
+            value_regex: "^/dev/null$".into(),
+        },
+        |args| -> Result<bool, std::io::Error> {
+            let Some(git) = provenant_os::git::git_executable() else {
+                return Ok(false);
+            };
+            let mut command = Command::new(git);
+            clear_git(&mut command);
+            let output = command.arg("-C").arg(repo).args(args).output()?;
+            Ok(output.status.success() || output.status.code() == Some(5))
+        },
     )
     .is_ok_and(|success| success)
 }
@@ -1442,6 +1465,62 @@ mod tests {
             String::from_utf8_lossy(&output.stderr)
         );
         output
+    }
+
+    #[test]
+    fn slot_setup_removes_only_the_legacy_hook_bypass_and_runs_configured_hooks() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = SlotPaths::new(tmp.path(), "project", 0);
+        fs::create_dir_all(&paths.root).unwrap();
+        let init = real_git().arg("init").arg(&paths.repo).output().unwrap();
+        assert!(init.status.success());
+        git_at(&paths.repo, &["config", "user.name", "Test"]);
+        git_at(
+            &paths.repo,
+            &["config", "user.email", "test@example.invalid"],
+        );
+        git_at(&paths.repo, &["config", "core.hooksPath", "/dev/null"]);
+
+        ensure_slot_repo(&paths, &tmp.path().join("store.git")).unwrap();
+        let old_setting = real_git()
+            .arg("-C")
+            .arg(&paths.repo)
+            .args(["config", "--local", "--get", "core.hooksPath"])
+            .output()
+            .unwrap();
+        assert_eq!(old_setting.status.code(), Some(1));
+
+        let hooks = tmp.path().join("hooks");
+        fs::create_dir(&hooks).unwrap();
+        fs::write(
+            hooks.join("pre-commit"),
+            b"#!/bin/sh\ntouch .git/pre-commit-ran\n",
+        )
+        .unwrap();
+        fs::set_permissions(hooks.join("pre-commit"), fs::Permissions::from_mode(0o700)).unwrap();
+        let hooks = hooks.to_str().unwrap();
+        git_at(&paths.repo, &["config", "core.hooksPath", hooks]);
+
+        ensure_slot_repo(&paths, &tmp.path().join("store.git")).unwrap();
+        assert_eq!(
+            String::from_utf8(
+                git_at(
+                    &paths.repo,
+                    &["config", "--local", "--get", "core.hooksPath"],
+                )
+                .stdout
+            )
+            .unwrap()
+            .trim(),
+            hooks,
+            "slot setup preserves an existing configured hook path"
+        );
+        fs::write(paths.repo.join("tracked.txt"), b"tracked\n").unwrap();
+        git_at(&paths.repo, &["add", "tracked.txt"]);
+        git_at(&paths.repo, &["commit", "-m", "run configured hook"]);
+        assert!(paths.repo.join(".git/pre-commit-ran").is_file());
     }
 
     #[test]

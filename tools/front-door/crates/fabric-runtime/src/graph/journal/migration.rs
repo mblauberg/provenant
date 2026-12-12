@@ -8,6 +8,7 @@ use super::{
     GraphCheckpoint, GraphError, plan_digest, plans, replay_limits, validate_flat_plan,
     validate_replay_plan, validated_checkpoint_view,
 };
+use provenant_os::fs::FileKind;
 use std::ffi::{OsStr, OsString};
 
 impl StoredCheckpoint {
@@ -572,8 +573,17 @@ pub fn migrate_store(state_root: &std::path::Path) -> Result<StoreMigration, Jou
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(changed),
         Err(error) => return Err(error.into()),
     };
-    let marker = graphs.join(format!("migrating-{CHECKPOINT_SCHEMA_VERSION}"));
-    std::fs::write(&marker, b"")?;
+    let graph_directory = Directory::open_anchor(&graphs)?;
+    let marker = format!("migrating-{CHECKPOINT_SCHEMA_VERSION}");
+    graph_directory
+        .atomic_write(
+            OsStr::new(&marker),
+            ".migrating-",
+            b"",
+            PublishMode::Replace,
+        )?
+        .require_durable()
+        .map_err(JournalError::DurabilityUnconfirmed)?;
     for project in entries {
         let project = project?;
         if !project.file_type()?.is_dir() {
@@ -605,7 +615,8 @@ pub fn migrate_store(state_root: &std::path::Path) -> Result<StoreMigration, Jou
             }
         }
     }
-    std::fs::remove_file(&marker)?;
+    graph_directory.unlink(OsStr::new(&marker))?;
+    graph_directory.sync()?;
     Ok(changed)
 }
 
@@ -619,12 +630,26 @@ pub fn preflight_store(state_root: &std::path::Path) -> Result<(), JournalError>
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error.into()),
     };
+    let graph_directory = Directory::open_anchor(&graphs)?;
+    let marker = format!("migrating-{CHECKPOINT_SCHEMA_VERSION}");
+    match graph_directory.metadata_at(OsStr::new(&marker), false) {
+        Ok(metadata) if metadata.kind == FileKind::Regular => {}
+        Ok(_) => {
+            return Err(JournalError::Io(std::io::Error::other(format!(
+                "{marker} is not a regular migration marker"
+            ))));
+        }
+        Err(error) if error.is_not_found() => {}
+        Err(error) => return Err(error.into()),
+    }
+    graph_directory.probe_writable()?;
     for project in projects {
         let project = project?;
         if !project.file_type()?.is_dir() {
             continue;
         }
         let directory = Directory::open_anchor(&project.path())?;
+        let mut needs_write = false;
         for name in directory.entries()? {
             let name = name?;
             let Some(text) = name.to_str() else {
@@ -637,22 +662,25 @@ pub fn preflight_store(state_root: &std::path::Path) -> Result<(), JournalError>
                 continue;
             };
             match preflight_one(&directory, id) {
-                Ok(()) => {}
+                Ok(changed) => needs_write |= changed,
                 Err(error) if !store_failure(&error) => {}
                 Err(error) => return Err(error),
             }
+        }
+        if needs_write {
+            directory.probe_writable()?;
         }
     }
     Ok(())
 }
 
-fn preflight_one(directory: &Directory, id: &str) -> Result<(), JournalError> {
+fn preflight_one(directory: &Directory, id: &str) -> Result<bool, JournalError> {
     let Some(bytes) = read_checkpoint_bytes(directory, id)? else {
-        return Ok(());
+        return Ok(false);
     };
     let inline = prompt_store::rehydrate(directory, id, &bytes)?;
-    let _ = migrate_checkpoint_bytes(&inline)?;
-    Ok(())
+    let migrated = migrate_checkpoint_bytes(&inline)?;
+    Ok(migrated.as_slice() != inline.as_ref())
 }
 
 /// Migrate one checkpoint under its journal lock; true when it was rewritten.

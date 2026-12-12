@@ -458,6 +458,12 @@ pub(crate) fn preflight_pending(state: &Path) -> Result<(), LandingError> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(failed("read pending directory", error)),
     };
+    let landing = path
+        .parent()
+        .ok_or_else(|| failed("locate landing state directory", "missing parent"))?;
+    Directory::open_anchor(landing)
+        .and_then(|directory| directory.probe_writable())
+        .map_err(|error| failed("probe landing state directory", error))?;
     for entry in entries {
         let path = entry
             .map_err(|error| failed("read pending entry", error))?
@@ -466,7 +472,14 @@ pub(crate) fn preflight_pending(state: &Path) -> Result<(), LandingError> {
             continue;
         }
         let bytes = std::fs::read(&path).map_err(|error| failed("read pending record", error))?;
-        let _ = rewrite_pending(&bytes)?;
+        if rewrite_pending(&bytes)?.is_some() {
+            let parent = path
+                .parent()
+                .ok_or_else(|| failed("locate pending record directory", "missing parent"))?;
+            Directory::open_anchor(parent)
+                .and_then(|directory| directory.probe_writable())
+                .map_err(|error| failed("probe pending record directory", error))?;
+        }
     }
     Ok(())
 }

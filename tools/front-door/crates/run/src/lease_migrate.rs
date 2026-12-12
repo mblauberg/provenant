@@ -8,7 +8,7 @@
 
 use provenant_confinement::worktrees::{LEASE_FILE, lease_path, state_dir_name};
 use provenant_core::{AttemptId, ProjectId};
-use provenant_os::fs::{Directory, LockMode, PublishMode};
+use provenant_os::fs::{Directory, FileKind, LockMode, PublishMode};
 use provenant_records::custody::{Sharing, WorktreeLease};
 use provenant_records::migrate::MigrationError;
 use provenant_records::run::CanonicalRequest;
@@ -129,9 +129,8 @@ pub fn migrate_database(state_root: &Path) -> Result<(), MigrationError> {
         .map_err(|error| MigrationError::new(error.to_string()))
 }
 
-/// Check that this build can migrate the installed run database without
-/// changing it. The online backup includes committed WAL frames; the candidate
-/// schema is then applied to the private in-memory copy.
+/// Check candidate schema compatibility on a private copy, then probe the
+/// destination's write transaction without leaving a run row behind.
 pub fn preflight_database(state_root: &Path) -> Result<(), MigrationError> {
     use rusqlite::backup::{Backup, StepResult};
 
@@ -148,39 +147,82 @@ pub fn preflight_database(state_root: &Path) -> Result<(), MigrationError> {
     let version = provenant_sqlite::stored_version(&source)
         .map_err(|error| MigrationError::new(error.to_string()))?;
     if version == crate::db::SCHEMA.version {
-        return provenant_sqlite::check_version(&source, crate::db::SCHEMA)
-            .map_err(|error| MigrationError::new(error.to_string()));
-    }
-    provenant_sqlite::check_format(&source, crate::db::SCHEMA)
-        .map_err(|error| MigrationError::new(error.to_string()))?;
-
-    let mut candidate = rusqlite::Connection::open_in_memory()
-        .map_err(|error| MigrationError::new(error.to_string()))?;
-    {
-        let backup = Backup::new(&source, &mut candidate)
+        provenant_sqlite::check_version(&source, crate::db::SCHEMA)
             .map_err(|error| MigrationError::new(error.to_string()))?;
-        loop {
-            match backup
-                .step(128)
-                .map_err(|error| MigrationError::new(error.to_string()))?
-            {
-                StepResult::Done => break,
-                StepResult::More => {}
-                StepResult::Busy | StepResult::Locked => {
-                    return Err(MigrationError::new(
-                        "run database changed during install preflight; retry the install",
-                    ));
-                }
-                _ => {
-                    return Err(MigrationError::new(
-                        "SQLite backup returned an unknown state",
-                    ));
+    } else {
+        provenant_sqlite::check_format(&source, crate::db::SCHEMA)
+            .map_err(|error| MigrationError::new(error.to_string()))?;
+
+        let mut candidate = rusqlite::Connection::open_in_memory()
+            .map_err(|error| MigrationError::new(error.to_string()))?;
+        {
+            let backup = Backup::new(&source, &mut candidate)
+                .map_err(|error| MigrationError::new(error.to_string()))?;
+            loop {
+                match backup
+                    .step(128)
+                    .map_err(|error| MigrationError::new(error.to_string()))?
+                {
+                    StepResult::Done => break,
+                    StepResult::More => {}
+                    StepResult::Busy | StepResult::Locked => {
+                        return Err(MigrationError::new(
+                            "run database changed during install preflight; retry the install",
+                        ));
+                    }
+                    _ => {
+                        return Err(MigrationError::new(
+                            "SQLite backup returned an unknown state",
+                        ));
+                    }
                 }
             }
         }
+        provenant_sqlite::ensure_schema(&candidate, crate::db::SCHEMA)
+            .map_err(|error| MigrationError::new(error.to_string()))?;
     }
-    provenant_sqlite::ensure_schema(&candidate, crate::db::SCHEMA)
-        .map_err(|error| MigrationError::new(error.to_string()))
+
+    probe_database_write(&path)
+}
+
+fn probe_database_write(path: &Path) -> Result<(), MigrationError> {
+    let db = provenant_sqlite::open_connection(path, false)
+        .map_err(|error| MigrationError::new(format!("run database writable open: {error}")))?;
+    let random = provenant_os::fs::temporary_name()
+        .map_err(|error| MigrationError::new(error.to_string()))?;
+    let suffix = random
+        .to_string_lossy()
+        .chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() {
+                character
+            } else {
+                '_'
+            }
+        })
+        .collect::<String>();
+    db.execute_batch("BEGIN IMMEDIATE")
+        .map_err(|error| MigrationError::new(format!("run database write lock: {error}")))?;
+    let id = format!("preflight-{suffix}");
+    let project = format!("preflight-{suffix}");
+    let graph = format!("preflight-{suffix}");
+    let operation = format!("preflight-{suffix}");
+    let write = (|| -> rusqlite::Result<()> {
+        db.execute(
+            "INSERT INTO attempts(id,project,graph,node,attempt,digest,actor,operation,number,operation_record,revision,terminal,record) \
+             VALUES (?1,?2,?3,'preflight',1,'preflight','preflight',?4,1,x'00',1,0,x'00')",
+            rusqlite::params![id, project, graph, operation],
+        )?;
+        db.execute("DELETE FROM attempts WHERE id=?1", [&id])?;
+        db.execute_batch("COMMIT")
+    })();
+    if let Err(error) = write {
+        let _ = db.execute_batch("ROLLBACK");
+        return Err(MigrationError::new(format!(
+            "run database write probe: {error}"
+        )));
+    }
+    Ok(())
 }
 
 /// Check the file transforms in the run-store cut-over without renaming or
@@ -192,6 +234,15 @@ pub fn preflight_store(state_root: &Path) -> Result<(), MigrationError> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error.into()),
     };
+    let attempts_directory = Directory::open_anchor(&attempts)
+        .map_err(|error| MigrationError::new(error.to_string()))?;
+    preflight_migration_marker(
+        &attempts_directory,
+        &format!("migrating-{LEASE_STORE_VERSION}"),
+    )?;
+    attempts_directory
+        .probe_writable()
+        .map_err(|error| MigrationError::new(format!("{}: {error}", attempts.display())))?;
     for entry in entries {
         let entry = entry?;
         if !entry.file_type()?.is_dir() {
@@ -205,13 +256,21 @@ pub fn preflight_store(state_root: &Path) -> Result<(), MigrationError> {
         }
         let directory = Directory::open_anchor(&entry.path())
             .map_err(|error| MigrationError::new(error.to_string()))?;
+        let mut will_modify = false;
         for (from, to) in RENAMED_ATTEMPT_FILES {
             let source = match directory.metadata_at(OsStr::new(from), false) {
-                Ok(_) => true,
+                Ok(metadata) if metadata.kind == FileKind::Regular => true,
+                Ok(_) => {
+                    return Err(MigrationError::new(format!(
+                        "{}: {from} is not a regular file",
+                        entry.path().display()
+                    )));
+                }
                 Err(error) if error.is_not_found() => false,
                 Err(error) => return Err(MigrationError::new(error.to_string())),
             };
             if source {
+                will_modify = true;
                 match directory.metadata_at(OsStr::new(to), false) {
                     Ok(_) => {
                         return Err(MigrationError::new(format!(
@@ -224,29 +283,52 @@ pub fn preflight_store(state_root: &Path) -> Result<(), MigrationError> {
                 }
             }
         }
-        let Some(raw) =
+        if let Some(raw) =
             crate::artifacts::read_sealed(&directory, "writer-owned.json", crate::RECORD_LIMIT)
                 .map_err(|error| MigrationError::new(error.to_string()))?
-        else {
-            continue;
-        };
-        let ownership: LegacyWriterOwnership =
-            crate::db::decode(&raw).map_err(|error| MigrationError::new(error.to_string()))?;
-        if ownership.schema_version != WRITER_OWNERSHIP_VERSION {
-            continue;
+        {
+            let ownership: LegacyWriterOwnership =
+                crate::db::decode(&raw).map_err(|error| MigrationError::new(error.to_string()))?;
+            if ownership.schema_version == WRITER_OWNERSHIP_VERSION {
+                will_modify = true;
+                if migrate(WRITER_OWNERSHIP_VERSION, LEASE_STORE_VERSION, &ownership)?.is_some() {
+                    let slot = slot_for_request(state_root, &directory).ok_or_else(|| {
+                        MigrationError::new(format!(
+                            "{}: no sealed writer slot for migrated lease",
+                            entry.path().display()
+                        ))
+                    })?;
+                    let slot_directory = Directory::open_anchor(&slot).map_err(|error| {
+                        MigrationError::new(format!("{}: {error}", slot.display()))
+                    })?;
+                    slot_directory.probe_writable().map_err(|error| {
+                        MigrationError::new(format!(
+                            "{}: lease destination: {error}",
+                            slot.display()
+                        ))
+                    })?;
+                }
+            }
         }
-        if migrate(WRITER_OWNERSHIP_VERSION, LEASE_STORE_VERSION, &ownership)?.is_some() {
-            let slot = slot_for_request(state_root, &directory).ok_or_else(|| {
-                MigrationError::new(format!(
-                    "{}: no sealed writer slot for migrated lease",
-                    entry.path().display()
-                ))
+        if will_modify {
+            directory.probe_writable().map_err(|error| {
+                MigrationError::new(format!("{}: {error}", entry.path().display()))
             })?;
-            Directory::open_anchor(&slot)
-                .map_err(|error| MigrationError::new(format!("{}: {error}", slot.display())))?;
         }
     }
     Ok(())
+}
+
+fn preflight_migration_marker(directory: &Directory, name: &str) -> Result<(), MigrationError> {
+    match directory.metadata_at(OsStr::new(name), false) {
+        Ok(metadata) if metadata.kind == FileKind::Regular => Ok(()),
+        Ok(_) => Err(MigrationError::new(format!(
+            "{} is not a regular migration marker",
+            name
+        ))),
+        Err(error) if error.is_not_found() => Ok(()),
+        Err(error) => Err(MigrationError::new(error.to_string())),
+    }
 }
 
 /// One cut-over for the run store. Every attempt's sealed ownership record is
@@ -260,8 +342,18 @@ pub fn migrate_store(state_root: &Path) -> Result<Vec<String>, MigrationError> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(changed),
         Err(error) => return Err(error.into()),
     };
-    let marker = attempts.join(format!("migrating-{LEASE_STORE_VERSION}"));
-    std::fs::write(&marker, b"")?;
+    let attempts_directory = Directory::open_anchor(&attempts)
+        .map_err(|error| MigrationError::new(error.to_string()))?;
+    let marker = format!("migrating-{LEASE_STORE_VERSION}");
+    attempts_directory
+        .atomic_write(
+            OsStr::new(&marker),
+            ".migrating-",
+            b"",
+            PublishMode::Replace,
+        )
+        .and_then(|publication| publication.require_durable())
+        .map_err(|error| MigrationError::new(error.to_string()))?;
     let result = (|| -> Result<(), MigrationError> {
         for entry in entries {
             let entry = entry?;
@@ -343,7 +435,12 @@ pub fn migrate_store(state_root: &Path) -> Result<Vec<String>, MigrationError> {
         Ok(())
     })();
     result?;
-    std::fs::remove_file(&marker)?;
+    attempts_directory
+        .unlink(OsStr::new(&marker))
+        .map_err(|error| MigrationError::new(error.to_string()))?;
+    attempts_directory
+        .sync()
+        .map_err(|error| MigrationError::new(error.to_string()))?;
     Ok(changed)
 }
 
@@ -452,6 +549,151 @@ mod tests {
         preflight_database(&state_root)?;
         let db = provenant_sqlite::open_connection(&path, true)?;
         assert_eq!(provenant_sqlite::stored_version(&db)?, 17);
+        let attempts: i64 = db.query_row("SELECT count(*) FROM attempts", [], |row| row.get(0))?;
+        assert_eq!(attempts, 0, "preflight left a run row behind");
+        Ok(())
+    }
+
+    #[test]
+    fn preflight_checks_write_transactions_for_a_current_run_database()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+
+        if provenant_os::fs::effective_uid() == 0 {
+            return Ok(());
+        }
+        let root = tempfile::tempdir()?;
+        let state_root = std::fs::canonicalize(root.path())?;
+        let path = state_root.join("run.sqlite3");
+        let db = rusqlite::Connection::open(&path)?;
+        provenant_sqlite::ensure_schema(&db, crate::db::SCHEMA)?;
+        drop(db);
+        std::fs::set_permissions(&state_root, std::fs::Permissions::from_mode(0o500))?;
+
+        let result = preflight_database(&state_root);
+
+        std::fs::set_permissions(&state_root, std::fs::Permissions::from_mode(0o700))?;
+        assert!(
+            result.is_err(),
+            "read-only destination passed writable preflight"
+        );
+        let db = provenant_sqlite::open_connection(&path, true)?;
+        assert_eq!(
+            provenant_sqlite::stored_version(&db)?,
+            crate::db::SCHEMA.version
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn preflight_refuses_a_read_only_wal_file() -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+
+        if provenant_os::fs::effective_uid() == 0 {
+            return Ok(());
+        }
+        let root = tempfile::tempdir()?;
+        let state_root = std::fs::canonicalize(root.path())?;
+        let path = state_root.join("run.sqlite3");
+        let db = rusqlite::Connection::open(&path)?;
+        provenant_sqlite::ensure_schema(&db, crate::db::SCHEMA)?;
+        provenant_sqlite::enable_wal(&db).unwrap();
+        db.execute_batch(
+            "CREATE TABLE preflight_setup (value INTEGER); DROP TABLE preflight_setup;",
+        )?;
+        let mut wal = path.as_os_str().to_os_string();
+        wal.push("-wal");
+        let wal = std::path::PathBuf::from(wal);
+        let mut shm = path.as_os_str().to_os_string();
+        shm.push("-shm");
+        let shm = std::path::PathBuf::from(shm);
+        assert!(wal.exists(), "fixture did not retain the SQLite WAL");
+        assert!(
+            shm.exists(),
+            "fixture did not retain the SQLite shared memory"
+        );
+        std::fs::set_permissions(&wal, std::fs::Permissions::from_mode(0o400))?;
+        std::fs::set_permissions(&shm, std::fs::Permissions::from_mode(0o600))?;
+        let reader = provenant_sqlite::open_connection(&path, true)?;
+        provenant_sqlite::check_version(&reader, crate::db::SCHEMA)?;
+        drop(reader);
+
+        let result = preflight_database(&state_root);
+
+        std::fs::set_permissions(&wal, std::fs::Permissions::from_mode(0o600))?;
+        std::fs::set_permissions(&shm, std::fs::Permissions::from_mode(0o600))?;
+        assert!(result.is_err(), "read-only WAL passed writable preflight");
+        drop(db);
+        Ok(())
+    }
+
+    #[test]
+    fn preflight_refuses_a_live_run_database_writer() -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        let state_root = std::fs::canonicalize(root.path())?;
+        let path = state_root.join("run.sqlite3");
+        let writer = rusqlite::Connection::open(&path)?;
+        provenant_sqlite::ensure_schema(&writer, crate::db::SCHEMA)?;
+        provenant_sqlite::enable_wal(&writer).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE")?;
+
+        let result = provenant_sqlite::with_busy_timeout(std::time::Duration::ZERO, || {
+            preflight_database(&state_root)
+        });
+
+        writer.execute_batch("ROLLBACK")?;
+        assert!(result.is_err(), "preflight passed a contended run database");
+        Ok(())
+    }
+
+    #[test]
+    fn preflight_refuses_a_non_file_run_migration_marker() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let root = tempfile::tempdir()?;
+        let state_root = std::fs::canonicalize(root.path())?;
+        let attempts = state_root.join("attempts");
+        std::fs::create_dir_all(attempts.join(format!("migrating-{LEASE_STORE_VERSION}")))?;
+
+        assert!(preflight_store(&state_root).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn preflight_checks_attempt_and_slot_write_directories()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+
+        if provenant_os::fs::effective_uid() == 0 {
+            return Ok(());
+        }
+        let root = tempfile::tempdir()?;
+        let state_root = std::fs::canonicalize(root.path())?;
+        let holder = AttemptId::from_bytes([21; 16]);
+        let attempt = state_root.join("attempts").join(holder.to_string());
+        std::fs::create_dir_all(&attempt)?;
+        std::fs::write(attempt.join("handoff.json"), b"legacy")?;
+        std::fs::set_permissions(&attempt, std::fs::Permissions::from_mode(0o500))?;
+        let result = preflight_store(&state_root);
+        std::fs::set_permissions(&attempt, std::fs::Permissions::from_mode(0o700))?;
+        assert!(
+            result.is_err(),
+            "read-only artifact directory passed preflight"
+        );
+
+        let slot_attempt = state_root
+            .join("attempts")
+            .join(AttemptId::from_bytes([22; 16]).to_string());
+        std::fs::create_dir_all(&slot_attempt)?;
+        let directory = Directory::open_anchor(&slot_attempt)?;
+        write_ownership(&directory, true, Some(AttemptId::from_bytes([22; 16])));
+        let slot = write_slot_request(&state_root, &directory);
+        std::fs::set_permissions(&slot, std::fs::Permissions::from_mode(0o500))?;
+        let result = preflight_store(&state_root);
+        std::fs::set_permissions(&slot, std::fs::Permissions::from_mode(0o700))?;
+        assert!(
+            result.is_err(),
+            "read-only lease destination passed preflight"
+        );
         Ok(())
     }
 

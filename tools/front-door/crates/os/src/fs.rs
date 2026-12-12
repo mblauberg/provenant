@@ -1261,6 +1261,37 @@ impl Directory {
         let mut operations = LocalAtomicWriteOperations;
         self.atomic_write_with_operations(name, prefix, bytes, mode, &mut operations)
     }
+
+    /// Exercise anchored create, write, publish, unlink and directory sync
+    /// without leaving an entry behind. Used by preflight paths that need to
+    /// prove a destination directory can accept an atomic replacement.
+    pub fn probe_writable(&self) -> Result<()> {
+        for _ in 0..128 {
+            let name = temporary_name()?;
+            let publication = match self.atomic_write(
+                &name,
+                ".provenant-write-probe.",
+                b"",
+                PublishMode::NoReplace,
+            ) {
+                Ok(publication) => publication,
+                Err(error) if error.is_exists() => continue,
+                Err(error) => return Err(error),
+            };
+            if let Err(error) = publication.require_durable() {
+                let _ = self.unlink(&name);
+                let _ = self.sync();
+                return Err(error);
+            }
+            self.unlink(&name)?;
+            return self.sync();
+        }
+        Err(error(
+            "reserve write probe",
+            &self.path.join("<write probe>"),
+        )(io::Error::from_raw_os_error(errno::EEXIST)))
+    }
+
     /// Fixture entry for other crates' fault tests; the trait is public only
     /// under `fixture`, so this cannot take the private method's place.
     #[cfg(any(test, feature = "fixture"))]

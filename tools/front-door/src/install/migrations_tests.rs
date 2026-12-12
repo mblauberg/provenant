@@ -644,6 +644,35 @@ grants = ["postgres"]
         assert_eq!(receipt.migrations, ["first", "second"]);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn config_cutover_preflight_refuses_an_unwritable_project_config_directory() {
+        use std::os::unix::fs::PermissionsExt;
+
+        if provenant_os::fs::effective_uid() == 0 {
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let state = std::fs::canonicalize(root.path()).unwrap();
+        let project = state.join("projects/one");
+        std::fs::create_dir_all(&project).unwrap();
+        let config = project.join("config.toml");
+        std::fs::write(&config, "[lanes]\nisolation = 'shared'\n").unwrap();
+        std::fs::set_permissions(&project, std::fs::Permissions::from_mode(0o500)).unwrap();
+
+        let result = super::preflight_config_cutover(&state);
+
+        std::fs::set_permissions(&project, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(
+            result.is_err(),
+            "unwritable config destination passed preflight"
+        );
+        assert_eq!(
+            std::fs::read_to_string(config).unwrap(),
+            "[lanes]\nisolation = 'shared'\n"
+        );
+    }
+
     #[test]
     // Spec: docs/specs/state.md#format-changes-migrate-once-at-install
     fn retiring_warning_markers_deletes_only_marker_files() {

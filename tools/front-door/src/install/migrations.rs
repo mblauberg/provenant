@@ -11,7 +11,7 @@
 //! state path and the install proceeds; the id stays unrecorded so the next
 //! install retries the idempotent step.
 use provenant_config::PortEvidenceError;
-use provenant_os::fs::{Directory, ForeignLock, FsError, LockMode, PublishMode};
+use provenant_os::fs::{Directory, FileKind, ForeignLock, FsError, LockMode, PublishMode};
 use provenant_records::migrate::{Migration, MigrationError, MigrationReport};
 use provenant_records::warning::{self, MIGRATION_STEP_FAILED, Warning};
 use provenant_records::{InstallReceipt, Limits};
@@ -1058,8 +1058,19 @@ impl Migration for ConfigKnobRewrite {
                 }
             }
         }
-        let marker = state_root.join(migrating_marker(CONFIG_KNOB_VERSION));
-        std::fs::write(&marker, b"")?;
+        let state_directory = Directory::open_anchor(state_root)
+            .map_err(|error| MigrationError::new(error.to_string()))?;
+        let marker = migrating_marker(CONFIG_KNOB_VERSION);
+        state_directory
+            .atomic_write(
+                OsStr::new(&marker),
+                ".migrating-",
+                b"",
+                PublishMode::Replace,
+            )
+            .map_err(|error| MigrationError::new(error.to_string()))?
+            .require_durable()
+            .map_err(|error| MigrationError::new(error.to_string()))?;
         for path in paths {
             if !path.exists() {
                 continue;
@@ -1087,7 +1098,12 @@ impl Migration for ConfigKnobRewrite {
             }
         }
         if report.warnings.is_empty() {
-            std::fs::remove_file(&marker)?;
+            state_directory
+                .unlink(OsStr::new(&marker))
+                .map_err(|error| MigrationError::new(error.to_string()))?;
+            state_directory
+                .sync()
+                .map_err(|error| MigrationError::new(error.to_string()))?;
         }
         report.changed.sort();
         Ok(report)
@@ -1103,6 +1119,25 @@ enum StoreCutover {
 }
 
 fn preflight_config_cutover(state_root: &Path) -> Result<(), MigrationError> {
+    let state_directory = match Directory::open_anchor(state_root) {
+        Ok(directory) => directory,
+        Err(error) if error.is_not_found() => return Ok(()),
+        Err(error) => return Err(MigrationError::new(error.to_string())),
+    };
+    let marker = migrating_marker(CONFIG_KNOB_VERSION);
+    match state_directory.metadata_at(OsStr::new(&marker), false) {
+        Ok(metadata) if metadata.kind == FileKind::Regular => {}
+        Ok(_) => {
+            return Err(MigrationError::new(format!(
+                "{marker} is not a regular migration marker"
+            )));
+        }
+        Err(error) if error.is_not_found() => {}
+        Err(error) => return Err(MigrationError::new(error.to_string())),
+    }
+    state_directory
+        .probe_writable()
+        .map_err(|error| MigrationError::new(format!("{}: {error}", state_root.display())))?;
     let mut paths = vec![state_root.join("config.toml")];
     let projects = state_root.join("projects");
     match std::fs::read_dir(&projects) {
@@ -1123,7 +1158,16 @@ fn preflight_config_cutover(state_root: &Path) -> Result<(), MigrationError> {
     for path in paths {
         match std::fs::symlink_metadata(&path) {
             Ok(_) => {
-                let _ = parse_config_rewrite(&path)?;
+                if parse_config_rewrite(&path)?.is_some() {
+                    let parent = path.parent().ok_or_else(|| {
+                        MigrationError::new(format!("{}: no parent", path.display()))
+                    })?;
+                    Directory::open_anchor(parent)
+                        .and_then(|directory| directory.probe_writable())
+                        .map_err(|error| {
+                            MigrationError::new(format!("{}: {error}", parent.display()))
+                        })?;
+                }
             }
             Err(error) if error.kind() == ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),

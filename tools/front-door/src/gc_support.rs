@@ -207,8 +207,6 @@ fn host_git_with_tail(
         "HOME",
         "SSH_AUTH_SOCK",
         "GH_CONFIG_DIR",
-        "GH_TOKEN",
-        "GITHUB_TOKEN",
         "HTTPS_PROXY",
         "HTTP_PROXY",
         "ALL_PROXY",
@@ -1133,52 +1131,89 @@ mod tests {
     use super::*;
 
     #[allow(
-        clippy::unwrap_used,
-        reason = "the single-threaded test recorder is uncontended"
+        clippy::disallowed_methods,
+        reason = "the regression runs itself with isolated credential environment"
     )]
     #[test]
-    fn host_git_invocations_leave_hooks_enabled() -> Result<(), Box<dyn std::error::Error>> {
-        struct RecordingExecutor(std::sync::Mutex<Vec<OsString>>);
-
-        impl Executor for RecordingExecutor {
-            fn execute(
-                &self,
-                options: ExecOptions<'_>,
-            ) -> Result<ExecOutcome, provenant_os::exec::ExecError> {
-                self.0
-                    .lock()
-                    .map_err(|_| provenant_os::exec::ExecError::Io {
-                        operation: "record host Git argv",
-                        source: std::io::Error::other("recorder mutex poisoned"),
-                    })?
-                    .extend(options.argv.iter().cloned());
-                Ok(ExecOutcome {
-                    termination: Termination::Exit(0),
-                    stdout: Default::default(),
-                    stderr: Default::default(),
-                    timed_out: false,
-                    drain_truncated: false,
-                    overflow_stopped: false,
-                    cancelled: false,
-                    elapsed_micros: 0,
-                })
-            }
+    fn host_git_ref_update_hooks_do_not_inherit_github_tokens()
+    -> Result<(), Box<dyn std::error::Error>> {
+        const CHILD: &str = "PROVENANT_GC_HOOK_TOKEN_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let home = tempfile::tempdir()?;
+            let output = std::process::Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "gc_support::tests::host_git_ref_update_hooks_do_not_inherit_github_tokens",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env("GH_TOKEN", "fixture-host-token")
+                .env("GITHUB_TOKEN", "fixture-actions-token")
+                .env("HOME", home.path())
+                .output()?;
+            assert!(
+                output.status.success(),
+                "hook regression child failed: {}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return Ok(());
         }
 
         let temp = tempfile::tempdir()?;
-        let executor = RecordingExecutor(Default::default());
-        host_git_with_stderr(
+        let home = PathBuf::from(std::env::var_os("HOME").ok_or("test HOME missing")?);
+        std::fs::create_dir_all(&home)?;
+        let repo = temp.path().join("repo");
+        let remote = temp.path().join("remote.git");
+        std::fs::create_dir_all(&repo)?;
+        provenant_os::fixture::run_git(
             temp.path(),
-            &executor,
-            &["remote", "get-url", "--push", "--all", "bound"],
-            Duration::from_secs(5),
-            false,
+            &[
+                "init",
+                "--bare",
+                "-q",
+                remote.to_str().ok_or("remote path is not UTF-8")?,
+            ],
         )?;
-        let argv = executor
-            .0
-            .into_inner()
-            .map_err(|_| std::io::Error::other("recorder mutex poisoned"))?;
-        assert!(!argv.iter().any(|arg| arg == "core.hooksPath=/dev/null"));
+        provenant_os::fixture::run_git(&repo, &["init", "-q", "-b", "main"])?;
+        provenant_os::fixture::run_git(&repo, &["commit", "--allow-empty", "-qm", "base"])?;
+        let hooks_dir = repo.join(".git/hooks");
+        provenant_os::fixture::run_git(
+            &repo,
+            &[
+                "config",
+                "core.hooksPath",
+                hooks_dir.to_str().ok_or("hooks path is not UTF-8")?,
+            ],
+        )?;
+        provenant_os::fixture::run_git(
+            &repo,
+            &[
+                "remote",
+                "add",
+                "origin",
+                remote.to_str().ok_or("remote path is not UTF-8")?,
+            ],
+        )?;
+
+        let hook = repo.join(".git/hooks/pre-push");
+        std::fs::write(
+            &hook,
+            b"#!/bin/sh\nprintf '%s|%s\\n' \"${GH_TOKEN-}\" \"${GITHUB_TOKEN-}\" > hook-env.txt\n",
+        )?;
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o700))?;
+
+        let executor = provenant_os::exec::SystemExecutor::new(1)?;
+        let result = host_git_with_stderr(
+            &repo,
+            &executor,
+            &["push", "origin", "HEAD:refs/heads/main"],
+            Duration::from_secs(10),
+            true,
+        )?;
+        assert_eq!(result.termination, Termination::Exit(0));
+        assert_eq!(std::fs::read(repo.join("hook-env.txt"))?, b"|\n");
         Ok(())
     }
 
