@@ -1333,7 +1333,8 @@ mod tests {
             .current_dir(&checkout)
             .output()?;
         assert!(output.status.success());
-        let head = GitOid::parse(String::from_utf8(output.stdout)?.trim()).map_err(|_| "head oid")?;
+        let head =
+            GitOid::parse(String::from_utf8(output.stdout)?.trim()).map_err(|_| "head oid")?;
         let head_text = head.to_string();
         let attempt = Directory::open_anchor(temp.path())?;
         crate::artifacts::seal(
