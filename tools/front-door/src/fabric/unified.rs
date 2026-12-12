@@ -3068,7 +3068,14 @@ fn collect_graph_listing(
                         node: None,
                         attempt: None,
                     };
-                    projections.insert(name.clone(), status_rows(&run, &target));
+                    let rows = status_rows(&run, &target);
+                    let settled =
+                        matches!(run.status, GraphStatus::Complete | GraphStatus::Cancelled);
+                    let needs_events = command.all
+                        || globals.full
+                        || !settled
+                        || projection_has_live_attempt(&rows);
+                    projections.insert(name.clone(), rows);
                     // A complete graph reads as how it ended.
                     let state = match run.outcome.filter(|_| run.status == GraphStatus::Complete) {
                         Some(outcome) => json!(outcome),
@@ -3085,12 +3092,13 @@ fn collect_graph_listing(
                         })
                         .flatten();
                     // An unreadable event log costs only the template and age.
-                    let events = FileJournal::read_events(root, project, &name).unwrap_or_default();
+                    let events = if needs_events {
+                        FileJournal::read_events(root, project, &name).unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
                     graphs.push(ListedGraph {
-                        settled: matches!(
-                            run.status,
-                            GraphStatus::Complete | GraphStatus::Cancelled
-                        ),
+                        settled,
                         state: state.as_str().unwrap_or("unknown").to_owned(),
                         template: events
                             .iter()
@@ -3271,7 +3279,7 @@ pub(crate) fn graph_listing(
             let more = if command.all || globals.full {
                 "--cursor"
             } else {
-                "--full"
+                "--all"
             };
             for (state, count) in &listing.omitted {
                 human.push_str(&format!(
@@ -3509,7 +3517,6 @@ fn listing_with_evidence<F>(
         }
     };
     let enriched = enrich_liveness_candidates(&mut graphs, projections, &mut enrich);
-    let settled_count = graphs.iter().filter(|graph| graph.settled).count();
     let mut listing = select_listing(graphs, now, full, limit, cursor);
     for graph in &mut listing.rows {
         if enriched.contains(&graph.name) {
@@ -3523,10 +3530,7 @@ fn listing_with_evidence<F>(
         }
         graph.digests = super::graph_status::node_digests(rows);
     }
-    (
-        finish_listing(listing, settled_count, full),
-        gathered.into_inner(),
-    )
+    (finish_listing(listing, full), gathered.into_inner())
 }
 
 /// Resolve liveness only for the graphs that can change the page: active work
@@ -3705,31 +3709,25 @@ fn graph_age(now_micros: i64, graph: &ListedGraph) -> String {
         .map_or_else(|| "-".to_owned(), |created| age_text(now_micros - created))
 }
 
-/// Order a page with live lanes first and, outside `--full`, hide settled rows
-/// behind one count. A settled graph still has its lanes shown when a digest
+/// Order a page with live lanes first and, outside `--full`, count settled
+/// outcomes and unreadable graphs. A settled graph still has its lanes shown when a digest
 /// reports a live attempt: settlement and liveness are separate facts, and a
 /// cancelled graph can leave lanes running. `select_listing` has already
 /// classified by liveness and ordered each group by age.
-pub(crate) fn finish_listing(mut listing: Listing, settled_count: usize, full: bool) -> Listing {
+pub(crate) fn finish_listing(mut listing: Listing, full: bool) -> Listing {
     listing
         .rows
         .sort_by_key(|graph| !graph_has_live_lane(graph));
     if !full {
-        listing
-            .rows
-            .retain(|graph| !graph.settled || graph_has_live_lane(graph));
+        listing.rows.retain(|graph| {
+            let hidden =
+                (graph.settled && !graph_has_live_lane(graph)) || graph.state == "unreadable";
+            if hidden {
+                *listing.omitted.entry(graph.state.clone()).or_default() += 1;
+            }
+            !hidden
+        });
         listing.next = None;
-        // The settled graphs still on the page are exactly the ones kept for
-        // their live lanes. Everything else in the full settled population is
-        // omitted, including graphs outside the window or past the page limit
-        // that never reached this listing. Counting only dropped page rows
-        // would make those older graphs vanish from the omitted total.
-        let shown_settled = listing.rows.iter().filter(|graph| graph.settled).count();
-        let omitted = settled_count.saturating_sub(shown_settled);
-        listing.omitted.clear();
-        if omitted > 0 {
-            listing.omitted.insert("settled".to_owned(), omitted);
-        }
     }
     listing
 }
