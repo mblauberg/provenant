@@ -21,6 +21,38 @@ use std::path::{Path, PathBuf};
 pub const WRITER_OWNERSHIP_VERSION: u64 = 1;
 pub const LEASE_STORE_VERSION: u64 = 2;
 
+const RENAMED_ATTEMPT_FILES: [(&str, &str); 4] = [
+    ("handoff.json", "declaration.json"),
+    (
+        "handoff.provider-written.json",
+        "declaration.provider-written.json",
+    ),
+    (
+        "handoff.provider-written.unsafe",
+        "declaration.provider-written.unsafe",
+    ),
+    ("handoff.settlement-seal", "declaration.settlement-seal"),
+];
+
+fn migrate_attempt_file_name(
+    directory: &Directory,
+    from: &str,
+    to: &str,
+) -> Result<bool, MigrationError> {
+    match directory.metadata_at(OsStr::new(from), false) {
+        Ok(_) => {}
+        Err(error) if error.is_not_found() => return Ok(false),
+        Err(error) => return Err(error.into()),
+    }
+    directory
+        .rename_noreplace(OsStr::new(from), directory, OsStr::new(to))
+        .map_err(|error| MigrationError::new(error.to_string()))?;
+    directory
+        .sync()
+        .map_err(|error| MigrationError::new(error.to_string()))?;
+    Ok(true)
+}
+
 /// The legacy sealed launch record. Only this migration decodes it; no live
 /// path writes it again.
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -129,6 +161,11 @@ pub fn migrate_store(state_root: &Path) -> Result<Vec<String>, MigrationError> {
                 .map_err(|error| {
                     MigrationError::new(format!("{}: writer lock: {error}", entry.path().display()))
                 })?;
+            for (from, to) in RENAMED_ATTEMPT_FILES {
+                if migrate_attempt_file_name(&directory, from, to)? {
+                    changed.push(entry.path().join(from).display().to_string());
+                }
+            }
             let Some(raw) =
                 crate::artifacts::read_sealed(&directory, "writer-owned.json", crate::RECORD_LIMIT)
                     .map_err(|error| MigrationError::new(error.to_string()))?
@@ -261,7 +298,17 @@ mod tests {
         drop(db);
         migrate_database(root.path()).expect("migrate database");
         let db = provenant_sqlite::open_connection(&path, true).expect("open migrated database");
-        assert_eq!(provenant_sqlite::stored_version(&db).unwrap(), 17);
+        assert_eq!(provenant_sqlite::stored_version(&db).unwrap(), 18);
+        for name in ["sealed", "repository", "head"] {
+            let exists: bool = db
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('attempts') WHERE name=?1)",
+                    [name],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(!exists, "removed attempts column {name} remains");
+        }
         let bytes: Vec<u8> = db
             .query_row("SELECT record FROM attempts WHERE id='a'", [], |row| {
                 row.get(0)
@@ -328,6 +375,26 @@ mod tests {
         migrate_store(root.path()).expect("migrate");
         assert!(!attempt.join("writer-owned.json").exists());
         assert!(!attempt.join("lease.json").exists());
+    }
+
+    #[test]
+    fn cutover_renames_persisted_handoff_files_to_declaration() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let id = AttemptId::from_bytes([10; 16]);
+        let attempt = root.path().join("attempts").join(id.to_string());
+        std::fs::create_dir_all(&attempt).expect("attempt dir");
+        for (old, _) in RENAMED_ATTEMPT_FILES {
+            std::fs::write(attempt.join(old), b"record").expect("old artifact");
+        }
+
+        migrate_store(root.path()).expect("cut-over");
+        for (old, new) in RENAMED_ATTEMPT_FILES {
+            assert!(!attempt.join(old).exists(), "old name {old} remains");
+            assert_eq!(
+                std::fs::read(attempt.join(new)).expect("renamed artifact"),
+                b"record"
+            );
+        }
     }
 
     #[test]

@@ -1160,10 +1160,10 @@ fn read_only_search_runs_in_native_profile() -> Result<(), Box<dyn std::error::E
             .args(["-p", &profile, "/bin/sh", "-c"])
             .arg(r#"set -eu
 printf '%s' '{"schema_version":2,"status":"done","note":"progress","remaining":[],"decisions":[],"verify":[]}' > "$1/handoff.tmp"
-/bin/mv "$1/handoff.tmp" "$1/handoff.json"
+/bin/mv "$1/handoff.tmp" "$1/declaration.json"
 if (printf forbidden > "$2/forbidden") 2>/dev/null; then exit 91; fi
 if (printf forbidden > "$3/forbidden") 2>/dev/null; then exit 92; fi
-if /bin/mv "$1/handoff.json" "$2/handoff.json" 2>/dev/null; then exit 93; fi
+if /bin/mv "$1/declaration.json" "$2/declaration.json" 2>/dev/null; then exit 93; fi
 "#)
             .arg("handoff-probe")
             .arg(private)
@@ -1178,11 +1178,11 @@ if /bin/mv "$1/handoff.json" "$2/handoff.json" 2>/dev/null; then exit 93; fi
         String::from_utf8_lossy(&output.stderr)
     );
     let progress: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(private.join("handoff.json"))?)?;
+        serde_json::from_slice(&std::fs::read(private.join("declaration.json"))?)?;
     assert_eq!(progress["status"], "done");
     assert!(!private.join("handoff.tmp").exists());
     assert!(!source.join("forbidden").exists());
-    assert!(!source.join("handoff.json").exists());
+    assert!(!source.join("declaration.json").exists());
     assert!(!protected.join("forbidden").exists());
     Ok(())
 }

@@ -206,7 +206,7 @@ fn commit_source_lanes_can_read_their_view_without_changing_adapter_writes()
             }
             let rendered =
                 provenant_confinement::permissions::snapshot::render(permissions, &profile, &home)?;
-            let handoff = private_state.join("handoff.json");
+            let handoff = private_state.join("declaration.json");
             let writable = handoff_writable(permissions);
             let brief = run::lane_preamble(
                 "policy",

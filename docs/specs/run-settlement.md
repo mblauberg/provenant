@@ -95,7 +95,7 @@ and review source checkout therefore remain available through import and reconci
 
 A result or handoff a lane leaves group- or other-readable in Provenant's private attempt
 directory is a recoverable condition, not a settlement refusal. Settlement's read of a
-provider-written settlement input — `result.md`, the `handoff.json` snapshot, and the progress
+provider-written settlement input — `result.md`, the `declaration.json` snapshot, and the progress
 handoff under `provider-state` — tightens that regular, single-link, owned file through its open
 descriptor, warns with the path and the old mode, and continues. The class lives on
 `AttemptFile` (`PROVIDER_SETTLEMENT_INPUTS`), so a new provider-written input is covered by
@@ -313,7 +313,7 @@ back at once as `declaration field <field>: <error>`, so the lane can fix it and
 carries a sequence and a `request_id`: replaying the same id with the same bytes returns the original
 receipt, while the same id with different bytes is a conflict. Declarations close at settlement and
 the last accepted declaration wins; rejected submissions are journalled but never displace an
-accepted one. Prose, fenced blocks and an assistant-written `handoff.json` are never read: none can
+accepted one. Prose, fenced blocks and an assistant-written `declaration.json` are never read: none can
 settle a lane or change its sealed snapshot. This replaces the prior output-fence parsing and ordering
 tolerances: when no declaration is accepted, output prose is not a fallback result (#4020).
 - Why: one command and one journal give the host a single auditable declaration channel instead of
@@ -321,31 +321,31 @@ tolerances: when no declaration is accepted, output prose is not a fallback resu
 - Owner: `crates/cli/src/declaration.rs`, `crates/run/src/declaration.rs`,
   `crates/records/src/handoff.rs`
 
-The `<attempt>/handoff.json` snapshot slot is owned by settlement, not the lane. Settlement seals a
+The `<attempt>/declaration.json` snapshot slot is owned by settlement, not the lane. Settlement seals a
 `HandoffResult` envelope from the last accepted declaration in `<attempt>/declarations.jsonl`; the
 envelope shape and its journal provenance are the proof, so there is no separate tag and no window in
 which a snapshot exists without it. Bytes found in the
 slot at capture that do not decode as that envelope were written by the provider, including files
 left by older launches whose scratch lived under the attempt directory. Settlement keeps those bytes as
-`handoff.provider-written.json`, warns that the file was provider-written, clears the slot and seals
+`declaration.provider-written.json`, warns that the file was provider-written, clears the slot and seals
 the envelope from the journal: a lane with an accepted declaration still settles rather than retrying
 forever (#3844).
 Only a `HandoffResult` envelope is settlement's snapshot. Before #3078 the slot held a bare
 `Handoff` (or `Option<Handoff>`), which is foreign evidence with no compatibility path: an attempt
 sealed by that build is reconciled by moving its bare snapshot aside as
-`handoff.provider-written.json` and settling from its declaration journal, never by reading it as a
+`declaration.provider-written.json` and settling from its declaration journal, never by reading it as a
 sealed handoff. Bytes that were read but do not decode as an envelope after settlement settle
 `handoff_malformed` with the typed diagnostic and keep the raw file, instead of retrying an
 unchanging decode. An entry in the slot that cannot be read safely — an oversize file, a symlink, a
 hard link, a directory or another unsafe entry type — was left by a provider that is gone at
 settlement. Capture renames it aside by name without following or reading it, under
-`handoff.provider-written.json` (or the declared `handoff.provider-written.unsafe` when the entry
+`declaration.provider-written.json` (or the declared `declaration.provider-written.unsafe` when the entry
 is not a regular file), warns that it was provider-written, and seals the envelope from the journal. When the preferred evidence name is occupied by a directory, symlink or other non-regular
 entry, capture moves the slot entry to the declared unsafe name instead; only when both declared
 destinations are unusable does capture fail with the typed error. A transient storage IO failure on
 a safe entry is not an unsafe class: it
 keeps its typed, retriable cause and does not settle. The launch prompt tells the lane that the
-harness writes the attempt's own records, including the sealed `handoff.json`, while its result is
+harness writes the attempt's own records, including the sealed `declaration.json`, while its result is
 declared with `provenant declare` into `declarations.jsonl`. Provider scratch and
 `$TMPDIR` live in the sibling scratch root; settlement still validates ownership of its snapshot slot.
 - Why: a lane can discover supervisor records from its scratch and write a bare handoff object that

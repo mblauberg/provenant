@@ -157,7 +157,7 @@ pub(super) fn graph_summary(
                     let source = node
                         .pointer("/outputs/result/path")
                         .and_then(serde_json::Value::as_str)
-                        .unwrap_or("the attempt result artifact and handoff.json");
+                        .unwrap_or("the attempt result artifact and declaration.json");
                     rows.push(format!("full spec concerns: {}", bounded_reason(source)));
                 }
                 for concern in concerns {

@@ -5048,7 +5048,7 @@ pub(super) fn prepare_candidates_inner(
                 provenant_confinement::CodexPolicy::Inherited
             };
         }
-        let handoff = private_state.join("handoff.json");
+        let handoff = private_state.join("declaration.json");
         let writable_handoff = handoff_writable(&request.permissions);
         let provider_settings = config.providers.get(adapter.id());
         let stall_key = format!("providers.{}.stall_after_seconds", adapter.id());

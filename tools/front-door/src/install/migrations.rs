@@ -1095,11 +1095,11 @@ impl StoreCutover {
         !matches!(self, Self::Graph)
     }
 
-    fn id(&self) -> &'static str {
+    fn id(&self) -> String {
         match self {
-            Self::Graph => provenant_fabric_runtime::graph::GRAPH_STORE_CUTOVER_ID,
-            Self::Run => "batch1-run-store-cutover",
-            Self::Config => "batch1-config-store-cutover",
+            Self::Graph => provenant_fabric_runtime::graph::GRAPH_STORE_CUTOVER_ID.to_owned(),
+            Self::Run => provenant_run::RUN_STORE_CUTOVER_ID.to_owned(),
+            Self::Config => provenant_config::CONFIG_STORE_CUTOVER_ID.to_owned(),
         }
     }
 
@@ -1162,7 +1162,10 @@ fn pending_cutovers(state_root: &Path) -> Result<Vec<StoreCutover>, String> {
     Ok(
         [StoreCutover::Graph, StoreCutover::Run, StoreCutover::Config]
             .into_iter()
-            .filter(|step| !applied.iter().any(|id| id == step.id()))
+            .filter(|step| {
+                let id = step.id();
+                !applied.iter().any(|applied| applied == &id)
+            })
             .collect(),
     )
 }
@@ -1202,7 +1205,7 @@ pub(super) fn run(state_root: &Path) -> Result<Vec<String>, (&'static str, Strin
             for message in report.warnings {
                 warning::warn(message);
             }
-            applied.push(step.id().to_owned());
+            applied.push(step.id());
             persist(state_root, &applied).map_err(|error| ("UPGRADE_MIGRATION_FAILED", error))?;
         }
     }
