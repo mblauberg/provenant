@@ -1,1 +1,1 @@
-Provenant 2.14.1 fixes graphs that 2.14.0 could not read. Install it on every host that runs 2.14.0; running lanes need not stop.
+Provenant 2.15.0 makes Provenant leaner: lanes build under a host cap, background CPU and status time drop sharply, old graphs are collected, and custody, install and opencode get fixes. A run database older than the 2.14 schema needs a fresh state root before upgrading; install it on every host together, because live lanes see a new record format.
