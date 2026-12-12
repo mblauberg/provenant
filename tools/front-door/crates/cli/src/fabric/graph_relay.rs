@@ -1701,15 +1701,29 @@ fn with_repository_floors(
     else {
         return Ok(review.clone());
     };
-    let floors = layer
-        .get_path("domains.routing.review.floors")
-        .map(|value| {
-            toml_edit::de::from_str::<
-                std::collections::BTreeMap<String, provenant_routing::ReviewFloor>,
-            >(&value.to_string())
-            .map_err(|e| e.to_string())
-        })
-        .transpose()?;
+    #[derive(serde::Deserialize, Default)]
+    #[serde(default)]
+    struct ProjectConfig {
+        domains: ProjectDomains,
+    }
+    #[derive(serde::Deserialize, Default)]
+    #[serde(default)]
+    struct ProjectDomains {
+        routing: ProjectRouting,
+    }
+    #[derive(serde::Deserialize, Default)]
+    #[serde(default)]
+    struct ProjectRouting {
+        review: ProjectReview,
+    }
+    #[derive(serde::Deserialize, Default)]
+    #[serde(default)]
+    struct ProjectReview {
+        floors: Option<std::collections::BTreeMap<String, provenant_routing::ReviewFloor>>,
+    }
+    let project: ProjectConfig =
+        toml_edit::de::from_document(layer.document().clone()).map_err(|e| e.to_string())?;
+    let floors = project.domains.routing.review.floors;
     match floors {
         Some(floors) => review.with_project_floors(floors),
         None => Ok(review.clone()),
