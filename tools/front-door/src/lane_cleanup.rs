@@ -3119,6 +3119,19 @@ mod tests {
         use provenant_records::custody::Scope;
 
         let fixture = CleanupFixture::new()?;
+        // Land the old branch so retirement reaches the deletion step: merge it
+        // into the integration branch before recording the remote ref.
+        provenant_os::fixture::run_git(
+            &fixture.project,
+            &["merge", "--no-edit", "-q", "lane/old"],
+        )?;
+        let landed = GitOid::parse(
+            String::from_utf8(provenant_os::fixture::run_git(
+                &fixture.project,
+                &["rev-parse", "HEAD"],
+            )?)?
+            .trim(),
+        )?;
         fixture.with_context(|context, cancel| {
             let ledger = RefLedger::for_context(context)?;
             let record = record_old_ref(
@@ -3131,7 +3144,7 @@ mod tests {
             )?;
             let target = LandingTarget {
                 reference: Some(GitRefName::branch("main").unwrap()),
-                tip: fixture.landed,
+                tip: landed,
             };
             // Interleave a writer acquisition after the caller's custody check
             // and before the branch custody gate: the gate must see it.
@@ -3148,7 +3161,7 @@ mod tests {
             let hook_holder = holder.clone();
             set_before_branch_retirement(move || {
                 use provenant_core::Clock;
-                let slot = Directory::open_anchor(&slot_path).unwrap();
+                let slot = provenant_os::fs::Directory::open_anchor(&slot_path).unwrap();
                 let clock = provenant_os::clock::SystemClock::new();
                 let scope = Scope {
                     attempt: provenant_core::AttemptId::from_bytes([9; 16]),
@@ -3282,13 +3295,20 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let fixture = CleanupFixture::new()?;
         fixture.with_context(|context, cancel| {
+            // The branch tip must be provably landed so retirement reaches the
+            // remote delete; the custody race is what this test exercises.
+            provenant_os::fixture::run_git(
+                &fixture.project,
+                &["push", "-f", "bound", "main:lane/old"],
+            )
+            .map_err(|_| worktrees::WorktreeError::InvalidOutput)?;
             let ledger = RefLedger::for_context(context)?;
             let record = record_old_ref(
                 context,
                 &ledger,
                 fixture.endpoint(),
                 "lane/old",
-                fixture.unlanded,
+                fixture.landed,
                 cancel,
             )?;
             let outcomes = fixture.with_retirement(context, cancel, &record, |retirement| {

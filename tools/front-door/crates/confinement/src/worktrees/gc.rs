@@ -3446,7 +3446,7 @@ mod lapsed_retention_tests {
             .unwrap();
         let path = output.current_path().unwrap();
         for index in 0..20_001 {
-            std::fs::write(path.join(format!("entry-{index}")), b"").unwrap();
+            std::fs::write(path.join(format!("entry-{index}")), b"x").unwrap();
         }
         let policy = WorktreeGcPolicy {
             upstream: None,
