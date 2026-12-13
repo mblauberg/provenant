@@ -1347,6 +1347,7 @@ fn fixture_upgrade_host(host: &str, success: bool, output: &str) -> super::HostU
         pending: false,
         output: output.into(),
         phase: super::HostPhase::Upgrade,
+        timed_out: false,
         app: None,
     }
 }
@@ -1362,6 +1363,7 @@ fn fixture_smoke_host(success: bool, output: &str) -> super::HostUpgrade {
         pending: false,
         output: output.into(),
         phase: super::HostPhase::Verify,
+        timed_out: false,
         app: None,
     }
 }
@@ -1427,6 +1429,101 @@ fn remote_upgrade_script_resumes_and_retries_before_verifying() {
         script.contains("received %s bytes in %s seconds"),
         "{script}"
     );
+}
+
+#[test]
+fn latest_release_tag_is_read_from_the_redirect_url() {
+    assert_eq!(
+        super::release_tag_from_latest_url(
+            "https://github.com/mblauberg/provenant/releases/tag/v2.15.2"
+        ),
+        Some("v2.15.2".into())
+    );
+    assert_eq!(
+        super::release_tag_from_latest_url(
+            "https://github.com/mblauberg/provenant/releases/tag/v2.15.2/"
+        ),
+        Some("v2.15.2".into())
+    );
+    assert_eq!(
+        super::release_tag_from_latest_url("https://github.com/mblauberg/provenant/releases"),
+        None
+    );
+    assert_eq!(
+        super::release_tag_from_latest_url(
+            "https://github.com/mblauberg/provenant/releases/tag/not a tag"
+        ),
+        None
+    );
+}
+
+#[test]
+fn release_api_rate_limit_names_the_reset_and_other_refusals_stay_specific() {
+    let limited = super::parse_release_api_reply(
+        403,
+        "x-ratelimit-remaining: 0\nx-ratelimit-reset: 1765612800\n",
+        r#"{"message":"API rate limit exceeded"}"#,
+    )
+    .unwrap_err();
+    assert!(limited.contains("rate limit exceeded"), "{limited}");
+    assert!(limited.contains("HTTP 403"), "{limited}");
+    assert!(limited.contains("1765612800"), "{limited}");
+
+    let forbidden =
+        super::parse_release_api_reply(403, "", r#"{"message":"Forbidden"}"#).unwrap_err();
+    assert!(forbidden.contains("HTTP 403: Forbidden"), "{forbidden}");
+    assert!(!forbidden.contains("rate limit"), "{forbidden}");
+
+    assert_eq!(
+        super::parse_release_api_reply(200, "", r#"{"tag_name":"v9.8.7"}"#).unwrap(),
+        "v9.8.7"
+    );
+}
+
+#[test]
+fn timed_out_upgrade_names_the_last_step_and_elapsed_seconds() {
+    use provenant_os::exec::{CapturedStream, ExecOutcome, Termination};
+
+    let outcome = ExecOutcome {
+        termination: Termination::Signal(9),
+        stdout: CapturedStream {
+            bytes: b"provenant 2.15.2\n".to_vec(),
+            ..CapturedStream::default()
+        },
+        stderr: CapturedStream {
+            bytes: b"step: CLI install\nstep: app swap\n".to_vec(),
+            ..CapturedStream::default()
+        },
+        timed_out: true,
+        drain_truncated: false,
+        overflow_stopped: false,
+        cancelled: false,
+        elapsed_micros: 901_000_000,
+    };
+    let message = super::command_failure(&outcome);
+    assert!(
+        message.starts_with("Timed out after 901s during app swap."),
+        "{message}"
+    );
+}
+
+#[test]
+fn a_timeout_after_the_cli_cutover_is_an_app_step_not_a_host_failure() {
+    let mut host = fixture_upgrade_host(
+        "local",
+        false,
+        "Timed out after 900s during app swap.\nstep: CLI install\nstep: app swap\n",
+    );
+    host.timed_out = true;
+    assert!(super::timed_out_after_cli_install(&host, false));
+
+    host.output = "Timed out after 900s during CLI install.\nstep: CLI install\n".into();
+    assert!(!super::timed_out_after_cli_install(&host, false));
+    // The receipt changed, which proves the CLI cut-over committed.
+    assert!(super::timed_out_after_cli_install(&host, true));
+
+    host.host = "worker".into();
+    assert!(!super::timed_out_after_cli_install(&host, true));
 }
 
 #[test]
@@ -1515,6 +1612,7 @@ fn unreachable_peer_is_pending_but_remote_preflight_refusals_still_fail() {
         pending: true,
         output: "ssh: Connection timed out\n".into(),
         phase: super::HostPhase::Upgrade,
+        timed_out: false,
         app: None,
     };
     let result = super::CommandResult::new(

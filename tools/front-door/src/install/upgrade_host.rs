@@ -52,6 +52,10 @@ pub(super) struct HostUpgrade {
     pub(super) output: String,
     #[serde(skip)]
     pub(super) phase: HostPhase,
+    /// The child used its whole time budget. Not serialized: the output already
+    /// names the step, and this only decides how the caller reports it.
+    #[serde(skip)]
+    pub(super) timed_out: bool,
     /// Installed app version, reported for the local host.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) app: Option<apps::Status>,
@@ -64,26 +68,44 @@ pub(super) fn run_upgrade_host(
     input: Option<&[u8]>,
     timeout_seconds: u64,
 ) -> HostUpgrade {
-    let (success, pending, output) =
-        match runner.execute_outcome(argv, &runner.cwd, input, 1_048_576, timeout_seconds) {
-            Ok(result) if !command_failed(&result) => (
-                true,
-                false,
-                String::from_utf8_lossy(&result.stdout.bytes).into_owned(),
-            ),
-            Ok(result) => (
-                false,
-                name != "local" && is_unreachable_ssh_outcome(&result),
-                command_failure(&result),
-            ),
-            Err(error) => (false, false, error),
-        };
+    let (success, pending, output, timed_out) = match runner.execute_outcome(
+        argv,
+        &runner.cwd,
+        input,
+        1_048_576,
+        timeout_seconds,
+    ) {
+        Ok(result) if !command_failed(&result) => (
+            true,
+            false,
+            String::from_utf8_lossy(&result.stdout.bytes).into_owned(),
+            false,
+        ),
+        Ok(result) => (
+            false,
+            name != "local" && is_unreachable_ssh_outcome(&result),
+            command_failure(&result),
+            result.timed_out,
+        ),
+        Err(error) => {
+            let timed_out = error.contains("cleanup transferred to the reserved reaper");
+            let output = if timed_out {
+                format!(
+                    "Timed out after {timeout_seconds}s: the upgrade child did not exit and its cleanup was transferred to the reserved reaper."
+                )
+            } else {
+                error
+            };
+            (false, false, output, timed_out)
+        }
+    };
     HostUpgrade {
         host: name,
         success,
         pending,
         output,
         phase: HostPhase::Upgrade,
+        timed_out,
         app: None,
     }
 }

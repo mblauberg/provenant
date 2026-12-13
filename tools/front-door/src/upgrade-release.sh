@@ -13,6 +13,7 @@ trap 'exit 130' INT
 trap 'exit 143' TERM HUP
 base=https://github.com/mblauberg/provenant/releases/download/$release_tag
 archive=provenant-aarch64-apple-darwin.tar.gz
+printf 'step: release download\n' >&2
 # One bounded, resumable fetch for the package and its checksum. A dropped
 # stream resumes the partial file inside a fixed attempt budget; verification
 # runs only after both complete, and a final failure names bytes and time.
