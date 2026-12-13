@@ -231,7 +231,10 @@ they say `app is behind CLI`, and `provenant hosts doctor` repeats that advisory
 A source build (`--source`) has no signed app asset, so install and upgrade warn
 and leave the existing app in place rather than refusing the CLI installation.
 A missing asset, bad checksum or damaged archive is likewise a warning: the CLI
-is still installed and the previous app is left untouched.
+is still installed and the previous app is left untouched. On an upgrade a
+failure while swapping or restarting the app is also a warning: the CLI stays
+installed and the next `provenant upgrade` resumes the app refresh. A direct
+install still refuses when it cannot complete the app swap.
 
 Set `PROVENANT_APPS_DIR` to an absolute directory to keep the app somewhere
 other than `~/Applications`; install, upgrade, doctor and the installer all

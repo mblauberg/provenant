@@ -1371,6 +1371,50 @@ fn installer_pins_release_and_preserves_account_state_on_failure() -> Result {
 }
 
 #[test]
+fn installer_upgrade_app_failure_warns_and_exits_zero() -> Result {
+    let BootstrapFixture {
+        mut rig,
+        fake_bin,
+        args,
+        ..
+    } = BootstrapFixture::new()?;
+    // An upgrade needs a receipt; the fake release binary records the rest.
+    fs::create_dir_all(rig.state.join("install"))?;
+    fs::write(rig.state.join("install/receipt.json"), "{}\n")?;
+    let installed_app = rig.home.join("Applications/Provenant Console.app");
+    fs::create_dir_all(&installed_app)?;
+    fs::write(installed_app.join("old-build"), "stale")?;
+    rig.env
+        .push(("PROVENANT_TEST_APPS_AVAILABLE".into(), "1".into()));
+    let mv = fake_bin.join("mv");
+    fs::write(
+        &mv,
+        format!(
+            "#!/bin/sh\ncase \"$1\" in */.provenant-retained.*/*) if [ ! -f '{0}' ]; then touch '{0}'; exit 1; fi ;; esac\nexec /bin/mv \"$@\"\n",
+            rig.root.join("upgrade-mv-failed-once").display()
+        ),
+    )?;
+    fs::set_permissions(&mv, fs::Permissions::from_mode(0o755))?;
+    let mut argv = args.clone();
+    argv.insert(1, "--upgrade".into());
+    let result = rig.execute_os(Path::new("/bin/sh"), &argv, None)?;
+    assert_eq!(
+        code(&result),
+        0,
+        "{}",
+        String::from_utf8_lossy(&result.stderr.bytes)
+    );
+    let stdout = String::from_utf8_lossy(&result.stdout.bytes);
+    assert!(
+        stdout.contains("Warning: Could not atomically swap"),
+        "{stdout}"
+    );
+    // The failed swap is rolled back and the CLI install stands.
+    assert!(installed_app.join("old-build").exists());
+    Ok(())
+}
+
+#[test]
 fn installer_app_recovery_preserves_the_existing_app_and_agent() -> Result {
     let BootstrapFixture {
         mut rig,
@@ -1933,7 +1977,11 @@ while [ "$#" -gt 0 ]; do
 done
 printf '%s\n' "$url" >> '{2}'
 case "$url" in
-  */releases/latest) printf '%s\n' '{{"tag_name":"v9.8.7"}}' ;;
+  */releases/latest)
+    case "$format" in
+      *url_effective*) printf '%s' 'https://github.com/mblauberg/provenant/releases/tag/v9.8.7' ;;
+      *) printf '%s\n' '{{"tag_name":"v9.8.7"}}' ;;
+    esac ;;
   */download/v9.8.7/provenant-apps-aarch64-apple-darwin.tar.gz.sha256)
     [ "${{PROVENANT_TEST_APPS_CHECKSUM_FAIL:-}}" != 1 ] || exit 22
     checksum=${{PROVENANT_TEST_APPS_CHECKSUM:-{apps_digest}}}
@@ -2124,7 +2172,7 @@ fn upgrade_app_missing_executable_warns_and_keeps_installed_app() -> Result {
 }
 
 #[test]
-fn upgrade_failed_app_swap_keeps_installed_app_and_leaves_no_retained_copy() -> Result {
+fn upgrade_app_swap_failure_warns_and_keeps_installed_app_without_a_retained_copy() -> Result {
     let rig = UpgradeRig::new()?;
     let mv = rig.fake_bin.join("mv");
     fs::write(
@@ -2136,10 +2184,17 @@ fn upgrade_failed_app_swap_keeps_installed_app_and_leaves_no_retained_copy() -> 
     )?;
     fs::set_permissions(&mv, fs::Permissions::from_mode(0o755))?;
     let (outcome, value) = rig.upgrade(&[])?;
+    // The peer still fails by design; the local host keeps the CLI success.
     assert_ne!(code(&outcome), 0, "{value}");
-    assert_eq!(value["data"]["hosts"][0]["success"], false, "{value}");
+    assert_eq!(value["data"]["hosts"][0]["success"], true, "{value}");
+    assert!(
+        value["data"]["hosts"][0]["output"]
+            .as_str()
+            .is_some_and(|output| output.contains("Warning: Could not atomically swap")),
+        "{value}"
+    );
     rig.assert_old_app_untouched();
-    // The release itself was applied; only the app swap failed.
+    // The release itself was applied; only the app swap failed and resumes.
     assert!(!rig.receipt_is_first_release()?);
     assert!(fs::read_dir(rig.home.join("Applications"))?.all(|entry| {
         entry.is_ok_and(|entry| {
@@ -2153,7 +2208,7 @@ fn upgrade_failed_app_swap_keeps_installed_app_and_leaves_no_retained_copy() -> 
 }
 
 #[test]
-fn upgrade_failed_agent_restart_rolls_back_app_and_agent() -> Result {
+fn upgrade_agent_restart_failure_warns_and_rolls_back_app_and_agent() -> Result {
     if !cfg!(target_os = "macos") {
         return Ok(());
     }
@@ -2161,8 +2216,15 @@ fn upgrade_failed_agent_restart_rolls_back_app_and_agent() -> Result {
     let before_plist = fs::read_to_string(&rig.agent)?;
     rig.set_env("PROVENANT_TEST_BOOTSTRAP_FAIL", "1");
     let (outcome, value) = rig.upgrade(&[])?;
+    // The peer still fails by design; the local host keeps the CLI success.
     assert_ne!(code(&outcome), 0, "{value}");
-    assert_eq!(value["data"]["hosts"][0]["success"], false, "{value}");
+    assert_eq!(value["data"]["hosts"][0]["success"], true, "{value}");
+    assert!(
+        value["data"]["hosts"][0]["output"]
+            .as_str()
+            .is_some_and(|output| output.contains("Warning: Could not restart")),
+        "{value}"
+    );
     assert_eq!(fs::read_to_string(&rig.agent)?, before_plist);
     rig.assert_old_app_untouched();
     Ok(())

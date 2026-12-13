@@ -6,6 +6,11 @@ main() {
 set -eu
 
 die() { printf '%s\n' "$2" >&2; exit "$1"; }
+# Name the running phase on stderr. A bounded child that runs out of time can
+# then report which step it was in instead of only an opaque cleanup error.
+step() {
+    printf 'step: %s\n' "$1" >&2
+}
 # App refresh is best effort: a missing or damaged asset must not stop the CLI
 # upgrade. Print to stdout so `provenant upgrade` carries the warning in its
 # captured host report, then leave the installed app untouched.
@@ -13,6 +18,16 @@ app_unavailable() {
     printf '%s\n' "Warning: $1; the app is left as-is and may be behind the CLI."
     [ -z "$app_stage" ] || rm -rf "$app_stage" || :
     app_stage=
+}
+# An upgrade has already committed the CLI, so a failed app refresh is its own
+# resumable step, not a host failure. A direct install still refuses.
+app_failure() {
+    if "$upgrade"; then
+        # stdout, so the successful host report carries the warning.
+        printf '%s\n' "Warning: $1; the CLI is installed. Rerun \`provenant upgrade\` to resume the app refresh."
+        exit 0
+    fi
+    die 4 "$1"
 }
 app_version() {
     /usr/bin/plutil -extract CFBundleShortVersionString raw -o - "$1/Contents/Info.plist" 2>/dev/null || printf 'unknown'
@@ -270,6 +285,7 @@ if [ -n "$source_dir" ]; then
     fi
     (
         cd "$workspace"
+        step 'source build'
         CARGO_TARGET_DIR=$scratch/target
         CARGO_BUILD_BUILD_DIR=$scratch/target
         RUSTC_WRAPPER=.cargo/rustc-wrapper.sh
@@ -314,6 +330,7 @@ else
     base=https://github.com/mblauberg/provenant/releases
     if [ -n "$tag" ]; then base=$base/download/$tag; else base=$base/latest/download; fi
     archive=provenant-$target.tar.gz
+    step 'release download'
     dl_release_artefact "$archive" "$scratch/package.tar.gz" package
     dl_release_artefact "$archive.sha256" "$scratch/checksum" checksum
     expected=$(awk 'NR == 1 {print $1}' "$scratch/checksum")
@@ -324,6 +341,7 @@ else
     [ "$actual" = "$expected" ] || die 4 'Release checksum mismatch'
     if [ "$target" = aarch64-apple-darwin ]; then
         stage_app() {
+            step 'app download'
             apps_archive=provenant-apps-aarch64-apple-darwin.tar.gz
             apps_status=$(curl -LsS --proto '=https' --tlsv1.2 -w '%{http_code}' "$base/$apps_archive" -o "$scratch/$apps_archive" </dev/null) || {
                 app_unavailable 'Cannot download bundled app archive'; return 0; }
@@ -356,7 +374,6 @@ else
             cp -R "$scratch/apps/$app" "$app_stage/$app" || {
                 app_unavailable 'Cannot stage the app'; app_stage=; return 0; }
         }
-        stage_app
     fi
     mkdir "$release"
     tar -xzpf "$scratch/package.tar.gz" -C "$release" </dev/null || die 4 'Cannot unpack release'
@@ -365,6 +382,7 @@ fi
 
 if "$upgrade"; then
     # The staged binary previews every target and checks the release first.
+    step 'CLI preflight'
     if "$release/bin/provenant" --state-dir "$state" install --source "$release" --upgrade-preflight </dev/null; then
         :
     else
@@ -465,54 +483,65 @@ if "$guided"; then
     esac
 fi
 # This script owns the app swap and its report line, so the inner install skips its own.
+step 'CLI install'
 PROVENANT_INSTALLER_OWNS_APP=true "$release/bin/provenant" "$@" </dev/null
 instructions_committed=true
+# Refresh the app only after the CLI is committed. It is its own step: on an
+# upgrade a failure warns and the next run resumes it instead of failing the host.
+step 'app refresh'
+if [ "${target:-}" = aarch64-apple-darwin ]; then
+    stage_app
+fi
 if [ -n "$app_stage" ]; then
     agent="$HOME/Library/LaunchAgents/dev.provenant.quota-menubar.plist"
     service="gui/$(id -u)/dev.provenant.quota-menubar"
-    # Keep the new signed executable outside both paths for swap and rollback.
-    swap_helper=$scratch/swap-path
-    cp -p "$app_stage/$app/Contents/MacOS/provenant-console" "$swap_helper" || die 4 'Could not prepare atomic app swap helper'
+    step 'app quiesce'
     if [ -f "$agent" ]; then
         app_agent_stopped=true
         launchctl bootout "$service" </dev/null >/dev/null 2>&1 || :
     fi
+    step 'app swap'
+    # Keep the new signed executable outside both paths for swap and rollback.
+    swap_helper=$scratch/swap-path
+    cp -p "$app_stage/$app/Contents/MacOS/provenant-console" "$swap_helper" || app_failure 'Could not prepare atomic app swap helper'
     if [ -e "$apps_dir/$app" ]; then
         old_app_inode=$(ls -di "$apps_dir/$app")
         old_app_inode=${old_app_inode%% *}
         app_backup=$app_stage/$app
         if ! "$swap_helper" --swap-path "$app_backup" "$apps_dir/$app"; then
-            die 4 'Could not atomically swap the Provenant app'
+            app_failure 'Could not atomically swap the Provenant app'
         fi
     elif ! mv "$app_stage/$app" "$apps_dir/$app"; then
-        die 4 'Could not install the refreshed Provenant app'
+        app_failure 'Could not install the refreshed Provenant app'
     fi
+    step 'app agent restart'
     if [ -f "$agent" ]; then
         # Migrate the agent in place: its executable becomes the nested menu helper app (#2473, #2469).
-        cp -p "$agent" "$app_stage/agent.plist.tmp" || die 4 'Could not back up the Provenant menu bar LaunchAgent'
-        mv "$app_stage/agent.plist.tmp" "$app_stage/agent.plist" || die 4 'Could not publish the Provenant menu bar LaunchAgent backup'
+        cp -p "$agent" "$app_stage/agent.plist.tmp" || app_failure 'Could not back up the Provenant menu bar LaunchAgent'
+        mv "$app_stage/agent.plist.tmp" "$app_stage/agent.plist" || app_failure 'Could not publish the Provenant menu bar LaunchAgent backup'
         agent_backup=$app_stage/agent.plist
         helper_path="$apps_dir/$app/$helper_executable"
-        agent_temp=$(mktemp "${agent}.update.XXXXXX") || die 4 'Could not prepare the menu bar LaunchAgent update'
-        cp -p "$agent" "$agent_temp" || die 4 'Could not prepare the menu bar LaunchAgent update'
-        plutil -replace ProgramArguments -array "$agent_temp" || die 4 'Could not reset the Provenant menu bar LaunchAgent arguments'
-        plutil -insert ProgramArguments.0 -string "$helper_path" "$agent_temp" || die 4 'Could not update the Provenant menu bar LaunchAgent'
-        [ "$(plutil -extract ProgramArguments.0 raw -o - "$agent_temp")" = "$helper_path" ] || die 4 'Could not verify the Provenant menu bar LaunchAgent'
+        agent_temp=$(mktemp "${agent}.update.XXXXXX") || app_failure 'Could not prepare the menu bar LaunchAgent update'
+        cp -p "$agent" "$agent_temp" || app_failure 'Could not prepare the menu bar LaunchAgent update'
+        plutil -replace ProgramArguments -array "$agent_temp" || app_failure 'Could not reset the Provenant menu bar LaunchAgent arguments'
+        plutil -insert ProgramArguments.0 -string "$helper_path" "$agent_temp" || app_failure 'Could not update the Provenant menu bar LaunchAgent'
+        [ "$(plutil -extract ProgramArguments.0 raw -o - "$agent_temp")" = "$helper_path" ] || app_failure 'Could not verify the Provenant menu bar LaunchAgent'
         if plutil -extract ProgramArguments.1 raw -o - "$agent_temp" >/dev/null 2>&1; then
-            die 4 'Could not verify the Provenant menu bar LaunchAgent arguments'
+            app_failure 'Could not verify the Provenant menu bar LaunchAgent arguments'
         fi
-        mv -f "$agent_temp" "$agent" || die 4 'Could not publish the menu bar LaunchAgent'
+        mv -f "$agent_temp" "$agent" || app_failure 'Could not publish the menu bar LaunchAgent'
         agent_temp=
-        [ -x "$helper_path" ] || die 4 'The installed Provenant app has no menu bar helper'
+        [ -x "$helper_path" ] || app_failure 'The installed Provenant app has no menu bar helper'
         attempts=0
         until launchctl bootstrap "gui/$(id -u)" "$agent" </dev/null; do
             attempts=$((attempts + 1))
-            [ "$attempts" -lt 5 ] || die 4 'Could not restart the Provenant menu bar app'
+            [ "$attempts" -lt 5 ] || app_failure 'Could not restart the Provenant menu bar app'
             sleep 0.3
         done
-        launchctl kickstart -k "$service" </dev/null || die 4 'Could not restart the Provenant menu bar app'
-        launchctl print "$service" </dev/null >/dev/null || die 4 'Could not verify the Provenant menu bar app'
+        launchctl kickstart -k "$service" </dev/null || app_failure 'Could not restart the Provenant menu bar app'
+        launchctl print "$service" </dev/null >/dev/null || app_failure 'Could not verify the Provenant menu bar app'
     fi
+    step 'app cleanup'
     # The new app and migrated agent are now committed; cleanup must not roll them back.
     app_upgrade_committed=true
     clean_menu_login_item

@@ -1340,13 +1340,18 @@ fn peer_agent_removal_accepts_canonical_home_and_refuses_other_paths()
     dead_code,
     reason = "the custom worktree driver omits libtest functions"
 )]
-fn fixture_upgrade_host(host: &str, success: bool, output: &str) -> super::HostUpgrade {
-    super::HostUpgrade {
+fn fixture_upgrade_host(
+    host: &str,
+    success: bool,
+    output: &str,
+) -> super::upgrade_host::HostUpgrade {
+    super::upgrade_host::HostUpgrade {
         host: host.into(),
         success,
         pending: false,
         output: output.into(),
-        phase: super::HostPhase::Upgrade,
+        phase: super::upgrade_host::HostPhase::Upgrade,
+        timed_out: false,
         app: None,
     }
 }
@@ -1355,13 +1360,14 @@ fn fixture_upgrade_host(host: &str, success: bool, output: &str) -> super::HostU
     dead_code,
     reason = "the custom worktree driver omits libtest functions"
 )]
-fn fixture_smoke_host(success: bool, output: &str) -> super::HostUpgrade {
-    super::HostUpgrade {
+fn fixture_smoke_host(success: bool, output: &str) -> super::upgrade_host::HostUpgrade {
+    super::upgrade_host::HostUpgrade {
         host: "smoke".into(),
         success,
         pending: false,
         output: output.into(),
-        phase: super::HostPhase::Verify,
+        phase: super::upgrade_host::HostPhase::Verify,
+        timed_out: false,
         app: None,
     }
 }
@@ -1386,7 +1392,7 @@ fn envelope(
 
 #[test]
 fn remote_upgrade_script_resumes_and_retries_before_verifying() {
-    let script = super::remote_upgrade_script("v2.9.4");
+    let script = super::upgrade::remote_upgrade_script("v2.9.4");
     assert!(script.starts_with("release_tag='v2.9.4'\n"), "{script}");
     assert!(script.contains("#!/bin/sh\n"), "{script}");
 
@@ -1430,6 +1436,103 @@ fn remote_upgrade_script_resumes_and_retries_before_verifying() {
 }
 
 #[test]
+fn latest_release_tag_is_read_from_the_redirect_url() {
+    assert_eq!(
+        super::upgrade::release_tag_from_latest_url(
+            "https://github.com/mblauberg/provenant/releases/tag/v2.15.2"
+        ),
+        Some("v2.15.2".into())
+    );
+    assert_eq!(
+        super::upgrade::release_tag_from_latest_url(
+            "https://github.com/mblauberg/provenant/releases/tag/v2.15.2/"
+        ),
+        Some("v2.15.2".into())
+    );
+    assert_eq!(
+        super::upgrade::release_tag_from_latest_url(
+            "https://github.com/mblauberg/provenant/releases"
+        ),
+        None
+    );
+    assert_eq!(
+        super::upgrade::release_tag_from_latest_url(
+            "https://github.com/mblauberg/provenant/releases/tag/not a tag"
+        ),
+        None
+    );
+}
+
+#[test]
+fn release_api_rate_limit_names_the_reset_and_other_refusals_stay_specific() {
+    let limited = super::upgrade::parse_release_api_reply(
+        403,
+        "x-ratelimit-remaining: 0\nx-ratelimit-reset: 1765612800\n",
+        r#"{"message":"API rate limit exceeded"}"#,
+    )
+    .unwrap_err();
+    assert!(limited.contains("rate limit exceeded"), "{limited}");
+    assert!(limited.contains("HTTP 403"), "{limited}");
+    assert!(limited.contains("1765612800"), "{limited}");
+
+    let forbidden =
+        super::upgrade::parse_release_api_reply(403, "", r#"{"message":"Forbidden"}"#).unwrap_err();
+    assert!(forbidden.contains("HTTP 403: Forbidden"), "{forbidden}");
+    assert!(!forbidden.contains("rate limit"), "{forbidden}");
+
+    assert_eq!(
+        super::upgrade::parse_release_api_reply(200, "", r#"{"tag_name":"v9.8.7"}"#).unwrap(),
+        "v9.8.7"
+    );
+}
+
+#[test]
+fn timed_out_upgrade_names_the_last_step_and_elapsed_seconds() {
+    use provenant_os::exec::{CapturedStream, ExecOutcome, Termination};
+
+    let outcome = ExecOutcome {
+        termination: Termination::Signal(9),
+        stdout: CapturedStream {
+            bytes: b"provenant 2.15.2\n".to_vec(),
+            ..CapturedStream::default()
+        },
+        stderr: CapturedStream {
+            bytes: b"step: CLI install\nstep: app swap\n".to_vec(),
+            ..CapturedStream::default()
+        },
+        timed_out: true,
+        drain_truncated: false,
+        overflow_stopped: false,
+        cancelled: false,
+        elapsed_micros: 901_000_000,
+    };
+    let message = super::command_failure(&outcome);
+    assert!(
+        message.starts_with("Timed out after 901s during app swap."),
+        "{message}"
+    );
+}
+
+#[test]
+fn a_timeout_after_the_cli_cutover_is_an_app_step_not_a_host_failure() {
+    let mut host = fixture_upgrade_host(
+        "local",
+        false,
+        "Timed out after 900s during app swap.\nstep: CLI install\nstep: app swap\n",
+    );
+    host.timed_out = true;
+    assert!(super::upgrade::timed_out_after_cli_install(&host, false));
+
+    host.output = "Timed out after 900s during CLI install.\nstep: CLI install\n".into();
+    assert!(!super::upgrade::timed_out_after_cli_install(&host, false));
+    // The receipt changed, which proves the CLI cut-over committed.
+    assert!(super::upgrade::timed_out_after_cli_install(&host, true));
+
+    host.host = "worker".into();
+    assert!(!super::upgrade::timed_out_after_cli_install(&host, true));
+}
+
+#[test]
 fn upgrade_refusal_names_each_failing_host_and_first_error_line() {
     let hosts = vec![
         fixture_upgrade_host("local", true, "install created 3 changes\n"),
@@ -1439,7 +1542,7 @@ fn upgrade_refusal_names_each_failing_host_and_first_error_line() {
             "Command failed (Exit(17)): ssh: connection refused\nmore detail\n",
         ),
     ];
-    let message = super::failed_hosts_message(&hosts);
+    let message = super::upgrade::failed_hosts_message(&hosts);
     assert!(message.contains("1 host(s) failed:\n"), "{message}");
     assert!(
         message.contains("worker: ssh: connection refused\n"),
@@ -1492,7 +1595,7 @@ fn unreachable_peer_is_pending_but_remote_preflight_refusals_still_fail() {
         )
     ));
 
-    let warning = super::UpgradeSelection::Source(Path::new("/tmp/source checkout"))
+    let warning = super::upgrade_host::UpgradeSelection::Source(Path::new("/tmp/source checkout"))
         .unreachable_peer_warning("workshop", true);
     assert_eq!(warning.code.as_ref(), "PEER_UNREACHABLE");
     assert_eq!(warning.subject.as_deref(), Some("workshop"));
@@ -1509,12 +1612,13 @@ fn unreachable_peer_is_pending_but_remote_preflight_refusals_still_fail() {
         ]
     );
 
-    let pending = super::HostUpgrade {
+    let pending = super::upgrade_host::HostUpgrade {
         host: "workshop".into(),
         success: false,
         pending: true,
         output: "ssh: Connection timed out\n".into(),
-        phase: super::HostPhase::Upgrade,
+        phase: super::upgrade_host::HostPhase::Upgrade,
+        timed_out: false,
         app: None,
     };
     let result = super::CommandResult::new(
@@ -1525,7 +1629,7 @@ fn unreachable_peer_is_pending_but_remote_preflight_refusals_still_fail() {
     assert_eq!(result.status, provenant_records::Outcome::Ok);
     assert_eq!(result.data["hosts"][0]["pending"], serde_json::json!(true));
     assert_eq!(result.data["hosts"][0]["success"], serde_json::json!(false));
-    let rendered = super::render_upgrade_hosts(&[pending], false);
+    let rendered = super::upgrade::render_upgrade_hosts(&[pending], false);
     assert!(
         rendered.contains("workshop: pending - ssh: Connection timed out"),
         "{rendered}"
@@ -1567,8 +1671,8 @@ fn refusal_reports_the_innermost_error_from_a_verify_envelope() {
     let report = format!("Command failed (Exit(1)): {outer}\n");
     let hosts = vec![fixture_smoke_host(false, &report)];
 
-    let view = super::render_upgrade_hosts(&hosts, false);
-    let message = super::failed_hosts_message(&hosts);
+    let view = super::upgrade::render_upgrade_hosts(&hosts, false);
+    let message = super::upgrade::failed_hosts_message(&hosts);
     for rendered in [&view, &message] {
         assert!(
             rendered.contains("SMOKE_FAILED: review gate returned VERDICT: FAIL"),
@@ -1636,7 +1740,7 @@ fn verify_failure_names_the_smoke_graph_root_cause_and_next_command() {
     assert!(!summary.contains("upstream_blocked"), "{summary}");
 
     let hosts = vec![fixture_smoke_host(false, &report)];
-    let message = super::failed_hosts_message(&hosts);
+    let message = super::upgrade::failed_hosts_message(&hosts);
     for expected in [
         graph,
         "task--read",
@@ -1667,7 +1771,7 @@ fn verify_failure_names_the_smoke_graph_root_cause_and_next_command() {
         )),
     );
     let parent = vec![fixture_smoke_host(false, &child_refusal)];
-    let parent_message = super::failed_hosts_message(&parent);
+    let parent_message = super::upgrade::failed_hosts_message(&parent);
     for expected in [graph, "task--read", "provenant status smoke-verify-4102-1"] {
         assert!(
             parent_message.contains(expected),
@@ -1681,7 +1785,7 @@ fn upgrade_failure_repair_points_at_json_per_host_detail() {
     // A failed envelope drops the human view, so the repair must send the
     // operator to the typed per-host detail, not to `--full`.
     let hosts = vec![fixture_smoke_host(false, "graph child failed\n")];
-    let error = super::failed_upgrade_result(hosts).error.unwrap();
+    let error = super::upgrade::failed_upgrade_result(hosts).error.unwrap();
     assert_eq!(error.code, "UPGRADE_FAILED");
     let next = error.next.first().unwrap().display_text();
     assert!(next.contains("provenant upgrade --verify --json"), "{next}");
@@ -1708,7 +1812,7 @@ fn refusal_bounds_each_reason_and_omits_success_detail() {
         fixture_upgrade_host("local", true, "install created 3 changes\n"),
         fixture_smoke_host(false, &report),
     ];
-    let message = super::failed_hosts_message(&hosts);
+    let message = super::upgrade::failed_hosts_message(&hosts);
     let lines: Vec<_> = message.lines().collect();
     assert_eq!(lines.len(), 2, "{message}");
     assert_eq!(lines[0], "1 host(s) failed:", "{message}");
@@ -1751,7 +1855,7 @@ fn upgrade_compact_human_leads_with_one_line_per_host_and_no_raw_json() {
         ),
         fixture_smoke_host(true, &smoke),
     ];
-    let text = super::render_upgrade_hosts(&hosts, false);
+    let text = super::upgrade::render_upgrade_hosts(&hosts, false);
     assert!(text.contains("local: upgraded\n"), "{text}");
     assert!(
         text.contains("worker: failed - ssh: connection refused\n"),
@@ -1783,7 +1887,7 @@ fn upgrade_full_human_keeps_capability_notices_and_smoke_envelopes() {
         fixture_upgrade_host("local", true, local),
         fixture_smoke_host(true, &smoke),
     ];
-    let text = super::render_upgrade_hosts(&hosts, true);
+    let text = super::upgrade::render_upgrade_hosts(&hosts, true);
     assert_eq!(
         text.matches("native_capability_unavailable:").count(),
         2,
@@ -1898,7 +2002,7 @@ fn upgrade_host_selection_keeps_all_or_only_named_peers() {
         route: None,
         set: Vec::new(),
     };
-    assert_eq!(super::selected_upgrade_hosts(&args), None);
+    assert_eq!(super::upgrade::selected_upgrade_hosts(&args), None);
     let all = cli::Upgrade {
         common: cli::CommonArgs {
             host: vec![cli::HostArg::All],
@@ -1906,7 +2010,7 @@ fn upgrade_host_selection_keeps_all_or_only_named_peers() {
         },
         ..args.clone()
     };
-    assert_eq!(super::selected_upgrade_hosts(&all), None);
+    assert_eq!(super::upgrade::selected_upgrade_hosts(&all), None);
     let named = cli::Upgrade {
         common: cli::CommonArgs {
             host: vec![
@@ -1918,7 +2022,7 @@ fn upgrade_host_selection_keeps_all_or_only_named_peers() {
         ..args
     };
     assert_eq!(
-        super::selected_upgrade_hosts(&named),
+        super::upgrade::selected_upgrade_hosts(&named),
         Some(std::collections::BTreeSet::from([
             "peer-a".to_owned(),
             "worker".to_owned(),
