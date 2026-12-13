@@ -2230,6 +2230,8 @@ fn the_config_resolver_is_the_only_production_config_reader() {
         "src/build_cmd.rs",
         "src/tracker.rs",
         "src/install/migrations.rs",
+        // Reads a source checkout's Cargo.toml version, not runtime config.
+        "src/install/upgrade.rs",
     ]
     .into_iter()
     .collect();
