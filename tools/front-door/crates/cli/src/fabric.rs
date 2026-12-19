@@ -150,7 +150,7 @@ pub enum Claim {
         #[command(flatten)]
         operation: Operation,
     },
-    /// Inspect custody
+    /// Inspect custody, with the state of the attempt that holds it
     Verify { subject: Subject },
     /// Release custody
     Release {
@@ -230,6 +230,43 @@ pub fn edge_diagnostic(error: &EdgeError) -> Option<provenant_records::diagnosti
     }
 }
 
+/// What the attempt a claim names is doing. The ledger keeps a settled attempt
+/// as holder until another takes over, so the name alone does not say that it
+/// still runs. A running attempt reports its observed process presence, because
+/// its recorded state outlives a crash; any other reports its recorded state.
+/// `unknown` is an attempt this host and project cannot read or observe; a
+/// chair-held subject has no attempt and no state.
+fn holder_state(
+    ctx: &Context,
+    holder: &Value,
+    clock: &dyn Clock,
+    cancel: &CancelToken,
+) -> Option<Value> {
+    use provenant_run::AttemptPresence;
+    let attempt = holder["attempt"].as_str()?;
+    let read = || {
+        let id = provenant_core::AttemptId::parse(attempt).ok()?;
+        let call = provenant_run::Request { clock, cancel };
+        let context = provenant_run::ExecutionContext {
+            state_root: ctx.roots.state.clone(),
+            project_id: ctx.identity.project,
+            actor_id: ActorId::from_bytes([0; 16]),
+            read_prompts: false,
+        };
+        let busy = std::time::Duration::from_secs(2);
+        let store =
+            provenant_run::RunStore::open_read_only_within(&context, &call, busy).ok()??;
+        let record = store.record(id, &call).ok()?;
+        match provenant_run::attempt_presence(ctx.roots.state.as_path(), &record) {
+            Some(AttemptPresence::Live) => Some("live".into()),
+            Some(AttemptPresence::Unattended) => Some("unattended".into()),
+            Some(AttemptPresence::Settling) => Some("settling".into()),
+            Some(AttemptPresence::Unknown) => None,
+            None => Some(serde_json::to_value(record.state).ok()?["state"].clone()),
+        }
+    };
+    Some(read().unwrap_or_else(|| "unknown".into()))
+}
 fn json(value: impl Serialize) -> Result<Value, EdgeError> {
     Ok(serde_json::to_value(value)?)
 }
@@ -519,10 +556,16 @@ fn execute(
             }),
             operation,
         )?,
-        Fabric::Claim(Claim::Verify { subject }) => observe(Mutation::Claim(ClaimInput::Verify {
-            extra: Default::default(),
-            subject,
-        }))?,
+        Fabric::Claim(Claim::Verify { subject }) => {
+            let mut value = observe(Mutation::Claim(ClaimInput::Verify {
+                extra: Default::default(),
+                subject,
+            }))?;
+            if let Some(state) = holder_state(&ctx, &value["record"]["holder"], &clock, &cancel) {
+                value["holder_state"] = state;
+            }
+            value
+        }
         Fabric::Claim(Claim::Release { subject, operation }) => mutate(
             Mutation::Claim(ClaimInput::Release {
                 extra: Default::default(),

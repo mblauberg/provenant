@@ -81,6 +81,13 @@ Claims never expire, lock or refuse overlapping advisory ownership: acquiring
 another holder's item warns, records the previous holder in the same transaction
 and proceeds. Gone holders leave unattended items for adoption, unknown native
 presence stays unknown, and run writer leases still own worktree custody.
+`fabric claim verify SUBJECT` adds `holder_state` for the attempt the claim names, read on this host,
+because a settled attempt stays the recorded holder until another takes over. A running attempt
+reports its [observed presence](supervisor.md): `live`, `settling` or `unattended`. Any other attempt
+reports its recorded state, and one that cannot be read or observed is `unknown`. On `branch:NAME`
+only `live` shows a writer at work, whichever session launched it. No value shows that a branch is
+free: a claim names only its latest holder, a writer on a detached head or one that changed branch has no claim there, and run writer leases alone
+own worktree custody.
 Cursors advance monotonically; an unreachable peer is Unknown.
 - Why: unattended work must stay discoverable without making advisory custody
   another admission boundary.
