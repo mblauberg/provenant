@@ -2416,7 +2416,9 @@ fn account_priority(
         .quota
         .iter()
         .filter(|q| {
-            q.snapshot.account.adapter == availability.adapter
+            q.snapshot.schema_version == 1
+                && q.snapshot.observed_unix_seconds <= context.now_seconds()
+                && q.snapshot.account.adapter == availability.adapter
                 && Some(q.snapshot.account.account_key.as_str())
                     == availability.account_key.as_deref()
         })

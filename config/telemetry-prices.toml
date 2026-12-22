@@ -190,7 +190,7 @@ model = "claude/claude-opus-5-6"
 billing = "subscription"
 openrouter_id = "anthropic/claude-opus-5.6"
 litellm_id = "claude-opus-5-6"
-sources = ["Claude Code CLI live probe, user observed 2026-12-22"]
+sources = ["https://platform.claude.com/docs/en/about-claude/models/overview", "https://platform.claude.com/docs/en/build-with-claude/prompt-caching"]
 [models.rates]
 uncached_input = 4000000
 cache_read = 200000
@@ -229,7 +229,7 @@ model = "claude/claude-sonnet-5-6"
 billing = "subscription"
 openrouter_id = "anthropic/claude-sonnet-5.6"
 litellm_id = "claude-sonnet-5-6"
-sources = ["Claude Code CLI live probe, user observed 2026-12-22"]
+sources = ["https://platform.claude.com/docs/en/about-claude/models/overview", "https://platform.claude.com/docs/en/build-with-claude/prompt-caching"]
 [models.rates]
 uncached_input = 2000000
 cache_read = 100000

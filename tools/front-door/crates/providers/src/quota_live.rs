@@ -981,6 +981,33 @@ mod tests {
             Err(ProbeFailure::Auth)
         );
         assert_eq!(live.signed_in(), Some(false));
+
+        // SUCCESS without an identity log must leave signed_in None, not Some(false).
+        struct MissingLogAgy;
+        impl Executor for MissingLogAgy {
+            fn execute(&self, _options: ExecOptions<'_>) -> Result<ExecOutcome, ExecError> {
+                Ok(ExecOutcome {
+                    termination: Termination::Exit(0),
+                    stdout: provenant_os::exec::CapturedStream {
+                        bytes: br#"{"status":"SUCCESS"}"#.to_vec(),
+                        ..Default::default()
+                    },
+                    stderr: Default::default(),
+                    timed_out: false,
+                    drain_truncated: false,
+                    overflow_stopped: false,
+                    cancelled: false,
+                    elapsed_micros: 0,
+                })
+            }
+        }
+        *live.signed_in.borrow_mut() = None;
+        live.executor = Some(Box::new(MissingLogAgy));
+        assert_eq!(
+            live.agy(&account, live.now() + 60, &mut QuotaDetails::default()),
+            Err(ProbeFailure::Auth)
+        );
+        assert_eq!(live.signed_in(), None);
     }
 
     #[test]

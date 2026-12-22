@@ -1,23 +1,2 @@
 # Add entries only for tests with an open issue and remove them in the fixing PR.
 # Expiry is limited to 30 days from the day the CI check runs.
-
-[[test]]
-package = "provenant"
-name = "scheduled_gc_runs_outside_a_checkout_and_obeys_disable_and_writer_locks"
-issue = "#3295"
-owner = "chair"
-expires = 2026-12-14
-
-[[test]]
-package = "provenant"
-name = "gc_fetches_default_and_removes_only_clean_merged_worktrees"
-issue = "#3295"
-owner = "chair"
-expires = 2026-12-14
-
-[[test]]
-package = "provenant"
-name = "gc_pressure_collects_only_the_selected_primary_project"
-issue = "#3295"
-owner = "chair"
-expires = 2026-12-14
