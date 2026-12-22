@@ -2402,6 +2402,28 @@ fn cooling(model: &ModelId, account: Option<&str>, context: &ValidatedContext<'_
     })
 }
 
+fn account_priority(
+    model: &ModelId,
+    availability: &AvailabilityRecord,
+    context: &RoutingContext<'_>,
+) -> Option<u64> {
+    if let Some(priority) = latest_reading(model, availability, context, false)
+        .and_then(|q| q.snapshot.details.as_ref()?.priority)
+    {
+        return Some(priority);
+    }
+    context
+        .quota
+        .iter()
+        .filter(|q| {
+            q.snapshot.account.adapter == availability.adapter
+                && Some(q.snapshot.account.account_key.as_str())
+                    == availability.account_key.as_deref()
+        })
+        .max_by_key(|q| (q.snapshot.observed_unix_seconds, q.snapshot.revision))
+        .and_then(|q| q.snapshot.details.as_ref()?.priority)
+}
+
 fn account_load(
     model: &ModelId,
     availability: &AvailabilityRecord,
@@ -2760,6 +2782,7 @@ fn candidate(
             let (_, _, standby) =
                 pacing_factor_basis_points(policy, model, a.account_key.as_deref(), context);
             let load = account_load(model, a, context);
+            let priority = account_priority(model, a, context);
             let spent = latest_reading(model, a, context, false)
                 .is_some_and(|q| reading_exhausted(&q.snapshot, model, context));
             let failed_probe = account_failed_probe(model, a, context);
@@ -2773,6 +2796,8 @@ fn candidate(
                     latest_reading(model, a, context, true).is_some(),
                     !avoid_cooling || !cooling(model, a.account_key.as_deref(), context),
                     !standby,
+                    priority.is_some(),
+                    std::cmp::Reverse(priority.unwrap_or(u64::MAX)),
                     load.score(),
                     std::cmp::Reverse(a.account_key.as_deref()),
                 ),

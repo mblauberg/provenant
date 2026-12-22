@@ -980,3 +980,156 @@ fn go_missing_cycle_uses_ledger_and_warns_without_holding() -> Result<(), Box<dy
         && w.contains("source=")));
     Ok(())
 }
+
+fn priority_observation(
+    model: &str,
+    account: &str,
+    status: provenant_quota::QuotaStatus,
+    used_basis_points: u64,
+    priority: Option<u64>,
+) -> Result<QuotaObservation, Box<dyn std::error::Error>> {
+    let mut obs = quota(model, account, status, 1, 80, 120)?;
+    obs.snapshot.windows = vec![provenant_quota::QuotaWindow {
+        extra: Default::default(),
+        pool: "seven_day".into(),
+        window_seconds: Some(604_800),
+        used_basis_points,
+        resets_unix_seconds: Some(604_900),
+    }];
+    obs.snapshot.details = Some(provenant_quota::QuotaDetails {
+        priority,
+        ..Default::default()
+    });
+    Ok(obs)
+}
+
+fn claude_availability(account: &str) -> AvailabilityRecord {
+    let mut record = availability();
+    record.adapter = "claude".into();
+    record.executable = "/fixture/claude".into();
+    record.account_key = Some(account.into());
+    record.observed_models = Vec::new();
+    record
+}
+
+fn claude_access() -> [AccessContext<'static>; 1] {
+    [AccessContext {
+        adapter: "claude",
+        disclosure_ref: "fixture",
+        confinement_ref: "fixture",
+    }]
+}
+
+#[test]
+fn account_priority_prefers_lower_number_over_higher_headroom()
+-> Result<(), Box<dyn std::error::Error>> {
+    use provenant_quota::QuotaStatus;
+    let model = "claude/claude-sonnet-5-6";
+    let catalogue = Catalogue::bundled()?;
+    let config = RoutingConfig::default();
+    let records = [
+        claude_availability("primary"),
+        claude_availability("secondary"),
+    ];
+    let access = claude_access();
+    let observations = [
+        priority_observation(model, "primary", QuotaStatus::Available, 8_000, Some(1))?,
+        priority_observation(model, "secondary", QuotaStatus::Available, 1_000, Some(2))?,
+    ];
+    let mut ctx = context(&catalogue, &config, now()?);
+    ctx.availability = &records;
+    ctx.access = &access;
+    ctx.quota = &observations;
+    let route = resolve(&request(model)?, &ctx)?;
+    assert_eq!(route.account_key.as_deref(), Some("primary"));
+    Ok(())
+}
+
+#[test]
+fn exhausted_or_cooling_priority_one_falls_back_to_priority_two()
+-> Result<(), Box<dyn std::error::Error>> {
+    use provenant_quota::QuotaStatus;
+    let model = "claude/claude-sonnet-5-6";
+    let catalogue = Catalogue::bundled()?;
+    let config = RoutingConfig::default();
+    let records = [
+        claude_availability("primary"),
+        claude_availability("secondary"),
+    ];
+    let access = claude_access();
+
+    let exhausted = [
+        priority_observation(model, "primary", QuotaStatus::Exhausted, 10_000, Some(1))?,
+        priority_observation(model, "secondary", QuotaStatus::Available, 2_000, Some(2))?,
+    ];
+    let mut ctx = context(&catalogue, &config, now()?);
+    ctx.availability = &records;
+    ctx.access = &access;
+    ctx.quota = &exhausted;
+    let route = resolve(&request(model)?, &ctx)?;
+    assert_eq!(route.account_key.as_deref(), Some("secondary"));
+
+    let available = [
+        priority_observation(model, "primary", QuotaStatus::Available, 5_000, Some(1))?,
+        priority_observation(model, "secondary", QuotaStatus::Available, 5_000, Some(2))?,
+    ];
+    let cooldowns = [provenant_quota::CapacityCooldown {
+        extra: Default::default(),
+        account: provenant_quota::AccountScope {
+            extra: Default::default(),
+            adapter: "claude".into(),
+            account_key: "primary".into(),
+            label: "primary".into(),
+        },
+        model: "claude-sonnet-5-6".into(),
+        observed_unix_seconds: 90,
+        expires_unix_seconds: 150,
+    }];
+    let pool_config: RoutingConfig = serde_json::from_value(serde_json::json!({
+        "pools": {"priority-test": [{"model": model, "weight": 1}]}
+    }))?;
+    let mut ctx = context(&catalogue, &pool_config, now()?);
+    ctx.availability = &records;
+    ctx.access = &access;
+    ctx.quota = &available;
+    ctx.capacity_cooldowns = &cooldowns;
+    let mut query = request(model)?;
+    query.choice = RouteChoice::NamedRoute(RouteName::parse("priority-test")?);
+    let route = resolve(&query, &ctx)?;
+    assert_eq!(route.account_key.as_deref(), Some("secondary"));
+    Ok(())
+}
+
+#[test]
+fn explicit_priority_beats_unset_and_equal_priorities_tie_break_by_score()
+-> Result<(), Box<dyn std::error::Error>> {
+    use provenant_quota::QuotaStatus;
+    let model = "claude/claude-sonnet-5-6";
+    let catalogue = Catalogue::bundled()?;
+    let config = RoutingConfig::default();
+    let records = [claude_availability("alpha"), claude_availability("beta")];
+    let access = claude_access();
+
+    let explicit_vs_unset = [
+        priority_observation(model, "alpha", QuotaStatus::Available, 1_000, None)?,
+        priority_observation(model, "beta", QuotaStatus::Available, 8_000, Some(2))?,
+    ];
+    let mut ctx = context(&catalogue, &config, now()?);
+    ctx.availability = &records;
+    ctx.access = &access;
+    ctx.quota = &explicit_vs_unset;
+    let route = resolve(&request(model)?, &ctx)?;
+    assert_eq!(route.account_key.as_deref(), Some("beta"));
+
+    let equal_priority = [
+        priority_observation(model, "alpha", QuotaStatus::Available, 1_000, Some(1))?,
+        priority_observation(model, "beta", QuotaStatus::Available, 8_000, Some(1))?,
+    ];
+    let mut ctx = context(&catalogue, &config, now()?);
+    ctx.availability = &records;
+    ctx.access = &access;
+    ctx.quota = &equal_priority;
+    let route = resolve(&request(model)?, &ctx)?;
+    assert_eq!(route.account_key.as_deref(), Some("alpha"));
+    Ok(())
+}

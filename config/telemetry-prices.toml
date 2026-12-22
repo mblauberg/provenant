@@ -186,6 +186,19 @@ output_excluding_reasoning = 20000000
 
 [[models]]
 provider = "claude"
+model = "claude/claude-opus-5-6"
+billing = "subscription"
+openrouter_id = "anthropic/claude-opus-5.6"
+litellm_id = "claude-opus-5-6"
+sources = ["Claude Code CLI live probe, user observed 2026-12-22"]
+[models.rates]
+uncached_input = 4000000
+cache_read = 200000
+cache_write = 5000000
+output_excluding_reasoning = 20000000
+
+[[models]]
+provider = "claude"
 model = "claude/claude-sonnet-5"
 billing = "subscription"
 openrouter_id = "anthropic/claude-sonnet-5"
@@ -207,6 +220,19 @@ sources = ["claude-api skill reference, anthropic-agent-skills/document-skills/9
 [models.rates]
 uncached_input = 2000000
 cache_read = 200000
+cache_write = 2500000
+output_excluding_reasoning = 10000000
+
+[[models]]
+provider = "claude"
+model = "claude/claude-sonnet-5-6"
+billing = "subscription"
+openrouter_id = "anthropic/claude-sonnet-5.6"
+litellm_id = "claude-sonnet-5-6"
+sources = ["Claude Code CLI live probe, user observed 2026-12-22"]
+[models.rates]
+uncached_input = 2000000
+cache_read = 100000
 cache_write = 2500000
 output_excluding_reasoning = 10000000
 

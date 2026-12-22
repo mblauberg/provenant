@@ -27,8 +27,8 @@ fn family_aliases_resolve_to_the_latest_catalogued_model() -> Result<(), Box<dyn
 {
     let catalogue = Catalogue::bundled()?;
     for (alias, expected) in [
-        ("claude/sonnet", "claude/claude-sonnet-5-5"),
-        ("claude/opus", "claude/claude-opus-5-5"),
+        ("claude/sonnet", "claude/claude-sonnet-5-6"),
+        ("claude/opus", "claude/claude-opus-5-6"),
         ("claude/claude-sonnet-5", "claude/claude-sonnet-5"),
         ("agy/sonnet", "agy/claude-sonnet-5-5"),
         ("agy/opus", "agy/claude-opus-5-5"),

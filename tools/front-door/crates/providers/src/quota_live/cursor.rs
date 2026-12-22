@@ -48,13 +48,15 @@ impl LiveQuota {
         {
             return Err(ProbeFailure::Auth);
         }
-        self.http(
+        let response = self.http(
             "https://cursor.com/api/usage-summary",
             &[(
                 "Cookie",
                 format!("WorkosCursorSessionToken={user}%3A%3A{token}"),
             )],
             deadline,
-        )
+        )?;
+        *self.signed_in.borrow_mut() = Some(true);
+        Ok(response)
     }
 }

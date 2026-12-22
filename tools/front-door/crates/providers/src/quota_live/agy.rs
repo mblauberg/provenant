@@ -67,7 +67,11 @@ impl LiveQuota {
             crate::agy::REGISTRATION.quota.probe_seconds,
         )?;
         let signed_in = payload.get("status").and_then(Value::as_str) == Some("SUCCESS");
-        let actual = agy_signed_in_account(signed_in, read(&log).ok())?;
+        let actual = agy_signed_in_account(signed_in, read(&log).ok()).inspect_err(|error| {
+            if *error == ProbeFailure::Auth {
+                *self.signed_in.borrow_mut() = Some(false);
+            }
+        })?;
         let key = provenant_records::Harness::Agy.spec().account_key(&actual);
         // A safe atomic save is not a missing keychain. Its identity stamp is
         // uncertain for this observation, so retry briefly rather than applying
@@ -130,6 +134,7 @@ impl LiveQuota {
             }
             return Err(ProbeFailure::AccountMismatch);
         }
+        *self.signed_in.borrow_mut() = Some(true);
         details.fingerprint = Some(actual);
         Ok(payload)
     }
