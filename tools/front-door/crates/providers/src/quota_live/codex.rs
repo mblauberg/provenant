@@ -43,6 +43,7 @@ impl LiveQuota {
                 && v.get("id").and_then(Value::as_u64) == Some(2)
                 && let Some(result) = v.get("result").filter(|r| r.is_object())
             {
+                *self.signed_in.borrow_mut() = Some(true);
                 return Ok(result.clone());
             }
         }
@@ -57,10 +58,12 @@ impl LiveQuota {
         if let Some(id) = auth.pointer("/tokens/account_id").and_then(Value::as_str) {
             headers.push(("ChatGPT-Account-Id", id.to_owned()));
         }
-        self.http(
+        let response = self.http(
             "https://chatgpt.com/backend-api/wham/usage",
             &headers,
             deadline,
-        )
+        )?;
+        *self.signed_in.borrow_mut() = Some(true);
+        Ok(response)
     }
 }

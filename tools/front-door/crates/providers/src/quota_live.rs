@@ -412,7 +412,10 @@ impl LiveQuota {
             }
             Ok(())
         };
-        check_identity()?;
+        if let Err(error) = check_identity() {
+            *self.signed_in.borrow_mut() = None;
+            return Err(error);
+        }
         let mut details = QuotaDetails {
             plan: account
                 .options
@@ -433,7 +436,10 @@ impl LiveQuota {
             plan.input.deadline_unix_seconds,
             &mut details,
         )?;
-        check_identity()?;
+        if let Err(error) = check_identity() {
+            *self.signed_in.borrow_mut() = None;
+            return Err(error);
+        }
         Ok(ProbeCapture {
             stdout: serde_json::to_vec(&json!({"payload":payload,"details":details}))
                 .map_err(|_| ProbeFailure::Malformed)?,
@@ -801,6 +807,7 @@ mod tests {
         let account = live.accounts.borrow()[0].clone();
         live.agy(&account, live.now() + 60, &mut QuotaDetails::default())
             .unwrap();
+        assert_eq!(live.signed_in(), Some(true));
         live.executor = Some(fake("new@example.test"));
         let outcome = live
             .agy(&account, live.now() + 60, &mut QuotaDetails::default())
@@ -859,6 +866,148 @@ mod tests {
             Some(new)
         );
         assert_eq!(homes.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn agy_probe_reports_signed_in_state_and_recovers_mismatch_readiness() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        let state = root.path().join("state");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&state).unwrap();
+        let mut inputs = provenant_core::RootInputs::new(home.clone(), root.path().join("repo"));
+        inputs.state_dir = Some(state.clone());
+        let roots = inputs
+            .resolve(&provenant_os::fs::SystemPathResolver)
+            .unwrap();
+        let key = format!(
+            "agy-{}",
+            agy_fingerprint(b"OAuth: authenticated successfully as ok@example.test\n").unwrap()
+        );
+        let config = format!(
+            "schema_version=1\n[domains.accounts.entries.agy-work]\nadapter='agy'\nlabel='work'\nkey='{key}'\ndirectory='{}'\n",
+            home.display()
+        );
+        fs::write(state.join("config.toml"), &config).unwrap();
+        let settings: Settings = provenant_config::read_domain(&state, "accounts").unwrap();
+        let mut live = LiveQuota::new(&roots, &home, &settings).unwrap();
+        let homes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        live.executor = Some(Box::new(AgyUsage {
+            sign_ins: vec![(home.clone(), "ok@example.test")],
+            homes: homes.clone(),
+        }));
+        let account = live.accounts.borrow()[0].clone();
+        live.agy(&account, live.now() + 60, &mut QuotaDetails::default())
+            .unwrap();
+        assert_eq!(live.signed_in(), Some(true));
+
+        let now = live.now();
+        let mut readiness = provenant_quota::ReadinessFile::default();
+        let mismatched = AccountRecord::empty(account.scope.clone());
+        readiness
+            .sync_probe_result(
+                &mismatched,
+                provenant_quota::LOCAL_HOST,
+                now - 60,
+                300,
+                Some(provenant_quota::ReadinessReason::AccountMismatch),
+                &provenant_quota::DEFAULT_FRESHNESS,
+            )
+            .unwrap();
+        let mut recovered = AccountRecord::empty(account.scope.clone());
+        recovered.auth_state = Some(provenant_quota::AuthState {
+            extra: Default::default(),
+            signed_in: live.signed_in(),
+            observed_unix_seconds: Some(now),
+            ..Default::default()
+        });
+        recovered.snapshot = Some(provenant_quota::QuotaSnapshot {
+            extra: Default::default(),
+            schema_version: 1,
+            account: account.scope.clone(),
+            observed_unix_seconds: now,
+            revision: 1,
+            source_ref: "quota.provider.agy".into(),
+            authority_ref: None,
+            status: provenant_quota::QuotaStatus::Available,
+            windows: vec![provenant_quota::QuotaWindow {
+                extra: Default::default(),
+                pool: "gemini.weekly".into(),
+                window_seconds: Some(604_800),
+                used_basis_points: 100,
+                resets_unix_seconds: Some(now + 604_800),
+            }],
+            details: None,
+        });
+        readiness
+            .sync_probe_result(
+                &recovered,
+                provenant_quota::LOCAL_HOST,
+                now,
+                300,
+                None,
+                &provenant_quota::DEFAULT_FRESHNESS,
+            )
+            .unwrap();
+        assert_eq!(
+            readiness.records[0].state,
+            provenant_quota::ReadinessState::Ready
+        );
+        assert_eq!(readiness.records[0].reason, None);
+
+        // Signed-out agy probe must report signed_in = Some(false).
+        struct SignedOutAgy;
+        impl Executor for SignedOutAgy {
+            fn execute(&self, _options: ExecOptions<'_>) -> Result<ExecOutcome, ExecError> {
+                Ok(ExecOutcome {
+                    termination: Termination::Exit(0),
+                    stdout: provenant_os::exec::CapturedStream {
+                        bytes: br#"{"status":"ERROR","response":"not signed in"}"#.to_vec(),
+                        ..Default::default()
+                    },
+                    stderr: Default::default(),
+                    timed_out: false,
+                    drain_truncated: false,
+                    overflow_stopped: false,
+                    cancelled: false,
+                    elapsed_micros: 0,
+                })
+            }
+        }
+        *live.signed_in.borrow_mut() = None;
+        live.executor = Some(Box::new(SignedOutAgy));
+        assert_eq!(
+            live.agy(&account, live.now() + 60, &mut QuotaDetails::default()),
+            Err(ProbeFailure::Auth)
+        );
+        assert_eq!(live.signed_in(), Some(false));
+
+        // SUCCESS without an identity log must leave signed_in None, not Some(false).
+        struct MissingLogAgy;
+        impl Executor for MissingLogAgy {
+            fn execute(&self, _options: ExecOptions<'_>) -> Result<ExecOutcome, ExecError> {
+                Ok(ExecOutcome {
+                    termination: Termination::Exit(0),
+                    stdout: provenant_os::exec::CapturedStream {
+                        bytes: br#"{"status":"SUCCESS"}"#.to_vec(),
+                        ..Default::default()
+                    },
+                    stderr: Default::default(),
+                    timed_out: false,
+                    drain_truncated: false,
+                    overflow_stopped: false,
+                    cancelled: false,
+                    elapsed_micros: 0,
+                })
+            }
+        }
+        *live.signed_in.borrow_mut() = None;
+        live.executor = Some(Box::new(MissingLogAgy));
+        assert_eq!(
+            live.agy(&account, live.now() + 60, &mut QuotaDetails::default()),
+            Err(ProbeFailure::Auth)
+        );
+        assert_eq!(live.signed_in(), None);
     }
 
     #[test]

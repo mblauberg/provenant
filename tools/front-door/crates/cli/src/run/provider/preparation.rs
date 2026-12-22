@@ -6844,17 +6844,17 @@ mod receipt_tests {
         let catalogue = Catalogue::bundled()?;
         let alias = provenant_routing::ModelId::parse("claude/sonnet")?;
         let exact = resolved_launch_model(&catalogue, &alias);
-        assert_eq!(exact.as_str(), "claude/claude-sonnet-5-5");
+        assert_eq!(exact.as_str(), "claude/claude-sonnet-5-6");
 
         // Launch and the observed identity both speak in exact models, so the
         // model reported by the provider matches the applied route.
-        assert_eq!(catalogue.launch_model(&exact, None), "claude-sonnet-5-5");
+        assert_eq!(catalogue.launch_model(&exact, None), "claude-sonnet-5-6");
         let mut applied = run::RouteRecord {
             model: Some(alias.as_str().to_owned()),
             ..Default::default()
         };
         apply_resolved_model(&mut applied, &exact);
-        assert_eq!(applied.model.as_deref(), Some("claude/claude-sonnet-5-5"));
+        assert_eq!(applied.model.as_deref(), Some("claude/claude-sonnet-5-6"));
 
         // An already-exact model resolves to itself.
         assert_eq!(resolved_launch_model(&catalogue, &exact), exact);
