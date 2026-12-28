@@ -39,11 +39,127 @@ pub struct ReplyContext {
     pub compactions: u64,
     #[serde(default)]
     pub unknown_evidence: bool,
+    /// Tool results since the previous reply, by [`tool_label`]. Empty beside a
+    /// recorded tool event means the row predates counting, not that none ran.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tools: BTreeMap<String, ToolTally>,
     #[serde(default, flatten)]
     pub extra: provenant_records::ExtraFields,
 }
 
+/// Results one tool returned, and the errors among them by [`error_kind`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolTally {
+    pub results: u64,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub errors: BTreeMap<String, u64>,
+    #[serde(default, flatten)]
+    pub extra: provenant_records::ExtraFields,
+}
+
+impl ToolTally {
+    pub fn add(&mut self, other: &Self) {
+        self.results = self.results.saturating_add(other.results);
+        for (kind, count) in &other.errors {
+            let held = self.errors.entry(kind.clone()).or_default();
+            *held = held.saturating_add(*count);
+        }
+    }
+}
+
+/// Tool-use IDs awaiting a result, with the label each result counts under.
+pub(crate) type OpenCalls = BTreeMap<String, String>;
+
+/// Past this many unanswered calls all are forgotten; a late result then
+/// counts as `unattributed`.
+const MAX_OPEN_CALLS: usize = 256;
+
+/// Tools Claude Code ships. Any other name can identify a private server or
+/// project, so it is counted as `other` and never stored.
+const BUILT_IN_TOOLS: &[&str] = &[
+    "Agent",
+    "AskUserQuestion",
+    "Bash",
+    "Edit",
+    "Glob",
+    "Grep",
+    "Monitor",
+    "MultiEdit",
+    "NotebookEdit",
+    "Poll",
+    "REPL",
+    "Read",
+    "SendMessage",
+    "Skill",
+    "Task",
+    "TaskStop",
+    "TodoWrite",
+    "ToolSearch",
+    "WebFetch",
+    "WebSearch",
+    "Write",
+];
+
+fn tool_label(name: &str) -> &'static str {
+    BUILT_IN_TOOLS
+        .iter()
+        .find(|known| **known == name)
+        .copied()
+        .unwrap_or("other")
+}
+
+/// Classify a failed result from its opening text, read transiently. The label
+/// is from this closed list and is an inference, not a provider's error code.
+fn error_kind(content: &serde_json::Value) -> &'static str {
+    let text = content
+        .as_str()
+        .or_else(|| {
+            content
+                .as_array()?
+                .iter()
+                .find_map(|part| part["text"].as_str())
+        })
+        .unwrap_or_default();
+    let text: String = text.chars().take(1024).collect();
+    let text = text.to_ascii_lowercase();
+    let says = |needles: &[&str]| needles.iter().any(|needle| text.contains(needle));
+    if text.starts_with("exit code") {
+        // A command's own output follows, so only shell wording is read here.
+        return if says(&["no matches found"]) {
+            "unmatched_glob"
+        } else if says(&["command timed out"]) {
+            "timeout"
+        } else {
+            "command_failed"
+        };
+    }
+    if says(&["timed out"]) {
+        "timeout"
+    } else if says(&["has not been read yet", "modified since read"]) {
+        "stale_read"
+    } else if says(&["string to replace"]) {
+        "edit_mismatch"
+    } else if says(&["does not exist", "no such file"]) {
+        "missing_file"
+    } else if says(&["doesn't want to proceed", "permission", "denied"]) {
+        "refused"
+    } else {
+        "other"
+    }
+}
+
 impl ReplyContext {
+    /// Tool results counted for this reply, or `None` when results were
+    /// recorded before counting began.
+    pub fn tool_results(&self) -> Option<u64> {
+        let counted = self.tools.values().map(|tally| tally.results).sum();
+        let seen = self
+            .recorded
+            .iter()
+            .any(|event| matches!(event, Event::ToolResult | Event::ToolError));
+        (counted > 0 || !seen).then_some(counted)
+    }
+
     pub(crate) fn observe(&mut self, event: Event) {
         if event == Event::Compaction {
             self.compactions = self.compactions.saturating_add(1);
@@ -84,8 +200,21 @@ impl ReplyContext {
 
     /// Inspect native Claude event structure transiently. Only enums/counts leave
     /// this function. Unrecognised system records do not invent a trigger.
-    pub(crate) fn observe_native(&mut self, value: &serde_json::Value) {
+    pub(crate) fn observe_native(&mut self, value: &serde_json::Value, calls: &mut OpenCalls) {
         match value["type"].as_str() {
+            Some("assistant") => {
+                for part in value["message"]["content"].as_array().into_iter().flatten() {
+                    if part["type"] == "tool_use"
+                        && let (Some(id), Some(name)) = (part["id"].as_str(), part["name"].as_str())
+                        && crate::ingest::valid_key(id, 128)
+                    {
+                        if calls.len() >= MAX_OPEN_CALLS {
+                            calls.clear();
+                        }
+                        calls.insert(id.to_owned(), tool_label(name).to_owned());
+                    }
+                }
+            }
             Some("user") => {
                 let content = &value["message"]["content"];
                 if let Some(text) = content.as_str() {
@@ -99,7 +228,7 @@ impl ReplyContext {
                                     self.observe_text(text);
                                 }
                             }
-                            Some("tool_result") => self.observe_result(part),
+                            Some("tool_result") => self.observe_result(part, calls),
                             _ => {}
                         }
                     }
@@ -117,8 +246,21 @@ impl ReplyContext {
         }
     }
 
-    fn observe_result(&mut self, part: &serde_json::Value) {
-        let event = if part["is_error"] == true {
+    fn observe_result(&mut self, part: &serde_json::Value, calls: &mut OpenCalls) {
+        let failed = part["is_error"] == true;
+        let tool = part["tool_use_id"]
+            .as_str()
+            .and_then(|id| calls.remove(id))
+            .unwrap_or_else(|| crate::ledger::report::GAP.to_owned());
+        let tally = self.tools.entry(tool).or_default();
+        tally.results += 1;
+        if failed {
+            *tally
+                .errors
+                .entry(error_kind(&part["content"]).to_owned())
+                .or_default() += 1;
+        }
+        let event = if failed {
             Event::ToolError
         } else {
             Event::ToolResult

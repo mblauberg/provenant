@@ -90,6 +90,13 @@ pub struct TelemetryCost {
     pub since: Option<jiff::Timestamp>,
 }
 
+#[derive(Clone, Debug, Args)]
+pub struct TelemetryWeekly {
+    /// ISO weeks to report, counting the current one
+    #[arg(long, default_value_t = 4, catalog_u32_range = 1..=520)]
+    pub weeks: u32,
+}
+
 #[derive(Clone, Debug, Subcommand)]
 pub enum Telemetry {
     /// Summarise local attempts and usage
@@ -109,6 +116,8 @@ pub enum Telemetry {
     Value(crate::telemetry_args::TelemetryValue),
     /// Report API-equivalent cost from the usage ledger, for one attempt or grouped
     Cost(crate::telemetry_args::TelemetryCost),
+    /// Report run outcomes and tool failures by ISO week, from records that are never deleted
+    Weekly(crate::telemetry_args::TelemetryWeekly),
     /// Compare experiment arms using offline pipeline outcomes
     #[command(subcommand, visible_alias = "exp")]
     Experiments(Experiments),

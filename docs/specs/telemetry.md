@@ -123,12 +123,18 @@ identities persist as a per-session override that masks dated rows before
 account filtering. Historical context is never filled from the current release
 or instructions.
 
-Ingest stores token counts without prompt, reply, tool or path text, and
-rerunning it adds nothing. The store is one segment per UTC day; a day that
+Ingest stores token counts without prompt, reply, command, output or path text,
+and rerunning it adds nothing. Tool results are stored as counts for the reply
+that follows them, under a closed list of built-in tool names and inferred error
+kinds; any other tool counts as `other`. Results after a session's last reply
+are not counted. The store is one segment per UTC day; a day that
 reaches its cap stops additions to that day visibly, and no reader loads the
 whole store. An incremental run keeps one cursor per transcript. The cursor
 file's only bound is its byte cap, so an unchanged transcript is not read again.
-- Why: a guessed row hides who spent the tokens.
+- Why: a guessed row hides who spent the tokens, and transcripts expire before a
+  change to the harness can be judged against them.
+- Owner: `crates/telemetry/src/ingest.rs`, `crates/telemetry/src/signals.rs`,
+  `crates/telemetry/src/weekly.rs`
 
 ## Offline post-merge outcomes and suggestions
 

@@ -47,6 +47,11 @@ pub static DOMAIN: Domain = Domain {
             stability: Stability::Evolving,
             run,
         },
+        Verb {
+            path: &["telemetry", "weekly"],
+            stability: Stability::Evolving,
+            run,
+        },
     ],
 };
 
@@ -93,6 +98,11 @@ fn run(inv: &Call) -> Result<Outcome, CommandError> {
         Command::Telemetry(provenant_cli::Telemetry::Cost(cmd)) => {
             crate::run_edge(inv.leaf, globals, |edge| {
                 provenant_cli::telemetry_value::cost(cmd, edge)
+            })
+        }
+        Command::Telemetry(provenant_cli::Telemetry::Weekly(cmd)) => {
+            crate::run_edge(inv.leaf, globals, |edge| {
+                provenant_cli::telemetry_weekly::weekly(cmd, edge)
             })
         }
         Command::Telemetry(provenant_cli::Telemetry::Experiments(

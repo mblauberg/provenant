@@ -13,13 +13,13 @@ use provenant_telemetry::value::{self, CreditPoint, Reading as ValueReading};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
-type Failure = (ErrorKind, String);
-type Output = Result<(Value, String), Failure>;
+pub(crate) type Failure = (ErrorKind, String);
+pub(crate) type Output = Result<(Value, String), Failure>;
 
 const DEFAULT_DAYS: i64 = 30;
 const DAY: i64 = 86_400;
 
-fn reply(command: &str, output: Output) -> Reply {
+pub(crate) fn reply(command: &str, output: Output) -> Reply {
     match output {
         Ok((data, human)) => Reply {
             result: CommandResult::new(command, Status::Ok, data),
@@ -63,11 +63,11 @@ fn reply(command: &str, output: Output) -> Reply {
     }
 }
 
-fn io(error: impl std::fmt::Display) -> Failure {
+pub(crate) fn io(error: impl std::fmt::Display) -> Failure {
     (ErrorKind::Io, error.to_string())
 }
 
-fn read(edge: &Edge<'_>) -> Result<ledger::Ledger, Failure> {
+pub(crate) fn read(edge: &Edge<'_>) -> Result<ledger::Ledger, Failure> {
     ledger::read(edge.roots.state.as_path()).map_err(io)
 }
 
@@ -76,7 +76,7 @@ fn seconds(row: &Row) -> i64 {
 }
 
 /// A ledger line this build cannot read is named, never skipped.
-fn unrecognised(ledger: &ledger::Ledger, data: &mut Value, human: &mut String) {
+pub(crate) fn unrecognised(ledger: &ledger::Ledger, data: &mut Value, human: &mut String) {
     if ledger.unrecognised.is_empty() {
         return;
     }
@@ -740,6 +740,7 @@ mod tests {
             effort: None,
             identity: AccountIdentity::known("claude", "account", "epoch"),
             outcome: "succeeded".into(),
+            settlement_class: None,
             started: None,
             finished: WallTime::from_micros(at * 1_000_000).expect("valid timestamp"),
             tokens: Tokens::default(),

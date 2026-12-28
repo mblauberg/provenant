@@ -165,6 +165,7 @@ mod tests {
                 AccountIdentity::known("claude", key, "fixture-epoch")
             }),
             outcome: "succeeded".into(),
+            settlement_class: None,
             started: None,
             finished: WallTime::from_micros(0).expect("epoch"),
             tokens: Tokens {

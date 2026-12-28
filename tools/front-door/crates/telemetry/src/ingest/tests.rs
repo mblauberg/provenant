@@ -1177,7 +1177,7 @@ fn ambiguous_native_trigger_and_unreported_reasoning_stay_distinct() -> Result {
     );
     assert_eq!(thinking[&crate::signals::Trigger::Mixed].reasoning_known, 0);
     let mut notification = crate::signals::ReplyContext::default();
-    notification.observe_native(&serde_json::json!({"type":"user","message":{"content":[{"type":"text","text":"<task-notification><task-id>fixture-task</task-id><status>completed</status></task-notification>"}]}}));
+    notification.observe_native(&serde_json::json!({"type":"user","message":{"content":[{"type":"text","text":"<task-notification><task-id>fixture-task</task-id><status>completed</status></task-notification>"}]}}), &mut Default::default());
     assert_eq!(
         notification.inferred,
         crate::signals::Trigger::LaneNotification
@@ -1187,7 +1187,7 @@ fn ambiguous_native_trigger_and_unreported_reasoning_stay_distinct() -> Result {
         vec![crate::signals::Event::UserMessage]
     );
     let mut cli_error = crate::signals::ReplyContext::default();
-    cli_error.observe_native(&serde_json::json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"fixture-tool","is_error":true,"content":"{\"schema_version\":1,\"command\":\"run\",\"status\":\"invalid\",\"data\":null,\"error\":{\"code\":\"INVALID\",\"message\":\"invented error\"}}"}]}}));
+    cli_error.observe_native(&serde_json::json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"fixture-tool","is_error":true,"content":"{\"schema_version\":1,\"command\":\"run\",\"status\":\"invalid\",\"data\":null,\"error\":{\"code\":\"INVALID\",\"message\":\"invented error\"}}"}]}}), &mut Default::default());
     assert_eq!(
         cli_error.inferred,
         crate::signals::Trigger::ProvenantCliError
@@ -1198,7 +1198,7 @@ fn ambiguous_native_trigger_and_unreported_reasoning_stay_distinct() -> Result {
     for events in [[&unknown, &direction], [&direction, &unknown]] {
         let mut context = crate::signals::ReplyContext::default();
         for event in events {
-            context.observe_native(event);
+            context.observe_native(event, &mut Default::default());
         }
         assert_eq!(context.inferred, crate::signals::Trigger::Mixed);
         assert!(context.unknown_evidence);
@@ -1300,5 +1300,126 @@ fn a_cursor_store_filled_to_its_byte_cap_still_resumes() -> Result {
     let second = run()?;
     assert_eq!(second.files, 1);
     assert_eq!(second.bytes_read, 0);
+    Ok(())
+}
+
+fn call(message_id: &str, at: &str, calls: &[(&str, &str)]) -> String {
+    let content: Vec<_> = calls
+        .iter()
+        .map(|(id, name)| {
+            serde_json::json!({"type": "tool_use", "id": id, "name": name,
+                "input": {"command": "private command"}})
+        })
+        .collect();
+    serde_json::json!({"type": "assistant", "timestamp": at, "message": {
+        "id": message_id, "model": "claude-opus", "content": content,
+        "usage": {"input_tokens": 1, "output_tokens": 1}}})
+    .to_string()
+        + "\n"
+}
+
+fn result(id: &str, error: Option<&str>) -> String {
+    serde_json::json!({"type": "user", "message": {"content": [{
+        "type": "tool_result", "tool_use_id": id, "is_error": error.is_some(),
+        "content": error.unwrap_or("private output")}]}})
+    .to_string()
+        + "\n"
+}
+
+fn tallies(f: &Fixture, message: &str) -> Result<serde_json::Value> {
+    let rows = read_rows(&f.roots, &RowFilter::default())?;
+    let row = rows.iter().find(|row| row.message == message);
+    let reply = row.and_then(|row| row.reply.as_ref()).ok_or("no reply")?;
+    Ok(serde_json::to_value(&reply.tools)?)
+}
+
+#[test]
+fn tool_results_are_counted_by_closed_labels_without_their_text() -> Result {
+    let f = Fixture::new()?;
+    let calls = [
+        ("t1", "Read"),
+        ("t2", "Bash"),
+        ("t3", "mcp__private-server__lookup"),
+        ("t4", "Bash"),
+    ];
+    let text = call("m1", "2026-10-01T00:00:00Z", &calls)
+        + &result(
+            "t1",
+            Some("<tool_use_error>File does not exist: /private/path"),
+        )
+        + &result(
+            "t2",
+            Some("Exit code 1\n(eval):1: no matches found: private*"),
+        )
+        + &result("t3", None)
+        + &result(
+            "t4",
+            Some("Exit code 2\nprivate: No such file or directory"),
+        )
+        + &result("never-called", None)
+        + &call("m2", "2026-10-01T00:01:00Z", &[]);
+    f.write("claude-pro", "projects/p/s1.jsonl", &text)?;
+    f.run(&DIRS, &[], None)?;
+    assert_eq!(
+        tallies(&f, "m2")?,
+        serde_json::json!({
+            "Bash": {"results": 2, "errors": {"command_failed": 1, "unmatched_glob": 1}},
+            "Read": {"results": 1, "errors": {"missing_file": 1}},
+            "other": {"results": 1},
+            "unattributed": {"results": 1},
+        })
+    );
+    assert_eq!(tallies(&f, "m1")?, serde_json::json!({}));
+    assert!(!stored(&f)?.contains("private"));
+    Ok(())
+}
+
+#[test]
+fn a_result_read_by_a_later_incremental_run_counts_under_its_tool() -> Result {
+    let f = Fixture::new()?;
+    let dirs = [ConfigDir {
+        path: f.dir("claude-pro"),
+    }];
+    let chairs = BTreeMap::new();
+    let request = Request {
+        dirs: &dirs,
+        chair_sessions: &chairs,
+        provider: None,
+        since: None,
+        deadline: None,
+        incremental: true,
+    };
+    let mut text = call("m1", "2026-10-01T00:00:00Z", &[("t1", "Read")]);
+    f.write("claude-pro", "projects/p/s1.jsonl", &text)?;
+    ingest(&f.roots, &request)?;
+    text += &result("t1", None);
+    f.write("claude-pro", "projects/p/s1.jsonl", &text)?;
+    ingest(&f.roots, &request)?;
+    text += &call("m2", "2026-10-01T00:01:00Z", &[]);
+    f.write("claude-pro", "projects/p/s1.jsonl", &text)?;
+    ingest(&f.roots, &request)?;
+    let once = serde_json::json!({"Read": {"results": 1}});
+    assert_eq!(tallies(&f, "m2")?, once);
+    f.run(&DIRS, &[], None)?;
+    assert_eq!(tallies(&f, "m2")?, once);
+    Ok(())
+}
+
+#[test]
+fn a_full_ingest_fills_counts_into_rows_stored_before_counting() -> Result {
+    let f = Fixture::new()?;
+    let text = call("m1", "2026-10-01T00:00:00Z", &[("t1", "Read")])
+        + &result("t1", None)
+        + &call("m2", "2026-10-01T00:01:00Z", &[]);
+    f.write("claude-pro", "projects/p/s1.jsonl", &text)?;
+    f.run(&DIRS, &[], None)?;
+    let segment = f.base.join("state/ingest/2026-10-01.jsonl");
+    let older =
+        std::fs::read_to_string(&segment)?.replace(",\"tools\":{\"Read\":{\"results\":1}}", "");
+    assert!(!older.contains("tools"));
+    std::fs::write(&segment, older)?;
+    assert_eq!(tallies(&f, "m2")?, serde_json::json!({}));
+    f.run(&DIRS, &[], None)?;
+    assert_eq!(tallies(&f, "m2")?["Read"]["results"], 1);
     Ok(())
 }

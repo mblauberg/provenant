@@ -58,6 +58,7 @@ fn row(
             AccountIdentity::known(provider, key, "fixture-epoch")
         }),
         outcome: "succeeded".into(),
+        settlement_class: None,
         started: None,
         finished: WallTime::from_micros(finished * 1_000_000)?,
         tokens: Tokens {
