@@ -284,7 +284,7 @@ struct Pending {
 }
 
 /// A message ID or model name is a short opaque token, never free text.
-fn valid_key(text: &str, max: usize) -> bool {
+pub(crate) fn valid_key(text: &str, max: usize) -> bool {
     (1..=max).contains(&text.len())
         && text
             .bytes()
@@ -414,7 +414,8 @@ fn locate(
 }
 
 /// Cursors contain only an irreversible path digest, file identity and a digest
-/// of the bytes immediately before the offset. No transcript text is stored.
+/// of the bytes immediately before the offset, plus opaque IDs of tool calls
+/// still awaiting a result. No transcript text is stored.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Cursor {
     device: u64,
@@ -424,6 +425,9 @@ struct Cursor {
     /// Pending structural events survive across incremental ingestion.
     reply: crate::signals::ReplyContext,
     last_reply: Option<String>,
+    /// Calls whose result a later run may read, so it counts under its tool.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    calls: crate::signals::OpenCalls,
     #[serde(default, flatten)]
     extra: provenant_records::ExtraFields,
 }
@@ -587,6 +591,10 @@ fn read_transcript(
         }
         reply
     };
+    let mut calls = cursor
+        .filter(|_| start > 0)
+        .map(|cursor| cursor.calls.clone())
+        .unwrap_or_default();
     let mut line = Vec::new();
     'read_loop: loop {
         if expired(request.deadline, clock) {
@@ -634,7 +642,7 @@ fn read_transcript(
         }
         // Parse transiently; persist structural enums only, never content.
         if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&line) {
-            reply.observe_native(&value);
+            reply.observe_native(&value, &mut calls);
         }
         if !line.windows(7).any(|window| window == b"\"usage\"") {
             continue;
@@ -727,6 +735,7 @@ fn read_transcript(
         tail,
         reply,
         last_reply,
+        calls,
         // Extensions survive a cursor reset while the transcript identity is
         // stable; a replaced file starts a new cursor record.
         extra: if same_transcript {
@@ -1019,6 +1028,11 @@ pub fn ingest_with_clock(
                 {
                     reply.extra = extra;
                 }
+            } else if let (Some(held), Some(read)) = (previous.reply.as_mut(), current.reply)
+                && read.tool_results() > held.tool_results()
+            {
+                // Fills rows stored before tool results were counted.
+                held.tools = read.tools;
             }
             if previous.agent_id.is_none() {
                 previous.agent_id = current.agent_id;

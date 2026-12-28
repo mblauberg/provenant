@@ -49,6 +49,7 @@ mod render;
 pub mod steer;
 pub mod telemetry_args;
 pub mod telemetry_value;
+pub mod telemetry_weekly;
 use clap::builder::ArgExt;
 use clap::{Arg, ArgAction, ArgGroup, CommandFactory, FromArgMatches};
 pub use grammar::*;

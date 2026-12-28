@@ -58,6 +58,7 @@ fn row(
             AccountIdentity::known(provider, key, "fixture-epoch")
         }),
         outcome: "succeeded".into(),
+        settlement_class: None,
         started: None,
         finished: WallTime::from_micros(finished * 1_000_000)?,
         tokens: Tokens {
@@ -238,5 +239,20 @@ fn value_has_a_row_per_account_with_readings_and_states_coverage() -> Result {
     )?;
     assert_eq!(narrowed["accounts"].as_array().map(Vec::len), Some(1));
     assert_eq!(narrowed["accounts"][0]["quota_windows"], json!([]));
+    Ok(())
+}
+
+#[test]
+fn weekly_counts_every_ledger_run_and_says_ingest_holds_nothing() -> Result {
+    let rig = fixture()?;
+    let report = data(&rig, &["telemetry", "weekly", "--weeks", "2", "--json"])?;
+    // The fixture's rows can fall either side of Monday 00:00 UTC.
+    let weeks = report["weeks"].as_array().ok_or("weeks")?;
+    let attempts: Option<u64> = weeks
+        .iter()
+        .map(|week| week["runs"]["attempts"].as_u64())
+        .sum();
+    assert_eq!(attempts, Some(4));
+    assert!(weeks.iter().all(|week| week["tools"].is_null()));
     Ok(())
 }

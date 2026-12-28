@@ -105,7 +105,8 @@ pub fn totals<'a>(rows: impl IntoIterator<Item = &'a Row>) -> Result<Totals, Tel
     Ok(totals)
 }
 
-fn key(row: &Row, by: By) -> String {
+/// The name a row groups under.
+pub(crate) fn key(row: &Row, by: By) -> String {
     match by {
         By::Account => row.identity.account_key(),
         By::Model => some(&row.model),
@@ -165,6 +166,7 @@ mod tests {
                 AccountIdentity::known("claude", key, "fixture-epoch")
             }),
             outcome: "succeeded".into(),
+            settlement_class: None,
             started: None,
             finished: WallTime::from_micros(0).expect("epoch"),
             tokens: Tokens {

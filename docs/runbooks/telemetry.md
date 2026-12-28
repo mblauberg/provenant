@@ -40,6 +40,13 @@ chair session to an account, see [account switching](configuration.md#chair-acco
 - `telemetry mileage` is what one quota point costs: it joins quota history with
   ingested usage, so run ingest first. Do not pass `--model`: quota deltas cover
   every model, so a model filter understates mileage.
+- `telemetry weekly [--weeks N]` gives run outcomes, time without success and
+  tool failures for each ISO week, UTC, from stores that outlive run folders and
+  transcripts. Run ingest first. Rows written before a field existed count as
+  unrecorded or uncounted; a full `telemetry ingest` fills tool counts for
+  transcripts still on disk. Error kinds are inferred from the result's opening
+  text. Use it to see whether a harness change moved a failure, not to rank
+  models.
 - Cache-read share (`cache` in `--json`) is the figure to raise: compact at task
   boundaries while the cache is warm.
 - `telemetry trace [--out FILE] [--peers]` writes Chrome Trace JSON for

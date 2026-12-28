@@ -103,6 +103,9 @@ pub struct Row {
     pub effort: Option<String>,
     pub identity: AccountIdentity,
     pub outcome: String,
+    /// Settlement class code; absent when the attempt or an older writer gave none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settlement_class: Option<String>,
     pub started: Option<WallTime>,
     pub finished: WallTime,
     pub tokens: Tokens,
@@ -191,6 +194,7 @@ pub fn row(
         effort: field(|r| &r.effort),
         identity: fact.account_identity.clone(),
         outcome,
+        settlement_class: fact.settlement_class.map(|class| class.as_str().to_owned()),
         started: fact.started_at,
         finished: fact.finished_at,
         tokens: Tokens {

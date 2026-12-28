@@ -2134,6 +2134,7 @@ fn usage_verbs_keep_their_persisted_spelling() {
         "telemetry stats",
         "telemetry trace",
         "telemetry value",
+        "telemetry weekly",
         "templates",
         "templates show",
         "tick",

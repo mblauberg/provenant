@@ -128,7 +128,8 @@ fn settle(state: &Path, row: &Row) -> Result<Appended> {
 fn a_settled_attempt_appends_one_row_even_when_settlement_is_retried() -> Result {
     let (_temp, state) = state()?;
     let prices = prices()?;
-    let fact = fact(1, 20_000, "m", Some(12_345))?;
+    let mut fact = fact(1, 20_000, "m", Some(12_345))?;
+    fact.settlement_class = Some(provenant_records::run::SettlementClass::HandoffMissing);
     let row = row(&fact, &key(1)?, Some(&prices))?;
     assert_eq!(settle(&state, &row)?.added, 1);
     // A retried settlement adds nothing.
@@ -142,6 +143,7 @@ fn a_settled_attempt_appends_one_row_even_when_settlement_is_retried() -> Result
     assert_eq!(stored.graph.as_str(), "ledger-graph");
     assert_eq!(stored.node.as_str(), "node-1");
     assert_eq!(stored.outcome, "succeeded");
+    assert_eq!(stored.settlement_class.as_deref(), Some("handoff_missing"));
     assert_eq!(stored.tokens.reasoning, Some(9));
     Ok(())
 }
