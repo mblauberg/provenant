@@ -108,6 +108,15 @@ fn tool_label(name: &str) -> &'static str {
         .unwrap_or("other")
 }
 
+/// Only identifier characters: the cursor keeps the ID, so nothing that could
+/// spell a path or a sentence is accepted.
+fn opaque(id: &str) -> bool {
+    (1..=128).contains(&id.len())
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+}
+
 /// Note each tool call in an assistant message, so its result can be labelled.
 fn remember_calls(content: &serde_json::Value, calls: &mut OpenCalls) {
     let parts = content.as_array().into_iter().flatten();
@@ -115,7 +124,7 @@ fn remember_calls(content: &serde_json::Value, calls: &mut OpenCalls) {
         let (Some(id), Some(name)) = (part["id"].as_str(), part["name"].as_str()) else {
             continue;
         };
-        if crate::ingest::valid_key(id, 128) {
+        if opaque(id) {
             if calls.len() >= MAX_OPEN_CALLS {
                 calls.clear();
             }
@@ -256,13 +265,17 @@ impl ReplyContext {
             .as_str()
             .and_then(|id| calls.remove(id))
             .unwrap_or_else(|| crate::ledger::report::GAP.to_owned());
-        let tally = self.tools.entry(tool).or_default();
-        tally.results += 1;
-        if failed {
-            *tally
-                .errors
-                .entry(error_kind(&part["content"]).to_owned())
-                .or_default() += 1;
+        // A reply resumed from a cursor that predates counting stays uncounted:
+        // a count of its later results alone would read as complete.
+        if self.tool_results().is_some() {
+            let tally = self.tools.entry(tool).or_default();
+            tally.results += 1;
+            if failed {
+                *tally
+                    .errors
+                    .entry(error_kind(&part["content"]).to_owned())
+                    .or_default() += 1;
+            }
         }
         let event = if failed {
             Event::ToolError

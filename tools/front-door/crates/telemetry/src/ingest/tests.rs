@@ -1423,3 +1423,67 @@ fn a_full_ingest_fills_counts_into_rows_stored_before_counting() -> Result {
     assert_eq!(tallies(&f, "m2")?["Read"]["results"], 1);
     Ok(())
 }
+
+#[test]
+fn a_reply_resumed_from_before_counting_stays_uncounted_until_a_full_ingest() -> Result {
+    let f = Fixture::new()?;
+    let dirs = [ConfigDir {
+        path: f.dir("claude-pro"),
+    }];
+    let chairs = BTreeMap::new();
+    let request = Request {
+        dirs: &dirs,
+        chair_sessions: &chairs,
+        provider: None,
+        since: None,
+        deadline: None,
+        incremental: true,
+    };
+    let mut text = call(
+        "m1",
+        "2026-10-01T00:00:00Z",
+        &[("t1", "Read"), ("t2", "Read")],
+    ) + &result("t1", None);
+    f.write("claude-pro", "projects/p/s1.jsonl", &text)?;
+    ingest(&f.roots, &request)?;
+    let path = f.base.join("state/ingest-cursors.json");
+    let current = std::fs::read_to_string(&path)?;
+    let older = current
+        .replace(",\"tools\":{\"Read\":{\"results\":1}}", "")
+        .replace(",\"calls\":{\"t2\":\"Read\"}", "");
+    assert!(
+        !older.contains("tools") && !older.contains("calls"),
+        "{older}"
+    );
+    std::fs::write(&path, older)?;
+    text += &(result("t2", None) + &call("m2", "2026-10-01T00:01:00Z", &[]));
+    f.write("claude-pro", "projects/p/s1.jsonl", &text)?;
+    ingest(&f.roots, &request)?;
+    assert_eq!(tallies(&f, "m2")?, serde_json::json!({}));
+    f.run(&DIRS, &[], None)?;
+    assert_eq!(tallies(&f, "m2")?["Read"]["results"], 2);
+    Ok(())
+}
+
+#[test]
+fn a_call_id_that_could_spell_a_path_is_never_kept() -> Result {
+    let f = Fixture::new()?;
+    let dirs = [ConfigDir {
+        path: f.dir("claude-pro"),
+    }];
+    let chairs = BTreeMap::new();
+    let text = call("m1", "2026-10-01T00:00:00Z", &[("/private/key", "Read")]);
+    f.write("claude-pro", "projects/p/s1.jsonl", &text)?;
+    let request = Request {
+        dirs: &dirs,
+        chair_sessions: &chairs,
+        provider: None,
+        since: None,
+        deadline: None,
+        incremental: true,
+    };
+    ingest(&f.roots, &request)?;
+    let cursors = std::fs::read_to_string(f.base.join("state/ingest-cursors.json"))?;
+    assert!(!cursors.contains("calls"), "{cursors}");
+    Ok(())
+}
