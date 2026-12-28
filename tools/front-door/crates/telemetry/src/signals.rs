@@ -108,6 +108,22 @@ fn tool_label(name: &str) -> &'static str {
         .unwrap_or("other")
 }
 
+/// Note each tool call in an assistant message, so its result can be labelled.
+fn remember_calls(content: &serde_json::Value, calls: &mut OpenCalls) {
+    let parts = content.as_array().into_iter().flatten();
+    for part in parts.filter(|part| part["type"] == "tool_use") {
+        let (Some(id), Some(name)) = (part["id"].as_str(), part["name"].as_str()) else {
+            continue;
+        };
+        if crate::ingest::valid_key(id, 128) {
+            if calls.len() >= MAX_OPEN_CALLS {
+                calls.clear();
+            }
+            calls.insert(id.to_owned(), tool_label(name).to_owned());
+        }
+    }
+}
+
 /// Classify a failed result from its opening text, read transiently. The label
 /// is from this closed list and is an inference, not a provider's error code.
 fn error_kind(content: &serde_json::Value) -> &'static str {
@@ -202,19 +218,7 @@ impl ReplyContext {
     /// this function. Unrecognised system records do not invent a trigger.
     pub(crate) fn observe_native(&mut self, value: &serde_json::Value, calls: &mut OpenCalls) {
         match value["type"].as_str() {
-            Some("assistant") => {
-                for part in value["message"]["content"].as_array().into_iter().flatten() {
-                    if part["type"] == "tool_use"
-                        && let (Some(id), Some(name)) = (part["id"].as_str(), part["name"].as_str())
-                        && crate::ingest::valid_key(id, 128)
-                    {
-                        if calls.len() >= MAX_OPEN_CALLS {
-                            calls.clear();
-                        }
-                        calls.insert(id.to_owned(), tool_label(name).to_owned());
-                    }
-                }
-            }
+            Some("assistant") => remember_calls(&value["message"]["content"], calls),
             Some("user") => {
                 let content = &value["message"]["content"];
                 if let Some(text) = content.as_str() {

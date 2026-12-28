@@ -77,8 +77,13 @@ fn weeks_split_on_monday_utc_and_a_store_without_rows_is_absent() {
     assert_eq!(first.outcomes["succeeded"].seconds, 3600);
     assert_eq!((first.settlement_unrecorded, first.untimed), (1, 0));
     assert!(first.top_failures.is_empty());
+    assert_eq!(
+        (first.totals().0.attempts, first.totals().1.attempts),
+        (1, 0)
+    );
+    assert_eq!(second.totals().1.attempts, 1);
     assert_eq!(second.untimed, 1);
-    assert_eq!(second.top_failures[0].route, "p/m");
+    assert_eq!(second.top_failures[0].model, "m");
     assert!(weekly(&[], &[], now).is_empty());
     assert_eq!(since(now, 1), Some(at("2027-01-04T00:00:00Z")));
     assert_eq!(since(now, 2), Some(at("2026-12-28T00:00:00Z")));

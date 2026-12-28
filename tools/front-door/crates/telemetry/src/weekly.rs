@@ -3,13 +3,19 @@
 //!
 //! A week a store has no rows for is absent, never zero: nothing recorded and
 //! nothing happened look the same from here.
-use crate::{ingest, ledger, ledger::report::GAP, signals::ToolTally};
+use crate::{
+    ingest, ledger,
+    ledger::report::{By, key},
+    signals::ToolTally,
+};
 use jiff::{Timestamp, ToSpan, civil::Date, tz::TimeZone};
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap};
 
-/// Route and outcome pairs named per week, so a report stays bounded.
+/// Model and outcome pairs named per week, so a report stays bounded.
 const TOP_FAILURES: usize = 3;
+
+const SUCCEEDED: &str = "succeeded";
 
 /// Attempts that ended one way, and the time they took.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
@@ -21,7 +27,7 @@ pub struct Ended {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Failure {
-    pub route: String,
+    pub model: String,
     pub outcome: String,
     pub attempts: u64,
 }
@@ -35,7 +41,7 @@ pub struct Runs {
     pub settlement_unrecorded: u64,
     /// Attempts with no recorded start, so no time.
     pub untimed: u64,
-    /// The routes that failed most, most first.
+    /// The models that ended without success most, most first.
     pub top_failures: Vec<Failure>,
 }
 
@@ -60,6 +66,34 @@ pub struct Week {
     pub runs: Option<Runs>,
     /// Absent when ingest holds no reply for the week.
     pub tools: Option<Tools>,
+}
+
+impl Runs {
+    /// All attempts, then those that ended without success.
+    pub fn totals(&self) -> (Ended, Ended) {
+        let (mut all, mut lost) = (Ended::default(), Ended::default());
+        for (outcome, ended) in &self.outcomes {
+            all.add(ended);
+            if outcome != SUCCEEDED {
+                lost.add(ended);
+            }
+        }
+        (all, lost)
+    }
+}
+
+impl Ended {
+    fn add(&mut self, other: &Self) {
+        self.attempts += other.attempts;
+        self.seconds += other.seconds;
+    }
+}
+
+impl Tools {
+    /// Every reply that followed a tool result predates counting.
+    pub fn not_counted(&self) -> bool {
+        self.results == 0 && self.uncounted_replies > 0
+    }
 }
 
 fn monday(at: Timestamp) -> Date {
@@ -95,18 +129,15 @@ fn runs(rows: &[&ledger::Row]) -> Runs {
             Some(class) => *runs.settlement_classes.entry(class.clone()).or_default() += 1,
             None => runs.settlement_unrecorded += 1,
         }
-        if row.outcome != "succeeded" {
-            let route = match (&row.provider, &row.model) {
-                (Some(provider), Some(model)) => format!("{provider}/{model}"),
-                _ => GAP.to_owned(),
-            };
-            *failures.entry((route, &row.outcome)).or_default() += 1;
+        if row.outcome != SUCCEEDED {
+            let model = key(row, By::Model);
+            *failures.entry((model, &row.outcome)).or_default() += 1;
         }
     }
     let mut failures: Vec<Failure> = failures
         .into_iter()
-        .map(|((route, outcome), attempts)| Failure {
-            route,
+        .map(|((model, outcome), attempts)| Failure {
+            model,
             outcome: outcome.to_owned(),
             attempts,
         })
