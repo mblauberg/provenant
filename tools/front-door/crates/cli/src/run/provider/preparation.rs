@@ -2962,11 +2962,17 @@ mod stale_readiness_tests {
         };
         let mut exit = crate::run::tests::clean_exit();
         exit.termination = Some(Termination::Exit(1));
+        let mut midrun_capture = Vec::from(
+            br#"{"type":"assistant","session_id":"FIXTURE_SESSION_IDENTIFIER","parent_tool_use_id":null,"message":{"model":"claude-haiku-5-5","role":"assistant","content":[{"type":"text","text":"started work"}]}}
+"#
+                .as_slice(),
+        );
+        midrun_capture.extend_from_slice(include_bytes!(
+            "../../../../../tests/fixtures/providers/claude/live-auth-required.jsonl"
+        ));
         let prior = crate::run::Registry::default().decode_captures(
             &prior_route,
-            include_bytes!(
-                "../../../../../tests/fixtures/providers/claude/live-auth-required.jsonl"
-            ),
+            &midrun_capture,
             b"",
             &exit,
             temp.path(),

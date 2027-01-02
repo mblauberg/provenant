@@ -1472,8 +1472,9 @@ fn settled_auth_uses_only_the_selected_registered_account() -> Result<(), Box<dy
     Ok(())
 }
 
-/// A Claude lane holds a launch-time copy of its account's token, so a 401
-/// names the account and says the lane token was lost, not that it needs a login.
+/// A Claude lane holds a launch-time copy of its account's token. A 401
+/// before any work settles as refused at start; a 401 after real work keeps
+/// the mid-run lost-token cause.
 #[test]
 fn claude_lane_auth_failure_reports_a_lost_lane_token_for_its_account()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -1496,34 +1497,51 @@ fn claude_lane_auth_failure_reports_a_lost_lane_token_for_its_account()
     };
     let mut exit = clean_exit();
     exit.termination = Some(provenant_os::exec::Termination::Exit(1));
-    let decoded = Registry {
+    let refused_bytes =
+        include_bytes!("../../../../tests/fixtures/providers/claude/live-auth-required.jsonl");
+    let refused = Registry {
         roots: Some(&roots),
         ..Default::default()
     }
-    .decode_captures(
-        &route,
-        include_bytes!("../../../../tests/fixtures/providers/claude/live-auth-required.jsonl"),
-        b"",
-        &exit,
-        temp.path(),
-        None,
-    )?;
-    assert_eq!(decoded.outcome, run::Outcome::AuthRequired);
+    .decode_captures(&route, refused_bytes, b"", &exit, temp.path(), None)?;
+    assert_eq!(refused.outcome, run::Outcome::AuthRequired);
     assert_eq!(
-        decoded
+        refused
             .observed_route
             .as_ref()
             .and_then(|route| route.account_key.as_deref()),
         None
     );
-    assert_eq!(decoded.cause, Some(run::CauseKind::LaneTokenLost));
-    let reason = decoded.reason.unwrap();
-    assert!(reason.contains("pro [claude]"), "{reason}");
+    assert_eq!(refused.cause, Some(run::CauseKind::LaneTokenRefused));
+    let refused_reason = refused.reason.unwrap();
+    assert!(refused_reason.contains("pro [claude]"), "{refused_reason}");
     assert!(
-        reason.contains("lane's access token was revoked or expired"),
-        "{reason}"
+        refused_reason.contains("refused at start"),
+        "{refused_reason}"
     );
-    assert!(!reason.contains("claude login"), "{reason}");
+    assert!(!refused_reason.contains("mid-run"), "{refused_reason}");
+
+    let mut midrun = Vec::from(
+        br#"{"type":"assistant","session_id":"FIXTURE_SESSION_IDENTIFIER","parent_tool_use_id":null,"message":{"model":"claude-haiku-5-5","role":"assistant","content":[{"type":"text","text":"started work"}]}}
+"#
+            .as_slice(),
+    );
+    midrun.extend_from_slice(refused_bytes);
+    let lost = Registry {
+        roots: Some(&roots),
+        ..Default::default()
+    }
+    .decode_captures(&route, &midrun, b"", &exit, temp.path(), None)?;
+    assert_eq!(lost.outcome, run::Outcome::AuthRequired);
+    assert_eq!(lost.cause, Some(run::CauseKind::LaneTokenLost));
+    let lost_reason = lost.reason.unwrap();
+    assert!(lost_reason.contains("pro [claude]"), "{lost_reason}");
+    assert!(
+        lost_reason.contains("lane's access token was revoked or expired mid-run"),
+        "{lost_reason}"
+    );
+    assert!(!lost_reason.contains("refused at start"), "{lost_reason}");
+    assert!(!lost_reason.contains("claude login"), "{lost_reason}");
     Ok(())
 }
 /// When a Claude lane ran on a registered `provenant-lane-token`, a 401

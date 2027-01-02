@@ -87,6 +87,9 @@ pub enum ProviderEvent {
     /// A tool call or tool result. It invalidates earlier assistant text as the
     /// fallback answer and never leaves the stream state.
     ToolActivity,
+    /// Real non-synthetic provider work occurred (for example an assistant turn).
+    /// Internal to the stream state; never leaves it.
+    WorkObserved,
     /// The final result was empty, so the last assistant text stands in for it.
     ResultFallback,
 }
@@ -143,6 +146,7 @@ pub struct ProviderOutcome {
     model: Option<String>,
     status: OutcomeStatus,
     terminal_event_seen: bool,
+    work_observed: bool,
     exit: ExitObservation,
     final_events: Vec<ProviderEvent>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -178,6 +182,9 @@ impl ProviderOutcome {
     }
     pub fn terminal_event_seen(&self) -> bool {
         self.terminal_event_seen
+    }
+    pub fn work_observed(&self) -> bool {
+        self.work_observed
     }
     pub fn exit(&self) -> ExitObservation {
         self.exit
@@ -237,6 +244,7 @@ pub struct StreamState {
     last_assistant_text: Option<String>,
     result_text_seen: bool,
     early_stop: bool,
+    work_observed: bool,
 }
 impl StreamState {
     pub(crate) fn new(
@@ -271,6 +279,7 @@ impl StreamState {
             last_assistant_text: None,
             result_text_seen: false,
             early_stop: false,
+            work_observed: false,
         }
     }
     /// Whether the actual EOF record ended before its JSON value was complete.
@@ -460,6 +469,7 @@ impl StreamState {
                         self.model_conflict = true;
                     }
                     self.model = Some(model.clone());
+                    self.work_observed = true;
                 }
                 ProviderEvent::AnswerModel { model, digest } => {
                     if model.is_empty() || model.len() > 4096 {
@@ -471,11 +481,22 @@ impl StreamState {
                         self.answer_models.remove(0);
                     }
                     self.answer_models.push((model.clone(), *digest));
+                    self.work_observed = true;
                 }
                 ProviderEvent::AssistantText(text) => {
                     self.last_assistant_text = Some(text.clone());
+                    self.work_observed = true;
                 }
-                ProviderEvent::ToolActivity => self.last_assistant_text = None,
+                ProviderEvent::ToolActivity => {
+                    self.last_assistant_text = None;
+                    self.work_observed = true;
+                }
+                ProviderEvent::WorkObserved => self.work_observed = true,
+                ProviderEvent::Usage(report) => {
+                    if has_nonzero_tokens(&report.tokens) {
+                        self.work_observed = true;
+                    }
+                }
                 ProviderEvent::Text(text)
                     if provenant_records::AdapterSpec::get(self.adapter)
                         .is_some_and(|spec| spec.launch.answer_from_text) =>
@@ -511,7 +532,9 @@ impl StreamState {
         events.retain(|event| {
             !matches!(
                 event,
-                ProviderEvent::AssistantText(_) | ProviderEvent::ToolActivity
+                ProviderEvent::AssistantText(_)
+                    | ProviderEvent::ToolActivity
+                    | ProviderEvent::WorkObserved
             )
         });
         if let Some(model) = answer_model {
@@ -660,6 +683,7 @@ impl StreamState {
             },
             status,
             terminal_event_seen: self.terminal,
+            work_observed: self.work_observed,
             exit,
             final_events,
             protocol_error,
@@ -667,6 +691,20 @@ impl StreamState {
         })
     }
 }
+fn has_nonzero_tokens(tokens: &provenant_records::Tokens) -> bool {
+    [
+        tokens.input,
+        tokens.output,
+        tokens.cache_read,
+        tokens.cache_write,
+        tokens.cache_write_1h,
+        tokens.reasoning,
+    ]
+    .into_iter()
+    .flatten()
+    .any(|count| count > 0)
+}
+
 pub(crate) fn wire<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, ProviderError> {
     // Provider frames are foreign content, not Provenant records, so strict record
     // decoding does not apply: it rejects shapes (repeated members, wide integers,

@@ -757,7 +757,9 @@ pub(super) fn settle_stop(
         } => (routes, restart, detail),
     };
     let progress = &checkpoint.nodes[index];
-    let brief = restart_brief(node, progress);
+    let brief = (restart.cause != StopCause::LaneTokenRefused)
+        .then(|| restart_brief(node, progress))
+        .flatten();
     match patch::restart_stopped(
         &mut LiveGraph {
             document,
@@ -1016,7 +1018,7 @@ fn settlement_fallback_decision_inner(
             // the node still fails under the cause it sealed.
             GraphAttemptOutcome::AuthRequired => (
                 cause.map(StopCause::advance_code),
-                Some("The lane requires authentication.".into()),
+                Some(next_attempt::auth_note(cause).into()),
             ),
             GraphAttemptOutcome::ModelUnavailable => (
                 cause.map(StopCause::advance_code),

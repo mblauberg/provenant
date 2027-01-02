@@ -758,6 +758,7 @@ impl crate::run::CauseKind {
         Self::EmptyWriterResult,
         Self::ContextHandoff,
         Self::Blocked,
+        Self::LaneTokenRefused,
         Self::LaneTokenLost,
         Self::ProviderTransportLost,
         Self::ProviderStoreFailed,
@@ -808,6 +809,7 @@ mod terminal_cause_tests {
             | CauseKind::EmptyWriterResult
             | CauseKind::ContextHandoff
             | CauseKind::Blocked
+            | CauseKind::LaneTokenRefused
             | CauseKind::LaneTokenLost
             | CauseKind::ProviderTransportLost
             | CauseKind::ProviderStoreFailed

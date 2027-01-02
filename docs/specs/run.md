@@ -374,6 +374,14 @@ attempt `failed` or `timed_out`, because the sealed cause and the kept handoff s
 `token_budget` or `blocked` stop whose exit did so does not pause: the graph cannot tell it from a
 hard budget stop or a plain failure, so the node fails and the chair reads its reason and handoff.
 
+A lane refused for authentication before doing any work (no non-synthetic assistant turn, tool
+activity, non-zero token usage, or writer work) settles as `lane_token_refused` rather than
+`lane_token_lost`. It re-reads the account's current token and retries once in a fresh session on
+the same route, whether the lane is a reader or a writer, pinned or not. A writer reruns its
+original brief without a synthetic handoff. A second refusal settles once for the chair with a
+reason saying the token was refused at start, never retrying in a loop. A token lost after work
+began keeps `lane_token_lost` and its handoff path. Refresh tokens never enter the sandbox.
+
 A provider error that carries no kind and no status is split by what it says before it settles as
 `unclassified`. Wording of a dropped connection (a reset, a closed socket, a failed lookup; the
 markers live in `crates/core/src/retry.rs`, the one owner of transient text) settles as
@@ -423,6 +431,7 @@ chair as an environment problem; `blocked_dependency` pauses as a wait. Neither 
 | `permission_denied` | `chair` | no | 0 |
 | `identity_mismatch` | `chair` | yes | 0 |
 | `lane_token_lost` | `new_route` | no | 0 |
+| `lane_token_refused` | `chair` | no | 1 |
 | `source_view_refused` | `chair` | no | 0 |
 | `route_refused` | `chair` | no | 0 |
 | `access_policy_refused` | `chair` | no | 0 |

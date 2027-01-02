@@ -1501,6 +1501,9 @@ impl Registry<'_> {
                     .flat_map(|config| config.domains.accounts.entries.values());
                 let reason = if lane_token && registered_token {
                     crate::quota::registered_lane_token_diagnostic(entries, adapter.id(), key)
+                } else if lane_token && !outcome.work_observed() {
+                    decoded.cause = Some(run::CauseKind::LaneTokenRefused);
+                    crate::quota::lane_token_refused_diagnostic(entries, adapter.id(), key)
                 } else if lane_token {
                     decoded.cause = Some(run::CauseKind::LaneTokenLost);
                     crate::quota::lane_token_lost_diagnostic(entries, adapter.id(), key)

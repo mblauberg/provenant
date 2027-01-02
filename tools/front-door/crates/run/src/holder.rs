@@ -3814,6 +3814,22 @@ impl RunStore {
             decoded.reason = Some(CauseKind::ContextHandoff.detail().into());
             host_handoff = Some(stopped);
         }
+        // A writer whose stream showed no work may still have committed,
+        // edited or declared a handoff before losing its token; keep today's
+        // mid-run handoff path whenever writer work exists.
+        if decoded.outcome == Outcome::AuthRequired
+            && decoded.cause == Some(CauseKind::LaneTokenRefused)
+            && task.writer.is_some()
+            && !cancelled
+        {
+            let head_moved = matches!(
+                (crate::evidence::launch_pin(attempt)?, crate::evidence::terminal_head(attempt)?),
+                (Some(pin), Some(head)) if pin != head
+            );
+            if handoff.is_some() || handoff_error.is_some() || uncommitted.is_some() || head_moved {
+                decoded.cause = Some(CauseKind::LaneTokenLost);
+            }
+        }
         // A writer whose launch-time token copy was lost settles the same way:
         // a declared stop on its latest handoff, continued on a new token. The
         // successor's launch re-probes the account, so a login that really

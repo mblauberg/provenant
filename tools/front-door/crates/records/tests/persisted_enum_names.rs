@@ -228,6 +228,7 @@ fn attempt_record_enum_names_are_a_deliberate_contract() -> TestResult {
             "empty_writer_result",
             "context_handoff",
             "blocked",
+            "lane_token_refused",
             "lane_token_lost",
             "provider_transport_lost",
             "provider_store_failed",
@@ -800,6 +801,7 @@ fn attempt_record_enum_names_are_a_deliberate_contract() -> TestResult {
             "stopped_no_work",
             "provider_transport",
             "provider_store_failed",
+            "lane_token_refused",
         ],
     )?;
     assert_unit_names::<HandoffStatus>("HandoffStatus", &["done", "stopped_early", "blocked"])?;

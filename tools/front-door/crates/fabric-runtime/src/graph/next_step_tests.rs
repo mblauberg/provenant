@@ -1468,6 +1468,81 @@ fn a_lowered_host_stop_that_cannot_continue_pauses_for_the_chair() {
     }
 }
 
+/// A lane refused for authentication at start retries once fresh on the same
+/// route (reader or writer, pinned or multi-route), keeps the writer's
+/// original brief without a synthetic handoff, and settles once for the chair
+/// on a second refusal without looping.
+#[test]
+fn lane_token_refused_at_start_retries_once_on_same_route_then_settles_once() {
+    let fresh = NextStep::SameRoute {
+        continuation: provenant_records::Continuation::Fresh,
+    };
+    let refused = |reference: &str| {
+        terminal(
+            reference,
+            GraphAttemptOutcome::AuthRequired,
+            Some(StopCause::LaneTokenRefused),
+            None,
+        )
+    };
+    for access in ["read_only", "worktree_write"] {
+        for multi_route in [false, true] {
+            let mut doc = document(access, serde_json::Value::Null);
+            if !multi_route {
+                let mut pinned = route("first");
+                pinned["account"] = json!("acct");
+                doc.nodes[0].routes = Some(vec![serde_json::from_value(pinned).unwrap()]);
+            }
+            let prompt = doc.nodes[0].prompt.clone();
+
+            // First refusal succeeds after one same-route retry.
+            let mut owner = Owner {
+                observations: [refused("a/1"), done("a/2")].into(),
+                ..Default::default()
+            };
+            let run = advance(&doc, &mut owner, &mut journal(&doc)).unwrap();
+            assert!(run.checkpoint.successful(), "{access} multi={multi_route}");
+            assert_eq!(adapters(&owner), ["first", "first"], "{access} multi={multi_route}");
+            assert_eq!(owner.routes[0], owner.routes[1], "{access} multi={multi_route}");
+            assert_eq!(
+                restarts(&run.checkpoint),
+                [(StopCause::LaneTokenRefused, fresh)],
+                "{access} multi={multi_route}"
+            );
+            assert_eq!(owner.prompts[1], prompt, "{access} multi={multi_route}");
+            assert!(
+                !owner.prompts[1].contains("No handoff was recorded"),
+                "{access} multi={multi_route}: {}",
+                owner.prompts[1]
+            );
+
+            // Second refusal settles once for the chair with no third attempt.
+            let mut owner = Owner {
+                observations: [refused("a/1"), refused("a/2"), done("a/3")].into(),
+                ..Default::default()
+            };
+            let run = advance(&doc, &mut owner, &mut journal(&doc)).unwrap();
+            assert!(!run.checkpoint.successful(), "{access} multi={multi_route}");
+            assert_eq!(adapters(&owner), ["first", "first"], "{access} multi={multi_route}");
+            assert_eq!(
+                restarts(&run.checkpoint),
+                [(StopCause::LaneTokenRefused, fresh)],
+                "{access} multi={multi_route}"
+            );
+            let node = &run.checkpoint.nodes[0];
+            assert_eq!(node.state, NodeState::Failed, "{access} multi={multi_route}");
+            assert_eq!(
+                node.advance_code.as_deref(),
+                Some("lane_token_refused"),
+                "{access} multi={multi_route}"
+            );
+            let note = node.advance_note.as_deref().unwrap_or("");
+            assert!(note.contains("refused at start"), "{access} multi={multi_route}: {note}");
+            assert!(!note.contains("mid-run"), "{access} multi={multi_route}: {note}");
+        }
+    }
+}
+
 /// Invariant: explicit graph policy beats the default.
 #[test]
 fn on_stop_chair_beats_the_single_route_continuation() {

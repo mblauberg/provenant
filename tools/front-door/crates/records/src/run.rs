@@ -1689,6 +1689,9 @@ pub enum CauseKind {
     ContextHandoff,
     /// A writer's handoff says `blocked`; the stop carries its note.
     Blocked,
+    /// The lane's launch-time access token was refused at start before doing
+    /// any work.
+    LaneTokenRefused,
     /// The lane's launch-time access token was revoked or expired mid-run
     /// while the account login stayed usable.
     LaneTokenLost,
@@ -1750,6 +1753,7 @@ impl CauseKind {
             Self::EmptyWriterResult => "empty final message; review writer commit",
             Self::ContextHandoff => "context handoff threshold; provenant output ID",
             Self::Blocked => "blocked; provenant output ID",
+            Self::LaneTokenRefused => "lane token refused at start; provenant output ID",
             Self::LaneTokenLost => "lane token lost; provenant output ID",
             Self::ProviderTransportLost => "provider connection lost; provenant output ID",
             Self::ProviderStoreFailed => "provider local store failed; provenant output ID",
@@ -1874,6 +1878,9 @@ impl CauseKind {
             }
             Self::Blocked => {
                 "the writer declared itself blocked and could not proceed; its handoff's blocked_on says whether an owner decision, a missing capability, an environment problem or a dependency blocked it, and its note says what"
+            }
+            Self::LaneTokenRefused => {
+                "the lane's access token was refused at start before doing any work; the lane re-reads the account's current token and retries once on the same route, then settles for the chair if refused again"
             }
             Self::LaneTokenLost => {
                 "the lane's access token was revoked or expired mid-run while the account login stayed usable; a writer continues from its handoff on a new token"

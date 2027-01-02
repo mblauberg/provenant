@@ -1369,6 +1369,7 @@ fn decode(bytes: &[u8]) -> Result<Vec<E>, ProviderError> {
                 events.push(E::ToolActivity);
             }
             if error.is_none() && !is_api_error_message && message.model != "<synthetic>" {
+                events.push(E::WorkObserved);
                 let text: String = message
                     .content
                     .iter()
@@ -1866,6 +1867,49 @@ mod overload_tests {
                 .iter()
                 .any(|event| matches!(event, E::QuotaLimited { .. }))
         );
+    }
+
+    #[test]
+    fn work_observed_separates_auth_refusal_at_start_from_midrun_loss() {
+        let observe = |input: &[u8]| {
+            let mut stream = StreamState::new(
+                "claude",
+                decode,
+                &provenant_records::policy::Policy::default(),
+            );
+            let _ = stream.observe(input).unwrap();
+            stream
+                .finish(crate::ExitObservation {
+                    code: Some(1),
+                    timed_out: false,
+                })
+                .unwrap()
+                .work_observed()
+        };
+        let refused =
+            include_bytes!("../../../tests/fixtures/providers/claude/live-auth-required.jsonl");
+        assert!(!observe(refused));
+
+        for prefix in [
+            br#"{"type":"assistant","session_id":"FIXTURE_SESSION_IDENTIFIER","parent_tool_use_id":null,"message":{"model":"m","role":"assistant","content":[{"type":"text","text":"working"}]}}
+"#
+                .as_slice(),
+            br#"{"type":"assistant","session_id":"FIXTURE_SESSION_IDENTIFIER","parent_tool_use_id":null,"message":{"model":"m","role":"assistant","content":[{"type":"tool_use","id":"t","name":"Read","input":{}}]}}
+"#
+                .as_slice(),
+            br#"{"type":"assistant","session_id":"FIXTURE_SESSION_IDENTIFIER","parent_tool_use_id":null,"message":{"model":"m","role":"assistant","content":[]}}
+"#
+                .as_slice(),
+        ] {
+            let mut capture = prefix.to_vec();
+            capture.extend_from_slice(refused);
+            assert!(observe(&capture), "prefix: {}", String::from_utf8_lossy(prefix));
+        }
+
+        let zero_usage = br#"{"type":"result","session_id":"s","subtype":"success","is_error":true,"result":"Not logged in","usage":{"input_tokens":0,"output_tokens":0,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}"#;
+        assert!(!observe(zero_usage));
+        let nonzero_usage = br#"{"type":"result","session_id":"s","subtype":"success","is_error":true,"result":"Not logged in","usage":{"input_tokens":5,"output_tokens":0}}"#;
+        assert!(observe(nonzero_usage));
     }
 }
 

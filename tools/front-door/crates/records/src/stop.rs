@@ -76,6 +76,11 @@ pub enum StopCause {
     AdapterUnavailable,
     PermissionDenied,
     IdentityMismatch,
+    /// The lane's launch-time access token was refused at start before doing
+    /// any work. It re-reads the account's current token and retries once on
+    /// the same route (reader or writer, pinned or not), then goes to the
+    /// chair if refused again.
+    LaneTokenRefused,
     /// The lane's launch-time access token was revoked or expired mid-run
     /// while the account login stayed usable. A writer continues from its
     /// handoff on a new token; the successor's launch re-probes the account.
@@ -264,6 +269,7 @@ const fn default_advance_code(cause: StopCause) -> &'static str {
         AdapterUnavailable => "adapter_unavailable",
         Unclassified => "unclassified",
         SpawnFailure => "spawn_failure",
+        LaneTokenRefused => "lane_token_refused",
         LaneTokenLost => "lane_token_lost",
         StoppedEarly => "stopped_early",
         ContextHandoff => "context_handoff",
@@ -350,6 +356,7 @@ pub const STOP_TABLE: &[StopRule] = {
         rule(AdapterUnavailable, NEW, crate::run::CauseSource::Host),
         rule(PermissionDenied, CHAIR, crate::run::CauseSource::Host),
         pinned(IdentityMismatch, crate::run::CauseSource::Host),
+        once(LaneTokenRefused, CHAIR, crate::run::CauseSource::Host),
         rule(LaneTokenLost, NEW, crate::run::CauseSource::Host),
         rule(SourceViewRefused, CHAIR, crate::run::CauseSource::Host),
         rule(RouteRefused, CHAIR, crate::run::CauseSource::Host),
@@ -385,7 +392,7 @@ pub const STOP_TABLE: &[StopRule] = {
 impl StopCause {
     /// Every cause. `ordinal` matches exhaustively, so a new variant fails to
     /// compile there, and the assertion below keeps this list in step.
-    pub const ALL: [StopCause; 50] = {
+    pub const ALL: [StopCause; 51] = {
         use StopCause::*;
         [
             StoppedEarly,
@@ -438,6 +445,7 @@ impl StopCause {
             StoppedNoWork,
             ProviderTransport,
             ProviderStoreFailed,
+            LaneTokenRefused,
         ]
     };
 
@@ -494,6 +502,7 @@ impl StopCause {
             StoppedNoWork => 47,
             ProviderTransport => 48,
             ProviderStoreFailed => 49,
+            LaneTokenRefused => 50,
         }
     }
 
@@ -649,6 +658,7 @@ impl StopCause {
             AdapterUnavailable => "adapter_unavailable",
             PermissionDenied => "permission_denied",
             IdentityMismatch => "identity_mismatch",
+            LaneTokenRefused => "lane_token_refused",
             LaneTokenLost => "lane_token_lost",
             SourceViewRefused => "source_view_refused",
             RouteRefused => "route_refused",
@@ -731,6 +741,7 @@ impl From<crate::run::CauseKind> for StopCause {
             T::EmptyWriterResult => Self::EmptyResult,
             T::ContextHandoff => Self::ContextHandoff,
             T::Blocked => Self::Blocked,
+            T::LaneTokenRefused => Self::LaneTokenRefused,
             T::LaneTokenLost => Self::LaneTokenLost,
             T::ProviderTransportLost => Self::ProviderTransport,
             T::ProviderStoreFailed => Self::ProviderStoreFailed,
