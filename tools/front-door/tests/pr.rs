@@ -472,6 +472,50 @@ fn wait_pr_until_merged_fails_when_the_pull_request_changes_identity() -> Result
     Ok(())
 }
 
+fn wait_pr_suggestion_keeps_an_explicit_project() -> Result {
+    let mut rig = self::rig()?;
+    let spaced = rig.root.join("my project");
+    fs::rename(&rig.project, &spaced)?;
+    rig.project = spaced;
+    support::configure_fake_forge_ports(&rig.state, &rig.project, &std::env::current_exe()?)?;
+    let project = fs::canonicalize(&rig.project)?;
+    let project = project.to_str().ok_or("project path")?;
+    let flags = ["--until", "merged", "--timeout", "2s"];
+    let mut args = vec!["--project", project];
+    args.extend_from_slice(&flags);
+    let (_, record) = wait_record(&rig, &args)?;
+    let next = record["next"][0]["argv"].clone();
+    assert_eq!(
+        next,
+        serde_json::json!([
+            "provenant",
+            "--state-dir",
+            rig.state.to_str().ok_or("state path")?,
+            "--project",
+            project,
+            "wait",
+            "--pr",
+            "1668",
+            "--until",
+            "merged"
+        ]),
+        "{record}"
+    );
+    // The suggestion is accepted as written and names the same project.
+    let mut replay: Vec<&str> = next
+        .as_array()
+        .ok_or("argv")?
+        .iter()
+        // The rig supplies the same --state-dir itself.
+        .skip(3)
+        .filter_map(serde_json::Value::as_str)
+        .collect();
+    replay.extend(["--timeout", "2s", "--json"]);
+    let output = rig.command(&replay)?;
+    assert_eq!(code(&output), 124);
+    Ok(())
+}
+
 fn wait_pr_suggests_commands_that_parse() -> Result {
     let rig = self::rig()?;
     require_check(&rig, "ci-status")?;
@@ -496,7 +540,9 @@ fn wait_pr_suggests_commands_that_parse() -> Result {
             .iter()
             .filter_map(serde_json::Value::as_str)
             .collect();
-        let mut expected = vec!["provenant", "wait", "--pr", "1668"];
+        // The rig passes --state-dir, so the suggestion carries it.
+        let state = rig.state.to_str().ok_or("state path")?;
+        let mut expected = vec!["provenant", "--state-dir", state, "wait", "--pr", "1668"];
         expected.extend_from_slice(extra);
         assert_eq!(next, expected, "{record}");
     }
@@ -506,7 +552,14 @@ fn wait_pr_suggests_commands_that_parse() -> Result {
     let next = &record["next"][0]["argv"];
     assert_eq!(
         next,
-        &serde_json::json!(["provenant", "pr", "status", "1668"]),
+        &serde_json::json!([
+            "provenant",
+            "--state-dir",
+            rig.state.to_str().ok_or("state path")?,
+            "pr",
+            "status",
+            "1668"
+        ]),
         "{record}"
     );
     let status = rig.command(&["pr", "status", "1668"])?;
@@ -1936,6 +1989,10 @@ fn main() -> ExitCode {
             (
                 "wait_pr_until_merged_fails_when_the_pull_request_changes_identity",
                 wait_pr_until_merged_fails_when_the_pull_request_changes_identity,
+            ),
+            (
+                "wait_pr_suggestion_keeps_an_explicit_project",
+                wait_pr_suggestion_keeps_an_explicit_project,
             ),
             (
                 "wait_pr_suggests_commands_that_parse",

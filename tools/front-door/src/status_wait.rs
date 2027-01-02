@@ -148,11 +148,7 @@ fn next_command(sources: &[Source], latest: &[Option<Reading>], superseding: &[S
     let pending: Vec<_> = sources
         .iter()
         .zip(latest)
-        .filter(|(_, reading)| {
-            reading
-                .as_ref()
-                .is_some_and(|reading| reading.settle == Settle::Pending)
-        })
+        .filter(|(_, reading)| settle_of(reading) == Settle::Pending)
         .map(|(source, _)| source)
         .collect();
     if !pending.is_empty() {
@@ -218,6 +214,13 @@ fn resume_command(pending: &[&Source]) -> String {
     format!("provenant wait{targets}{pulls}{flags}")
 }
 
+/// A target with no reading yet is still pending.
+fn settle_of(reading: &Option<Reading>) -> Settle {
+    reading
+        .as_ref()
+        .map_or(Settle::Pending, |reading| reading.settle)
+}
+
 /// Every target's settle state, in target order. Shared by the full human
 /// line and the compact summary's `next` so both last lines agree.
 fn settle_states(sources: &[Source], latest: &[Option<Reading>], done: bool) -> String {
@@ -225,9 +228,7 @@ fn settle_states(sources: &[Source], latest: &[Option<Reading>], done: bool) -> 
         .iter()
         .zip(latest)
         .map(|(source, reading)| {
-            let settle = reading
-                .as_ref()
-                .map_or(Settle::Pending, |reading| reading.settle);
+            let settle = settle_of(reading);
             format!("{} {}", source.label(), settle_phrase(settle, done))
         })
         .collect();
@@ -953,7 +954,7 @@ fn read(
     }
 
     match source {
-        Source::Pr { number, .. } | Source::Merge { number, .. } => {
+        Source::Pr { number, .. } => {
             // A PR reader wakes the queue item bound to that PR. This is a
             // read-class advance: the host owns custody and grants no resume,
             // retry or landing authority. Without a bound item the read stays
@@ -987,6 +988,7 @@ fn read(
             let mut owned = source.clone();
             read_pr(&mut owned, edge, session, deadline, pr_read_timeout, cancel)
         }
+        Source::Merge { .. } => unreachable!("one-off reads are of graph targets"),
         Source::UnreadableGraph(_, error) => classify_rows(
             &label,
             &[json!({
@@ -2882,7 +2884,7 @@ pub(crate) fn run(
             }
             json!({
                 "target":label,
-                "settle":reading.as_ref().map_or(Settle::Pending, |reading| reading.settle),
+                "settle":settle_of(reading),
                 "line":line,
                 "data":reading.as_ref().map(|reading| &reading.data),
             })
@@ -2920,7 +2922,20 @@ pub(crate) fn run(
             }
         }
     }
-    let step = final_step(&sources, &latest, done, &superseding);
+    let mut step = final_step(&sources, &latest, done, &superseding);
+    // The suggested command must reach the project and state this wait used.
+    let state = globals.state_dir.as_deref().map(|dir| ("--state-dir", dir));
+    let project = globals
+        .project
+        .is_some()
+        .then_some(("--project", resolved.project.as_path()));
+    step.argv.splice(
+        1..1,
+        [state, project]
+            .into_iter()
+            .flatten()
+            .flat_map(|(flag, path)| [flag.to_owned(), path.to_string_lossy().into_owned()]),
+    );
     // Compact output keeps an owner summary. The settle states and the next
     // command now travel as one typed step on the envelope, not as two strings.
     let mut summary = provenant_cli::Summary::new(
