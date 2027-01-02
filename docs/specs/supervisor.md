@@ -112,13 +112,22 @@ Silence remains distinct from the guardian's existing supervisor-signal stop rea
 Some provider CLIs stay alive after their final turn, for example while they
 wait on a background shell job. Once a lane's accepted declaration is `done`
 and its live provider has been quiet for `lanes.done_exit_grace_seconds`
-(compiled default 45, `0` disables), Run's holder requests a custody stop with
+(compiled default 600, `0` disables), Run's holder requests a custody stop with
 the typed `declared_done` reason. Only when that request owns the attempt's
 stop does it warn `LANE_EXIT_AFTER_DONE_FORCED`, naming the grace and its
 source; a stop that already won keeps its reason and nothing is announced. The guardian ends the
 provider tree through its ordinary TERM, descendant cleanup and KILL path.
 Quiet counts from the later of the declaration and the last output, so a
-provider still writing after done is never cut off. The only adapter part is a
+provider still writing after done is never cut off. Codex prints nothing while it
+writes its final message, sometimes for minutes after declaring done. The long
+default makes losing that message less likely, not impossible: a silence longer
+than the grace is still ended, and a provider that hangs holds its lane for that
+time. The accepted cost: a lane that declares done and then hangs with less than
+the grace left before its wall deadline settles as a timeout, where a 45-second
+grace would have settled it as done. In the host's retained records on 2 January
+2027 none of the 307 lanes stopped by the 45-second grace had under ten minutes
+left. A host that prefers the shorter wait sets the knob; no launch option sets it.
+The only adapter part is a
 turn-finished hint from the provider's frame decoder (OpenCode's
 `background_wait` frame), which shortens the grace to 5 seconds and never
 lengthens it. The hint is shared across the provider's streams: any later

@@ -5902,7 +5902,7 @@ fn opencode_done_then_background_wait_settles_succeeded() -> Result {
         )
     };
     assert_eq!(lane["state"], "succeeded", "{}", evidence());
-    // The hinted grace, not the configured 45s or the fixture's 120s park,
+    // The hinted grace, not the default 600s or the fixture's 120s park,
     // ended the provider.
     assert!(
         started.elapsed() < std::time::Duration::from_secs(25),
