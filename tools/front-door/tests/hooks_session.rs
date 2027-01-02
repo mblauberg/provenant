@@ -270,6 +270,96 @@ fn chair_session_hooks_are_silent_in_lanes() -> Result {
     Ok(())
 }
 
+/// Run a hook beneath a stand-in for the harness, started with `arguments`.
+fn run_hosted_hook(
+    rig: &TestRig,
+    host: &str,
+    arguments: &[&str],
+    hook: &str,
+    input: &Value,
+) -> Result<provenant_os::exec::ExecOutcome> {
+    let program = stand_in(rig, host, &format!("'{BINARY}' hook {host} {hook}"))?;
+    rig.execute(&program, arguments, Some(&serde_json::to_vec(input)?))
+}
+
+/// A program named `name` that runs `command` as its child.
+fn stand_in(rig: &TestRig, name: &str, command: &str) -> Result<std::path::PathBuf> {
+    let directory = rig.root.join("hosts");
+    fs::create_dir_all(&directory)?;
+    let program = directory.join(name);
+    // The trailing command keeps the shell as the child's parent.
+    fs::write(
+        &program,
+        format!("#!/bin/sh\n{command}\nstatus=$?\nexit $status\n"),
+    )?;
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o755))?;
+    Ok(program)
+}
+
+/// A one-prompt run can start an interactive session under a name we do not
+/// know. That session's chair keeps its text; the run's own hook, started
+/// through a shell, stays silent.
+#[test]
+fn a_chair_nested_in_a_one_prompt_run_keeps_its_session_text() -> Result {
+    let rig = TestRig::new()?;
+    binding(&rig)?;
+    let input = serde_json::to_vec(&start(&rig, "nested", "startup"))?;
+    let hook = format!("'{BINARY}' hook codex session-start");
+    let nested = stand_in(&rig, "codex-nightly", &hook)?;
+    let shell = format!("/bin/sh -c \"{hook}; exit \\$?\"");
+    for (command, expected) in [(format!("'{}'", nested.display()), true), (shell, false)] {
+        let host = stand_in(&rig, "codex", &command)?;
+        let output = rig.execute(&host, &["exec", "review this"], Some(&input))?;
+        assert_eq!(code(&output), 0, "{command}: {output:?}");
+        if expected {
+            assert!(
+                context(&output)?.contains("workflow session save"),
+                "{command}: {output:?}"
+            );
+        } else {
+            assert!(output.stdout.bytes.is_empty(), "{command}: {output:?}");
+        }
+    }
+    Ok(())
+}
+
+// Spec: docs/specs/workflow.md#sessions
+#[test]
+fn chair_session_hooks_are_silent_in_one_prompt_runs() -> Result {
+    let rig = TestRig::new()?;
+    binding(&rig)?;
+    for (host, arguments) in [
+        ("claude", &["--resume", "earlier"][..]),
+        ("codex", &[]),
+        ("codex", &["--search", "exec", "review this"]),
+    ] {
+        let input = start(&rig, "chair-session", "startup");
+        let output = run_hosted_hook(&rig, host, arguments, "session-start", &input)?;
+        assert!(
+            context(&output)?.contains("workflow session save"),
+            "{host} {arguments:?}: {output:?}"
+        );
+    }
+    let session = "one-prompt";
+    let checkpoint = store(&rig, session)?;
+    let event = |name: &str| json!({"hook_event_name":name,"session_id":session,"cwd":rig.project});
+    for (host, argument) in [("claude", "-p"), ("codex", "exec")] {
+        for (hook, input) in [
+            ("session-start", start(&rig, session, "startup")),
+            ("compact", start(&rig, session, "compact")),
+            ("pre-compact", event("PreCompact")),
+            ("stop", event("Stop")),
+        ] {
+            let output = run_hosted_hook(&rig, host, &[argument, "review this"], hook, &input)?;
+            assert_eq!(code(&output), 0, "{host} {hook}");
+            assert!(output.stdout.bytes.is_empty(), "{host} {hook}: {output:?}");
+            assert!(output.stderr.bytes.is_empty(), "{host} {hook}: {output:?}");
+        }
+        assert!(checkpoint.read_autosave()?.is_none(), "{host}");
+    }
+    Ok(())
+}
+
 #[test]
 fn restart_hook_reports_in_flight_lanes_and_prs_named_by_the_chair() -> Result {
     let rig = TestRig::new()?;

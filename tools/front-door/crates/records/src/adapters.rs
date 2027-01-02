@@ -349,6 +349,10 @@ pub struct HarnessInstall {
     pub hook_file: Option<&'static str>,
     /// Provider CLI option that loads a generated hook settings document.
     pub hook_settings_arg: Option<&'static str>,
+    /// First arguments that start this harness for one prompt, with no person in
+    /// the conversation. Empty when its hooks cannot tell; those sessions count
+    /// as interactive.
+    pub one_prompt_args: &'static [&'static str],
     pub native: NativeCapabilities,
     pub hook_protocol: Option<HookProtocol>,
     pub hook_events: &'static [HookEvent],
@@ -1466,6 +1470,7 @@ adapter_specs! { $;
             instruction_file: Some("CLAUDE.md"),
             hook_file: Some("settings.json"),
             hook_settings_arg: Some("--settings"),
+            one_prompt_args: &["-p", "--print"],
             native: NativeCapabilities {
                 hooks: AdapterFact::supported(),
                 precompact_context: AdapterFact::supported(),
@@ -1612,6 +1617,7 @@ adapter_specs! { $;
             instruction_file: Some("AGENTS.md"),
             hook_file: Some("hooks.json"),
             hook_settings_arg: None,
+            one_prompt_args: &["exec", "e", "review"],
             native: NativeCapabilities {
                 hooks: AdapterFact::supported(),
                 precompact_context: AdapterFact::unsupported("Codex PreCompact accepts only a systemMessage UI notice, not model context", "https://developers.openai.com/codex/hooks"),
@@ -1750,6 +1756,7 @@ adapter_specs! { $;
             instruction_file: None,
             hook_file: Some("hooks.json"),
             hook_settings_arg: None,
+            one_prompt_args: &[],
             native: NativeCapabilities {
                 hooks: AdapterFact::supported(),
                 precompact_context: AdapterFact::unsupported("Cursor preCompact accepts only user_message output shown to the user, not model context", "https://cursor.com/docs/hooks#precompact"),
@@ -1892,6 +1899,7 @@ adapter_specs! { $;
             instruction_file: Some("AGENTS.md"),
             hook_file: Some("config/hooks.json"),
             hook_settings_arg: None,
+            one_prompt_args: &["-p", "--print", "--prompt"],
             native: NativeCapabilities {
                 hooks: AdapterFact::supported(),
                 precompact_context: AdapterFact::unsupported("Antigravity exposes no PreCompact event", "https://antigravity.google/docs/hooks#supported-events"),
@@ -2035,6 +2043,7 @@ adapter_specs! { $;
             instruction_file: Some("AGENTS.md"),
             hook_file: Some("plugins/provenant/index.ts"),
             hook_settings_arg: None,
+            one_prompt_args: &[],
             native: NativeCapabilities {
                 hooks: AdapterFact::supported(),
                 precompact_context: AdapterFact::supported(),

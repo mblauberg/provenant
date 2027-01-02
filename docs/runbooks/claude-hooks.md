@@ -55,9 +55,11 @@ non-empty `agent_id` or agent transcript path, the chair lifecycle hooks abstain
 `chair-start` neither consumes a handoff nor records chair attribution, and the
 advisory hooks emit no checkpoint or custody text. `agent_type` alone does not
 mark a subagent because Claude Code also sets it for top-level `--agent` sessions.
-Lanes were already excluded by their lane identity. The guard applies to every
-advisory event, so a subagent's compaction and stop hooks also leave the chair's
-checkpoint alone.
+Lanes were already excluded by their lane identity, and a run started for one
+prompt (`claude -p`, `codex exec`, `codex review`, `agy -p`) by its first argument.
+Write the subcommand first: `codex --search exec` still gets the chair text, as do
+OpenCode and Cursor runs. The subagent guard applies to every advisory event, so a
+subagent's compaction and stop hooks also leave the chair's checkpoint alone.
 
 ## Autosave and compaction
 

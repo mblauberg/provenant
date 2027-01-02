@@ -73,7 +73,15 @@ Hook state carries custody-ledger, lane and worktree rows. Inside a lane,
 hook context is one line directing progress to the lane handoff; for a native
 subagent marked by a non-empty `agent_id` or agent transcript path it is empty.
 In both, chair checkpoint text, standing grants and save commands are withheld;
-outside them it carries the chair checkpoint guidance. `agent_type` alone does
+outside them it carries the chair checkpoint guidance. A run plainly started for
+one prompt has no chair, so its chair hooks say and write nothing. No hook
+payload marks such a run; the sign is the first argument after the host program:
+`exec`, `e` or `review` for Codex, `-p` or `--print` for Claude Code and
+Antigravity (also `--prompt`). Any other command line, including options before
+the subcommand, keeps the guidance. The hook looks for its host above it only
+through shells started with `-c` and stops at any other process, so a chair under
+an unfamiliar name keeps the guidance even inside a one-prompt run.
+`agent_type` alone does
 not mark a subagent because top-level `--agent` sessions also provide it.
 When the digest is shown, the autosave's duplicate custody section is withheld
 so the custody list is printed once. If output must be bounded, derived sections
