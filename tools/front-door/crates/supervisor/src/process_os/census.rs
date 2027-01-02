@@ -1107,10 +1107,37 @@ unsafe extern "C" {
     ) -> libc::c_int;
 }
 
-/// Read the inherited argument and environment record for a Darwin process.
-/// Missing or malformed records remain unavailable to callers.
+/// The arguments a running process was started with, program name first. None
+/// when the host will not show them. Callers match whole values and never print
+/// them: an argument can carry private text.
+pub fn process_arguments(pid: i64) -> Option<Vec<Vec<u8>>> {
+    #[cfg(target_os = "macos")]
+    {
+        darwin_process_record(pid).map(|(arguments, _)| arguments)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let bytes = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+        let bytes = bytes.strip_suffix(&[0])?;
+        Some(bytes.split(|byte| *byte == 0).map(<[u8]>::to_vec).collect())
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+/// Read the inherited environment record for a Darwin process.
 #[cfg(target_os = "macos")]
 pub(crate) fn darwin_process_environment(pid: i64) -> Option<Vec<u8>> {
+    darwin_process_record(pid).map(|(_, environment)| environment)
+}
+
+/// Read a Darwin process's arguments and its raw environment record.
+/// Missing or malformed records remain unavailable to callers.
+#[cfg(target_os = "macos")]
+fn darwin_process_record(pid: i64) -> Option<(Vec<Vec<u8>>, Vec<u8>)> {
     if pid <= 0 {
         return None;
     }
@@ -1164,10 +1191,14 @@ pub(crate) fn darwin_process_environment(pid: i64) -> Option<Vec<u8>> {
     while bytes.get(cursor) == Some(&0) {
         cursor += 1;
     }
+    let mut arguments = Vec::new();
     for _ in 0..argc {
-        cursor = bytes.get(cursor..)?.iter().position(|byte| *byte == 0)? + cursor + 1;
+        let rest = bytes.get(cursor..)?;
+        let length = rest.iter().position(|byte| *byte == 0)?;
+        arguments.push(rest[..length].to_vec());
+        cursor += length + 1;
     }
-    Some(bytes.get(cursor..)?.to_vec())
+    Some((arguments, bytes.get(cursor..)?.to_vec()))
 }
 
 /// Whether a process is still inside the sandbox of the attempt that owns

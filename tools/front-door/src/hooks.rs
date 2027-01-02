@@ -126,9 +126,12 @@ pub fn run(hook: Hook, globals: &Globals) -> u8 {
     );
     // These hooks report or mutate the chair's interactive session. A Fabric
     // worker has its own task prompt and reports through lane state, so do not
-    // ask it to save or restore the chair's checkpoint. Resolve once here so
-    // every provider gets the same boundary.
-    if provenant_cli::fabric::in_lane() && is_chair_session_handler(spec.handler) {
+    // ask it to save or restore the chair's checkpoint; nor does a run started
+    // for one prompt, which has no chair. Resolve once here so every provider
+    // gets the same boundary.
+    if is_chair_session_handler(spec.handler)
+        && (provenant_cli::fabric::in_lane() || one_prompt_host(spec.client))
+    {
         return 0;
     }
     let budget = local_budget(globals, started);
@@ -228,6 +231,69 @@ pub fn run(hook: Hook, globals: &Globals) -> u8 {
         );
     }
     status
+}
+/// Whether the harness running this hook was plainly started for one prompt. No
+/// hook payload says so, and nested sessions inherit the environment, so this
+/// reads the host process's own arguments. Hosts start a hook directly or through
+/// a shell. Any other process on the way up may be this session's own host under
+/// a name we do not know, so the search stops there and the hooks stay.
+/// Spec: docs/specs/workflow.md#sessions
+fn one_prompt_host(client: Option<Harness>) -> bool {
+    use provenant_supervisor::census::{
+        ProcessObservation, ProcessObserver, SystemProcessObserver, current_process,
+        process_arguments,
+    };
+    let Some(client) = client else {
+        return false;
+    };
+    let mut process = current_process();
+    while let ProcessObservation::Present(fact) = process {
+        let Some(arguments) = process_arguments(fact.parent_pid) else {
+            return false;
+        };
+        if let Some(answer) = starts_one_prompt(client, &arguments) {
+            return answer;
+        }
+        if !is_shell_command(&arguments) {
+            return false;
+        }
+        process = SystemProcessObserver.observe_topology(fact.parent_pid);
+    }
+    false
+}
+
+/// Whether `arguments` are a known shell running a `-c` command, as hosts start
+/// hooks. A shell running a script is not one: the script may be a host.
+fn is_shell_command(arguments: &[Vec<u8>]) -> bool {
+    const SHELLS: [&[u8]; 6] = [b"sh", b"bash", b"zsh", b"dash", b"ksh", b"fish"];
+    let Some((program, options)) = arguments.split_first() else {
+        return false;
+    };
+    program
+        .rsplit(|byte| *byte == b'/')
+        .next()
+        .is_some_and(|name| SHELLS.contains(&name))
+        && options
+            .iter()
+            .take_while(|option| option.starts_with(b"-") && !option.starts_with(b"--"))
+            .any(|option| option.ends_with(b"c"))
+}
+
+/// None when `arguments` do not start `client`, directly or as a script. Only
+/// the first argument after the program counts: reading past an option would
+/// mean guessing whether it takes a value.
+fn starts_one_prompt(client: Harness, arguments: &[Vec<u8>]) -> Option<bool> {
+    let spec = client.spec();
+    let binary = spec.identity.binary.as_bytes();
+    let program = arguments
+        .iter()
+        .take(2)
+        .position(|argument| argument.rsplit(|byte| *byte == b'/').next() == Some(binary))?;
+    let first = arguments.get(program + 1);
+    let marks = spec
+        .install
+        .map_or(&[][..], |install| install.one_prompt_args);
+    Some(first.is_some_and(|first| marks.iter().any(|mark| mark.as_bytes() == first)))
 }
 fn is_chair_session_handler(handler: Handler) -> bool {
     matches!(
@@ -701,6 +767,49 @@ fn append_session_warning(
 #[cfg(test)]
 #[allow(clippy::items_after_test_module)]
 mod disk_warning_tests {
+    #[test]
+    fn only_the_first_argument_marks_a_one_prompt_run() {
+        use provenant_records::Harness;
+        for (harness, line, expected) in [
+            (Harness::Codex, "codex exec --json task", Some(true)),
+            (Harness::Codex, "node /opt/codex review", Some(true)),
+            (Harness::Codex, "codex", Some(false)),
+            (Harness::Codex, "codex resume review", Some(false)),
+            (Harness::Codex, "codex --search exec", Some(false)),
+            (Harness::Codex, "codex -C exec", Some(false)),
+            (Harness::Codex, "sh -c codex exec", None),
+            (Harness::Claude, "/opt/claude -p task", Some(true)),
+            (Harness::Claude, "claude --resume -p", Some(false)),
+            (Harness::Agy, "agy --print task", Some(true)),
+            (Harness::Agy, "agy --print-timeout 9s", Some(false)),
+            (Harness::Opencode, "opencode run task", Some(false)),
+        ] {
+            let arguments: Vec<Vec<u8>> = line.split(' ').map(|word| word.into()).collect();
+            assert_eq!(
+                super::starts_one_prompt(harness, &arguments),
+                expected,
+                "{line}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_a_shell_running_a_command_is_looked_past() {
+        for (line, expected) in [
+            ("/bin/sh -c hook", true),
+            ("zsh -lc hook", true),
+            ("bash -l -c hook", true),
+            ("sh /opt/other-codex", false),
+            ("bash --norc script", false),
+            ("-zsh", false),
+            ("other-codex -c hook", false),
+            ("", false),
+        ] {
+            let arguments: Vec<Vec<u8>> = line.split(' ').map(|word| word.into()).collect();
+            assert_eq!(super::is_shell_command(&arguments), expected, "{line}");
+        }
+    }
+
     #[test]
     fn native_subagent_markers_abstain_from_chair_advisories() {
         for marker in ["agent_id", "agent_transcript_path"] {

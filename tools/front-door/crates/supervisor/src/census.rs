@@ -530,7 +530,7 @@ impl SparingTracker {
     }
 }
 
-pub use crate::process_os::census::SystemProcessObserver;
+pub use crate::process_os::census::{SystemProcessObserver, process_arguments};
 
 /// The observer whose boot key matches the one a record carries. A fixture
 /// build runs holders under an injected boot key the system observer never
