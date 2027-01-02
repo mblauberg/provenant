@@ -35,12 +35,17 @@ stale reservation. An unreachable holder lapses after
 - **Unsettled holder, new graph:** a launch that reuses the worktree is refused
   before it starts, whatever the sharing setting. The refusal names the holder and
   the command that settles it.
-- **Writer child in its parent's worktree:** `lanes.worktree.sharing` decides:
-  `warn` (default) proceeds with `WORKTREE_SHARED`, `allow` is silent and
-  `refuse` gives the child its own worktree. Set it for one launch with
-  `--worktree-sharing refuse`; inside the owning lane, `provenant lane share
-  refuse` wins over every other layer for that worktree. `--destination new`
-  avoids sharing.
+- **Writer child:** given its parent's worktree with `--worktree`, it shares that
+  worktree without a `WORKTREE_SHARED` warning; given none, it gets its own. No
+  sharing or destination setting changes this, and `--worktree-sharing` and
+  `--destination` are only recorded. To keep a child out of the parent's
+  worktree, leave `--worktree` off.
+- **`lanes.worktree.sharing`:** applies when Provenant creates or reclaims a
+  managed worktree, or updates its owner record at launch or retry, while another
+  attempt holds a live lease. `warn` (default) proceeds with `WORKTREE_SHARED`,
+  `allow` is silent and `refuse` stops with `WORKTREE_SHARING_REFUSED`. Inside the
+  owning lane, `provenant lane share MODE` sets it for that worktree and wins over
+  the host and project settings.
 - **Uncommitted edits, no live holder:** `lanes.writer_dirty` decides:
   `wip_commit` (default) commits them and names the commit, `continue_in_place`
   keeps them and warns, `refuse` stops before a node spends tokens. It is host

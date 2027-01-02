@@ -29,11 +29,11 @@ writer; `--route` picks another tier and `--plan` sizes the brief first.
 slice its own worktree and integrates slices as they settle. Name disjoint write
 scopes for parallel writers; an overlap warns `PATH_CLAIM_OVERLAP` and proceeds.
 
-A launch into a worktree with a settled holder continues it and keeps its
-uncommitted files; a new graph on one whose writer has not settled is refused.
-Standing lane rules go in a `lanes.brief_preamble` file, so briefs carry only the
-task. [Lanes and panels](references/lanes.md) covers both, with sharing, dirty
-worktrees, confinement and review independence.
+A new graph on a worktree with a settled holder continues it, and by default
+first commits any uncommitted files there as a WIP commit; one whose writer has
+not settled is refused. Standing lane rules go in a `lanes.brief_preamble` file,
+so briefs carry only the task. [Lanes and panels](references/lanes.md) covers
+both, with sharing, dirty worktrees, confinement and review independence.
 
 Inside a lane, `provenant run TEMPLATE` adds a child node to the calling graph
 and `--name` names it. Attached children are cancelled when their parent
