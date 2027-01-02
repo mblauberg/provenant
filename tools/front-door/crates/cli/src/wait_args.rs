@@ -11,6 +11,8 @@ pub enum PrWaitUntil {
     Failure,
     /// Wait for all observed checks to finish.
     Complete,
+    /// Wait for the pull request to merge or close, whatever its head or checks.
+    Merged,
 }
 
 /// `wait`: block until graph work or pull requests settle.
@@ -31,9 +33,10 @@ pub struct Wait {
     /// What this wait does when its pinned pull request head moves: pinned or follow_latest
     #[arg(long, value_name = "POLICY", value_parser = parse_pr_head_policy, requires = "prs", conflicts_with = "head")]
     pub pr_head_policy: Option<provenant_records::subject::SubjectPolicy>,
-    /// PR check settlement: failure (default) or complete (waits for all checks)
-    /// with a 60-minute budget from domains.wait.pr_complete_timeout_seconds;
-    /// an explicit --timeout wins.
+    /// PR settlement: failure (default); complete, which waits for all checks;
+    /// or merged, which waits for merge (success) or close (failure) and takes
+    /// no --head or --pr-head-policy. complete and merged have a 60-minute budget
+    /// from domains.wait.pr_complete_timeout_seconds; an explicit --timeout wins.
     #[arg(long, value_enum, requires = "prs")]
     pub until: Option<PrWaitUntil>,
     /// Wait until every target settles (the default)

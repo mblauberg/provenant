@@ -498,6 +498,29 @@ fn final_line_states_every_settle_and_the_next_command() {
     );
 }
 
+#[test]
+fn a_pull_request_with_no_reading_yet_is_resumed() {
+    let merge = |number| Source::Merge {
+        number,
+        repository: "owner/repo".into(),
+        pull: None,
+    };
+    let argv = |sources: &[Source], latest: &[Option<Reading>]| {
+        final_step(sources, latest, false, &[]).argv.join(" ")
+    };
+    assert_eq!(
+        argv(&[merge(7)], &[None]),
+        "provenant wait --pr 7 --until merged"
+    );
+    assert_eq!(
+        argv(
+            &[merge(7), merge(8)],
+            &[Some(reading(Settle::Pending)), None]
+        ),
+        "provenant wait --pr 7 --pr 8 --until merged"
+    );
+}
+
 /// The human last line is the edge rendering the typed step; this pins the
 /// two views to the same `why` and `argv`.
 fn final_human(

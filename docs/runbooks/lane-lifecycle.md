@@ -154,6 +154,7 @@ One blocking call covers mixed work; never poll or sleep in a loop:
 ```sh
 provenant wait NAME/NODE NAME2 --any --pr 2721 --timeout 30m
 provenant wait NAME --follow --timeout 1h --json
+provenant wait --pr 2721 --until merged   # merge or close, whatever the head or checks
 ```
 
 Targets are graph names, nodes or attempts; `--pr NUMBER` takes a pull request.

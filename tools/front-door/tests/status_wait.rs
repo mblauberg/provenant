@@ -217,11 +217,12 @@ fn a_peer_graph_waits_the_full_budget_at_timeout() -> Result {
     );
     assert_eq!(out.status.code(), Some(124), "{out:?}");
     let text = String::from_utf8_lossy(&out.stdout);
-    assert_eq!(
-        text.lines().last(),
-        Some("next: peer still running at timeout; provenant wait peer"),
-        "{text}"
+    // The rig passes --state-dir, so the suggestion carries it.
+    let next = format!(
+        "next: peer still running at timeout; provenant --state-dir {} wait peer",
+        rig.state.display()
     );
+    assert_eq!(text.lines().last(), Some(next.as_str()), "{text}");
     Ok(())
 }
 
@@ -273,13 +274,11 @@ fn wait_final_line_states_each_target_and_the_next_command() -> Result {
     )?;
     assert_eq!(out.status.code(), Some(1), "{out:?}");
     let text = String::from_utf8_lossy(&out.stdout);
-    assert_eq!(
-        text.lines().last(),
-        Some(
-            "next: mixed/fast settled ok, mixed/slow failed, mixed needs input; provenant status mixed/fast mixed/slow mixed"
-        ),
-        "{text}"
+    let next = format!(
+        "next: mixed/fast settled ok, mixed/slow failed, mixed needs input; provenant --state-dir {} status mixed/fast mixed/slow mixed",
+        rig.state.display()
     );
+    assert_eq!(text.lines().last(), Some(next.as_str()), "{text}");
     assert!(!text.contains("local observation:"), "{text}");
 
     let full = fixture_cli(

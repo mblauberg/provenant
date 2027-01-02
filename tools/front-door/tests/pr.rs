@@ -11,6 +11,7 @@ use support::{Result, TestRig, code};
 
 const HEAD: &str = "1111111111111111111111111111111111111111";
 const OTHER: &str = "2222222222222222222222222222222222222222";
+const MERGE: &str = "3333333333333333333333333333333333333333";
 
 fn rig() -> Result<TestRig> {
     let mut rig = TestRig::new()?;
@@ -322,6 +323,250 @@ fn wait_pr_holds_a_green_head_until_actions_runs_exist_or_the_grace_ends() -> Re
 /// A wait pinned to `--head` cannot verdict the previous head's failed checks.
 /// The fake forge reports the stale head first (with failing checks) and the
 /// new head on the next process, where the passing verdict arrives.
+/// Run `wait --pr 1668` and return its exit code and the one target.
+fn wait_target(rig: &TestRig, extra: &[&str]) -> Result<(i64, serde_json::Value)> {
+    let mut args = vec!["wait", "--pr", "1668", "--json"];
+    args.extend_from_slice(extra);
+    let output = rig.command(&args)?;
+    let text = String::from_utf8(output.stdout.bytes.clone())?;
+    let record: serde_json::Value = text
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .next_back()
+        .ok_or("wait emitted no JSON record")?;
+    Ok((code(&output), record["data"]["targets"][0].clone()))
+}
+
+fn wait_pr_until_merged_succeeds_on_a_merge_and_names_what_landed() -> Result {
+    let rig = self::rig()?;
+    // A failing check does not answer whether the pull request merged.
+    fs::write(
+        rig.project.join("checks.json"),
+        r#"[{"name":"ci-status","bucket":"fail"}]"#,
+    )?;
+    let (open, target) = wait_target(&rig, &["--until", "merged", "--timeout", "2s"])?;
+    assert_eq!(
+        (open, &target["settle"]),
+        (124, &"pending".into()),
+        "{target}"
+    );
+
+    fs::write(rig.project.join("merged"), "")?;
+    let (exit, target) = wait_target(&rig, &["--until", "merged"])?;
+    assert_eq!(exit, 0, "{target}");
+    assert_eq!(target["data"]["state"], "merged", "{target}");
+    assert_eq!(target["data"]["head"], HEAD, "{target}");
+    assert_eq!(target["data"]["merge_commit"], MERGE, "{target}");
+
+    let (refused, _) = wait_target(&rig, &["--until", "merged", "--head", HEAD])?;
+    assert_eq!(refused, 2);
+    Ok(())
+}
+
+fn wait_pr_until_merged_fails_on_a_close_without_a_merge() -> Result {
+    let rig = self::rig()?;
+    fs::write(rig.project.join("closed"), "")?;
+    let (exit, target) = wait_target(&rig, &["--until", "merged"])?;
+    assert_eq!(exit, 1, "{target}");
+    assert_eq!(target["data"]["state"], "closed", "{target}");
+    assert!(target["data"]["merge_commit"].is_null(), "{target}");
+    Ok(())
+}
+
+fn wait_pr_until_merged_reports_a_head_pushed_just_before_the_merge() -> Result {
+    let rig = self::rig()?;
+    fs::write(rig.project.join("head-seq"), format!("{HEAD}\n{OTHER}"))?;
+    fs::write(rig.project.join("merge-after-read"), "")?;
+    let (exit, target) = wait_target(&rig, &["--until", "merged"])?;
+    assert_eq!(exit, 0, "{target}");
+    assert_eq!(target["data"]["head"], OTHER, "{target}");
+    Ok(())
+}
+
+/// Run `wait --pr 1668` and return the exit code and the record.
+fn wait_record(rig: &TestRig, extra: &[&str]) -> Result<(i64, serde_json::Value)> {
+    let mut args = vec!["wait", "--pr", "1668", "--json"];
+    args.extend_from_slice(extra);
+    let output = rig.command(&args)?;
+    let text = String::from_utf8(output.stdout.bytes.clone())?;
+    let record = text
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .next_back()
+        .ok_or("wait emitted no JSON record")?;
+    Ok((code(&output), record))
+}
+
+fn wait_pr_until_merged_ends_at_once_when_the_repository_lookup_fails() -> Result {
+    for (status, error) in [
+        ("401", "FORGE_CONTEXT_UNRESOLVED"),
+        ("429", "FORGE_QUOTA_EXHAUSTED"),
+    ] {
+        let rig = self::rig()?;
+        fs::write(rig.project.join("repository-http"), status)?;
+        let (exit, record) = wait_record(&rig, &["--until", "merged"])?;
+        assert_ne!(exit, 124, "{record}");
+        assert_ne!(exit, 0, "{record}");
+        assert_eq!(record["error"]["code"], error, "{record}");
+    }
+    Ok(())
+}
+
+fn wait_pr_until_merged_ends_at_once_when_the_pull_read_is_refused() -> Result {
+    for status in ["401", "403", "404"] {
+        let rig = self::rig()?;
+        fs::write(rig.project.join("pull-http"), status)?;
+        let (exit, target) = wait_target(&rig, &["--until", "merged"])?;
+        assert_eq!(exit, 1, "{target}");
+        assert!(
+            target["line"]
+                .as_str()
+                .is_some_and(|line| line.contains(status)),
+            "{target}"
+        );
+    }
+    Ok(())
+}
+
+fn wait_pr_until_merged_rides_out_a_server_error() -> Result {
+    let rig = self::rig()?;
+    fs::write(
+        rig.state.join("config.toml"),
+        "schema_version = 1\n[domains.wait]\npr_interval_ms = 100\n",
+    )?;
+    fs::write(rig.project.join("pull-http"), "502")?;
+    fs::write(rig.project.join("merged"), "")?;
+    let (exit, target) = wait_target(&rig, &["--until", "merged"])?;
+    assert_eq!(exit, 0, "{target}");
+
+    // A wait that expires on it names the cause.
+    // The default interval is longer than the timeout, so 502 is the last read.
+    fs::write(rig.state.join("config.toml"), "schema_version = 1\n")?;
+    fs::write(rig.project.join("pull-http"), "502")?;
+    let (expired, last) = wait_record(&rig, &["--until", "merged", "--timeout", "2s"])?;
+    assert_eq!(expired, 124, "{last}");
+    assert!(
+        last["data"]["targets"][0]["line"]
+            .as_str()
+            .is_some_and(|line| line.contains("502")),
+        "{last}"
+    );
+    Ok(())
+}
+
+fn wait_pr_until_merged_fails_when_the_pull_request_changes_identity() -> Result {
+    let rig = self::rig()?;
+    fs::write(
+        rig.state.join("config.toml"),
+        "schema_version = 1\n[domains.wait]\npr_interval_ms = 100\n",
+    )?;
+    fs::write(rig.project.join("replace-after-read"), "")?;
+    let (exit, target) = wait_target(&rig, &["--until", "merged", "--timeout", "20s"])?;
+    assert_eq!(exit, 1, "{target}");
+    assert!(
+        target["data"]["cause"]
+            .as_str()
+            .is_some_and(|cause| cause.contains("different pull request")),
+        "{target}"
+    );
+    Ok(())
+}
+
+fn wait_pr_suggestion_keeps_an_explicit_project() -> Result {
+    let mut rig = self::rig()?;
+    let spaced = rig.root.join("my project");
+    fs::rename(&rig.project, &spaced)?;
+    rig.project = spaced;
+    support::configure_fake_forge_ports(&rig.state, &rig.project, &std::env::current_exe()?)?;
+    let project = fs::canonicalize(&rig.project)?;
+    let project = project.to_str().ok_or("project path")?;
+    let flags = ["--until", "merged", "--timeout", "2s"];
+    let mut args = vec!["--project", project];
+    args.extend_from_slice(&flags);
+    let (_, record) = wait_record(&rig, &args)?;
+    let next = record["next"][0]["argv"].clone();
+    assert_eq!(
+        next,
+        serde_json::json!([
+            "provenant",
+            "--state-dir",
+            rig.state.to_str().ok_or("state path")?,
+            "--project",
+            project,
+            "wait",
+            "--pr",
+            "1668",
+            "--until",
+            "merged"
+        ]),
+        "{record}"
+    );
+    // The suggestion is accepted as written and names the same project.
+    let mut replay: Vec<&str> = next
+        .as_array()
+        .ok_or("argv")?
+        .iter()
+        // The rig supplies the same --state-dir itself.
+        .skip(3)
+        .filter_map(serde_json::Value::as_str)
+        .collect();
+    replay.extend(["--timeout", "2s", "--json"]);
+    let output = rig.command(&replay)?;
+    assert_eq!(code(&output), 124);
+    Ok(())
+}
+
+fn wait_pr_suggests_commands_that_parse() -> Result {
+    let rig = self::rig()?;
+    require_check(&rig, "ci-status")?;
+    fs::write(
+        rig.project.join("checks.json"),
+        r#"[{"name":"ci-status","bucket":"pending"}]"#,
+    )?;
+    let flags: [&[&str]; 4] = [
+        &["--until", "merged"],
+        &["--until", "complete"],
+        &["--head", HEAD],
+        &["--pr-head-policy", "follow_latest"],
+    ];
+    for extra in flags {
+        let mut args = extra.to_vec();
+        args.extend_from_slice(&["--timeout", "2s"]);
+        let (exit, record) = wait_record(&rig, &args)?;
+        assert_eq!(exit, 124, "{record}");
+        let next: Vec<&str> = record["next"][0]["argv"]
+            .as_array()
+            .ok_or("no next command")?
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .collect();
+        // The rig passes --state-dir, so the suggestion carries it.
+        let state = rig.state.to_str().ok_or("state path")?;
+        let mut expected = vec!["provenant", "--state-dir", state, "wait", "--pr", "1668"];
+        expected.extend_from_slice(extra);
+        assert_eq!(next, expected, "{record}");
+    }
+    // Once settled, the next command reads the pull request.
+    fs::write(rig.project.join("merged"), "")?;
+    let (_, record) = wait_record(&rig, &["--until", "merged"])?;
+    let next = &record["next"][0]["argv"];
+    assert_eq!(
+        next,
+        &serde_json::json!([
+            "provenant",
+            "--state-dir",
+            rig.state.to_str().ok_or("state path")?,
+            "pr",
+            "status",
+            "1668"
+        ]),
+        "{record}"
+    );
+    let status = rig.command(&["pr", "status", "1668"])?;
+    assert_eq!(code(&status), 0);
+    Ok(())
+}
+
 fn wait_pr_head_ignores_the_stale_head_then_settles_on_the_new_one() -> Result {
     let rig = self::rig()?;
     require_check(&rig, "ci-status")?;
@@ -1277,6 +1522,14 @@ fn fake_gh(args: &[String]) -> Result<u8> {
             io::stdout().write_all(&bytes)?;
         }
         "api repos/{owner}/{repo}" => {
+            if let Ok(status) = fs::read_to_string("repository-http") {
+                writeln!(
+                    io::stdout(),
+                    "HTTP/2 {status}\r\nretry-after: 600\r\n\r\n{{}}"
+                )?;
+                writeln!(io::stderr(), "HTTP error")?;
+                return Ok(1);
+            }
             io::stdout().write_all(br#"{"default_branch":"main","html_url":"https://github.com/owner/repo","full_name":"owner/repo","owner":{"login":"owner"}}"#)?;
         }
         "api --paginate --slurp repos/{owner}/{repo}/pulls/1668/reviews?per_page=100" => {
@@ -1307,7 +1560,9 @@ fn fake_gh(args: &[String]) -> Result<u8> {
                 head_value["headRefOid"].as_str().unwrap_or(HEAD).to_owned()
             };
             fs::write("head-read", "")?;
-            let merged = Path::new("merged").exists();
+            let merged = Path::new("merged").exists()
+                || (Path::new("merge-after-read").exists() && next == OTHER);
+            let closed = merged || Path::new("closed").exists();
             let mergeable = match head_value["mergeable"].as_str() {
                 Some("CONFLICTING") => Some(false),
                 Some("UNKNOWN") => None,
@@ -1320,7 +1575,25 @@ fn fake_gh(args: &[String]) -> Result<u8> {
             };
             let draft =
                 Path::new("draft").exists() || head_value["isDraft"].as_bool().unwrap_or(false);
-            let body = serde_json::json!({"state":if merged {"closed"} else {"open"}, "head":{"sha":next,"ref":"feature","repo":{"full_name":"owner/repo"}}, "base":{"sha":base,"ref":"main","repo":{"full_name":"owner/repo"}}, "mergeable":mergeable,"mergeable_state":"clean","merged_at":if merged {Some("2020-01-01T00:00:00Z")} else {None},"merge_commit_sha":null,"title":"fixture","user":{"login":"fixture-author"},"draft":draft,"html_url":"https://github.com/owner/repo/pull/1668"});
+            // A merge wait meets these one reading at a time.
+            if let Ok(statuses) = fs::read_to_string("pull-http") {
+                let mut statuses = statuses.lines();
+                if let Some(status) = statuses.next() {
+                    fs::write("pull-http", statuses.collect::<Vec<_>>().join("\n"))?;
+                    writeln!(io::stdout(), "HTTP/2 {status}\r\n\r\n{{}}")?;
+                    writeln!(io::stderr(), "HTTP {status}")?;
+                    return Ok(1);
+                }
+            }
+            let id = if Path::new("head-read-twice").exists() {
+                2
+            } else {
+                1
+            };
+            if Path::new("replace-after-read").exists() {
+                fs::write("head-read-twice", "")?;
+            }
+            let body = serde_json::json!({"id":id,"state":if closed {"closed"} else {"open"}, "head":{"sha":next,"ref":"feature","repo":{"full_name":"owner/repo"}}, "base":{"sha":base,"ref":"main","repo":{"full_name":"owner/repo"}}, "mergeable":mergeable,"mergeable_state":"clean","merged_at":if merged {Some("2020-01-01T00:00:00Z")} else {None},"merge_commit_sha":if merged {Some(MERGE)} else {None},"title":"fixture","user":{"login":"fixture-author"},"draft":draft,"html_url":"https://github.com/owner/repo/pull/1668"});
             io::stdout().write_all(&serde_json::to_vec(&body)?)?;
         }
         // A second pull request, for batch status: it sits on the other head.
@@ -1688,6 +1961,42 @@ fn main() -> ExitCode {
             (
                 "wait_pr_holds_a_green_head_until_actions_runs_exist_or_the_grace_ends",
                 wait_pr_holds_a_green_head_until_actions_runs_exist_or_the_grace_ends,
+            ),
+            (
+                "wait_pr_until_merged_succeeds_on_a_merge_and_names_what_landed",
+                wait_pr_until_merged_succeeds_on_a_merge_and_names_what_landed,
+            ),
+            (
+                "wait_pr_until_merged_fails_on_a_close_without_a_merge",
+                wait_pr_until_merged_fails_on_a_close_without_a_merge,
+            ),
+            (
+                "wait_pr_until_merged_reports_a_head_pushed_just_before_the_merge",
+                wait_pr_until_merged_reports_a_head_pushed_just_before_the_merge,
+            ),
+            (
+                "wait_pr_until_merged_ends_at_once_when_the_repository_lookup_fails",
+                wait_pr_until_merged_ends_at_once_when_the_repository_lookup_fails,
+            ),
+            (
+                "wait_pr_until_merged_ends_at_once_when_the_pull_read_is_refused",
+                wait_pr_until_merged_ends_at_once_when_the_pull_read_is_refused,
+            ),
+            (
+                "wait_pr_until_merged_rides_out_a_server_error",
+                wait_pr_until_merged_rides_out_a_server_error,
+            ),
+            (
+                "wait_pr_until_merged_fails_when_the_pull_request_changes_identity",
+                wait_pr_until_merged_fails_when_the_pull_request_changes_identity,
+            ),
+            (
+                "wait_pr_suggestion_keeps_an_explicit_project",
+                wait_pr_suggestion_keeps_an_explicit_project,
+            ),
+            (
+                "wait_pr_suggests_commands_that_parse",
+                wait_pr_suggests_commands_that_parse,
             ),
             (
                 "wait_pr_head_ignores_the_stale_head_then_settles_on_the_new_one",
