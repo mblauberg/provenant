@@ -1030,6 +1030,11 @@ fn merge_proof_scenario() -> Result<(), Box<dyn Error>> {
     let retirement = HostRetirementFixture::new(&test_context)?;
     retirement.seed_lane(&context, &via_batch)?;
     retirement.seed_lane(&context, &squashed)?;
+    // Every tree is quiet except the unlanded lane's.
+    let now = std::time::SystemTime::now();
+    let later = |seconds| now + std::time::Duration::from_secs(seconds);
+    fs::File::open(unmerged.path.join("proof-unmerged.txt"))?.set_modified(later(120))?;
+    let quiet_since = i128::try_from(later(60).duration_since(std::time::UNIX_EPOCH)?.as_nanos())?;
     let policy = |upstream, dry_run| WorktreeGcPolicy {
         upstream: Some(upstream),
         upstream_reference: Some("refs/heads/main"),
@@ -1037,7 +1042,7 @@ fn merge_proof_scenario() -> Result<(), Box<dyn Error>> {
         no_live_lanes: &|_| true,
         regenerable: &[],
         keep: &[],
-        written_before_ns: 0,
+        written_before_ns: quiet_since,
         dry_run,
         include_foreign: true,
         retirement_port: Some(&retirement),
@@ -1256,7 +1261,7 @@ fn sibling_directory_root_is_used_by_create_list_and_gc_preview() -> Result<(), 
     // List and the GC inventory both find the worktree under the declared root.
     let listed = list(&context, &cancel())?;
     assert!(listed.iter().any(|lane| lane.path == created.path));
-    let lanes = list_for_gc_preview(&context, &cancel())?;
+    let (lanes, _) = list_for_gc_preview(&context, &cancel())?;
     assert!(lanes.iter().any(|lane| lane.path == created.path));
     let report = collect(
         &context,
@@ -1287,6 +1292,7 @@ fn sibling_directory_root_is_used_by_create_list_and_gc_preview() -> Result<(), 
 mod gc_preview;
 mod gc_pruning;
 mod gc_safety;
+mod kept_work;
 mod ownership;
 mod ref_ownership;
 mod remote_creation;

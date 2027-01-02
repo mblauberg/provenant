@@ -76,6 +76,22 @@ impl<'a> Sweep<'a> {
         self.settings = Some(settings);
         self
     }
+    /// Why the repository's settings keep this branch, local or remote.
+    fn keeps(&self, origin: RefOrigin, reference: &GitRefName) -> Option<&'static str> {
+        if origin == RefOrigin::Adopted && !self.may_take_foreign() {
+            return Some("made outside Provenant, which this pass leaves alone");
+        }
+        self.settings?
+            .keep_paths
+            .iter()
+            .any(|pattern| worktrees::matches_pattern(reference.as_str(), pattern))
+            .then_some("excluded by gc.projects.keep_paths")
+    }
+    fn may_take_foreign(&self) -> bool {
+        self.settings.is_none_or(|settings| {
+            settings.foreign_worktrees != provenant_config::ForeignWorktrees::Keep
+        })
+    }
 }
 
 fn ref_removal(
@@ -628,20 +644,8 @@ fn local_outcome_for_ref(
         }
         return outcome;
     }
-    if let Some(settings) = sweep.settings {
-        if origin == RefOrigin::Adopted
-            && settings.foreign_worktrees == provenant_config::ForeignWorktrees::Keep
-        {
-            return out(ArtefactState::Retained)
-                .with_reason("foreign cleanup disabled by repository configuration");
-        }
-        if settings
-            .keep_paths
-            .iter()
-            .any(|pattern| worktrees::matches_pattern(reference.as_str(), pattern))
-        {
-            return out(ArtefactState::Retained).with_reason("excluded by gc.projects.keep_paths");
-        }
+    if let Some(reason) = sweep.keeps(origin, &reference) {
+        return out(ArtefactState::Retained).with_reason(reason);
     }
     match worktrees::branch_checked_out(context, &reference, cancel) {
         Ok(false) => {}
@@ -943,6 +947,9 @@ fn remote_outcomes(
     let Ok(reference) = GitRefName::new(&record.reference) else {
         return vec![out(ArtefactState::Retained).with_reason("invalid_ref")];
     };
+    if let Some(reason) = sweep.keeps(record.origin, &reference) {
+        return vec![out(ArtefactState::Retained).with_reason(reason)];
+    }
     // `target` names the fetched default branch and covers the normal apply
     // path. The scope adds the default branch from the one resolved forge
     // context, so it is still protected in dry-run and when `remote_default`
@@ -1731,7 +1738,11 @@ pub(crate) fn collect(
                 RefEndpoint::Worktree { .. } => false,
             }
     }) || !untracked_local.is_empty();
-    let first_foreign = worktrees::first_foreign_pass(context).unwrap_or(true) && has_foreign;
+    // A pass that leaves foreign work alone has none to preview, and must not use
+    // up the preview that a person's first removing pass owes.
+    let first_foreign = has_foreign
+        && sweep.may_take_foreign()
+        && worktrees::first_foreign_pass(context).unwrap_or(true);
     let requested_apply = !sweep.dry_run;
     let mut adoption_failures = Vec::new();
     if requested_apply && !first_foreign {
@@ -1968,6 +1979,8 @@ pub(crate) fn settle_integrated(
 #[allow(dead_code, unused_imports)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+    mod foreign;
+
     use super::*;
 
     #[path = "lane_cleanup_unreadable_reservation_test.rs"]

@@ -234,22 +234,25 @@ pub fn list_for_gc(
     list_for_gc_matching(context, cancel, |_, _| true)
 }
 
-/// Preview bounds process census; a timeout leaves custody unknown.
+/// What a preview could read before `cancel`, and how many registered entries
+/// it did not read. An interrupted census leaves custody unknown.
 pub fn list_for_gc_preview(
     context: &WorktreeContext<'_>,
     cancel: &CancelToken,
-) -> Result<Vec<WorktreeInfo>, WorktreeError> {
-    let started = context.clock.mono_now().as_micros();
-    let within_budget = || context.clock.mono_now().as_micros().saturating_sub(started) < 2_000_000;
-    list_impl(
+) -> Result<(Vec<WorktreeInfo>, usize), WorktreeError> {
+    let keep_going = || !cancel.is_cancelled();
+    let mut registered = 0;
+    let listed = list_impl(
         context,
         cancel,
-        |_, _| {},
+        |total, _| registered = total,
         false,
         false,
-        Some(&within_budget),
+        Some(&keep_going),
         |_, _| true,
-    )
+    )?;
+    let unread = registered.saturating_sub(listed.len());
+    Ok((listed, unread))
 }
 
 /// Selected entries for an advisory read. The census and the listing stop when
@@ -1445,24 +1448,6 @@ pub(super) fn checked_out_elsewhere(
     Ok(false)
 }
 
-/// Ensure the candidate tip survives beyond its checkout. The current branch
-/// is excluded because retirement may delete it after removing the worktree.
-fn preserve_unsubsumed_tip(
-    context: &WorktreeContext<'_>,
-    entry: &GitWorktree,
-    tip: GitOid,
-    cancel: &CancelToken,
-) -> Result<(), WorktreeError> {
-    let references = retained_refs(context, entry.branch.as_ref(), None, &[], cancel)?;
-    for reference in references {
-        if is_ancestor(context, tip, reference.commit, cancel)? {
-            return Ok(());
-        }
-    }
-    super::refs::preserve_tip(context, tip, cancel)?;
-    Ok(())
-}
-
 /// The same fenced removal core with one durable-authority callback after the
 /// final worktree checks and immediately before Git mutation.
 #[allow(clippy::too_many_arguments)]
@@ -1568,13 +1553,7 @@ pub(super) fn remove_tree_when_before_delete_locked(
         worktree_dirty_at(context, locked.verified.repo(), cancel)? == WorktreeCondition::Ignored;
     if prepared && !discard {
         let settings = output.cloned().unwrap_or_default();
-        gc::prepare_removal(
-            context,
-            locked.verified.repo(),
-            &settings.regenerable,
-            &settings.keep,
-            cancel,
-        )?;
+        gc::prepare_removal(context, locked.verified.repo(), &settings, cancel)?;
         refresh_census_under_custody(context, &canonical)?;
     }
     // Output preparation can take time. Recheck registration, head and lane
@@ -1607,9 +1586,9 @@ pub(super) fn remove_tree_when_before_delete_locked(
         None
     };
     // A discard archive carries its own durable bundle and proof. Every other
-    // removal must first have a surviving ref or a recorded preservation ref.
+    // removal must first have its tip on a ref that outlives this pass.
     if archive.is_none() {
-        preserve_unsubsumed_tip(context, entry, expected_head, cancel)?;
+        super::refs::preserve_retiring_tip(context, entry.branch.as_ref(), expected_head, cancel)?;
         tree_unchanged(
             &context.facts.fresh_inventory(context, cancel)?,
             entry,
@@ -1632,6 +1611,13 @@ pub(super) fn remove_tree_when_before_delete_locked(
         .map_err(|error| warn_cache_removal(&error))
         .ok();
     let verified_path = locked.verified.path().to_path_buf();
+    // The checks above took time, and Git's own check sees neither ignored
+    // files nor edits hidden by an index flag, so look once more at the end.
+    if !discard {
+        let cleanliness =
+            worktree_cleanliness_with_attempt_indexes_at(context, locked.verified.repo(), cancel)?;
+        removal_verdict(&cleanliness, false, false)?;
+    }
     execute_mutation(
         context,
         if discard || !submodules.is_empty() {
@@ -2255,13 +2241,9 @@ pub fn check_removal_preconditions(
     worktree.repo().revalidate()?;
     match worktree_cleanliness_with_attempt_indexes_at(context, worktree.repo(), cancel)? {
         WorktreeCleanliness::Clean => Ok(()),
-        WorktreeCleanliness::Ignored => gc::precheck_removal(
-            context,
-            worktree.repo(),
-            &output.regenerable,
-            &output.keep,
-            cancel,
-        ),
+        WorktreeCleanliness::Ignored => {
+            gc::precheck_removal(context, worktree.repo(), output, cancel)
+        }
         WorktreeCleanliness::Dirty(paths, _) => Err(WorktreeError::Dirty(paths)),
         WorktreeCleanliness::GitOperationInProgress => Err(WorktreeError::GitOperationInProgress),
         WorktreeCleanliness::Unknown => Err(WorktreeError::UnknownWriter),

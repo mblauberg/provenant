@@ -293,8 +293,9 @@ retention_classes! {
 
 /// The reclaim phase: classes whose bytes a low-disk pass exists to free. A
 /// scheduled pass runs them first, whatever its saved cursor, so no scan or ref
-/// retirement can spend the budget before bytes are reclaimed. Every other
-/// class is rolling: the cursor resumes it after the reclaim phase.
+/// retirement can spend the budget before bytes are reclaimed. They get part of
+/// the pass, and resume at a place of their own. Every other class is rolling:
+/// the cursor resumes it after the reclaim phase.
 pub const RECLAIM_PHASE: &[RetentionKind] = &[RetentionKind::AttemptScratch];
 
 impl RetentionClass {

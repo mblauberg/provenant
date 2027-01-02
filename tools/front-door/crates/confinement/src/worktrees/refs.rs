@@ -442,6 +442,30 @@ pub(super) fn preserve_tip(
     RefLedger::for_context(context)?.observe_local_branch(&reference, tip, context.clock, cancel)
 }
 
+/// Pin a tip whose checkout or ref is about to go. Any other ref that holds it
+/// may be retired later in the same pass, so only a protected branch makes the
+/// pin unnecessary, and an unresolved forge names no protected branch.
+pub(super) fn preserve_retiring_tip(
+    context: &WorktreeContext<'_>,
+    retiring: Option<&GitRefName>,
+    tip: GitOid,
+    cancel: &CancelToken,
+) -> Result<(), WorktreeError> {
+    if let Ok(forge) = super::gc::forge_context(context) {
+        let references = super::retained_refs(context, retiring, None, &[], cancel)?;
+        let protected: Vec<_> = references
+            .iter()
+            .filter(|target| forge.is_protected(target.reference.as_str()))
+            .collect();
+        if super::evidence::containing_ref(context, context.repo, tip, &protected, cancel)?
+            .is_some()
+        {
+            return Ok(());
+        }
+    }
+    preserve_tip(context, tip, cancel).map(drop)
+}
+
 impl RefLedger {
     fn lock(&self, clock: &dyn Clock, cancel: &CancelToken) -> Result<LockGuard, WorktreeError> {
         let budget = WaitBudget::cli(clock.mono_now(), LEDGER_LOCK_SECONDS)

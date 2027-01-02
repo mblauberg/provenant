@@ -16,7 +16,7 @@ use super::custody::{guard_destructive_worktree, live_writer_holder};
 
 /// One budget covers every output candidate in a preview. Applied collection
 /// continues to use the full proof before mutation.
-struct PreviewWalk {
+pub(super) struct PreviewWalk {
     started: std::time::Instant,
     remaining: std::cell::Cell<usize>,
     enabled: bool,
@@ -43,7 +43,7 @@ impl PreviewWalk {
         Ok(())
     }
 
-    fn newest(
+    pub(super) fn newest(
         &self,
         directory: &Directory,
         depth: usize,
@@ -107,6 +107,18 @@ pub struct WorktreeGcPolicy<'a> {
     pub excluded_paths: &'a [String],
 }
 
+impl WorktreeGcPolicy<'_> {
+    /// The output policy that removal applies again under its final lease.
+    pub(super) fn settings(&self) -> provenant_config::ProjectGcSettings {
+        provenant_config::ProjectGcSettings {
+            regenerable: self.regenerable.to_vec(),
+            keep: self.keep.to_vec(),
+            keep_paths: self.excluded_paths.to_vec(),
+            ..Default::default()
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ForgeObservation {
     Absent,
@@ -146,6 +158,9 @@ pub struct CandidateReport {
     pub class: &'static str,
     pub action: &'static str,
     pub tip: GitOid,
+    /// Allocated size when the bounded walk finished.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bytes: Option<u64>,
     pub detail: Option<String>,
 }
 
@@ -1618,7 +1633,7 @@ fn observed_entry_time(root: &Directory, path: &Path) -> Result<Option<i128>, Fs
     }
 }
 
-fn latest_git_activity(
+pub(super) fn latest_git_activity(
     repo: &VerifiedRepo,
     branch: Option<&GitRefName>,
     committed: i128,
@@ -1629,15 +1644,22 @@ fn latest_git_activity(
             newest = newest.max(time);
         }
     }
-    let mut paths = vec![PathBuf::from("packed-refs")];
-    if let Some(branch) = branch {
-        paths.push(PathBuf::from(branch.as_str()));
-        paths.push(Path::new("logs").join(branch.as_str()));
-    }
-    for path in paths {
+    let Some(branch) = branch else {
+        return Ok(newest);
+    };
+    let mut seen = false;
+    for path in [
+        PathBuf::from(branch.as_str()),
+        Path::new("logs").join(branch.as_str()),
+    ] {
         if let Some(time) = observed_entry_time(repo.common_dir(), &path)? {
             newest = newest.max(time);
+            seen = true;
         }
+    }
+    // Every branch shares this file, so it speaks for one only as a last resort.
+    if !seen && let Some(time) = observed_entry_time(repo.common_dir(), Path::new("packed-refs"))? {
+        newest = newest.max(time);
     }
     Ok(newest)
 }
@@ -1672,7 +1694,7 @@ pub fn acknowledge_foreign_preview(context: &WorktreeContext<'_>) -> Result<(), 
         .map_err(|_| WorktreeError::InvalidOutput)
 }
 
-enum SelectedRetirement {
+pub(super) enum SelectedRetirement {
     Subsumed(LandedEvidence),
     Idle,
 }
@@ -1774,15 +1796,8 @@ fn collect_impl(
                         && known.origin == RefOrigin::Created
                 })
         });
-    let managed_tree = |tree: &VerifiedWorktree| -> Result<bool, WorktreeError> {
-        let owner = load_owner(tree)?;
-        Ok(owner
-            .as_ref()
-            .is_some_and(|owner| owner.origin == WorktreeOrigin::Lane)
-            || owner::was_created(tree)?)
-    };
     let managed = |lane: &WorktreeInfo| -> Result<bool, WorktreeError> {
-        managed_tree(&verify_worktree(context.repo, &lane.path)?)
+        kept::made_by_provenant(&verify_worktree(context.repo, &lane.path)?)
     };
     let foreign_seen = foreign_branch
         || lanes
@@ -1806,11 +1821,7 @@ fn collect_impl(
         first_foreign_preview: first_foreign,
         ..Default::default()
     };
-    let settings = provenant_config::ProjectGcSettings {
-        regenerable: policy.regenerable.to_vec(),
-        keep: policy.keep.to_vec(),
-        ..Default::default()
-    };
+    let settings = policy.settings();
     // Preview shares one bounded walk. Apply bounds each walk separately so
     // time spent on earlier candidates cannot exhaust a later candidate's
     // proof; the enclosing sweep still has its own deadline.
@@ -1820,12 +1831,10 @@ fn collect_impl(
             .upstream
             .zip(policy.upstream_reference)
             .and_then(|(tip, reference)| {
-                GitRefName::new(reference)
-                    .ok()
-                    .map(|reference| LandingTarget {
-                        reference: Some(reference),
-                        tip,
-                    })
+                evidence_ref_name(reference).map(|reference| LandingTarget {
+                    reference: Some(reference),
+                    tip,
+                })
             });
     // One scope covers the protected set (default branch included) from the
     // one resolved forge context, plus the fetched upstream and every
@@ -1874,6 +1883,7 @@ fn collect_impl(
                     class: "primary",
                     action: "kept",
                     tip: lane.head,
+                    bytes: None,
                     detail: None,
                 };
                 let result = (|| -> Result<(), WorktreeError> {
@@ -1883,12 +1893,8 @@ fn collect_impl(
                     {
                         return Err(WorktreeError::UnknownWriter);
                     }
-                    if policy
-                        .excluded_paths
-                        .iter()
-                        .any(|pattern| matches_pattern(&lane.path.to_string_lossy(), pattern))
-                    {
-                        row.detail = Some("excluded by gc.projects.keep_paths".into());
+                    if kept::names(policy.excluded_paths, &lane.path, Path::new("")) {
+                        row.detail = Some(kept::KEPT.into());
                         return Ok(());
                     }
                     let _writer = if dry {
@@ -1943,20 +1949,23 @@ fn collect_impl(
             class,
             action: "kept",
             tip: lane.head,
+            bytes: None,
             detail: None,
         };
         let mut active_retirement: Option<RetirementRecord> = None;
         let result = (|| -> Result<(), WorktreeError> {
             if class == "foreign" && !policy.include_foreign {
-                row.detail = Some("foreign cleanup disabled by repository configuration".into());
+                let walk = PreviewWalk::new(true);
+                row.bytes = Directory::open_anchor(&lane.path)
+                    .and_then(|root| {
+                        allocated_tree(&root, 0, if dry { &preview_walk } else { &walk })
+                    })
+                    .ok();
+                row.detail = Some(kept::OUTSIDE_PROVENANT.into());
                 return Ok(());
             }
-            if policy
-                .excluded_paths
-                .iter()
-                .any(|pattern| matches_pattern(&lane.path.to_string_lossy(), pattern))
-            {
-                row.detail = Some("excluded by gc.projects.keep_paths".into());
+            if kept::names(policy.excluded_paths, &lane.path, Path::new("")) {
+                row.detail = Some(kept::KEPT.into());
                 return Ok(());
             }
             // A linked worktree checked out on a protected branch is never
@@ -1970,9 +1979,6 @@ fn collect_impl(
                 row.detail = Some("protected branch is never retired".into());
                 return Ok(());
             }
-            if lane.owner.is_err() {
-                return Err(WorktreeError::UnknownWriter);
-            }
             let entry = entries
                 .iter()
                 .find(|entry| {
@@ -1981,9 +1987,28 @@ fn collect_impl(
                 })
                 .ok_or(WorktreeError::NotFound)?;
             if entry.locked || entry.prunable {
+                if let Some(advice) = kept::stale_git_lock(context, entry, lane, policy, dry) {
+                    report.removals.push(kept_landing_record(
+                        context.binding.project_id(),
+                        lane,
+                        RemovalUncertainty::LockedOrUnavailable,
+                    ));
+                    if let Some(branch) = lane
+                        .branch
+                        .as_deref()
+                        .and_then(|name| GitRefName::new(name).ok())
+                    {
+                        retain(&mut report.worktrees, &branch, RetainReason::UnknownWriter);
+                    }
+                    row.detail = Some(advice);
+                    return Ok(());
+                }
                 return Err(WorktreeError::GitEntryHeld {
                     locked: entry.locked,
                 });
+            }
+            if lane.owner.is_err() {
+                return Err(WorktreeError::UnknownWriter);
             }
             // Never remove a symlink alias or a parent containing another checkout.
             let parent = lane.path.parent().ok_or(WorktreeError::InvalidRequest)?;
@@ -2025,8 +2050,8 @@ fn collect_impl(
                     })?;
             }
             let locked = lock_worktree(context, entry, cancel, dry)?;
-            if !policy.include_foreign && !managed_tree(&locked.verified)? {
-                row.detail = Some("foreign cleanup disabled by repository configuration".into());
+            if !policy.include_foreign && !kept::made_by_provenant(&locked.verified)? {
+                row.detail = Some(kept::OUTSIDE_PROVENANT.into());
                 return Ok(());
             }
             // A preview shares one census across candidates; applying re-reads.
@@ -2052,6 +2077,7 @@ fn collect_impl(
                     }
                 }
             };
+            row.bytes = tree_bytes;
             let effective = WorktreeGcPolicy {
                 dry_run: dry,
                 ..*policy
@@ -2090,6 +2116,12 @@ fn collect_impl(
                 )
             {
                 row.detail = Some("forge context unavailable".into());
+                return Ok(());
+            }
+            if let Some(reason) =
+                kept::checkout(context, &locked.verified, policy.excluded_paths, cancel)?
+            {
+                row.detail = Some(reason.into());
                 return Ok(());
             }
             let branch = lane
@@ -2165,62 +2197,42 @@ fn collect_impl(
             // ignored files (.env, databases) keep the tree, as do submodules.
             let action = match proof {
                 LandingAssessment::Proven(evidence) => SelectedRetirement::Subsumed(evidence),
+                LandingAssessment::NotSubsumed => SelectedRetirement::Idle,
                 LandingAssessment::Unknown(cause) => {
                     report.removals.push(kept_landing_record(
                         context.binding.project_id(),
                         lane,
                         cause,
                     ));
-                    row.detail = Some(format!("uncertain Git evidence: {cause:?}"));
+                    row.detail = Some(match cause {
+                        RemovalUncertainty::ObservationFailed => {
+                            "looking for this work on other refs failed or ran out of time".into()
+                        }
+                        cause => format!("uncertain Git evidence: {cause:?}"),
+                    });
                     return Ok(());
                 }
-                LandingAssessment::NotSubsumed => {
-                    let eligible_pr = branch.is_none()
-                        || matches!(forge, ForgeObservation::Absent)
-                        || matches!(forge, ForgeObservation::Closed { head } if head == lane.head);
-                    if !eligible_pr {
-                        report.removals.push(kept_landing_record(
-                            context.binding.project_id(),
-                            lane,
-                            if matches!(forge, ForgeObservation::Unknown(_)) {
-                                RemovalUncertainty::OfflineForge
-                            } else {
-                                RemovalUncertainty::UnprovenLanding
-                            },
-                        ));
-                        row.detail = Some(format!("not subsumed; forge: {forge:?}"));
-                        return Ok(());
-                    }
-                    let age = run_git(
-                        context,
-                        context.repo,
-                        GitRead::CommitTime { tip: lane.head },
-                        cancel,
-                    )?;
-                    if exit_code(&age)? != 0 {
-                        return Err(WorktreeError::InvalidOutput);
-                    }
-                    let timestamp: i64 = std::str::from_utf8(trim_ascii(&age.stdout.bytes))
-                        .map_err(|_| WorktreeError::InvalidOutput)?
-                        .parse()
-                        .map_err(|_| WorktreeError::InvalidOutput)?;
-                    let apply_walk = PreviewWalk::new(true);
-                    let walk = if dry { &preview_walk } else { &apply_walk };
-                    let newest = walk.newest(locked.verified.repo().root_dir(), 0, false)?;
-                    let git_activity = latest_git_activity(
-                        locked.verified.repo(),
-                        branch.as_ref(),
-                        i128::from(timestamp) * 1_000_000_000,
-                    )?;
-                    if git_activity >= policy.written_before_ns
-                        || newest >= policy.written_before_ns
-                    {
-                        row.detail = Some("not subsumed; recent work retained".into());
-                        return Ok(());
-                    }
-                    SelectedRetirement::Idle
-                }
             };
+            let apply_walk = PreviewWalk::new(true);
+            let walk = if dry { &preview_walk } else { &apply_walk };
+            if let Some((cause, reason)) = kept::in_use(
+                context,
+                lane,
+                &locked.verified,
+                &action,
+                &forge,
+                policy,
+                walk,
+                cancel,
+            )? {
+                report.removals.extend(
+                    cause.map(|cause| {
+                        kept_landing_record(context.binding.project_id(), lane, cause)
+                    }),
+                );
+                row.detail = Some(reason);
+                return Ok(());
+            }
             let decision = if dry {
                 None
             } else {
@@ -2285,13 +2297,7 @@ fn collect_impl(
                 let cleanliness =
                     worktree_cleanliness_with_attempt_indexes_at(context, verified.repo(), cancel)?;
                 super::lifecycle::removal_verdict(&cleanliness, false, true)?;
-                precheck_removal(
-                    context,
-                    verified.repo(),
-                    policy.regenerable,
-                    policy.keep,
-                    cancel,
-                )
+                precheck_removal(context, verified.repo(), &settings, cancel)
             };
             if dry {
                 eligible(true)?;
@@ -2611,7 +2617,7 @@ fn collect_lane_output(
 
 /// Removal needs a fresh positive census. Custody accepts an unobservable
 /// process for ordinary removal; deleting a tree automatically does not.
-fn census_free(
+pub(super) fn census_free(
     context: &WorktreeContext<'_>,
     path: &Path,
     refresh: bool,
@@ -2848,16 +2854,11 @@ fn walk_output(
             continue;
         }
         let path = relative.join(&name);
-        let full_path = root.join(&path);
-        let excluded_by_keep_paths = policy.excluded_paths.iter().any(|pattern| {
-            matches_pattern(&path.to_string_lossy(), pattern)
-                || matches_pattern(&full_path.to_string_lossy(), pattern)
-        });
         if layout_roots
             .iter()
             .any(|root| path.as_path() == root.as_path())
             || protected.covers(&path)
-            || excluded_by_keep_paths
+            || kept::names(policy.excluded_paths, root, &path)
         {
             continue;
         }
@@ -2872,7 +2873,6 @@ fn walk_output(
             }
             let contains_layout_root = layout_roots.iter().any(|root| root.starts_with(&path));
             if !contains_layout_root
-                && !excluded_by_keep_paths
                 && (policy
                     .regenerable
                     .iter()
@@ -2882,6 +2882,7 @@ fn walk_output(
                 && path
                     .ancestors()
                     .any(|ancestor| protected.ignored.contains(ancestor))
+                && !kept::keeps(policy.excluded_paths, &child, root, &path, should_stop)?
             {
                 let bytes = prune_output(directory, &name, policy, should_stop)?;
                 Ok(Some(bytes))
@@ -2947,13 +2948,19 @@ fn is_default_regenerable(path: &Path) -> bool {
     path == Path::new(provenant_config::repository_files::SCRATCH)
 }
 
-/// A .git file or directory marks a protected repository boundary.
+/// A .git file or directory marks a protected repository boundary, and so do
+/// the parts of a bare repository. Two are enough, so a damaged one counts too.
 fn contains_repository(directory: &Directory) -> Result<bool, FsError> {
-    match directory.metadata_at(OsStr::new(".git"), false) {
+    let holds = |name: &str| match directory.metadata_at(OsStr::new(name), false) {
         Ok(_) => Ok(true),
         Err(error) if error.is_not_found() => Ok(false),
         Err(error) => Err(error),
+    };
+    let mut parts = 0;
+    for name in ["HEAD", "objects", "refs"] {
+        parts += usize::from(holds(name)?);
     }
+    Ok(parts >= 2 || holds(".git")?)
 }
 
 // Real time bounds the idle proof; explicit removal needs only repository protection.
@@ -3154,7 +3161,7 @@ pub(super) fn dispose_archive_tree(tree: &PayloadTree) -> Result<(), FsError> {
     Ok(())
 }
 
-fn entry_names_until(
+pub(super) fn entry_names_until(
     directory: &Directory,
     limit: usize,
     should_stop: &mut dyn FnMut() -> bool,
@@ -3224,29 +3231,26 @@ fn remove_output(
 pub(super) fn prepare_removal(
     context: &WorktreeContext<'_>,
     repo: &VerifiedRepo,
-    regenerable: &[String],
-    keep: &[String],
+    settings: &provenant_config::ProjectGcSettings,
     cancel: &CancelToken,
 ) -> Result<(), WorktreeError> {
-    prepare_removal_before(context, repo, regenerable, keep, false, cancel)
+    prepare_removal_before(context, repo, settings, false, cancel)
 }
 
 /// Preview exactly the same ignored-output eligibility as actual removal.
 pub(super) fn precheck_removal(
     context: &WorktreeContext<'_>,
     repo: &VerifiedRepo,
-    regenerable: &[String],
-    keep: &[String],
+    settings: &provenant_config::ProjectGcSettings,
     cancel: &CancelToken,
 ) -> Result<(), WorktreeError> {
-    prepare_removal_before(context, repo, regenerable, keep, true, cancel)
+    prepare_removal_before(context, repo, settings, true, cancel)
 }
 
 fn prepare_removal_before(
     context: &WorktreeContext<'_>,
     repo: &VerifiedRepo,
-    regenerable: &[String],
-    keep: &[String],
+    settings: &provenant_config::ProjectGcSettings,
     preview_only: bool,
     cancel: &CancelToken,
 ) -> Result<(), WorktreeError> {
@@ -3254,13 +3258,13 @@ fn prepare_removal_before(
         provenant_config::PortTable::read_for(context.layout.project(), &context.host_state()?)
             .map_err(WorktreeError::PortConfiguration)?;
     let layout_roots = ports.worktree_layout.roots;
-    let protected = output_protection(context, repo, keep, cancel)?;
+    let protected = output_protection(context, repo, &settings.keep, cancel)?;
     let mut policy = WorktreeGcPolicy {
         upstream: None,
         terminal: &|_| true,
         no_live_lanes: &|_| true,
-        regenerable,
-        keep,
+        regenerable: &settings.regenerable,
+        keep: &settings.keep,
         written_before_ns: i128::MAX,
         dry_run: true,
         include_foreign: false,
@@ -3270,7 +3274,7 @@ fn prepare_removal_before(
         proof: None,
         upstream_reference: None,
         integration_patterns: &[],
-        excluded_paths: &[],
+        excluded_paths: &settings.keep_paths,
     };
     let mut output = Vec::new();
     let preview_walk = PreviewWalk::new(true);

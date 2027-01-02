@@ -101,6 +101,64 @@ fn archive_expiry_preview_matches_sweep_at_retention_cutoff() -> Result<(), Box<
     Ok(())
 }
 
+// Spec: docs/specs/disk.md#bounded-sweeps
+#[test]
+fn gc_preview_lists_until_its_caller_stops_and_counts_what_it_left() -> Result<(), Box<dyn Error>> {
+    struct Slow<'a> {
+        clock: &'a provenant_core::TestClock,
+        stop: Option<CancelToken>,
+    }
+    impl WorkerObserver for Slow<'_> {
+        fn observe_roots(&self, _: &[PathBuf]) -> BTreeMap<PathBuf, Occupancy> {
+            panic!("preview must use the bounded census")
+        }
+        fn observe_roots_while(
+            &self,
+            roots: &[PathBuf],
+            keep_going: &dyn Fn() -> bool,
+        ) -> Option<WorkerObservations> {
+            let minute = provenant_core::DurationMicros::from_micros(60_000_000);
+            let later = self.clock.mono_now().checked_add(minute).ok()?;
+            self.clock.wait_until(later).ok()?;
+            if let Some(stop) = &self.stop {
+                stop.cancel();
+            }
+            keep_going().then(|| {
+                let free = |root: &PathBuf| (root.clone(), Occupancy::Available);
+                (roots.iter().map(free).collect(), Default::default())
+            })
+        }
+    }
+    let fixture = Fixture::new()?;
+    let test = TestContext::new(&fixture)?;
+    let mut context = test.context();
+    let lane = gc_owned_lane(&test, &context, "slow-listing")?;
+    let registered = list(&context, &cancel())?.len();
+
+    let slow = Slow {
+        clock: &test.clock,
+        stop: None,
+    };
+    context.workers = &slow;
+    let (lanes, unread) = list_for_gc_preview(&context, &cancel())?;
+    assert_eq!((lanes.len(), unread), (registered, 0));
+    assert!(
+        lanes
+            .iter()
+            .any(|row| row.path == lane.path && row.occupancy.is_available())
+    );
+
+    let stop = cancel();
+    let stopped = Slow {
+        clock: &test.clock,
+        stop: Some(stop.clone()),
+    };
+    context.workers = &stopped;
+    let (lanes, unread) = list_for_gc_preview(&context, &stop)?;
+    assert_eq!((lanes.len(), unread), (0, registered));
+    Ok(())
+}
+
 #[test]
 fn gc_preview_keeps_custody_unknown_when_census_times_out() -> Result<(), Box<dyn Error>> {
     struct TimedOut;
@@ -122,6 +180,7 @@ fn gc_preview_keeps_custody_unknown_when_census_times_out() -> Result<(), Box<dy
     let lane = gc_owned_lane(&test, &context, "census-timeout")?;
     context.workers = &TimedOut;
     let observed = list_for_gc_preview(&context, &cancel())?
+        .0
         .into_iter()
         .find(|entry| entry.path == lane.path)
         .ok_or("missing lane")?;

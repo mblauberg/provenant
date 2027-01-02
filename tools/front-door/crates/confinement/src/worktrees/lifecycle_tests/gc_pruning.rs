@@ -696,13 +696,15 @@ fn gc_dry_run_retains_preview_dirty_worktree() -> Result<(), Box<dyn Error>> {
     fs::create_dir(lane.path.join("cache"))?;
     fs::write(lane.path.join("cache/artifact"), "keep")?;
     lane.dirty = WorktreeCondition::Ignored;
+    let feeds = HostRetirementFixture::new(&test_context)?;
+    feeds.seed_lane(&context, &lane)?;
     let report = collect(
         &context,
         &[lane.clone()],
         &WorktreeGcPolicy {
             include_foreign: false,
             retirement_port: None,
-            retirement_feeds: None,
+            retirement_feeds: Some(&feeds),
             mode: CollectionMode::Worktrees,
             proof: None,
             upstream_reference: None,

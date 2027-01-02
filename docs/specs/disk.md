@@ -84,7 +84,7 @@ permanent, and the import receipt also completes for a writer cancelled before i
 import or whose worktree was removed, so neither proves anything. Any other
 launched writer's `tmp` is kept whole, at any age, cap or grace, and the report
 names why. The same holds when the attempt directory that would prove it is
-missing.
+missing, or holds a request this release cannot read.
 
 A lane's `tmp` is temporary by contract: its work belongs in its worktree or in Git.
 
@@ -221,7 +221,30 @@ credentials that differ from the current user and every root owner put other
 users and system daemons outside the cohort, and missing credentials keep a
 process in it. No warning is printed when the cohort is empty. Positive
 path evidence protects the candidate, and incomplete descriptor evidence or other
-unknown custody still prevents removal. Foreign policy uses verified worktree
+unknown custody still prevents removal. The scheduled and low-space sweeps take only what Provenant
+made: a worktree or branch of any other origin is listed with its size and left
+alone, whatever the foreign policy.
+The record Provenant wrote at creation decides the origin, never a path or a name.
+- Why: nobody watches that sweep, and a wrong proof there deletes someone's work.
+  A person who runs `gc --apply` can read the preview first.
+
+A checkout Provenant made may go before delivery: one that no lane used, or a lane's
+own once idle. Its branch then stays, because only landing removes a branch, and work
+in the fetched default branch has landed whether or not the forge answers. Anything
+in the tree newer than `gc.idle`, an open pull request or an unknown answer keeps the
+checkout.
+- Why: nothing is lost while a branch holds the commit, and recent files or an open
+  pull request mean that someone is still using it.
+
+An error, a cut-off search or an unknown answer always keeps the item and gives the
+reason. A path that `keep_paths` names is kept in every mode, with every directory
+above it, so it keeps its checkout too. Output that holds a Git repository, bare
+ones included, is never deleted. Removal checks the whole checkout again, ignored
+files included, just before Git deletes it, and refuses when an index flag
+(`assume-unchanged`, `skip-worktree`) could hide an edit. Its commit is pinned
+first, unless a protected branch already holds it.
+
+Foreign policy uses verified worktree
 creation and lane custody, not a configured path: a verified primary checkout and
 managed linked worktrees are eligible whatever the foreign policy, a bound bare
 Git owner may collect its linked worktrees and an unbound bare repository may
@@ -257,14 +280,18 @@ not schedule resumes at the next scheduled class after it. The registry
 declares a reclaim phase (attempt scratch): it runs first on every pass,
 whatever the saved cursor, ahead of the rolling classes, ref retirement and the
 scans, so a pass under the free floor always reclaims bytes and they cannot
-consume its budget. The cursor resumes only the rolling classes after it (a finished cycle starts the next from the top); a
-stop inside the reclaim phase saves the reclaim position, so the rolling classes
-then restart from the top. Pressure sweeps skip ref retirement, so a full sweep
+consume its budget. While rolling classes wait behind it, an applied pass gives
+it at most half of the time left, so settled scratch too large for one pass
+cannot keep Git worktrees and the other classes from running. The two resume
+apart: the reclaim phase has its own saved position, and the cursor resumes only
+the rolling classes (a finished cycle starts the next from the top), so a stop in
+one never moves the other. Pressure sweeps skip ref retirement, so a full sweep
 resuming a pressure cursor revisits the earlier projects' refs when the rotation
 wraps.
 
-A sweep that reaches its budget stops retiring refs without a per-ref warning and
-revisits that project next pass; a cancelled store call is cancellation, never a
+A sweep that reaches its budget stops retiring refs without a per-ref warning, and
+the next pass goes on to the next project, so a repository with more refs than one
+pass can read cannot hold the others back; a cancelled store call is cancellation, never a
 retirement-authority failure. Within each resume page, scratch
 candidates are ranked largest first by a bounded best-effort census; the
 sequence cursor still advances past the whole page, so a stop resumes without
@@ -272,7 +299,7 @@ repeating work. The candidates are the attempts that both carry the retained
 marker and have a scratch root on disk: a scratch root without the marker is not
 visited, and a marked row whose directory is gone is not a candidate (the marker
 also drives Git cleanup retries and outlives the directory). A measurement that decides a candidate has its own
-allowance (half of `gc.sweep_budget`, or what is left of the preview budget), so
+allowance (half of the time its class has left, or what is left of the preview budget), so
 one large tree never leaves the rest undecided: a walk that outlasts it keeps the
 tree, reports it and moves on. After collecting, an applied pass
 clears the marker of attempts whose scratch is gone and whose settlement owes
@@ -286,8 +313,10 @@ for every retention class it measured, naming unmeasured classes rather than
 reporting them as zero. `check` warns with `ATTEMPT_SCRATCH_HIGH` when measured
 attempt scratch exceeds the configured `gc.scratch_warning_share` of free space;
 zero disables the warning and positive shares retain their configured precision.
-The advisory stale-graph scan, then the dweller census, run after the
-collection classes within the sweep deadline; a cut scan says so. The census
+The advisory stale-graph scan, then the dweller census, then the survey of
+stranded work, run after the collection classes within the sweep deadline; a cut
+scan says so. A preview reads Git worktrees until that deadline and no shorter
+one, and counts the registered worktrees it did not reach. The census
 caches one bounded observation for the whole pass and reuses it for every
 settled attempt and terminal worktree instead of re-walking the process table
 per candidate.
@@ -322,6 +351,11 @@ the cleanup worker, so no daemon is needed. Above the floor, or with
 - Why: a host that fills up between daily ticks still recovers space, while a
   healthy host is never swept merely because a lane started.
 
+The daily sweep collects whatever the free space: the floor decides only whether
+these checkpoints add a sweep.
+- Why: settled scratch and finished worktrees are due by age, and waiting for a
+  full disk left them uncollected on every host with room to spare.
+
 An explicit `provenant gc --free-floor SIZE` that finds the single-flight
 lease held joins that sweep for up to the configured `gc.sweep_budget`, then
 runs its own collection on the freed lock with the budget the join left over.
@@ -331,6 +365,19 @@ The lease record does not carry a holder name, so neither does the failure.
 - Why: the operator who asks for space back must see either a real result or a
   failure, not "sweep already running; skipped" with zero bytes.
 
+## Removal record
+
+Each applied pass appends one line per removal to `<state>/gc/removed.jsonl`
+(`provenant.gc-removed.v1`): the time, what ran the pass (`schedule`, `pressure` or
+`command`), the class, the path or ref, the bytes when measured, the commit for a
+worktree or ref, and why it was allowed. Classes that report only a count get one
+line with that count. Lines are written when each class ends, and for Git worktrees
+when each project ends, so a later failure cannot lose them. The file is never
+rewritten or expired. A line that cannot be written is a retention error, not a
+reason to stop.
+- Why: a scheduled pass has no reader, so its report alone leaves no way to find out
+  what it took.
+
 ## What was not collected
 
 Every gc report lists the candidates it deliberately kept: path, class,
@@ -339,7 +386,9 @@ uncertain custody, an undecodable attempt record awaiting liveness disproof,
 retained evidence, unmerged work, held Cargo lock, recent
 write and similar. Bytes already measured for attempt scratch and Cargo
 targets are carried into those rows; where only a class total was measured,
-the row reports that total. A measurement that cannot report bytes says so
+the row reports that total. A kept worktree's row gives its own reason, and the
+summary says how many registered worktrees the pass did not reach, so a pass that
+ran out of time never reads as one that found nothing. A measurement that cannot report bytes says so
 rather than claiming zero. JSON and `gc --full` give one row per candidate;
 the default human view aggregates by class and reason so the lines survive its
 compact clip.

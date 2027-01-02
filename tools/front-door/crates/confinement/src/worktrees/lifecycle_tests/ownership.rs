@@ -984,7 +984,8 @@ fn ignored_paths_are_accepted_and_dirty_paths_are_named_in_error() -> Result<(),
 
 #[test]
 fn owned_cleanup_rechecks_regenerated_output_and_keep_paths() -> Result<(), Box<dyn Error>> {
-    for keep in [false, true] {
+    for setting in [None, Some("keep"), Some("keep_paths")] {
+        let keep = setting.is_some();
         let fixture = Fixture::new()?;
         fs::write(fixture.root.join(".git/info/exclude"), "build/\nsaved/\n")?;
         let test = TestContext::new(&fixture)?;
@@ -1043,17 +1044,19 @@ fn owned_cleanup_rechecks_regenerated_output_and_keep_paths() -> Result<(), Box<
             }
             true
         };
-        let kept = if keep {
-            vec!["saved/new".into()]
-        } else {
-            vec![]
+        let kept = |name| {
+            (setting == Some(name))
+                .then(|| "saved/new".into())
+                .into_iter()
+                .collect::<Vec<String>>()
         };
+        let (keep_output, keep_paths) = (kept("keep"), kept("keep_paths"));
         let policy = WorktreeGcPolicy {
             upstream: Some(info.head),
             terminal: &terminal,
             no_live_lanes: &|_| true,
             regenerable: &["build".into(), "saved".into()],
-            keep: &kept,
+            keep: &keep_output,
             written_before_ns: i128::MAX,
             include_foreign: false,
             retirement_port: Some(&retirement),
@@ -1062,7 +1065,7 @@ fn owned_cleanup_rechecks_regenerated_output_and_keep_paths() -> Result<(), Box<
             proof: None,
             upstream_reference: None,
             integration_patterns: &[],
-            excluded_paths: &[],
+            excluded_paths: &keep_paths,
             dry_run: false,
         };
         let result = prune_owned(
@@ -1160,6 +1163,22 @@ fn owned_cleanup_refuses_dirty_unmerged_and_adopted_trees() -> Result<(), Box<dy
         excluded_paths: &[],
         dry_run: false,
     };
+    let kept = prune_owned(
+        &context,
+        &info.path,
+        attempt,
+        base,
+        base,
+        &WorktreeGcPolicy {
+            excluded_paths: &[".git".into()],
+            ..policy
+        },
+        &retirement,
+        decision.clone(),
+        |_| Ok(()),
+        &cancel(),
+    );
+    assert!(matches!(kept, Err(WorktreeError::Kept(_))), "{kept:?}");
     fs::write(info.path.join("dirty"), "keep")?;
     assert!(
         prune_owned(

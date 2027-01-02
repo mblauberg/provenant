@@ -719,7 +719,12 @@ reason instead of dropping out of the preview.
 GC keeps anything in doubt: a held writer lock keeps a cache, and foreign,
 detached or idle worktree collection needs the declared retention policy and
 complete current custody, run and process evidence. Shallow history, conflicted
-comparisons, moved tips and unavailable evidence keep the candidate. Removal
+comparisons, moved tips and unavailable evidence keep the candidate.
+The scheduled sweep retires only what Provenant made and lists the rest. A Git
+worktree lock always keeps its checkout.
+When no run record, lease, process in the tree or live process named in the
+lock's reason is left, GC reports the lock as stale with the command that releases
+it, and never unlocks it: a person may have set it. Removal
 previews use the apply checks and never report dirty user data as removable.
 
 A pruning receipt is a locator, not removal authority. When the checkout is

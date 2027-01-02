@@ -17,6 +17,7 @@ pub use evidence::{
     validate_removal_evidence,
 };
 mod inventory;
+mod kept;
 mod landed;
 mod layout;
 mod lifecycle;
@@ -326,6 +327,9 @@ pub enum WorktreeError {
     UnknownOccupancy { detail: String, path: PathBuf },
     #[error("Git marks the worktree {}", if *.locked { "locked" } else { "prunable" })]
     GitEntryHeld { locked: bool },
+    /// A rule keeps the worktree whatever its landing proof says.
+    #[error("worktree is kept: {0}")]
+    Kept(&'static str),
     #[error("worktree operation was cancelled")]
     Cancelled,
     #[error("worktree branch is checked out")]

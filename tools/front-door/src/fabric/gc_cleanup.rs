@@ -927,7 +927,7 @@ fn collect_owned_worktree_with(
                     retirement_port: None,
                     retirement_feeds: None,
                     integration_patterns: &[],
-                    excluded_paths: &[],
+                    excluded_paths: &settings.keep_paths,
                     dry_run: false,
                 };
                 // A failed pre-prune step must not replace a retained lane's

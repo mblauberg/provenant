@@ -745,6 +745,14 @@ impl RunStore {
                         // After the configured grace the scratch is collectible
                         // under fresh lock and continuation checks below.
                         Err(error) => {
+                            if scratch.is_some() && matches!(error, RunError::Decode(_)) {
+                                self.keep_unproved_scratch(
+                                    record.attempt_id,
+                                    &format!("this release cannot read its records ({error})"),
+                                    &mut report,
+                                );
+                                return Ok(());
+                            }
                             if matches!(error, RunError::Validation(_))
                                 && let Some(policy) = scratch
                             {
@@ -775,6 +783,17 @@ impl RunStore {
                         _settlement,
                     }) = held
                     else {
+                        if scratch.is_some() {
+                            let reason = if self
+                                .attempt_dir(record.attempt_id, false)
+                                .is_err_and(|error| missing_directory(&error))
+                            {
+                                "its attempt directory, which would prove it, is missing"
+                            } else {
+                                "its settlement did not finish, so recovery may need it"
+                            };
+                            self.keep_unproved_scratch(record.attempt_id, reason, &mut report);
+                        }
                         return Ok(());
                     };
                     let age = now.as_micros().saturating_sub(finished_at.as_micros());
@@ -1200,6 +1219,20 @@ impl RunStore {
         Ok(self.current_receipts(record)?.is_none_or(|receipts| {
             receipts.cleanup_custody_release != provenant_records::run::EffectDisposition::Done
         }))
+    }
+
+    /// Report scratch that no proof covers. It is kept whole, whatever its age.
+    fn keep_unproved_scratch(&self, id: AttemptId, reason: &str, report: &mut ProviderStateGc) {
+        let path = crate::plan::scratch_root(self.context.state_root.as_path(), id).join("tmp");
+        if std::fs::symlink_metadata(&path)
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        {
+            return;
+        }
+        report.kept.push(ProviderStateIssue {
+            path,
+            reason: reason.into(),
+        });
     }
 
     /// Collect scratch for a settled attempt whose record cannot prove custody.

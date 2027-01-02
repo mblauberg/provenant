@@ -841,19 +841,6 @@ pub(super) fn scheduled_gc_runs_outside_a_checkout_and_obeys_disable_and_writer_
         rig.state.join("config.toml"),
         b"schema_version=1\n[gc]\nfree_floor='1B'\n",
     )?;
-    let above_floor = ok(&rig, &["gc", "--scheduled", "--idle", "1d", "--json"])?;
-    assert!(
-        above_floor["data"]["removed"]
-            .as_array()
-            .ok_or("removed")?
-            .is_empty(),
-        "a healthy free-space reading skips the full sweep"
-    );
-    assert!(cache.is_dir());
-    fs::write(
-        rig.state.join("config.toml"),
-        b"schema_version=1\n[gc]\nfree_floor='18446744073709551615B'\n",
-    )?;
     let held = provenant_os::fs::Directory::open_anchor(&registration)?.try_lock_existing(
         std::ffi::OsStr::new("writer.lock"),
         provenant_os::fs::LockMode::Exclusive,
@@ -871,6 +858,7 @@ pub(super) fn scheduled_gc_runs_outside_a_checkout_and_obeys_disable_and_writer_
         &rig,
         &["gc", "--scheduled", "--idle", "1d", "--dry-run", "--json"],
     )?;
+    // The floor is one byte: ample free space does not skip the daily sweep.
     assert_eq!(dry["data"]["removed"][0]["reason"], "idle");
     assert!(cache.is_dir());
     fs::write(cache.join("artifact"), b"recent build")?;
@@ -896,6 +884,10 @@ pub(super) fn scheduled_gc_runs_outside_a_checkout_and_obeys_disable_and_writer_
     assert!(recent["data"]["free_bytes_before"].is_u64());
     assert!(recent["data"]["free_bytes_after"].is_u64());
     assert!(cache.join("artifact").is_file());
+    age(&cache)?;
+    let collected = ok(&rig, &["gc", "--scheduled", "--idle", "1d", "--json"])?;
+    assert_eq!(collected["data"]["removed"][0]["reason"], "idle");
+    assert!(!cache.exists(), "the daily sweep collects above the floor");
     let project_id = project
         .file_name()
         .ok_or("project id")?
@@ -1266,16 +1258,62 @@ pub(super) fn gc_fetches_default_and_removes_only_clean_merged_worktrees() -> Re
         std::os::unix::fs::PermissionsExt::from_mode(0o700),
     )?;
     fs::create_dir(rig.state.join("gc/alert.lock"))?;
-    let first_foreign_pass = ok(&rig, &["gc", "--scheduled", "--apply", "--json"])?;
-    assert!(
-        first_foreign_pass["data"]["worktree_cleanup"][0]["first_foreign_preview"]
-            .as_bool()
-            .ok_or("first foreign pass")?
-    );
+    // A checkout made a moment ago may be someone's, so it waits out gc.idle.
+    ok(&rig, &["gc", "--scheduled", "--apply", "--json"])?;
     assert!(merged.is_dir());
-    assert!(merged.join("target/artifact").is_file());
-    assert!(has_branch(&rig, "merged")?);
-    let collected = ok(&rig, &["gc", "--scheduled", "--apply", "--json"])?;
+    assert!(rig.project.join(".worktrees/fresh-old").is_dir());
+    let scheduled = &["gc", "--scheduled", "--apply", "--idle", "0", "--json"];
+    let collected = ok(&rig, scheduled)?;
+    // The schedule lists what Provenant did not make, and leaves it alone.
+    let foreign_row = collected["data"]["worktree_cleanup"][0]["candidates"]
+        .as_array()
+        .ok_or("candidates")?
+        .iter()
+        .find(|row| {
+            row["path"]
+                .as_str()
+                .is_some_and(|path| path.ends_with("/foreign-gc"))
+        })
+        .ok_or("the foreign checkout is not listed")?;
+    assert_eq!(foreign_row["action"], "kept", "{foreign_row}");
+    assert!(
+        foreign_row["bytes"].as_u64().is_some_and(|bytes| bytes > 0),
+        "{foreign_row}"
+    );
+    assert!(foreign.is_dir());
+    assert!(has_branch(&rig, "foreign-gc")?);
+    // What it did remove outlives the command's own output.
+    let removals: Vec<Value> = fs::read_to_string(rig.state.join("gc/removed.jsonl"))?
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<std::result::Result<_, _>>()?;
+    let removal = removals
+        .iter()
+        .find(|line| {
+            line["class"] == "git_worktree"
+                && line["item"]
+                    .as_str()
+                    .is_some_and(|item| item.ends_with("/merged"))
+        })
+        .ok_or("the removed lane left no record")?;
+    assert_eq!(removal["trigger"], "schedule", "{removal}");
+    assert_eq!(removal["tip"], merged_tip.as_str(), "{removal}");
+    assert!(
+        removal["at"].is_string() || removal["at"].is_i64(),
+        "{removal}"
+    );
+    assert!(removal["bytes"].is_u64(), "{removal}");
+    assert!(
+        removal["reason"]
+            .as_str()
+            .is_some_and(|text| !text.is_empty())
+    );
+    assert!(
+        !removals.iter().any(|line| line["item"]
+            .as_str()
+            .is_some_and(|item| item.contains("foreign-gc"))),
+        "{removals:?}"
+    );
     assert!(
         collected["data"]["alerts"][0]
             .as_str()
@@ -1301,8 +1339,8 @@ pub(super) fn gc_fetches_default_and_removes_only_clean_merged_worktrees() -> Re
     assert!(rig.project.join(".worktrees/locked").is_dir());
     assert!(has_branch(&rig, "locked")?);
     for name in ["fresh-old", "fresh-tip", "unrecorded"] {
-        // Scheduled GC follows the retention class: clean subsumed tips are
-        // eligible even without unique work or a run registration.
+        // Once quiet, a clean checkout whose work has landed goes even if no
+        // lane ever used it.
         assert!(
             !rig.project.join(".worktrees").join(name).exists(),
             "subsumed {name} was retained"
@@ -1335,8 +1373,17 @@ pub(super) fn gc_fetches_default_and_removes_only_clean_merged_worktrees() -> Re
     assert!(has_branch(&rig, "unmerged")?);
     assert_eq!(git(&rig, &["rev-parse", "main"])?, stale_main);
     store.cancel(queued.attempt_id, "queue ended", &call)?;
-    ok(&rig, &["gc", "--apply", "--json"])?;
+    // A person's own pass may take the foreign checkout, after one preview.
+    let by_hand = &["gc", "--apply", "--idle", "0", "--json"];
+    let first_foreign_pass = ok(&rig, by_hand)?;
+    assert_eq!(
+        first_foreign_pass["data"]["worktree_cleanup"][0]["first_foreign_preview"],
+        true
+    );
+    assert!(queued_path.exists() && foreign.exists());
+    ok(&rig, by_hand)?;
     assert!(!queued_path.exists());
+    assert!(!foreign.exists());
     Ok(())
 }
 
