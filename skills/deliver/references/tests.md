@@ -1,7 +1,6 @@
 # Test standard
 
-`deliver` says how to triage a failing test and what to prune. The tests lens
-reads this file too.
+`deliver` says how to triage a failing test and what to prune.
 
 - Take expected values from the spec. Copying implementation output shares its
   mistakes.

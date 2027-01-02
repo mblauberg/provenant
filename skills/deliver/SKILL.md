@@ -101,5 +101,6 @@ needed, then:
 4. Assumptions made on the owner's behalf.
 5. Follow-ups, each as a tracker issue or a named owner.
 
-After a deploy, publish or send, prove the outcome at the target: a command that
-succeeded is not the outcome.
+Before a publish, deploy or send, check that the authority covers this exact
+revision and target; passing CI and accepted work do not grant it. Afterwards
+prove the outcome at the target: a command that succeeded is not the outcome.

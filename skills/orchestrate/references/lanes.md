@@ -32,11 +32,15 @@ stale reservation. An unreachable holder lapses after
 - **Settled holder:** `--worktree`, `--branch`, `--adopt` and `provenant retry`
   take the lease with no extra flag and warn `WRITER_HANDOVER` with the prior
   lane and its last head.
-- **Live holder:** `lanes.worktree.sharing` decides: `warn` (default) proceeds with
-  `WORKTREE_SHARED`, `allow` is silent and `refuse` stops. Set it for one launch
-  with `--worktree-sharing refuse`; inside the owning lane,
-  `provenant lane share refuse` wins over every other layer for that worktree.
-  `--destination new` avoids sharing.
+- **Unsettled holder, new graph:** a launch that reuses the worktree is refused
+  before it starts, whatever the sharing setting. The refusal names the holder and
+  the command that settles it.
+- **Writer child in its parent's worktree:** `lanes.worktree.sharing` decides:
+  `warn` (default) proceeds with `WORKTREE_SHARED`, `allow` is silent and
+  `refuse` gives the child its own worktree. Set it for one launch with
+  `--worktree-sharing refuse`; inside the owning lane, `provenant lane share
+  refuse` wins over every other layer for that worktree. `--destination new`
+  avoids sharing.
 - **Uncommitted edits, no live holder:** `lanes.writer_dirty` decides:
   `wip_commit` (default) commits them and names the commit, `continue_in_place`
   keeps them and warns, `refuse` stops before a node spends tokens. It is host

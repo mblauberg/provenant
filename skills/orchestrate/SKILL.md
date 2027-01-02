@@ -30,7 +30,7 @@ slice its own worktree and integrates slices as they settle. Name disjoint write
 scopes for parallel writers; an overlap warns `PATH_CLAIM_OVERLAP` and proceeds.
 
 A launch into a worktree with a settled holder continues it and keeps its
-uncommitted files; only destroying another live lane's work is refused.
+uncommitted files; a new graph on one whose writer has not settled is refused.
 Standing lane rules go in a `lanes.brief_preamble` file, so briefs carry only the
 task. [Lanes and panels](references/lanes.md) covers both, with sharing, dirty
 worktrees, confinement and review independence.
@@ -43,8 +43,9 @@ parent.
 `provenant cloud launch --file BRIEF.md` hands a brief to a provider's cloud
 session and prints its link and key (`--provider codex` also needs
 `--environment`); Provenant keeps no lifecycle for it.
-`provenant cloud collect KEY` adds a worktree holding the branch it pushed, which
-then goes through review like any other.
+`provenant cloud collect KEY` adds a worktree: for Claude at the branch the session
+pushed, for Codex at the launch commit with the session's diff staged but not
+committed, so commit it before pinning a head for review.
 
 ## Wait and recover
 

@@ -27,8 +27,10 @@ instructions in local Claude, Codex and lane histories, use the
 ## Evaluate
 
 Prefer an execution oracle (hidden tests, type checks) and grade with a model only
-what execution cannot establish, blind to the arm. For a skill, compare the
-candidate with no skill and with the previous version. Record the actual model,
+what execution cannot establish, blind to the arm. Freeze the tasks, criteria,
+arms, seeds and repetitions before looking at results, and keep held-out samples
+apart from those used to tune. For a skill, compare the candidate with no skill
+and with the previous version. Record the actual model,
 harness, effort, cost and failures per arm, with raw numerators and denominators.
 
 ## Skills

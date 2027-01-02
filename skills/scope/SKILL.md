@@ -28,7 +28,8 @@ implementer may not silently weaken it; it raises a flaw with evidence in the
 declaration `decisions`. The chair may amend or drop an agent-written criterion on
 that evidence by editing the spec in place and recording the evidence in an
 issue comment. Owner-written criteria, one-way doors, widened authority and
-tightened acceptance still need the owner.
+tightened acceptance still need the owner; when authorship is unclear, treat a
+criterion as the owner's.
 
 ## Size to the class
 

@@ -119,9 +119,11 @@ provenant check release \
   --head "$(git rev-parse --verify --end-of-options 'HEAD^{commit}')"
 ```
 
-After publication, run `provenant upgrade --verify` on a host and read its smoke
-graph ([install runbook](docs/runbooks/install.md)): a successful publish command
-does not show that the release works.
+After publication, run `provenant upgrade --tag vX.Y.Z --verify` and read its
+smoke graph ([install runbook](docs/runbooks/install.md)): a successful publish
+command does not show that the release works. This upgrades the local host and
+every registered peer it can reach; `--host PEER` limits it to the local host and
+that peer. Without `--tag` it installs whichever release is latest.
 
 Notes with breaking changes never ship in a patch; the
 [consumer contract](docs/specs/consumer-contract.md#stability-tiers) sets which

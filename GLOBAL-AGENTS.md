@@ -83,9 +83,11 @@ SKILL.md.
 
 Platform and system policy, and the user's explicit authority, come first. The
 Git rule is durable authorisation for the actions it names. So is a standing
-grant recorded in a repository or memory with the user's own words and date, for
-the project and actions it names: that record is its source, no session asks
-again, and a skill's general caution does not override it. An expired or
-unsourced one is not a grant. Project instructions may strengthen these rules or
-set their own review and acceptance gates, but never broaden authority, weaken a
-real boundary or redefine cross-project preferences.
+grant recorded in a repository or memory, for the project, actions and targets it
+names, when the record gives the user's words, the date and the message, issue
+or session where they said them. No session asks for it again, and a skill's
+general caution does not override it. That source is the evidence; the record
+does not prove itself. A grant that is unsourced, expired or does not
+cover the action and target at hand is not a grant. Project instructions may
+strengthen these rules or set their own review and acceptance gates, but never
+broaden authority, weaken a real boundary or redefine cross-project preferences.
