@@ -36,10 +36,11 @@ them into one reproducer before a repair starts.
 
 ## Tests
 
-Classify a failing test before changing it: a defect (fix the code), a stale or
-rigid test (redesign or delete it) or rigid code (redesign that). When a test and
-the design disagree, find out which is wrong. Report each touched failing test as
-kept, redesigned, merged or deleted, with a one-line reason.
+Never weaken an assertion to pass. Classify a failing test before changing it: a
+defect (fix the code), a stale or rigid test (redesign or delete it) or rigid
+code (redesign that). When a test and the design disagree, find out which is
+wrong. Report each touched failing test as kept, redesigned, merged or deleted,
+with a one-line reason.
 
 Pin invariants at public boundaries and merge near-duplicates into table-driven
 cases. Exact messages, counts, order and snapshots belong only where they are the
