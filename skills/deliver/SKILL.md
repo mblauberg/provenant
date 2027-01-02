@@ -102,5 +102,8 @@ needed, then:
 5. Follow-ups, each as a tracker issue or a named owner.
 
 Before a publish, deploy or send, check that the authority covers this exact
-revision and target; passing CI and accepted work do not grant it. Afterwards
-prove the outcome at the target: a command that succeeded is not the outcome.
+revision and target; passing CI and accepted work do not grant it. Settle first
+what proves success, where and for how long you will watch it, and the approved
+way back, or that there is none. Afterwards prove the outcome at the target: a
+command that succeeded is not the outcome. If it fails, contain the exposure and
+take the approved way back or escalate; never improvise an irreversible recovery.

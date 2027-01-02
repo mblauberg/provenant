@@ -29,18 +29,17 @@ while the attempt is nonterminal and lapses when it settles, so a crash leaves n
 stale reservation. An unreachable holder lapses after
 `domains.fabric.lanes.lease_unreachable_seconds`.
 
-- **Settled holder:** `--worktree`, `--branch`, `--adopt` and `provenant retry`
-  take the lease with no extra flag and warn `WRITER_HANDOVER` with the prior
-  lane and its last head.
+- **Settled holder:** `--worktree`, `--branch` and `provenant retry` take the
+  lease with no extra flag and warn `WRITER_HANDOVER` with the prior lane and its
+  last head. `--adopt` is accepted but has no effect.
 - **Unsettled holder, new graph:** a launch that reuses the worktree is refused
   before it starts, whatever the sharing setting. The refusal names the holder and
   the command that settles it.
-- **Writer child:** given its parent's worktree with `--worktree`, or its parent's
-  branch with `--branch` or `--pr`, it shares that worktree without a
-  `WORKTREE_SHARED` warning; given none of these, it gets its own. No sharing or
-  destination setting changes this, and `--worktree-sharing` and `--destination`
-  are only recorded. To keep a child out of the parent's worktree, name neither
-  that worktree nor its branch.
+- **Writer child:** a child bound to its parent's worktree shares it without a
+  `WORKTREE_SHARED` warning; an unbound child gets its own. Anything that names
+  that worktree or its branch binds it: `--worktree`, `--branch`, `--pr`, or a
+  node in a `--file` document or template. No sharing or destination setting
+  changes this, and `--worktree-sharing` and `--destination` are only recorded.
 - **`lanes.worktree.sharing`:** applies when Provenant creates or reclaims a
   managed worktree, or updates its owner record at launch or retry, while another
   attempt holds a live lease. `warn` (default) proceeds with `WORKTREE_SHARED`,
