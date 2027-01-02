@@ -1890,24 +1890,25 @@ mod overload_tests {
 
     #[test]
     fn work_observed_separates_auth_refusal_at_start_from_midrun_loss() {
+        use provenant_records::run::StreamWork;
         let observe = |input: &[u8]| {
             let mut stream = StreamState::new(
                 "claude",
                 decode,
                 &provenant_records::policy::Policy::default(),
             );
-            let _ = stream.observe(input).unwrap();
+            let _ = stream.observe(input);
             stream
                 .finish(crate::ExitObservation {
                     code: Some(1),
                     timed_out: false,
                 })
                 .unwrap()
-                .work_observed()
+                .stream_work()
         };
         let refused =
             include_bytes!("../../../tests/fixtures/providers/claude/live-auth-required.jsonl");
-        assert!(!observe(refused));
+        assert_eq!(observe(refused), StreamWork::Absent);
 
         for prefix in [
             br#"{"type":"assistant","session_id":"FIXTURE_SESSION_IDENTIFIER","parent_tool_use_id":null,"message":{"model":"m","role":"assistant","content":[{"type":"text","text":"working"}]}}
@@ -1922,22 +1923,33 @@ mod overload_tests {
         ] {
             let mut capture = prefix.to_vec();
             capture.extend_from_slice(refused);
-            assert!(observe(&capture), "prefix: {}", String::from_utf8_lossy(prefix));
+            assert_eq!(
+                observe(&capture),
+                StreamWork::Observed,
+                "prefix: {}",
+                String::from_utf8_lossy(prefix)
+            );
         }
 
         let zero_usage = br#"{"type":"result","session_id":"s","subtype":"success","is_error":true,"result":"Not logged in","usage":{"input_tokens":0,"output_tokens":0,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}"#;
-        assert!(!observe(zero_usage));
+        assert_eq!(observe(zero_usage), StreamWork::Absent);
         let nonzero_usage = br#"{"type":"result","session_id":"s","subtype":"success","is_error":true,"result":"Not logged in","usage":{"input_tokens":5,"output_tokens":0}}"#;
-        assert!(observe(nonzero_usage));
+        assert_eq!(observe(nonzero_usage), StreamWork::Observed);
         for nested in [
             br#"{"type":"assistant","session_id":"s","parent_tool_use_id":"toolu_1","message":{"model":"m","role":"assistant","content":[{"type":"text","text":"sub"}]}}"#.as_slice(),
             br#"{"type":"assistant","session_id":"s","parent_tool_use_id":"toolu_1","message":{"model":"m","role":"assistant","content":[{"type":"tool_use","id":"t","name":"Read","input":{}}]}}"#.as_slice(),
             br#"{"type":"user","session_id":"s","parent_tool_use_id":"toolu_1","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t","content":"ok"}]}}"#.as_slice(),
         ] {
-            assert!(observe(nested), "nested: {}", String::from_utf8_lossy(nested));
+            assert_eq!(
+                observe(nested),
+                StreamWork::Observed,
+                "nested: {}",
+                String::from_utf8_lossy(nested)
+            );
         }
         let nested_error = br#"{"type":"assistant","session_id":"s","parent_tool_use_id":"toolu_1","error":"authentication_failed","is_api_error_message":true,"message":{"model":"<synthetic>","role":"assistant","content":[{"type":"text","text":"Not logged in"}]}}"#;
-        assert!(!observe(nested_error));
+        assert_eq!(observe(nested_error), StreamWork::Absent);
+        assert_eq!(observe(b"{broken json\n"), StreamWork::Unknown);
     }
 }
 

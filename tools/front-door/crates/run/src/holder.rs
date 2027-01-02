@@ -279,6 +279,8 @@ mod identity_policy_tests {
                 session: Some("session".into()),
                 reason: None,
                 signals: vec![],
+                stream_work: provenant_records::run::StreamWork::Unknown,
+                quota_evidence: false,
             };
             let evidence = provider_identity(
                 &exit,
@@ -2887,6 +2889,7 @@ impl RunStore {
         // holder only records what the terminal checks observed.
         let mut uncommitted: Option<String> = None;
         let mut uncommitted_check = WriterUncommittedCheck::NotRun;
+        let mut stdout_complete = false;
         let mut uncommitted_paths: Vec<String> = Vec::new();
         let mut primary = provenant_records::settlement::PrimaryCheckout::NotChecked;
         let mut private_view: Option<String> = None;
@@ -2932,6 +2935,8 @@ impl RunStore {
                         .first()
                         .map_or("provider never spawned", String::as_str)
                 )),
+                stream_work: provenant_records::run::StreamWork::Unknown,
+                quota_evidence: false,
             },
             (_, true) => Decoded {
                 cause: Some(CauseKind::SpawnFailure),
@@ -2948,9 +2953,13 @@ impl RunStore {
                         .cloned()
                         .unwrap_or_else(|| "provider never spawned".into()),
                 ),
+                stream_work: provenant_records::run::StreamWork::Unknown,
+                quota_evidence: false,
             },
             (Some(route), false) => {
-                let stdout = read_sealed(attempt, "stdout.log", CAPTURE_LIMIT)?.unwrap_or_default();
+                let stdout_sealed = read_sealed(attempt, "stdout.log", CAPTURE_LIMIT)?;
+                stdout_complete = stdout_capture_complete(stdout_sealed.as_deref(), &exit.stdout);
+                let stdout = stdout_sealed.unwrap_or_default();
                 let stderr = read_sealed(attempt, "stderr.log", CAPTURE_LIMIT)
                     .ok()
                     .flatten()
@@ -3573,7 +3582,11 @@ impl RunStore {
                         && recovery.is_some()
                         && (decoded.outcome == Outcome::Succeeded
                             || (decoded.outcome == Outcome::AuthRequired
-                                && decoded.cause == Some(CauseKind::LaneTokenRefused))) =>
+                                && decoded.cause == Some(CauseKind::LaneTokenLost)
+                                && stdout_complete
+                                && decoded.stream_work
+                                    == provenant_records::run::StreamWork::Absent
+                                && !decoded.quota_evidence)) =>
                 {
                     // Dirty work is host evidence, not a host verdict. The
                     // classifier decides what it means and writes the outcome.
@@ -3830,34 +3843,40 @@ impl RunStore {
             decoded.reason = Some(CauseKind::ContextHandoff.detail().into());
             host_handoff = Some(stopped);
         }
-        // A writer may rerun its original brief only with positive evidence of
-        // no work; any missing, unreadable or unknown fact fails closed to
-        // `LaneTokenLost` so the existing handoff path applies.
-        if decoded.outcome == Outcome::AuthRequired
-            && decoded.cause == Some(CauseKind::LaneTokenRefused)
-            && task.writer.is_some()
-            && !cancelled
-        {
-            let head_progress = match (
-                crate::evidence::launch_pin(attempt),
-                crate::evidence::terminal_head(attempt),
-            ) {
-                (Ok(input_head), Ok(writer_head)) => provenant_records::settlement::GitEvidence {
-                    input_head,
-                    writer_head,
-                    uncommitted: None,
-                    uncommitted_paths: Vec::new(),
-                    pushed_head: None,
-                    primary: provenant_records::settlement::PrimaryCheckout::NotChecked,
-                    private_view: None,
+        let stall_marker = read_sealed(attempt, "stall-action.json", RECORD_LIMIT)?
+            .and_then(|raw| serde_json::from_slice::<serde_json::Value>(&raw).ok());
+        let stall = stall_marker
+            .as_ref()
+            .and_then(|marker| stall_stop_cause(exit.stop_reason, cancelled, marker));
+        let writer = task.writer.as_ref().map(|_| {
+            use provenant_records::settlement::HeadProgress;
+            let head = if decoded.outcome == Outcome::AuthRequired
+                && decoded.cause == Some(CauseKind::LaneTokenLost)
+            {
+                match (
+                    crate::evidence::launch_pin(attempt),
+                    crate::evidence::terminal_head(attempt),
+                ) {
+                    (Ok(Some(p)), Ok(Some(h))) if p == h => HeadProgress::Unchanged,
+                    (Ok(Some(_)), Ok(Some(_))) => HeadProgress::Moved,
+                    _ => HeadProgress::Unknown,
                 }
-                .head_progress(),
-                _ => provenant_records::settlement::HeadProgress::Unknown,
+            } else {
+                HeadProgress::Unknown
             };
-            if !writer_refused_without_work(&declared, uncommitted_check, head_progress) {
-                decoded.cause = Some(CauseKind::LaneTokenLost);
-                decoded.reason = Some(CauseKind::LaneTokenLost.detail().into());
-            }
+            (uncommitted_check, head)
+        });
+        if promote_lane_token_refused(
+            &decoded,
+            cancelled,
+            stall,
+            exit.provider_identity_conflict || exit.provider_identity_eof_fragment,
+            stdout_complete,
+            &declared,
+            writer,
+        ) {
+            decoded.cause = Some(CauseKind::LaneTokenRefused);
+            decoded.reason = Some(CauseKind::LaneTokenRefused.detail().into());
         }
         // A writer whose launch-time token copy was lost settles the same way:
         // a declared stop on its latest handoff, continued on a new token. The
@@ -3948,8 +3967,6 @@ impl RunStore {
         } else {
             provenant_records::settlement::LaneRole::ModelWriter
         };
-        let stall_marker = read_sealed(attempt, "stall-action.json", RECORD_LIMIT)?
-            .and_then(|raw| serde_json::from_slice::<serde_json::Value>(&raw).ok());
         let policy = crate::launch_policy(
             self.writer_registry(),
             &record.project_id.to_string(),
@@ -4244,19 +4261,49 @@ enum WriterUncommittedCheck {
     Unreadable,
 }
 
-/// Whether a writer stopped for authentication has positive evidence of no
-/// work and may rerun its original brief. Missing, unreadable or unknown facts
-/// fail closed to `LaneTokenLost` so the existing handoff path applies.
-fn writer_refused_without_work(
-    declared: &provenant_records::declaration::DeclarationEvidence,
-    uncommitted_check: WriterUncommittedCheck,
-    head_progress: provenant_records::settlement::HeadProgress,
+fn stdout_capture_complete(
+    stdout: Option<&[u8]>,
+    t: &provenant_supervisor::custody::CaptureTotals,
 ) -> bool {
-    matches!(
-        declared,
-        provenant_records::declaration::DeclarationEvidence::Missing
-    ) && uncommitted_check == WriterUncommittedCheck::Clean
-        && head_progress == provenant_records::settlement::HeadProgress::Unchanged
+    stdout.is_some_and(|b| {
+        t.lost_bytes == 0
+            && t.oversized_frames == 0
+            && t.decoder_lost_frames == 0
+            && !t.read_failed
+            && t.retained == t.bytes
+            && b.len() as u64 == t.bytes
+    })
+}
+
+/// The single final-settlement gate promoting `LaneTokenLost` to
+/// `LaneTokenRefused`. Anything missing, unknown or conflicting keeps
+/// `LaneTokenLost`.
+fn promote_lane_token_refused(
+    decoded: &Decoded,
+    cancelled: bool,
+    stall: Option<CauseKind>,
+    identity_defect: bool,
+    stdout_complete: bool,
+    declared: &provenant_records::declaration::DeclarationEvidence,
+    writer: Option<(
+        WriterUncommittedCheck,
+        provenant_records::settlement::HeadProgress,
+    )>,
+) -> bool {
+    use provenant_records::{
+        declaration::DeclarationEvidence, run::StreamWork, settlement::HeadProgress,
+    };
+    !cancelled
+        && stall.is_none()
+        && !identity_defect
+        && decoded.outcome == Outcome::AuthRequired
+        && decoded.cause == Some(CauseKind::LaneTokenLost)
+        && stdout_complete
+        && decoded.stream_work == StreamWork::Absent
+        && !decoded.quota_evidence
+        && matches!(declared, DeclarationEvidence::Missing)
+        && writer
+            .is_none_or(|(c, h)| c == WriterUncommittedCheck::Clean && h == HeadProgress::Unchanged)
 }
 
 /// The handoff a context handoff stop continues from: the lane's latest

@@ -224,6 +224,10 @@ pub(super) struct Fake {
     pub(super) outcome: Option<Outcome>,
     /// The terminal cause a decode reports.
     pub(super) cause: Option<CauseKind>,
+    /// Stream work fact a decode reports (`Unknown` when unset).
+    pub(super) stream_work: Option<provenant_records::run::StreamWork>,
+    /// Quota evidence fact a decode reports.
+    pub(super) quota_evidence: bool,
     /// Evidence diagnostic for outcomes such as `Unsettled` that require one.
     pub(super) reason: Option<String>,
     /// Provider session the decode reports, for terminal continuation tests.
@@ -329,6 +333,10 @@ impl Providers for Fake {
             session: self.session.clone(),
             reason: self.reason.clone(),
             signals: self.partial.clone(),
+            stream_work: self
+                .stream_work
+                .unwrap_or(provenant_records::run::StreamWork::Unknown),
+            quota_evidence: self.quota_evidence,
         })
     }
     fn decode_captures(
@@ -344,6 +352,7 @@ impl Providers for Fake {
         if self.quota_stderr == Some(stderr) {
             decoded.outcome = Outcome::QuotaLimited;
             decoded.complete = false;
+            decoded.quota_evidence = true;
         }
         Ok(decoded)
     }

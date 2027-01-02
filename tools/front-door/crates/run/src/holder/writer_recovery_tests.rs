@@ -2905,17 +2905,19 @@ fn writer_that_lost_its_lane_token_settles_on_its_handoff()
     Ok(())
 }
 
-/// A writer with an auth refusal keeps `lane_token_refused` only with positive
-/// evidence of no work; uncommitted edits (including deferred import and
-/// outcome-only recovery), missing checks, unknown head progress or a
-/// declaration fail closed to `lane_token_lost` with its mid-run reason so the
-/// original brief is never rerun over existing work.
+/// A writer promotes `lane_token_lost` to `lane_token_refused` only once at
+/// final settlement with complete work-free stdout, `auth_required`, no quota
+/// evidence, no declaration, a completed clean uncommitted-files check and an
+/// unchanged head. Deadlines, lost capture, uncommitted edits (including
+/// deferred import and outcome-only recovery) and declarations keep
+/// `lane_token_lost`.
 #[test]
 fn writer_with_uncommitted_edits_and_auth_refusal_upgrades_to_lane_token_lost()
 -> std::result::Result<(), Box<dyn std::error::Error>> {
     use provenant_records::{
         declaration::{DeclarationEvidence, SealedDeclaration},
         handoff::{Handoff, HandoffError, HandoffStatus},
+        run::StreamWork,
         settlement::HeadProgress,
     };
     let clean_check = super::WriterUncommittedCheck::Clean;
@@ -2942,40 +2944,165 @@ fn writer_with_uncommitted_edits_and_auth_refusal_upgrades_to_lane_token_lost()
     let rejected = DeclarationEvidence::Rejected {
         error: HandoffError::new("note", "bad"),
     };
-    assert!(super::writer_refused_without_work(
+    let decoded_with = |outcome, cause, stream_work, quota_evidence| Decoded {
+        outcome,
+        cause,
+        result: String::new(),
+        complete: true,
+        observed_route: None,
+        usage: UsageRecord::default(),
+        session: None,
+        reason: None,
+        signals: Vec::new(),
+        stream_work,
+        quota_evidence,
+    };
+    let base = decoded_with(
+        Outcome::AuthRequired,
+        Some(CauseKind::LaneTokenLost),
+        StreamWork::Absent,
+        false,
+    );
+    let ok = |d: &Decoded,
+              cancelled,
+              stall,
+              identity_defect,
+              stdout_complete,
+              decl: &DeclarationEvidence,
+              writer| {
+        super::promote_lane_token_refused(
+            d,
+            cancelled,
+            stall,
+            identity_defect,
+            stdout_complete,
+            decl,
+            writer,
+        )
+    };
+    assert!(ok(
+        &base,
+        false,
+        None,
+        false,
+        true,
         &missing,
-        clean_check,
-        HeadProgress::Unchanged,
+        Some((clean_check, HeadProgress::Unchanged))
+    ));
+    assert!(ok(&base, false, None, false, true, &missing, None));
+    assert!(!ok(
+        &decoded_with(
+            Outcome::TimedOut,
+            Some(CauseKind::LaneTokenLost),
+            StreamWork::Absent,
+            false,
+        ),
+        false,
+        None,
+        false,
+        true,
+        &missing,
+        None
+    ));
+    assert!(!ok(
+        &decoded_with(
+            Outcome::AuthRequired,
+            Some(CauseKind::LaneTokenRefused),
+            StreamWork::Absent,
+            false,
+        ),
+        false,
+        None,
+        false,
+        true,
+        &missing,
+        None
+    ));
+    assert!(!ok(&base, true, None, false, true, &missing, None));
+    assert!(!ok(
+        &base,
+        false,
+        Some(CauseKind::ProviderStalled),
+        false,
+        true,
+        &missing,
+        None
+    ));
+    assert!(!ok(&base, false, None, true, true, &missing, None));
+    assert!(!ok(&base, false, None, false, false, &missing, None));
+    for stream_work in [StreamWork::Observed, StreamWork::Unknown] {
+        assert!(!ok(
+            &decoded_with(
+                Outcome::AuthRequired,
+                Some(CauseKind::LaneTokenLost),
+                stream_work,
+                false,
+            ),
+            false,
+            None,
+            false,
+            true,
+            &missing,
+            None
+        ));
+    }
+    assert!(!ok(
+        &decoded_with(
+            Outcome::AuthRequired,
+            Some(CauseKind::LaneTokenLost),
+            StreamWork::Absent,
+            true,
+        ),
+        false,
+        None,
+        false,
+        true,
+        &missing,
+        None
     ));
     for check in [
         super::WriterUncommittedCheck::NotRun,
         super::WriterUncommittedCheck::Dirty,
         super::WriterUncommittedCheck::Unreadable,
     ] {
-        assert!(!super::writer_refused_without_work(
+        assert!(!ok(
+            &base,
+            false,
+            None,
+            false,
+            true,
             &missing,
-            check,
-            HeadProgress::Unchanged,
+            Some((check, HeadProgress::Unchanged))
         ));
     }
     for progress in [HeadProgress::Moved, HeadProgress::Unknown] {
-        assert!(!super::writer_refused_without_work(
+        assert!(!ok(
+            &base,
+            false,
+            None,
+            false,
+            true,
             &missing,
-            clean_check,
-            progress,
+            Some((clean_check, progress))
         ));
     }
     for declared in [&accepted, &rejected] {
-        assert!(!super::writer_refused_without_work(
+        assert!(!ok(
+            &base,
+            false,
+            None,
+            false,
+            true,
             declared,
-            clean_check,
-            HeadProgress::Unchanged,
+            Some((clean_check, HeadProgress::Unchanged))
         ));
     }
 
     #[derive(Clone, Copy)]
     enum Mode {
         Dirty(Termination),
+        DeadlineAfterRefusalDirty,
+        MissingStdoutLostBytes,
         DeferredImportDirty,
         OutcomeOnlyDirty,
         CleanNoWork,
@@ -2983,6 +3110,8 @@ fn writer_with_uncommitted_edits_and_auth_refusal_upgrades_to_lane_token_lost()
     for mode in [
         Mode::Dirty(Termination::Exit(0)),
         Mode::Dirty(Termination::Exit(1)),
+        Mode::DeadlineAfterRefusalDirty,
+        Mode::MissingStdoutLostBytes,
         Mode::DeferredImportDirty,
         Mode::OutcomeOnlyDirty,
         Mode::CleanNoWork,
@@ -3052,7 +3181,7 @@ fn writer_with_uncommitted_edits_and_auth_refusal_upgrades_to_lane_token_lost()
             )?);
             None
         };
-        let dirty = !matches!(mode, Mode::CleanNoWork);
+        let dirty = !matches!(mode, Mode::CleanNoWork | Mode::MissingStdoutLostBytes);
         if dirty {
             std::fs::write(
                 launch.worktree.repo().root_path().join("dirty-auth.txt"),
@@ -3063,10 +3192,30 @@ fn writer_with_uncommitted_edits_and_auth_refusal_upgrades_to_lane_token_lost()
         observed.scope = scope;
         observed.termination = Some(match mode {
             Mode::Dirty(termination) => termination,
-            Mode::DeferredImportDirty | Mode::OutcomeOnlyDirty | Mode::CleanNoWork => {
-                Termination::Exit(1)
-            }
+            Mode::DeadlineAfterRefusalDirty => Termination::Signal(15),
+            Mode::MissingStdoutLostBytes
+            | Mode::DeferredImportDirty
+            | Mode::OutcomeOnlyDirty
+            | Mode::CleanNoWork => Termination::Exit(1),
         });
+        if matches!(mode, Mode::DeadlineAfterRefusalDirty) {
+            observed.stop_reason = Some(StopReason::WallDeadline);
+        }
+        if matches!(mode, Mode::MissingStdoutLostBytes) {
+            observed.stdout.bytes = 128;
+            observed.stdout.retained = 0;
+            observed.stdout.lost_bytes = 128;
+            crate::artifacts::seal(
+                &attempt,
+                "stderr.log",
+                "Not logged in · Please run /login".as_bytes(),
+                CAPTURE_LIMIT,
+            )?;
+        } else {
+            crate::artifacts::seal(&attempt, "stdout.log", b"{}\n", CAPTURE_LIMIT)?;
+            observed.stdout.bytes = 3;
+            observed.stdout.retained = 3;
+        }
         crate::dispatch_tests::seal_exit(&store, &observed)?;
         crate::artifacts::seal(
             &attempt,
@@ -3078,11 +3227,9 @@ fn writer_with_uncommitted_edits_and_auth_refusal_upgrades_to_lane_token_lost()
         )?;
         let mut fake =
             crate::dispatch_tests::Fake::with_observed(Some(route()), Some(Outcome::AuthRequired));
-        fake.cause = Some(CauseKind::LaneTokenRefused);
-        fake.reason = Some(
-            "pro [claude]: this lane's access token was refused at start before doing any work; run claude /login"
-                .into(),
-        );
+        fake.cause = Some(CauseKind::LaneTokenLost);
+        fake.stream_work = Some(StreamWork::Absent);
+        fake.reason = Some(CauseKind::LaneTokenLost.detail().into());
         let assert_lost =
             |record: &AttemptRecord| -> std::result::Result<(), Box<dyn std::error::Error>> {
                 let AttemptState::Terminal {
@@ -3122,6 +3269,31 @@ fn writer_with_uncommitted_edits_and_auth_refusal_upgrades_to_lane_token_lost()
                     "expected uncommitted evidence in settlement record: {:?}",
                     evidence.git
                 );
+            }
+            Mode::DeadlineAfterRefusalDirty => {
+                let finished = store.finish(id, &attempt, &observed, &fake, &call)?;
+                let AttemptState::Terminal {
+                    outcome,
+                    cause,
+                    stop,
+                    reason,
+                    ..
+                } = &finished.state
+                else {
+                    panic!("attempt must be terminal");
+                };
+                assert_eq!(*outcome, Outcome::TimedOut);
+                assert_eq!(*cause, Some(CauseKind::LaneTokenLost));
+                assert_eq!(
+                    stop.as_ref().map(provenant_records::Stop::cause),
+                    Some(provenant_records::StopCause::LaneTokenLost)
+                );
+                let reason = reason.as_deref().unwrap_or("");
+                assert!(!reason.contains("refused at start"), "{reason}");
+            }
+            Mode::MissingStdoutLostBytes => {
+                let finished = store.finish(id, &attempt, &observed, &fake, &call)?;
+                assert_lost(&finished)?;
             }
             Mode::DeferredImportDirty => {
                 let recovery = held.as_ref().ok_or("recovery")?;

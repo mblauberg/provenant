@@ -1074,6 +1074,8 @@ impl Registry<'_> {
             session: None,
             reason: Some(reason.into()),
             signals: Vec::new(),
+            stream_work: run::StreamWork::Unknown,
+            quota_evidence: false,
         };
         let unproven = |reason: &str| run::Decoded {
             cause: None,
@@ -1085,6 +1087,8 @@ impl Registry<'_> {
             session: None,
             reason: Some(reason.into()),
             signals: Vec::new(),
+            stream_work: run::StreamWork::Unknown,
+            quota_evidence: false,
         };
         let capture_defect = |line: usize, error: &str| {
             let line = line.max(1) as u64;
@@ -1322,6 +1326,16 @@ impl Registry<'_> {
         } else {
             outcome.model()
         };
+        let capture_loss = exit.stdout.lost_bytes > 0
+            || exit.stdout.oversized_frames > 0
+            || exit.stdout.decoder_lost_frames > 0
+            || exit.stdout.read_failed
+            || exit.stdout.retained != exit.stdout.bytes;
+        let stream_work = match outcome.stream_work() {
+            run::StreamWork::Observed => run::StreamWork::Observed,
+            run::StreamWork::Absent if !capture_loss => run::StreamWork::Absent,
+            _ => run::StreamWork::Unknown,
+        };
         let mut decoded = run::Decoded {
             cause: None,
             outcome: run::Outcome::Failed,
@@ -1361,6 +1375,11 @@ impl Registry<'_> {
             session: outcome.session().map(str::to_owned),
             reason: None,
             signals: Vec::new(),
+            stream_work,
+            quota_evidence: quota_evidence.is_some()
+                || events
+                    .iter()
+                    .any(|e| matches!(e, ProviderEvent::QuotaLimited { .. })),
         };
         let mut has_usage = false;
         // The adapter declares what one report means; the accumulator is the
@@ -1501,9 +1520,6 @@ impl Registry<'_> {
                     .flat_map(|config| config.domains.accounts.entries.values());
                 let reason = if lane_token && registered_token {
                     crate::quota::registered_lane_token_diagnostic(entries, adapter.id(), key)
-                } else if lane_token && !outcome.work_observed() {
-                    decoded.cause = Some(run::CauseKind::LaneTokenRefused);
-                    crate::quota::lane_token_refused_diagnostic(entries, adapter.id(), key)
                 } else if lane_token {
                     decoded.cause = Some(run::CauseKind::LaneTokenLost);
                     crate::quota::lane_token_lost_diagnostic(entries, adapter.id(), key)

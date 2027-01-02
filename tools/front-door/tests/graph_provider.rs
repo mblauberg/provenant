@@ -373,12 +373,19 @@ fn fixture() -> Result {
                 let spec: Value = serde_json::from_slice(&fs::read(&trigger)?)?;
                 let attempts_dir =
                     PathBuf::from(spec["attempts_dir"].as_str().ok_or("attempts_dir")?);
-                let has_exited = fs::read_dir(&attempts_dir).is_ok_and(|entries| {
+                let exited = fs::read_dir(&attempts_dir).map_or(0, |entries| {
                     entries
                         .flatten()
-                        .any(|entry| entry.path().join("process-exit.json").is_file())
+                        .filter(|entry| entry.path().join("process-exit.json").is_file())
+                        .count()
                 });
-                if has_exited {
+                if exited > 0 {
+                    let tokens = spec["after_tokens"].as_array();
+                    let next_token = tokens
+                        .and_then(|arr| arr.get(exited - 1))
+                        .and_then(Value::as_str)
+                        .or_else(|| spec["access_token"].as_str())
+                        .ok_or("access_token")?;
                     let expiry = u64::try_from(
                         provenant_core::Clock::wall_now(&provenant_os::clock::SystemClock::new())?
                             .unix_millis(),
@@ -386,7 +393,7 @@ fn fixture() -> Result {
                     .saturating_add(3_600_000);
                     let next = json!({
                         "claudeAiOauth": {
-                            "accessToken": spec["access_token"].as_str().ok_or("access_token")?,
+                            "accessToken": next_token,
                             "refreshToken": spec["refresh_token"].as_str().ok_or("refresh_token")?,
                             "expiresAt": expiry
                         }
@@ -394,7 +401,9 @@ fn fixture() -> Result {
                     let tmp = dir.join(".credentials.json.tmp");
                     fs::write(&tmp, serde_json::to_vec(&next)?)?;
                     fs::rename(&tmp, dir.join(".credentials.json"))?;
-                    let _ = fs::remove_file(&trigger);
+                    if tokens.is_none_or(|arr| exited >= arr.len()) {
+                        let _ = fs::remove_file(&trigger);
+                    }
                 }
             }
         }
@@ -535,6 +544,30 @@ fn fixture() -> Result {
                     }
                     io::stdout().flush()?;
                     return Err("fixture revoked token".into());
+                }
+                b"fixture-deadline-dirty-refusal-4286" => {
+                    fs::write("dirty-deadline.txt", "dirty work before deadline\n")?;
+                    for frame in [
+                        json!({"type":"system","subtype":"init","session_id":"fixture-session"}),
+                        json!({"type":"assistant","session_id":"fixture-session","parent_tool_use_id":null,"error":"authentication_failed","is_api_error_message":true,"message":{"model":"<synthetic>","role":"assistant","content":[{"type":"text","text":"Not logged in \u{b7} Please run /login"}],"usage":{"input_tokens":0,"output_tokens":0,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}}),
+                    ] {
+                        writeln!(io::stdout(), "{frame}")?;
+                    }
+                    io::stdout().flush()?;
+                    std::thread::sleep(std::time::Duration::from_secs(30));
+                    return Err("fixture deadline after refusal".into());
+                }
+                b"fixture-refused-and-quota-token-4286" => {
+                    for frame in [
+                        json!({"type":"system","subtype":"init","session_id":"fixture-session"}),
+                        json!({"type":"assistant","session_id":"fixture-session","parent_tool_use_id":null,"error":"authentication_failed","is_api_error_message":true,"message":{"model":"<synthetic>","role":"assistant","content":[{"type":"text","text":"Not logged in \u{b7} Please run /login"}],"usage":{"input_tokens":0,"output_tokens":0,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}}),
+                        json!({"type":"assistant","session_id":"fixture-session","parent_tool_use_id":null,"error":"rate_limit","is_api_error_message":true,"message":{"role":"assistant","model":"<synthetic>","content":[{"type":"text","text":"You've hit your weekly limit"}]}}),
+                        json!({"type":"result","session_id":"fixture-session","subtype":"success","is_error":true,"result":"You've hit your weekly limit","api_error_status":429,"duration_api_ms":0,"usage":{"input_tokens":0,"output_tokens":0,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}),
+                    ] {
+                        writeln!(io::stdout(), "{frame}")?;
+                    }
+                    io::stdout().flush()?;
+                    return Err("fixture refused and quota".into());
                 }
                 b"fixture-midrun-token-4286" => {
                     let _ = declared(format!(
@@ -706,10 +739,15 @@ fn fixture() -> Result {
         } else {
             "OK".to_owned()
         };
+        let requested_model = args
+            .windows(2)
+            .find(|pair| pair[0] == "--model")
+            .map(|pair| pair[1].as_str())
+            .unwrap_or("claude-sonnet-5-5");
         let answer = declared(format!("{answer}{DONE_FENCE}"))?;
         for frame in [
             json!({"type":"system","subtype":"init","session_id":"fixture-session"}),
-            json!({"type":"assistant","session_id":"fixture-session","parent_tool_use_id":null,"message":{"model":"claude-sonnet-5-5","role":"assistant","content":[{"type":"text","text":answer}],"usage":{"input_tokens":1,"output_tokens":1}}}),
+            json!({"type":"assistant","session_id":"fixture-session","parent_tool_use_id":null,"message":{"model":requested_model,"role":"assistant","content":[{"type":"text","text":answer}],"usage":{"input_tokens":1,"output_tokens":1}}}),
             json!({"type":"result","session_id":"fixture-session","subtype":"success","is_error":false,"result":answer}),
         ] {
             writeln!(io::stdout(), "{frame}")?;
@@ -2513,6 +2551,166 @@ fn claude_unpinned_alias_single_member_pool_refused_at_start_retries_same_route(
         2,
         &[
             "fixture-revoked-token-4286",
+            "fixture-fresh-token-4286",
+            "fixture-refresh-sentinel-4286",
+        ],
+    )?;
+    cleanup.disarm();
+    Ok(())
+}
+
+fn claude_writer_deadline_after_refusal_with_dirty_work_keeps_lane_token_lost() -> Result {
+    if !graph_fixture_available()? {
+        return Ok(());
+    }
+    let rig = claude_fixture()?;
+    let cleanup = rig.process_cleanup();
+    let git = provenant_os::git::resolve_git_executable(None).ok_or("git")?;
+    let committed = rig.execute(&git, &["commit", "--allow-empty", "-qm", "base"], None)?;
+    assert_eq!(code(&committed), 0, "{committed:?}");
+    let added = rig.execute(
+        &git,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "lane/deadline-dirty-4286",
+            ".worktrees/deadline-dirty-4286",
+        ],
+        None,
+    )?;
+    assert_eq!(code(&added), 0, "{added:?}");
+    claude_token_store_setup(&rig, "fixture-deadline-dirty-refusal-4286", None)?;
+    let document = rig.root.join("deadline-dirty-refusal.json");
+    fs::write(
+        &document,
+        serde_json::to_vec(&json!({
+            "schema_version": support::GRAPH_DOCUMENT_SCHEMA_VERSION,
+            "graph_id": "deadline-dirty-refusal",
+            "nodes": [{
+                "id": "writer",
+                "prompt": "complete the task",
+                "access": "worktree_write",
+                "worktree": ".worktrees/deadline-dirty-4286",
+                "route": {"adapter": "claude", "model": "claude-sonnet-5-5", "effort": "medium"},
+                "attempt": {"account": "pro", "provider_timeout": 2}
+            }]
+        }))?,
+    )?;
+    let settled = rig.run_and_wait(&["--file", document.to_str().ok_or("document")?], "25s")?;
+    assert_eq!(settled.exit(), 1, "{}", settled.checkpoint);
+    let node = &settled.checkpoint["nodes"][0];
+    assert_eq!(node["state"], "failed", "{node}");
+    let previous = node["previous_attempts"]
+        .as_array()
+        .ok_or("previous_attempts")?;
+    let attempts = node["attempts"].as_array().ok_or("attempts")?;
+    assert_eq!(previous.len(), 1, "{node}");
+    assert_eq!(attempts.len(), 1, "{node}");
+    assert_eq!(previous[0]["stop"], "lane_token_lost", "{node}");
+    assert_eq!(attempts[0]["stop"], "lane_token_lost", "{node}");
+    let first = attempt_lane_for_ref(&rig, previous[0]["attempt_ref"].as_str().ok_or("ref 0")?)?;
+    let second = attempt_lane_for_ref(&rig, attempts[0]["attempt_ref"].as_str().ok_or("ref 1")?)?;
+    for lane in [&first, &second] {
+        assert_eq!(lane["state"], "timed_out", "{lane}");
+        assert_eq!(lane["cause"], "lane_token_lost", "{lane}");
+    }
+    let second_prompt = fs::read_to_string(
+        rig.state
+            .join("attempts")
+            .join(second["attempt_id"].as_str().ok_or("attempt id")?)
+            .join("prompt.txt"),
+    )?;
+    assert!(
+        second_prompt.contains("Continue the accepted brief in this worktree"),
+        "{second_prompt}"
+    );
+    assert_eq!(
+        fs::read_to_string(
+            rig.project
+                .join(".worktrees/deadline-dirty-4286/dirty-deadline.txt")
+        )?,
+        "dirty work before deadline\n"
+    );
+    assert_no_secret_in_attempts(
+        &rig,
+        2,
+        &[
+            "fixture-deadline-dirty-refusal-4286",
+            "fixture-refresh-sentinel-4286",
+        ],
+    )?;
+    cleanup.disarm();
+    Ok(())
+}
+
+fn claude_alias_quota_and_refusal_after_retry_spent_excludes_model() -> Result {
+    if !graph_fixture_available()? {
+        return Ok(());
+    }
+    let rig = claude_fixture()?;
+    let cleanup = rig.process_cleanup();
+    claude_token_store_setup(&rig, "fixture-revoked-token-4286", None)?;
+    fs::write(
+        rig.home.join(".claude-pro/.fixture-rotate-after-attempt"),
+        serde_json::to_vec(&json!({
+            "attempts_dir": rig.state.join("attempts"),
+            "after_tokens": [
+                "fixture-refused-and-quota-token-4286",
+                "fixture-fresh-token-4286"
+            ],
+            "refresh_token": "fixture-refresh-sentinel-4286"
+        }))?,
+    )?;
+    writeln!(
+        OpenOptions::new()
+            .append(true)
+            .open(rig.state.join("config.toml"))?,
+        "\n[domains.routing.pools]\ntwo-claude = [{{ model = 'claude/claude-sonnet-5-5', effort = 'medium' }}, {{ model = 'claude/claude-opus-5-5', effort = 'medium' }}]"
+    )?;
+    let document = rig.root.join("quota-refusal-alias.json");
+    fs::write(
+        &document,
+        serde_json::to_vec(&json!({
+            "schema_version": support::GRAPH_DOCUMENT_SCHEMA_VERSION,
+            "graph_id": "quota-refusal-alias",
+            "nodes": [{
+                "id": "reader",
+                "prompt": "reply OK",
+                "access": "read_only",
+                "route": {"alias": "two-claude"}
+            }]
+        }))?,
+    )?;
+    let settled = rig.run_and_wait(&["--file", document.to_str().ok_or("document")?], "25s")?;
+    assert_eq!(settled.exit(), 0, "{}", settled.checkpoint);
+    let node = &settled.checkpoint["nodes"][0];
+    assert_eq!(node["state"], "succeeded", "{node}");
+    let previous = node["previous_attempts"]
+        .as_array()
+        .ok_or("previous_attempts")?;
+    let attempts = node["attempts"].as_array().ok_or("attempts")?;
+    assert_eq!(previous.len(), 2, "{node}");
+    assert_eq!(attempts.len(), 1, "{node}");
+    assert_eq!(previous[0]["stop"], "lane_token_refused", "{node}");
+    let first = attempt_lane_for_ref(&rig, previous[0]["attempt_ref"].as_str().ok_or("ref 0")?)?;
+    let second = attempt_lane_for_ref(&rig, previous[1]["attempt_ref"].as_str().ok_or("ref 1")?)?;
+    let third = attempt_lane_for_ref(&rig, attempts[0]["attempt_ref"].as_str().ok_or("ref 2")?)?;
+    assert_eq!(first["cause"], "lane_token_refused", "{first}");
+    assert_eq!(second["state"], "quota_limited", "{second}");
+    assert_eq!(second["cause"], "lane_token_lost", "{second}");
+    assert_ne!(previous[1]["stop"], "lane_token_refused", "{node}");
+    assert_eq!(third["state"], "succeeded", "{third}");
+    assert_ne!(
+        second["applied_route"]["model"], third["applied_route"]["model"],
+        "{node}"
+    );
+    assert_no_secret_in_attempts(
+        &rig,
+        3,
+        &[
+            "fixture-revoked-token-4286",
+            "fixture-refused-and-quota-token-4286",
             "fixture-fresh-token-4286",
             "fixture-refresh-sentinel-4286",
         ],
@@ -7778,6 +7976,14 @@ fn main() -> ExitCode {
             (
                 "claude_unpinned_alias_single_member_pool_refused_at_start_retries_same_route",
                 claude_unpinned_alias_single_member_pool_refused_at_start_retries_same_route,
+            ),
+            (
+                "claude_writer_deadline_after_refusal_with_dirty_work_keeps_lane_token_lost",
+                claude_writer_deadline_after_refusal_with_dirty_work_keeps_lane_token_lost,
+            ),
+            (
+                "claude_alias_quota_and_refusal_after_retry_spent_excludes_model",
+                claude_alias_quota_and_refusal_after_retry_spent_excludes_model,
             ),
         ];
         let names: Vec<_> = tests.iter().map(|(name, _)| *name).collect();

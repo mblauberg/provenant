@@ -1579,6 +1579,134 @@ fn lane_token_refused_at_start_retries_once_on_same_route_then_settles_once() {
 }
 
 #[test]
+fn peer_refusal_retry_is_owned_by_origin_and_launches_twice() {
+    struct PeerBridge {
+        launches: VecDeque<AttemptObservation>,
+        launch_count: usize,
+        receiver_attempts: Vec<usize>,
+    }
+    impl AttemptOwner for PeerBridge {
+        type Error = std::convert::Infallible;
+        fn worktree_layout(&self) -> provenant_config::WorktreeLayoutPort {
+            provenant_config::PortTable::builtin().worktree_layout
+        }
+        fn actor(&self) -> String {
+            "chair".into()
+        }
+        fn observe_or_start(
+            &mut self,
+            key: &AttemptKey,
+            _node: NodeInput<'_>,
+            _route: &GraphRoute,
+            _access: AccessMode,
+            _worktree: Option<&str>,
+            _replay: Replay<'_>,
+        ) -> Result<AttemptObservation, Self::Error> {
+            if key.graph_id == "origin" {
+                let mut peer_doc = document("read_only", serde_json::Value::Null);
+                peer_doc.graph_id = format!("peer-{}", key.attempt);
+                peer_doc.peer_origin_work_key = Some(
+                    key.work_key(provenant_core::ProjectId::from_bytes([1; 16]))
+                        .unwrap(),
+                );
+                let mut peer_journal = journal(&peer_doc);
+                let run = advance(&peer_doc, self, &mut peer_journal).unwrap();
+                let node = &run.checkpoint.nodes[0];
+                let total_peer_attempts = node.previous_attempts.len() + node.attempts.len();
+                self.receiver_attempts.push(total_peer_attempts);
+                // Mirror peer_graph_receipt + owner.rs: the origin observes
+                // the receiver's first attempt reference after drainage.
+                let first = node
+                    .previous_attempts
+                    .first()
+                    .or_else(|| node.attempts.first())
+                    .unwrap();
+                let reference = first.attempt_ref.as_deref().unwrap();
+                let text = node
+                    .outputs
+                    .as_ref()
+                    .and_then(|outputs| outputs.result.as_ref())
+                    .map(|result| result.excerpt.as_str());
+                return Ok(terminal(
+                    reference,
+                    first.outcome.unwrap(),
+                    first.stop,
+                    text,
+                ));
+            }
+            self.launch_count += 1;
+            Ok(self
+                .launches
+                .pop_front()
+                .unwrap_or(AttemptObservation::Pending { attempt_ref: None }))
+        }
+    }
+    let refused = |reference: &str| {
+        terminal(
+            reference,
+            GraphAttemptOutcome::AuthRequired,
+            Some(StopCause::LaneTokenRefused),
+            None,
+        )
+    };
+    let mut origin_doc = document("read_only", serde_json::Value::Null);
+    origin_doc.graph_id = "origin".into();
+
+    // Case 1: remote refusal then success launches exactly twice and returns
+    // the second attempt's result.
+    let mut bridge = PeerBridge {
+        launches: [
+            refused("peer/1"),
+            terminal(
+                "peer/2",
+                GraphAttemptOutcome::Succeeded,
+                None,
+                Some("second remote result"),
+            ),
+        ]
+        .into(),
+        launch_count: 0,
+        receiver_attempts: Vec::new(),
+    };
+    let run = advance(&origin_doc, &mut bridge, &mut journal(&origin_doc)).unwrap();
+    assert!(run.checkpoint.successful());
+    assert_eq!(bridge.launch_count, 2);
+    assert_eq!(bridge.receiver_attempts, [1, 1]);
+    assert_eq!(
+        run.checkpoint.nodes[0]
+            .attempts
+            .last()
+            .unwrap()
+            .attempt_ref
+            .as_deref(),
+        Some("peer/2")
+    );
+    assert_eq!(
+        run.checkpoint.nodes[0]
+            .outputs
+            .as_ref()
+            .and_then(|outputs| outputs.result.as_ref())
+            .map(|result| result.excerpt.as_str()),
+        Some("second remote result")
+    );
+
+    // Case 2: two remote refusals stop after exactly two launches.
+    let mut bridge = PeerBridge {
+        launches: [refused("peer/1"), refused("peer/2"), done("peer/3")].into(),
+        launch_count: 0,
+        receiver_attempts: Vec::new(),
+    };
+    let run = advance(&origin_doc, &mut bridge, &mut journal(&origin_doc)).unwrap();
+    assert!(!run.checkpoint.successful());
+    assert_eq!(bridge.launch_count, 2);
+    assert_eq!(bridge.receiver_attempts, [1, 1]);
+    assert_eq!(
+        run.checkpoint.nodes[0].advance_code.as_deref(),
+        Some("lane_token_refused")
+    );
+}
+
+#[test]
 fn lane_token_refused_on_stop_same_route_is_capped_at_one_retry() {
     let fresh = NextStep::SameRoute {
         continuation: provenant_records::Continuation::Fresh,

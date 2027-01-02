@@ -815,6 +815,10 @@ pub struct Decoded {
     pub reason: Option<String>,
     /// Partial-finish signals the provider decode found; run adds its own.
     pub signals: Vec<SettlementSignal>,
+    /// Whether provider stream activity was observed, proven absent, or unknown.
+    pub stream_work: provenant_records::run::StreamWork,
+    /// Whether quota-limit evidence was observed in the stream or provider state.
+    pub quota_evidence: bool,
 }
 /// A task-local preparation refusal, retaining candidate classifications.
 #[derive(Debug, thiserror::Error)]
@@ -1359,6 +1363,8 @@ pub trait Providers {
                     "provider decoder cannot verify the retained continuation session".into(),
                 ),
                 signals: Vec::new(),
+                stream_work: provenant_records::run::StreamWork::Unknown,
+                quota_evidence: false,
             });
         }
         self.decode_captures(

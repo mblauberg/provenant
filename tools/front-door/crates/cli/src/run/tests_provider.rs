@@ -1472,9 +1472,10 @@ fn settled_auth_uses_only_the_selected_registered_account() -> Result<(), Box<dy
     Ok(())
 }
 
-/// A Claude lane holds a launch-time copy of its account's token. A 401
-/// before any work settles as refused at start; a 401 after real work keeps
-/// the mid-run lost-token cause.
+/// A Claude lane holds a launch-time copy of its account's token. The decoder
+/// always emits `lane_token_lost` together with three-state stream work and
+/// quota evidence; final settlement decides whether to promote to
+/// `lane_token_refused`.
 #[test]
 fn claude_lane_auth_failure_reports_a_lost_lane_token_for_its_account()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -1493,6 +1494,7 @@ fn claude_lane_auth_failure_reports_a_lost_lane_token_for_its_account()
         provider: Some("claude".into()),
         model: Some("claude/example".into()),
         account_key: Some("key".into()),
+        account_label: Some("pro".into()),
         ..Default::default()
     };
     let mut exit = clean_exit();
@@ -1512,14 +1514,20 @@ fn claude_lane_auth_failure_reports_a_lost_lane_token_for_its_account()
             .and_then(|route| route.account_key.as_deref()),
         None
     );
-    assert_eq!(refused.cause, Some(run::CauseKind::LaneTokenRefused));
+    assert_eq!(refused.cause, Some(run::CauseKind::LaneTokenLost));
+    assert_eq!(refused.stream_work, run::StreamWork::Absent);
+    assert!(!refused.quota_evidence);
     let refused_reason = refused.reason.unwrap();
     assert!(refused_reason.contains("pro [claude]"), "{refused_reason}");
     assert!(
-        refused_reason.contains("refused at start"),
+        refused_reason.contains("lane's access token was revoked or expired mid-run"),
         "{refused_reason}"
     );
-    assert!(!refused_reason.contains("mid-run"), "{refused_reason}");
+    assert!(
+        !refused_reason.contains("refused at start"),
+        "{refused_reason}"
+    );
+    assert!(!refused_reason.contains("claude login"), "{refused_reason}");
 
     let mut midrun = Vec::from(
         br#"{"type":"assistant","session_id":"FIXTURE_SESSION_IDENTIFIER","parent_tool_use_id":null,"message":{"model":"claude-haiku-5-5","role":"assistant","content":[{"type":"text","text":"started work"}]}}
@@ -1534,14 +1542,46 @@ fn claude_lane_auth_failure_reports_a_lost_lane_token_for_its_account()
     .decode_captures(&route, &midrun, b"", &exit, temp.path(), None)?;
     assert_eq!(lost.outcome, run::Outcome::AuthRequired);
     assert_eq!(lost.cause, Some(run::CauseKind::LaneTokenLost));
-    let lost_reason = lost.reason.unwrap();
-    assert!(lost_reason.contains("pro [claude]"), "{lost_reason}");
-    assert!(
-        lost_reason.contains("lane's access token was revoked or expired mid-run"),
-        "{lost_reason}"
+    assert_eq!(lost.stream_work, run::StreamWork::Observed);
+    assert!(!lost.quota_evidence);
+
+    // F7: missing stdout with lost bytes and a login marker on stderr keeps
+    // `LaneTokenLost` and reports `StreamWork::Unknown`.
+    let mut lost_exit = exit.clone();
+    lost_exit.stdout.bytes = 128;
+    lost_exit.stdout.retained = 0;
+    lost_exit.stdout.lost_bytes = 128;
+    let missing_stdout = Registry {
+        roots: Some(&roots),
+        ..Default::default()
+    }
+    .decode_captures(
+        &route,
+        b"",
+        "Not logged in · Please run /login".as_bytes(),
+        &lost_exit,
+        temp.path(),
+        None,
+    )?;
+    assert_eq!(missing_stdout.outcome, run::Outcome::AuthRequired);
+    assert_eq!(missing_stdout.cause, Some(run::CauseKind::LaneTokenLost));
+    assert_eq!(missing_stdout.stream_work, run::StreamWork::Unknown);
+
+    // F8: quota limit and auth refusal together keep `LaneTokenLost` and set
+    // `quota_evidence`.
+    let mut mixed = refused_bytes.to_vec();
+    mixed.extend_from_slice(
+        br#"{"type":"assistant","session_id":"FIXTURE_SESSION_IDENTIFIER","error":"rate_limit","is_api_error_message":true,"message":{"role":"assistant","model":"<synthetic>","content":[{"type":"text","text":"You've hit your weekly limit"}]}}
+"#,
     );
-    assert!(!lost_reason.contains("refused at start"), "{lost_reason}");
-    assert!(!lost_reason.contains("claude login"), "{lost_reason}");
+    let mixed_decoded = Registry {
+        roots: Some(&roots),
+        ..Default::default()
+    }
+    .decode_captures(&route, &mixed, b"", &exit, temp.path(), None)?;
+    assert_eq!(mixed_decoded.outcome, run::Outcome::QuotaLimited);
+    assert_eq!(mixed_decoded.cause, Some(run::CauseKind::LaneTokenLost));
+    assert!(mixed_decoded.quota_evidence);
     Ok(())
 }
 /// When a Claude lane ran on a registered `provenant-lane-token`, a 401

@@ -1678,31 +1678,6 @@ pub(crate) fn account_login_diagnostic<'a>(
     login_diagnostic(entry, last, reason)
 }
 
-/// A lane's launch-time token copy was refused at start before doing any work.
-pub(crate) fn lane_token_refused_diagnostic<'a>(
-    entries: impl IntoIterator<Item = &'a provenant_providers::accounts::Registration>,
-    adapter: &str,
-    key: Option<&str>,
-) -> String {
-    let entry = entries
-        .into_iter()
-        .find(|entry| entry.adapter == adapter && Some(entry.key.as_str()) == key);
-    let account = entry.map_or_else(
-        || "account unavailable".to_owned(),
-        |entry| {
-            format!(
-                "{} [{}]",
-                entry.label.escape_debug(),
-                entry.adapter.escape_debug()
-            )
-        },
-    );
-    let repair = login_repair(entry);
-    format!(
-        "{account}: this lane's access token was refused at start before doing any work; {repair}, or register a long-lived lane token (docs/runbooks/providers.md)"
-    )
-}
-
 /// A lane's launch-time token copy was lost; the account login itself passed
 /// its probe at launch, so the remedy is a fresh attempt, not a login.
 pub(crate) fn lane_token_lost_diagnostic<'a>(

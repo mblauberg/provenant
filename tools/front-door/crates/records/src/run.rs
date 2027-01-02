@@ -1708,6 +1708,16 @@ pub enum CauseKind {
     Unrecorded,
 }
 
+/// Whether provider stream activity was observed in the captured output.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StreamWork {
+    Observed,
+    Absent,
+    #[default]
+    Unknown,
+}
+
 impl CauseKind {
     /// Bounded label for human status rows. Structured results use `detail`.
     pub fn reason(self) -> &'static str {

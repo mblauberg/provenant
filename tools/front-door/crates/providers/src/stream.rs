@@ -1,4 +1,5 @@
 use crate::ProviderError;
+use provenant_records::run::StreamWork;
 use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub enum ProviderEvent {
@@ -146,7 +147,7 @@ pub struct ProviderOutcome {
     model: Option<String>,
     status: OutcomeStatus,
     terminal_event_seen: bool,
-    work_observed: bool,
+    stream_work: StreamWork,
     exit: ExitObservation,
     final_events: Vec<ProviderEvent>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -183,8 +184,8 @@ impl ProviderOutcome {
     pub fn terminal_event_seen(&self) -> bool {
         self.terminal_event_seen
     }
-    pub fn work_observed(&self) -> bool {
-        self.work_observed
+    pub fn stream_work(&self) -> StreamWork {
+        self.stream_work
     }
     pub fn exit(&self) -> ExitObservation {
         self.exit
@@ -244,7 +245,7 @@ pub struct StreamState {
     last_assistant_text: Option<String>,
     result_text_seen: bool,
     early_stop: bool,
-    work_observed: bool,
+    stream_work: StreamWork,
 }
 impl StreamState {
     pub(crate) fn new(
@@ -279,7 +280,7 @@ impl StreamState {
             last_assistant_text: None,
             result_text_seen: false,
             early_stop: false,
-            work_observed: false,
+            stream_work: StreamWork::Absent,
         }
     }
     /// Whether the actual EOF record ended before its JSON value was complete.
@@ -361,6 +362,9 @@ impl StreamState {
                             ProviderError::IncompleteFrame | ProviderError::Malformed
                         ) && let Some(kind) = skipped_item_kind(self.adapter, &line)
                         {
+                            if self.stream_work == StreamWork::Absent {
+                                self.stream_work = StreamWork::Unknown;
+                            }
                             events.push(ProviderEvent::CaptureSkipped {
                                 line: current_line,
                                 kind,
@@ -387,6 +391,9 @@ impl StreamState {
                         let line = self.line_count + 1;
                         self.discarding = true;
                         self.pending.clear();
+                        if self.stream_work == StreamWork::Absent {
+                            self.stream_work = StreamWork::Unknown;
+                        }
                         events.push(ProviderEvent::CaptureSkipped { line, kind });
                         continue;
                     }
@@ -469,7 +476,7 @@ impl StreamState {
                         self.model_conflict = true;
                     }
                     self.model = Some(model.clone());
-                    self.work_observed = true;
+                    self.stream_work = StreamWork::Observed;
                 }
                 ProviderEvent::AnswerModel { model, digest } => {
                     if model.is_empty() || model.len() > 4096 {
@@ -481,20 +488,20 @@ impl StreamState {
                         self.answer_models.remove(0);
                     }
                     self.answer_models.push((model.clone(), *digest));
-                    self.work_observed = true;
+                    self.stream_work = StreamWork::Observed;
                 }
                 ProviderEvent::AssistantText(text) => {
                     self.last_assistant_text = Some(text.clone());
-                    self.work_observed = true;
+                    self.stream_work = StreamWork::Observed;
                 }
                 ProviderEvent::ToolActivity => {
                     self.last_assistant_text = None;
-                    self.work_observed = true;
+                    self.stream_work = StreamWork::Observed;
                 }
-                ProviderEvent::WorkObserved => self.work_observed = true,
+                ProviderEvent::WorkObserved => self.stream_work = StreamWork::Observed,
                 ProviderEvent::Usage(report) => {
                     if has_nonzero_tokens(&report.tokens) {
-                        self.work_observed = true;
+                        self.stream_work = StreamWork::Observed;
                     }
                 }
                 ProviderEvent::Text(text)
@@ -673,6 +680,12 @@ impl StreamState {
             final_events.push(ProviderEvent::Text(text));
             final_events.push(ProviderEvent::ResultFallback);
         }
+        let stream_work =
+            if (self.malformed || framing_loss) && self.stream_work != StreamWork::Observed {
+                StreamWork::Unknown
+            } else {
+                self.stream_work
+            };
         Ok(ProviderOutcome {
             adapter: self.adapter,
             session: self.session,
@@ -683,7 +696,7 @@ impl StreamState {
             },
             status,
             terminal_event_seen: self.terminal,
-            work_observed: self.work_observed,
+            stream_work,
             exit,
             final_events,
             protocol_error,
@@ -691,18 +704,18 @@ impl StreamState {
         })
     }
 }
-fn has_nonzero_tokens(tokens: &provenant_records::Tokens) -> bool {
+fn has_nonzero_tokens(t: &provenant_records::Tokens) -> bool {
     [
-        tokens.input,
-        tokens.output,
-        tokens.cache_read,
-        tokens.cache_write,
-        tokens.cache_write_1h,
-        tokens.reasoning,
+        t.input,
+        t.output,
+        t.cache_read,
+        t.cache_write,
+        t.cache_write_1h,
+        t.reasoning,
     ]
     .into_iter()
     .flatten()
-    .any(|count| count > 0)
+    .any(|c| c > 0)
 }
 
 pub(crate) fn wire<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, ProviderError> {

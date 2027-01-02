@@ -519,9 +519,14 @@ fn decide(
     progress: &NodeProgress,
     checkpoint: &GraphCheckpoint,
     limits: &crate::config::GraphLimits,
+    peer: bool,
     ladder_facts: &mut Ladder<'_>,
 ) -> Option<Settle> {
     let cause = stop_cause(progress, checkpoint)?;
+    // A peer-submission graph settles a start refusal so the origin owns the retry.
+    if cause == StopCause::LaneTokenRefused && peer {
+        return None;
+    }
     // The route fallback already applied this rule to every declared route
     // before the node failed; a second pass would spend the routes twice.
     let attempt = progress.attempts.last()?;
@@ -695,6 +700,7 @@ fn select<'a>(
     plan: &'a PlannedGraph,
     checkpoint: &GraphCheckpoint,
     limits: &crate::config::GraphLimits,
+    peer: bool,
     ladder_facts: &mut Ladder<'_>,
 ) -> Option<(usize, &'a PlannedNode, Settle)> {
     plan.nodes
@@ -702,7 +708,7 @@ fn select<'a>(
         .zip(&checkpoint.nodes)
         .enumerate()
         .find_map(|(index, (node, progress))| {
-            decide(node, progress, checkpoint, limits, ladder_facts)
+            decide(node, progress, checkpoint, limits, peer, ladder_facts)
                 .map(|settle| (index, node, settle))
         })
 }
@@ -735,7 +741,8 @@ pub(super) fn settle_stop(
     worktree_layout: &provenant_config::WorktreeLayoutPort,
     ladder_facts: &mut Ladder<'_>,
 ) -> Option<(usize, GraphCheckpoint)> {
-    let (index, node, settle) = select(plan, checkpoint, limits, ladder_facts)?;
+    let peer = document.peer_origin_work_key.is_some();
+    let (index, node, settle) = select(plan, checkpoint, limits, peer, ladder_facts)?;
     let mut next = checkpoint.clone();
     let (routes, restart, detail) = match settle {
         Settle::Chair => {
