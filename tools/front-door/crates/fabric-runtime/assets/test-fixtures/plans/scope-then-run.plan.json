@@ -1115,18 +1115,13 @@
             "when": "always"
           },
           {
-            "digest": "sha256:59d329184896c2928e2a825a40beeaef3abb9fd664423584be9d41544125ae36",
+            "digest": "sha256:911d8bace93480f2717f00fb3fb5321ca2a030e6c91870402a7a114faaea2e57",
             "ref": "skill:code-review/references/lenses/tests.md",
             "when": "always"
           },
           {
-            "digest": "sha256:c2d75a06bfd33579819e65359dc840fe0760fd1599872b84d2c10febf0ae9ec2",
-            "ref": "skill:test-design/references/judgement.md",
-            "when": "always"
-          },
-          {
-            "digest": "sha256:0ea6876489689563310c02a884249f342471efa0c2ce15dd0c887b3c1cc9f776",
-            "ref": "skill:test-design/references/boundaries.md",
+            "digest": "sha256:008285eaa7c07b893284eb2564f65311c37a87227269e339f6e0841023fb690d",
+            "ref": "skill:deliver/references/tests.md",
             "when": "always"
           }
         ]

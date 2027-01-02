@@ -430,7 +430,7 @@ pub(crate) fn task_exclusion_rules(
             })
             .unwrap_or_default()
     };
-    // A list set with `--knob routing.exclude=...` was chosen for this dispatch.
+    // A launch override of `routing.exclude` was chosen for this dispatch.
     let standing = if profile
         .overrides
         .iter()

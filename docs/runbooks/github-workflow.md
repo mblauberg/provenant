@@ -62,7 +62,7 @@ The host resolves the PR's head branch and base through the forge, locates or
 creates the head branch's worktree, and appends the failing checks — each name
 and a bounded log tail read through the one CI observer — to the lane's brief.
 Re-run it after a push or a check finishes to refresh the evidence; use
-`provenant ci failures N` first to read the same failures without launching a
+`provenant ci failures pr N` first to read the same failures without launching a
 lane.
 
 `--base` names the pull request's merge target; it never resets the branch. An

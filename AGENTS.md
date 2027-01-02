@@ -8,4 +8,4 @@ unchanged.
 - Repository process, merge policy, verify and release: `MAINTAINING.md`.
 - Procedures: `docs/runbooks/`; start with `github-workflow.md` for branches,
   pull requests and landing.
-- Where things live: `docs/README.md`. Test invariants: `skills/test-design/SKILL.md`.
+- Where things live: `docs/README.md`. Test rules: `skills/deliver/SKILL.md`.
