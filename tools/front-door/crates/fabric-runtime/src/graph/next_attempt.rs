@@ -653,6 +653,15 @@ pub(super) fn unclassified_note(stop: Option<provenant_records::StopCause>) -> &
     }
 }
 
+pub(super) fn auth_note(stop: Option<provenant_records::StopCause>) -> &'static str {
+    match stop {
+        Some(provenant_records::StopCause::LaneTokenRefused) => {
+            "The lane's access token was refused at start before doing any work."
+        }
+        _ => "The lane requires authentication.",
+    }
+}
+
 pub(crate) fn fallback_denial(
     launched: bool,
     access: AccessMode,
@@ -678,7 +687,7 @@ pub(crate) fn fallback_denial(
         )
     };
     let reason = match outcome {
-        GraphAttemptOutcome::AuthRequired => "The lane requires authentication.",
+        GraphAttemptOutcome::AuthRequired => auth_note(stop),
         GraphAttemptOutcome::UsageLimited => "The lane reached a usage limit.",
         GraphAttemptOutcome::ModelUnavailable => {
             "The model is unavailable for this account; another candidate may take over."

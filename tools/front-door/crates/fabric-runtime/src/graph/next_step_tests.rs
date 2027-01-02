@@ -13,6 +13,8 @@ struct Owner {
     prompts: Vec<String>,
     worktrees: Vec<Option<String>>,
     continuations: Vec<Option<provenant_records::Continuation>>,
+    prior_attempts: Vec<Vec<String>>,
+    applied_routes: std::collections::BTreeMap<String, GraphRoute>,
     facts: Option<DepletionFacts>,
     spawn_custody_released: Option<bool>,
     on_stop_defaults: provenant_records::OnStop,
@@ -53,6 +55,17 @@ impl AttemptOwner for Owner {
         Ok(self.facts.clone())
     }
 
+    fn applied_route(&mut self, attempt: &str) -> Result<Option<GraphRoute>, Self::Error> {
+        Ok(self.applied_routes.get(attempt).cloned())
+    }
+
+    fn attempt_models(&mut self, attempts: &[String]) -> Result<Vec<String>, Self::Error> {
+        Ok(attempts
+            .iter()
+            .filter_map(|reference| self.applied_routes.get(reference)?.model.clone())
+            .collect())
+    }
+
     fn observe_or_start(
         &mut self,
         _key: &AttemptKey,
@@ -66,6 +79,7 @@ impl AttemptOwner for Owner {
         self.prompts.push(node.prompt.to_owned());
         self.worktrees.push(worktree.map(str::to_owned));
         self.continuations.push(replay.continuation);
+        self.prior_attempts.push(node.prior_attempts.to_vec());
         Ok(self
             .observations
             .pop_front()
@@ -1466,6 +1480,421 @@ fn a_lowered_host_stop_that_cannot_continue_pauses_for_the_chair() {
             assert!(pause.contains(reason), "{cause:?}: {pause}");
         }
     }
+}
+
+/// A lane refused for authentication at start starts once more with the same
+/// configuration in a fresh session (reader or writer, pinned or multi-route),
+/// keeps the writer's original brief without a synthetic handoff, and settles
+/// once for the chair on a second refusal without looping.
+#[test]
+fn lane_token_refused_at_start_retries_once_on_same_route_then_settles_once() {
+    let fresh = NextStep::SameRoute {
+        continuation: provenant_records::Continuation::Fresh,
+    };
+    let refused = |reference: &str| {
+        terminal(
+            reference,
+            GraphAttemptOutcome::AuthRequired,
+            Some(StopCause::LaneTokenRefused),
+            None,
+        )
+    };
+    for access in ["read_only", "worktree_write"] {
+        for multi_route in [false, true] {
+            let mut doc = document(access, serde_json::Value::Null);
+            if !multi_route {
+                let mut pinned = route("first");
+                pinned["account"] = json!("acct");
+                doc.nodes[0].routes = Some(vec![serde_json::from_value(pinned).unwrap()]);
+            }
+            let prompt = doc.nodes[0].prompt.clone();
+
+            // First refusal succeeds after one same-route retry.
+            let mut owner = Owner {
+                observations: [refused("a/1"), done("a/2")].into(),
+                ..Default::default()
+            };
+            let run = advance(&doc, &mut owner, &mut journal(&doc)).unwrap();
+            assert!(run.checkpoint.successful(), "{access} multi={multi_route}");
+            assert_eq!(
+                adapters(&owner),
+                ["first", "first"],
+                "{access} multi={multi_route}"
+            );
+            assert_eq!(
+                owner.routes[0], owner.routes[1],
+                "{access} multi={multi_route}"
+            );
+            assert_eq!(
+                restarts(&run.checkpoint),
+                [(StopCause::LaneTokenRefused, fresh)],
+                "{access} multi={multi_route}"
+            );
+            assert_eq!(owner.prompts[1], prompt, "{access} multi={multi_route}");
+            assert!(
+                !owner.prompts[1].contains("No handoff was recorded"),
+                "{access} multi={multi_route}: {}",
+                owner.prompts[1]
+            );
+
+            // Second refusal settles once for the chair with no third attempt.
+            let mut owner = Owner {
+                observations: [refused("a/1"), refused("a/2"), done("a/3")].into(),
+                ..Default::default()
+            };
+            let run = advance(&doc, &mut owner, &mut journal(&doc)).unwrap();
+            assert!(!run.checkpoint.successful(), "{access} multi={multi_route}");
+            assert_eq!(
+                adapters(&owner),
+                ["first", "first"],
+                "{access} multi={multi_route}"
+            );
+            assert_eq!(
+                restarts(&run.checkpoint),
+                [(StopCause::LaneTokenRefused, fresh)],
+                "{access} multi={multi_route}"
+            );
+            let node = &run.checkpoint.nodes[0];
+            assert_eq!(
+                node.state,
+                NodeState::Failed,
+                "{access} multi={multi_route}"
+            );
+            assert_eq!(
+                node.advance_code.as_deref(),
+                Some("lane_token_refused"),
+                "{access} multi={multi_route}"
+            );
+            let note = node.advance_note.as_deref().unwrap_or("");
+            assert!(
+                note.contains("refused at start"),
+                "{access} multi={multi_route}: {note}"
+            );
+            assert!(
+                !note.contains("mid-run"),
+                "{access} multi={multi_route}: {note}"
+            );
+        }
+    }
+}
+
+#[test]
+fn peer_refusal_retry_is_owned_by_origin_and_launches_twice() {
+    struct PeerBridge {
+        launches: VecDeque<AttemptObservation>,
+        launch_count: usize,
+        receiver_attempts: Vec<usize>,
+    }
+    impl AttemptOwner for PeerBridge {
+        type Error = std::convert::Infallible;
+        fn worktree_layout(&self) -> provenant_config::WorktreeLayoutPort {
+            provenant_config::PortTable::builtin().worktree_layout
+        }
+        fn actor(&self) -> String {
+            "chair".into()
+        }
+        fn observe_or_start(
+            &mut self,
+            key: &AttemptKey,
+            _node: NodeInput<'_>,
+            _route: &GraphRoute,
+            _access: AccessMode,
+            _worktree: Option<&str>,
+            _replay: Replay<'_>,
+        ) -> Result<AttemptObservation, Self::Error> {
+            if key.graph_id == "origin" {
+                let mut peer_doc = document("read_only", serde_json::Value::Null);
+                peer_doc.graph_id = format!("peer-{}", key.attempt);
+                peer_doc.peer_origin_work_key = Some(
+                    key.work_key(provenant_core::ProjectId::from_bytes([1; 16]))
+                        .unwrap(),
+                );
+                let mut peer_journal = journal(&peer_doc);
+                let run = advance(&peer_doc, self, &mut peer_journal).unwrap();
+                let node = &run.checkpoint.nodes[0];
+                let total_peer_attempts = node.previous_attempts.len() + node.attempts.len();
+                self.receiver_attempts.push(total_peer_attempts);
+                // Mirror peer_graph_receipt + owner.rs: the origin observes
+                // the receiver's first attempt reference after drainage.
+                let first = node
+                    .previous_attempts
+                    .first()
+                    .or_else(|| node.attempts.first())
+                    .unwrap();
+                let reference = first.attempt_ref.as_deref().unwrap();
+                let text = node
+                    .outputs
+                    .as_ref()
+                    .and_then(|outputs| outputs.result.as_ref())
+                    .map(|result| result.excerpt.as_str());
+                return Ok(terminal(
+                    reference,
+                    first.outcome.unwrap(),
+                    first.stop,
+                    text,
+                ));
+            }
+            self.launch_count += 1;
+            Ok(self
+                .launches
+                .pop_front()
+                .unwrap_or(AttemptObservation::Pending { attempt_ref: None }))
+        }
+    }
+    let refused = |reference: &str| {
+        terminal(
+            reference,
+            GraphAttemptOutcome::AuthRequired,
+            Some(StopCause::LaneTokenRefused),
+            None,
+        )
+    };
+    let mut origin_doc = document("read_only", serde_json::Value::Null);
+    origin_doc.graph_id = "origin".into();
+
+    // Case 1: remote refusal then success launches exactly twice and returns
+    // the second attempt's result.
+    let mut bridge = PeerBridge {
+        launches: [
+            refused("peer/1"),
+            terminal(
+                "peer/2",
+                GraphAttemptOutcome::Succeeded,
+                None,
+                Some("second remote result"),
+            ),
+        ]
+        .into(),
+        launch_count: 0,
+        receiver_attempts: Vec::new(),
+    };
+    let run = advance(&origin_doc, &mut bridge, &mut journal(&origin_doc)).unwrap();
+    assert!(run.checkpoint.successful());
+    assert_eq!(bridge.launch_count, 2);
+    assert_eq!(bridge.receiver_attempts, [1, 1]);
+    assert_eq!(
+        run.checkpoint.nodes[0]
+            .attempts
+            .last()
+            .unwrap()
+            .attempt_ref
+            .as_deref(),
+        Some("peer/2")
+    );
+    assert_eq!(
+        run.checkpoint.nodes[0]
+            .outputs
+            .as_ref()
+            .and_then(|outputs| outputs.result.as_ref())
+            .map(|result| result.excerpt.as_str()),
+        Some("second remote result")
+    );
+
+    // Case 2: two remote refusals stop after exactly two launches.
+    let mut bridge = PeerBridge {
+        launches: [refused("peer/1"), refused("peer/2"), done("peer/3")].into(),
+        launch_count: 0,
+        receiver_attempts: Vec::new(),
+    };
+    let run = advance(&origin_doc, &mut bridge, &mut journal(&origin_doc)).unwrap();
+    assert!(!run.checkpoint.successful());
+    assert_eq!(bridge.launch_count, 2);
+    assert_eq!(bridge.receiver_attempts, [1, 1]);
+    assert_eq!(
+        run.checkpoint.nodes[0].advance_code.as_deref(),
+        Some("lane_token_refused")
+    );
+}
+
+#[test]
+fn lane_token_refused_on_stop_same_route_is_capped_at_one_retry() {
+    let fresh = NextStep::SameRoute {
+        continuation: provenant_records::Continuation::Fresh,
+    };
+    let refused = |reference: &str| {
+        terminal(
+            reference,
+            GraphAttemptOutcome::AuthRequired,
+            Some(StopCause::LaneTokenRefused),
+            None,
+        )
+    };
+    let doc = single_route_document(json!({"lane_token_refused": "same_route"}));
+    let mut owner = Owner {
+        observations: [refused("a/1"), refused("a/2"), refused("a/3")].into(),
+        ..Default::default()
+    };
+    let run = advance(&doc, &mut owner, &mut journal(&doc)).unwrap();
+    assert!(!run.checkpoint.successful());
+    assert_eq!(adapters(&owner), ["first", "first"]);
+    assert_eq!(
+        restarts(&run.checkpoint),
+        [(StopCause::LaneTokenRefused, fresh)]
+    );
+    let node = &run.checkpoint.nodes[0];
+    assert_eq!(node.state, NodeState::Failed);
+    assert_eq!(node.advance_code.as_deref(), Some("lane_token_refused"));
+}
+
+#[test]
+fn lane_token_refused_retry_reuses_declared_configuration_without_excluding_model() {
+    let refused = |reference: &str| {
+        terminal(
+            reference,
+            GraphAttemptOutcome::AuthRequired,
+            Some(StopCause::LaneTokenRefused),
+            None,
+        )
+    };
+    let applied_a = GraphRoute {
+        adapter: Some("claude".into()),
+        model: Some("claude/claude-sonnet-5-5".into()),
+        effort: Some("medium".into()),
+        account: Some("pro".into()),
+        ..Default::default()
+    };
+
+    // Alias route keeps the declared alias (even when applied identity is
+    // observed or missing) and does not exclude the refused model.
+    let alias_doc: GraphDocument = serde_json::from_value(json!({
+        "schema_version": 1,
+        "graph_id": "g-alias-refused",
+        "nodes": [{
+            "id": "work",
+            "access": "read_only",
+            "prompt": "reply OK",
+            "routes": [{"alias": "claude-only"}]
+        }]
+    }))
+    .unwrap();
+    for applied_routes in [
+        [("a/1".to_owned(), applied_a.clone())].into(),
+        std::collections::BTreeMap::new(),
+    ] {
+        let mut owner = Owner {
+            observations: [refused("a/1"), done("a/2")].into(),
+            applied_routes,
+            ..Default::default()
+        };
+        let run = advance(&alias_doc, &mut owner, &mut journal(&alias_doc)).unwrap();
+        assert!(run.checkpoint.successful());
+        assert_eq!(owner.routes.len(), 2);
+        assert_eq!(owner.routes[1], owner.routes[0]);
+        assert_eq!(owner.routes[1].alias.as_deref(), Some("claude-only"));
+        assert_eq!(owner.routes[1].adapter, None);
+        assert_eq!(owner.routes[1].model, None);
+        assert_eq!(owner.routes[1].account, None);
+        assert!(
+            owner.prior_attempts[1].is_empty(),
+            "{:?}",
+            owner.prior_attempts
+        );
+    }
+
+    // Account-key pin whose display label differs passes graph validation and
+    // keeps the declared route unchanged (F2).
+    let key_pin_doc: GraphDocument = serde_json::from_value(json!({
+        "schema_version": 1,
+        "graph_id": "g-account-key-refused",
+        "nodes": [{
+            "id": "work",
+            "access": "read_only",
+            "prompt": "reply OK",
+            "attempt": {"account": "acct-key"},
+            "routes": [{"adapter": "claude", "model": "claude/claude-sonnet-5-5", "account": "acct-key"}]
+        }]
+    }))
+    .unwrap();
+    let mut owner = Owner {
+        observations: [refused("a/1"), done("a/2")].into(),
+        applied_routes: [(
+            "a/1".to_owned(),
+            GraphRoute {
+                account: Some("Display Label".into()),
+                account_key: Some("acct-key".into()),
+                ..applied_a.clone()
+            },
+        )]
+        .into(),
+        ..Default::default()
+    };
+    let run = advance(&key_pin_doc, &mut owner, &mut journal(&key_pin_doc)).unwrap();
+    assert!(run.checkpoint.successful());
+    assert_eq!(owner.routes[1], owner.routes[0]);
+    assert_eq!(owner.routes[1].account.as_deref(), Some("acct-key"));
+
+    // Host-native delegated agent keeps its adapter and agent name unchanged (F3).
+    let agent_doc: GraphDocument = serde_json::from_value(json!({
+        "schema_version": 1,
+        "graph_id": "g-agent-refused",
+        "nodes": [{
+            "id": "work",
+            "access": "read_only",
+            "prompt": "repair CI",
+            "routes": [
+                {"adapter": "host-native", "name": "ci-fixer"},
+                {"adapter": "claude", "model": "claude/claude-sonnet-5-5"}
+            ]
+        }]
+    }))
+    .unwrap();
+    let mut owner = Owner {
+        observations: [refused("a/1"), done("a/2")].into(),
+        applied_routes: [("a/1".to_owned(), applied_a.clone())].into(),
+        ..Default::default()
+    };
+    let run = advance(&agent_doc, &mut owner, &mut journal(&agent_doc)).unwrap();
+    assert!(run.checkpoint.successful());
+    assert_eq!(owner.routes[1], owner.routes[0]);
+    assert_eq!(owner.routes[1].adapter.as_deref(), Some("host-native"));
+    assert_eq!(owner.routes[1].name.as_deref(), Some("ci-fixer"));
+    assert_eq!(owner.routes[1].model, None);
+
+    // Refusal followed by mid-run token loss keeps the alias intact so the
+    // later new_route handoff redraws and excludes the lost model (F5).
+    let pool_doc: GraphDocument = serde_json::from_value(json!({
+        "schema_version": 1,
+        "graph_id": "g-alias-refused-then-lost",
+        "nodes": [{
+            "id": "work",
+            "access": "read_only",
+            "prompt": "reply OK",
+            "on_stop": {"lane_token_lost": "new_route"},
+            "routes": [{"alias": "two-member"}]
+        }]
+    }))
+    .unwrap();
+    let lost = terminal(
+        "a/2",
+        GraphAttemptOutcome::AuthRequired,
+        Some(StopCause::LaneTokenLost),
+        None,
+    );
+    let mut owner = Owner {
+        observations: [refused("a/1"), lost, done("a/3")].into(),
+        applied_routes: [
+            ("a/1".to_owned(), applied_a.clone()),
+            ("a/2".to_owned(), applied_a),
+        ]
+        .into(),
+        ..Default::default()
+    };
+    let run = advance(&pool_doc, &mut owner, &mut journal(&pool_doc)).unwrap();
+    assert!(run.checkpoint.successful());
+    assert_eq!(owner.routes.len(), 3);
+    assert_eq!(owner.routes[1].alias.as_deref(), Some("two-member"));
+    assert_eq!(owner.routes[2].alias.as_deref(), Some("two-member"));
+    assert!(
+        owner.prior_attempts[1].is_empty(),
+        "{:?}",
+        owner.prior_attempts
+    );
+    assert_eq!(
+        owner.prior_attempts[2],
+        ["claude/claude-sonnet-5-5"],
+        "{:?}",
+        owner.prior_attempts
+    );
 }
 
 /// Invariant: explicit graph policy beats the default.

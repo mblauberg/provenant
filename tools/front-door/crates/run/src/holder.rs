@@ -279,6 +279,8 @@ mod identity_policy_tests {
                 session: Some("session".into()),
                 reason: None,
                 signals: vec![],
+                stream_work: provenant_records::run::StreamWork::Unknown,
+                quota_evidence: false,
             };
             let evidence = provider_identity(
                 &exit,
@@ -2886,6 +2888,8 @@ impl RunStore {
         // Host-proven Git facts. The classifier decides what they mean; the
         // holder only records what the terminal checks observed.
         let mut uncommitted: Option<String> = None;
+        let mut uncommitted_check = WriterUncommittedCheck::NotRun;
+        let mut stdout_complete = false;
         let mut uncommitted_paths: Vec<String> = Vec::new();
         let mut primary = provenant_records::settlement::PrimaryCheckout::NotChecked;
         let mut private_view: Option<String> = None;
@@ -2931,6 +2935,8 @@ impl RunStore {
                         .first()
                         .map_or("provider never spawned", String::as_str)
                 )),
+                stream_work: provenant_records::run::StreamWork::Unknown,
+                quota_evidence: false,
             },
             (_, true) => Decoded {
                 cause: Some(CauseKind::SpawnFailure),
@@ -2947,9 +2953,13 @@ impl RunStore {
                         .cloned()
                         .unwrap_or_else(|| "provider never spawned".into()),
                 ),
+                stream_work: provenant_records::run::StreamWork::Unknown,
+                quota_evidence: false,
             },
             (Some(route), false) => {
-                let stdout = read_sealed(attempt, "stdout.log", CAPTURE_LIMIT)?.unwrap_or_default();
+                let stdout_sealed = read_sealed(attempt, "stdout.log", CAPTURE_LIMIT)?;
+                stdout_complete = stdout_capture_complete(stdout_sealed.as_deref(), &exit.stdout);
+                let stdout = stdout_sealed.unwrap_or_default();
                 let stderr = read_sealed(attempt, "stderr.log", CAPTURE_LIMIT)
                     .ok()
                     .flatten()
@@ -3564,7 +3574,20 @@ impl RunStore {
                         ),
                     );
                 }
-                Ok(_) if decoded.outcome == Outcome::Succeeded => {
+                Ok(_)
+                    if !cancelled
+                        && !import_failed
+                        && !import_stopped
+                        && !exit.never_spawned
+                        && recovery.is_some()
+                        && (decoded.outcome == Outcome::Succeeded
+                            || (decoded.outcome == Outcome::AuthRequired
+                                && decoded.cause == Some(CauseKind::LaneTokenLost)
+                                && stdout_complete
+                                && decoded.stream_work
+                                    == provenant_records::run::StreamWork::Absent
+                                && !decoded.quota_evidence)) =>
+                {
                     // Dirty work is host evidence, not a host verdict. The
                     // classifier decides what it means and writes the outcome.
                     let left = self.writer_uncommitted(
@@ -3578,18 +3601,24 @@ impl RunStore {
                         recovery,
                     );
                     match left {
-                        Ok(None) => {}
+                        Ok(None) => {
+                            uncommitted_check = WriterUncommittedCheck::Clean;
+                        }
                         Ok(Some(work)) => {
+                            uncommitted_check = WriterUncommittedCheck::Dirty;
                             uncommitted_paths = bounded_uncommitted_paths(&work.paths);
                             uncommitted = Some(work.render());
                         }
                         Err(error) => {
-                            // An unreadable terminal check stays a host failure.
-                            decoded.outcome = Outcome::Failed;
-                            decoded.reason = Some(format!(
-                                "writer terminal check failed for {}: {error}",
-                                writer.worktree.display()
-                            ));
+                            uncommitted_check = WriterUncommittedCheck::Unreadable;
+                            if decoded.outcome == Outcome::Succeeded {
+                                // An unreadable terminal check stays a host failure.
+                                decoded.outcome = Outcome::Failed;
+                                decoded.reason = Some(format!(
+                                    "writer terminal check failed for {}: {error}",
+                                    writer.worktree.display()
+                                ));
+                            }
                         }
                     }
                     // Commits that reached the host's bound branch without
@@ -3814,6 +3843,41 @@ impl RunStore {
             decoded.reason = Some(CauseKind::ContextHandoff.detail().into());
             host_handoff = Some(stopped);
         }
+        let stall_marker = read_sealed(attempt, "stall-action.json", RECORD_LIMIT)?
+            .and_then(|raw| serde_json::from_slice::<serde_json::Value>(&raw).ok());
+        let stall = stall_marker
+            .as_ref()
+            .and_then(|marker| stall_stop_cause(exit.stop_reason, cancelled, marker));
+        let writer = task.writer.as_ref().map(|_| {
+            use provenant_records::settlement::HeadProgress;
+            let head = if decoded.outcome == Outcome::AuthRequired
+                && decoded.cause == Some(CauseKind::LaneTokenLost)
+            {
+                match (
+                    crate::evidence::launch_pin(attempt),
+                    crate::evidence::terminal_head(attempt),
+                ) {
+                    (Ok(Some(p)), Ok(Some(h))) if p == h => HeadProgress::Unchanged,
+                    (Ok(Some(_)), Ok(Some(_))) => HeadProgress::Moved,
+                    _ => HeadProgress::Unknown,
+                }
+            } else {
+                HeadProgress::Unknown
+            };
+            (uncommitted_check, head)
+        });
+        if promote_lane_token_refused(
+            &decoded,
+            cancelled,
+            stall,
+            exit.provider_identity_conflict || exit.provider_identity_eof_fragment,
+            stdout_complete,
+            &declared,
+            writer,
+        ) {
+            decoded.cause = Some(CauseKind::LaneTokenRefused);
+            decoded.reason = Some(CauseKind::LaneTokenRefused.detail().into());
+        }
         // A writer whose launch-time token copy was lost settles the same way:
         // a declared stop on its latest handoff, continued on a new token. The
         // successor's launch re-probes the account, so a login that really
@@ -3903,8 +3967,6 @@ impl RunStore {
         } else {
             provenant_records::settlement::LaneRole::ModelWriter
         };
-        let stall_marker = read_sealed(attempt, "stall-action.json", RECORD_LIMIT)?
-            .and_then(|raw| serde_json::from_slice::<serde_json::Value>(&raw).ok());
         let policy = crate::launch_policy(
             self.writer_registry(),
             &record.project_id.to_string(),
@@ -4191,6 +4253,59 @@ fn sealed_exit(exit: &ExitObservation) -> provenant_records::settlement::SealedE
 /// Placeholder result for a writer whose provider sent no final message.
 /// The result of a writer stopped on its token budget that sent no final
 /// message: what the host committed, and that the remainder is unknown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WriterUncommittedCheck {
+    NotRun,
+    Clean,
+    Dirty,
+    Unreadable,
+}
+
+fn stdout_capture_complete(
+    stdout: Option<&[u8]>,
+    t: &provenant_supervisor::custody::CaptureTotals,
+) -> bool {
+    stdout.is_some_and(|b| {
+        t.lost_bytes == 0
+            && t.oversized_frames == 0
+            && t.decoder_lost_frames == 0
+            && !t.read_failed
+            && t.retained == t.bytes
+            && b.len() as u64 == t.bytes
+    })
+}
+
+/// The single final-settlement gate promoting `LaneTokenLost` to
+/// `LaneTokenRefused`. Anything missing, unknown or conflicting keeps
+/// `LaneTokenLost`.
+fn promote_lane_token_refused(
+    decoded: &Decoded,
+    cancelled: bool,
+    stall: Option<CauseKind>,
+    identity_defect: bool,
+    stdout_complete: bool,
+    declared: &provenant_records::declaration::DeclarationEvidence,
+    writer: Option<(
+        WriterUncommittedCheck,
+        provenant_records::settlement::HeadProgress,
+    )>,
+) -> bool {
+    use provenant_records::{
+        declaration::DeclarationEvidence, run::StreamWork, settlement::HeadProgress,
+    };
+    !cancelled
+        && stall.is_none()
+        && !identity_defect
+        && decoded.outcome == Outcome::AuthRequired
+        && decoded.cause == Some(CauseKind::LaneTokenLost)
+        && stdout_complete
+        && decoded.stream_work == StreamWork::Absent
+        && !decoded.quota_evidence
+        && matches!(declared, DeclarationEvidence::Missing)
+        && writer
+            .is_none_or(|(c, h)| c == WriterUncommittedCheck::Clean && h == HeadProgress::Unchanged)
+}
+
 /// The handoff a context handoff stop continues from: the lane's latest
 /// unfinished progress handoff, or a stopped-early one naming the gap. A
 /// progress handoff that claims `done` keeps its content but not that status,

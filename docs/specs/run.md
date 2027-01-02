@@ -374,6 +374,21 @@ attempt `failed` or `timed_out`, because the sealed cause and the kept handoff s
 `token_budget` or `blocked` stop whose exit did so does not pause: the graph cannot tell it from a
 hard budget stop or a plain failure, so the node fails and the chair reads its reason and handoff.
 
+The decoder always emits `lane_token_lost` for a lane-token authentication failure, together with
+three-state stream-work (`observed`, `absent`, `unknown`) and quota evidence. Final settlement
+promotes `lane_token_lost` to `lane_token_refused` only once, after every outcome change, when all
+hold: final outcome is `auth_required`, stdout is present and complete (no lost bytes), stream work
+is `absent`, there is no quota evidence, and (for a writer) there is no declaration, a completed
+clean uncommitted-files check and an unchanged head. Anything missing, unknown or conflicting keeps
+`lane_token_lost` (so deadlines, lost capture and quota limits match existing behaviour). A
+`lane_token_refused` lane re-reads the account's current token and starts once more with the same
+configuration in a fresh session (reader or writer, pinned or not), reusing declared routes, alias,
+agent name and account selector without excluding the refused model; a writer reruns its original
+brief without a synthetic handoff. One retry is the ceiling whatever `on_stop` says; a second
+refusal settles once for the chair with a reason saying the token was refused at start. A graph
+created for a peer's submission settles `lane_token_refused` without spending the retry so the
+origin graph owns the single retry. Refresh tokens never enter the sandbox.
+
 A provider error that carries no kind and no status is split by what it says before it settles as
 `unclassified`. Wording of a dropped connection (a reset, a closed socket, a failed lookup; the
 markers live in `crates/core/src/retry.rs`, the one owner of transient text) settles as
@@ -423,6 +438,7 @@ chair as an environment problem; `blocked_dependency` pauses as a wait. Neither 
 | `permission_denied` | `chair` | no | 0 |
 | `identity_mismatch` | `chair` | yes | 0 |
 | `lane_token_lost` | `new_route` | no | 0 |
+| `lane_token_refused` | `chair` | no | 1 |
 | `source_view_refused` | `chair` | no | 0 |
 | `route_refused` | `chair` | no | 0 |
 | `access_policy_refused` | `chair` | no | 0 |

@@ -1,4 +1,5 @@
 use crate::ProviderError;
+use provenant_records::run::StreamWork;
 use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub enum ProviderEvent {
@@ -87,6 +88,9 @@ pub enum ProviderEvent {
     /// A tool call or tool result. It invalidates earlier assistant text as the
     /// fallback answer and never leaves the stream state.
     ToolActivity,
+    /// Real non-synthetic provider work occurred (for example an assistant turn).
+    /// Internal to the stream state; never leaves it.
+    WorkObserved,
     /// The final result was empty, so the last assistant text stands in for it.
     ResultFallback,
 }
@@ -143,6 +147,7 @@ pub struct ProviderOutcome {
     model: Option<String>,
     status: OutcomeStatus,
     terminal_event_seen: bool,
+    stream_work: StreamWork,
     exit: ExitObservation,
     final_events: Vec<ProviderEvent>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -178,6 +183,9 @@ impl ProviderOutcome {
     }
     pub fn terminal_event_seen(&self) -> bool {
         self.terminal_event_seen
+    }
+    pub fn stream_work(&self) -> StreamWork {
+        self.stream_work
     }
     pub fn exit(&self) -> ExitObservation {
         self.exit
@@ -237,6 +245,7 @@ pub struct StreamState {
     last_assistant_text: Option<String>,
     result_text_seen: bool,
     early_stop: bool,
+    stream_work: StreamWork,
 }
 impl StreamState {
     pub(crate) fn new(
@@ -271,6 +280,7 @@ impl StreamState {
             last_assistant_text: None,
             result_text_seen: false,
             early_stop: false,
+            stream_work: StreamWork::Absent,
         }
     }
     /// Whether the actual EOF record ended before its JSON value was complete.
@@ -352,6 +362,9 @@ impl StreamState {
                             ProviderError::IncompleteFrame | ProviderError::Malformed
                         ) && let Some(kind) = skipped_item_kind(self.adapter, &line)
                         {
+                            if self.stream_work == StreamWork::Absent {
+                                self.stream_work = StreamWork::Unknown;
+                            }
                             events.push(ProviderEvent::CaptureSkipped {
                                 line: current_line,
                                 kind,
@@ -378,6 +391,9 @@ impl StreamState {
                         let line = self.line_count + 1;
                         self.discarding = true;
                         self.pending.clear();
+                        if self.stream_work == StreamWork::Absent {
+                            self.stream_work = StreamWork::Unknown;
+                        }
                         events.push(ProviderEvent::CaptureSkipped { line, kind });
                         continue;
                     }
@@ -460,6 +476,7 @@ impl StreamState {
                         self.model_conflict = true;
                     }
                     self.model = Some(model.clone());
+                    self.stream_work = StreamWork::Observed;
                 }
                 ProviderEvent::AnswerModel { model, digest } => {
                     if model.is_empty() || model.len() > 4096 {
@@ -471,11 +488,22 @@ impl StreamState {
                         self.answer_models.remove(0);
                     }
                     self.answer_models.push((model.clone(), *digest));
+                    self.stream_work = StreamWork::Observed;
                 }
                 ProviderEvent::AssistantText(text) => {
                     self.last_assistant_text = Some(text.clone());
+                    self.stream_work = StreamWork::Observed;
                 }
-                ProviderEvent::ToolActivity => self.last_assistant_text = None,
+                ProviderEvent::ToolActivity => {
+                    self.last_assistant_text = None;
+                    self.stream_work = StreamWork::Observed;
+                }
+                ProviderEvent::WorkObserved => self.stream_work = StreamWork::Observed,
+                ProviderEvent::Usage(report) => {
+                    if has_nonzero_tokens(&report.tokens) {
+                        self.stream_work = StreamWork::Observed;
+                    }
+                }
                 ProviderEvent::Text(text)
                     if provenant_records::AdapterSpec::get(self.adapter)
                         .is_some_and(|spec| spec.launch.answer_from_text) =>
@@ -511,7 +539,9 @@ impl StreamState {
         events.retain(|event| {
             !matches!(
                 event,
-                ProviderEvent::AssistantText(_) | ProviderEvent::ToolActivity
+                ProviderEvent::AssistantText(_)
+                    | ProviderEvent::ToolActivity
+                    | ProviderEvent::WorkObserved
             )
         });
         if let Some(model) = answer_model {
@@ -650,6 +680,12 @@ impl StreamState {
             final_events.push(ProviderEvent::Text(text));
             final_events.push(ProviderEvent::ResultFallback);
         }
+        let stream_work =
+            if (self.malformed || framing_loss) && self.stream_work != StreamWork::Observed {
+                StreamWork::Unknown
+            } else {
+                self.stream_work
+            };
         Ok(ProviderOutcome {
             adapter: self.adapter,
             session: self.session,
@@ -660,6 +696,7 @@ impl StreamState {
             },
             status,
             terminal_event_seen: self.terminal,
+            stream_work,
             exit,
             final_events,
             protocol_error,
@@ -667,6 +704,20 @@ impl StreamState {
         })
     }
 }
+fn has_nonzero_tokens(t: &provenant_records::Tokens) -> bool {
+    [
+        t.input,
+        t.output,
+        t.cache_read,
+        t.cache_write,
+        t.cache_write_1h,
+        t.reasoning,
+    ]
+    .into_iter()
+    .flatten()
+    .any(|c| c > 0)
+}
+
 pub(crate) fn wire<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, ProviderError> {
     // Provider frames are foreign content, not Provenant records, so strict record
     // decoding does not apply: it rejects shapes (repeated members, wide integers,

@@ -2611,6 +2611,7 @@ fn attempt_separation<R: AttemptOwner, J: GraphJournal>(
                 .take(route_index),
         )
         .filter(|_| !review_retry)
+        .filter(|attempt| attempt.stop != Some(provenant_records::StopCause::LaneTokenRefused))
     {
         let resolved = if let Some(reference) = &attempt.attempt_ref {
             owner
