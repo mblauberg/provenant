@@ -311,6 +311,7 @@ fn delete_ref_leased_when_inner(
         Err(error) => return Err(error),
     }
     eligible()?;
+    super::refs::preserve_retiring_tip(context, Some(reference), expected, cancel)?;
     let _ = context.facts.take_inventory(context);
     let mut prepared_check_result = None;
     let mut prepared_check = || {

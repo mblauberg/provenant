@@ -122,6 +122,89 @@ fn one_pass_census_decides_many_candidates_and_keeps_the_undecided() {
     assert!(candidate_progress_line(&data).contains("(unknown bytes reclaimable)"));
 }
 
+/// Scratch that uses all the time it is given, on every pass, still leaves the
+/// rolling classes some, and a pass with nothing else to do is not cut short.
+/// Spec: docs/specs/disk.md#bounded-sweeps
+#[test]
+fn a_reclaim_phase_that_never_finishes_leaves_time_for_every_other_class() {
+    use provenant_config::{RETENTION_CLASSES, RetentionTrigger};
+    let budget = Duration::from_secs(300);
+    for trigger in [
+        RetentionTrigger::Gc,
+        RetentionTrigger::Pressure,
+        RetentionTrigger::FullGc,
+    ] {
+        let schedule: Vec<_> = provenant_config::retention_schedule(trigger).collect();
+        for saved in RETENTION_CLASSES {
+            let classes = provenant_config::resume_schedule(
+                &schedule,
+                Some(format!("{:?}", saved.class).as_str()),
+            );
+            let mut remaining = budget;
+            for (index, class) in classes.iter().enumerate() {
+                let share = class_share(&classes[index..], remaining);
+                if class.is_reclaim() {
+                    remaining = remaining.saturating_sub(share.unwrap_or(remaining));
+                } else {
+                    assert!(remaining > Duration::ZERO, "{trigger:?}: {:?}", class.class);
+                    assert_eq!(share, None, "{trigger:?}: {:?}", class.class);
+                }
+            }
+        }
+        let reclaim: Vec<_> = schedule
+            .iter()
+            .copied()
+            .filter(|class| class.is_reclaim())
+            .collect();
+        assert_eq!(class_share(&reclaim[reclaim.len() - 1..], budget), None);
+    }
+}
+
+/// A pass that ended early says how many worktrees it never looked at, and a
+/// kept one carries its reason, so "0 removed" is never read as "0 there".
+/// Spec: docs/specs/disk.md#what-was-not-collected
+#[test]
+fn gc_reports_worktrees_it_did_not_reach_and_why_others_stay() {
+    let mut data = GcData {
+        worktrees_registered: 527,
+        worktrees_not_reached: 520,
+        ..GcData::default()
+    };
+    let mut project = worktrees::WorktreeGcReport::default();
+    for (path, action, detail) in [
+        ("/repo/locked", "kept", Some("Git lock has no live holder")),
+        ("/repo/gone", "removed", None),
+    ] {
+        project.candidates.push(worktrees::CandidateReport {
+            path: path.into(),
+            class: "foreign",
+            action,
+            tip: "0".repeat(40).parse().unwrap(),
+            bytes: Some(7),
+            detail: detail.map(str::to_owned),
+        });
+    }
+    data.worktree_cleanup.push(project);
+    let text = gc_compact_summary(&data, false);
+    assert!(text.contains("520 of 527"), "{text}");
+    let json = serde_json::to_value(gc_result_data(&data, false)).unwrap();
+    assert_eq!(json["worktrees_registered"], 527);
+    assert_eq!(json["worktrees_not_reached"], 520);
+    let rows: Vec<_> = gc_uncollected(&data)
+        .into_iter()
+        .filter(|row| row.class == "git_worktree")
+        .map(|row| (row.path, row.bytes, row.reason))
+        .collect();
+    assert_eq!(
+        rows,
+        [(
+            PathBuf::from("/repo/locked"),
+            Some(7),
+            "Git lock has no live holder".to_owned()
+        )]
+    );
+}
+
 #[test]
 fn gc_known_total_includes_scratch_archives_and_cargo_reclamation() {
     let mut data = GcData::default();
@@ -950,4 +1033,55 @@ fn gc_preview_does_not_initialise_absent_state() -> Result<(), Box<dyn std::erro
     assert!(result.is_err());
     assert!(!state.exists());
     Ok(())
+}
+
+/// Each removal is on disk as soon as its class ends, once, so nothing that
+/// happens later in the pass can lose it.
+/// Spec: docs/specs/disk.md#removal-record
+#[test]
+fn a_removal_is_recorded_once_and_before_later_classes_run() {
+    let temp = tempfile::tempdir().unwrap();
+    let state = std::fs::canonicalize(temp.path()).unwrap();
+    let mut journal = gc_removals::Journal::default();
+    let mut data = GcData::default();
+    let lines = || -> Vec<serde_json::Value> {
+        std::fs::read_to_string(gc_removals::path(&state))
+            .unwrap_or_default()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    };
+    journal.append(&state, "schedule", &data).unwrap();
+    assert!(lines().is_empty());
+
+    data.provider_state
+        .attempt_tmp
+        .push(provenant_run::AttemptTmpRemoval {
+            path: "/state/attempts/07/tmp".into(),
+            bytes: Some(4096),
+        });
+    journal.append(&state, "schedule", &data).unwrap();
+    let first = lines();
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0]["class"], "attempt_scratch");
+    assert_eq!(first[0]["item"], "/state/attempts/07/tmp");
+    assert_eq!(first[0]["bytes"], 4096);
+    assert_eq!(first[0]["trigger"], "schedule");
+
+    data.discard_archives.removed.push("/state/old".into());
+    data.worktree_cleanup.push(worktrees::WorktreeGcReport {
+        dry_run: true,
+        output: vec![worktrees::OutputEntry {
+            bytes: 1,
+            path: "/repo/lane/target".into(),
+            removed: false,
+            reason: "preview".into(),
+        }],
+        ..Default::default()
+    });
+    journal.append(&state, "schedule", &data).unwrap();
+    let all = lines();
+    assert_eq!(all.len(), 2, "{all:?}");
+    assert_eq!(all[0], first[0]);
+    assert_eq!(all[1]["item"], "/state/old");
 }

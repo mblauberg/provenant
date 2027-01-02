@@ -709,6 +709,10 @@ pub fn prune_owned(
     cancel: &CancelToken,
 ) -> Result<(RemoveOutcome, provenant_records::custody::RetirementRecord), WorktreeError> {
     let verified = verify_worktree(context.repo, path)?;
+    if let Some(reason) = super::kept::checkout(context, &verified, policy.excluded_paths, cancel)?
+    {
+        return Err(WorktreeError::Kept(reason));
+    }
     let owner = load_owner(&verified)?.ok_or(WorktreeError::UnknownWriter)?;
     // The path is canonical. Matching declared roots against it covers both
     // the default root and any absolute or parent-relative root declared by
@@ -800,11 +804,7 @@ pub fn prune_owned(
     } else {
         Disposition::Keep(RetainReason::NotMerged)
     };
-    let settings = provenant_config::ProjectGcSettings {
-        regenerable: policy.regenerable.to_vec(),
-        keep: policy.keep.to_vec(),
-        ..Default::default()
-    };
+    let settings = policy.settings();
 
     let mut predelete_ready = false;
     let mut retirement_record = None;

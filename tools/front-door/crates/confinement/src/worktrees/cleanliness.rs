@@ -157,7 +157,7 @@ fn inspect_submodules(
         }
         let status =
             parse_porcelain_v2_z(&status.stdout.bytes).map_err(|_| WorktreeError::InvalidOutput)?;
-        if !status.is_empty() {
+        if !status.is_empty() || !flagged_files(context, child, cancel)?.is_empty() {
             return Err(unknown(
                 "submodule has dirty, untracked or ignored working data",
             ));
@@ -316,7 +316,61 @@ pub(super) fn worktree_cleanliness_with_attempt_indexes_at(
 ) -> Result<WorktreeCleanliness, WorktreeError> {
     let cleanliness = worktree_cleanliness_at(context, repo, cancel)?;
     require_attempt_indexes_clean(context, repo, cancel)?;
-    Ok(cleanliness)
+    if !matches!(
+        cleanliness,
+        WorktreeCleanliness::Clean | WorktreeCleanliness::Ignored
+    ) {
+        return Ok(cleanliness);
+    }
+    let hidden = flagged_files(context, repo, cancel)?;
+    if hidden.is_empty() {
+        return Ok(cleanliness);
+    }
+    let paths: Vec<&[u8]> = hidden.iter().map(Vec::as_slice).collect();
+    Ok(WorktreeCleanliness::Dirty(
+        format!(
+            "{} (assume-unchanged or skip-worktree hides edits from Git)",
+            dirty_paths_summary_bytes(&paths).text
+        ),
+        hidden
+            .iter()
+            .any(|path| writer_edit_is_protected(&String::from_utf8_lossy(path))),
+    ))
+}
+
+/// Files on disk whose edits Git status cannot report, because their index
+/// entry is marked assume-unchanged or skip-worktree. A sparse checkout marks
+/// absent files the same way, and those hold nothing to lose.
+fn flagged_files(
+    context: &WorktreeContext<'_>,
+    repo: &VerifiedRepo,
+    cancel: &CancelToken,
+) -> Result<Vec<Vec<u8>>, WorktreeError> {
+    let index = run_git(context, repo, GitRead::IndexFlags, cancel)?;
+    if exit_code(&index)? != 0 {
+        return Err(WorktreeError::InvalidOutput);
+    }
+    let mut files = Vec::new();
+    for entry in index.stdout.bytes.split(|byte| *byte == 0) {
+        let (tag, path) = match entry {
+            [] => continue,
+            [tag, b' ', path @ ..] => (*tag, path),
+            _ => return Err(WorktreeError::InvalidOutput),
+        };
+        if !tag.is_ascii_lowercase() && tag != b'S' {
+            continue;
+        }
+        match std::fs::symlink_metadata(repo.root_path().join(OsStr::from_bytes(path))) {
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) => {}
+            // An unreadable file cannot be shown to be unedited.
+            _ => files.push(path.to_vec()),
+        }
+    }
+    Ok(files)
 }
 
 fn native_worktree_cleanliness_at(

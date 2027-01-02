@@ -3930,6 +3930,162 @@ fn scratch_that_may_be_a_launched_writers_needs_its_attempt_directory() -> TestR
     Ok(())
 }
 
+/// End the attempt as a launched provider's does: a valid terminal record, a
+/// release receipt, free custody and every settlement effect done. The pass takes
+/// the ordinary custody path for it, not the grace path for unproved records.
+fn released(
+    store: &RunStore,
+    input: &PreparedRun,
+    attempt: &Path,
+    call: &Request<'_>,
+) -> std::result::Result<provenant_records::custody::Scope, Box<dyn std::error::Error>> {
+    use provenant_records::run::EffectDisposition::Done;
+    let mut record = withdraw(store, input, call)?;
+    record.provider_launched = Some(true);
+    record.terminal_basis = Some(provenant_records::run::TerminalBasis::EffectiveCancellation);
+    crate::reader::validate_attempt(&record)?;
+    store
+        .db
+        .execute_batch("DROP TRIGGER IF EXISTS immutable_terminal_update")?;
+    store.db.execute(
+        "UPDATE attempts SET record=?1 WHERE id=?2",
+        rusqlite::params![crate::db::bytes(&record)?, input.attempt_id.to_string()],
+    )?;
+    set_receipts(store, input.attempt_id, call, |receipts| {
+        receipts.git_import = Done;
+        receipts.manifest_conflict = Done;
+        receipts.delivery = Done;
+        receipts.cleanup_custody_release = Done;
+    })?;
+    crate::artifacts::seal(
+        &Directory::open_anchor(attempt)?,
+        "terminal-effects.json",
+        &crate::db::bytes(&crate::store::TerminalEffects {
+            schema_version: 1,
+            scope: RunStore::scope(&record),
+            effects: vec![(
+                provenant_records::run::SettlementEffect::CleanupCustodyRelease,
+                provenant_records::run::EffectDisposition::Pending,
+            )],
+        })?,
+        crate::RECORD_LIMIT,
+    )?;
+    // The withdrawal journalled an abandonment, which a launched run has not.
+    let progress = attempt.join("settlement-progress.json");
+    if progress.exists() {
+        fs::remove_file(progress)?;
+    }
+    crate::settlement::complete(&Directory::open_anchor(attempt)?, RunStore::scope(&record))?;
+    for (file, content) in [(AttemptFile::Release, "{}"), (AttemptFile::CustodyLock, "")] {
+        let path = attempt.join(file.name());
+        fs::write(&path, content)?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(RunStore::scope(&record))
+}
+
+/// Scratch holding only build output.
+fn plain_scratch(attempt: &Path) -> std::result::Result<PathBuf, Box<dyn std::error::Error>> {
+    let tmp = scratch_root_of(attempt).join("tmp");
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(tmp.join("target/debug"))?;
+    fs::write(tmp.join("target/debug/artifact"), b"regenerable")?;
+    Ok(tmp)
+}
+
+/// The pass left `tmp` whole and said so.
+fn assert_kept_and_reported(report: &ProviderStateGc, tmp: &Path) {
+    assert!(report.attempt_tmp.is_empty(), "{report:?}");
+    assert!(
+        report.kept.iter().any(|kept| kept.path == tmp),
+        "{report:?}"
+    );
+    assert!(report.errors.is_empty(), "{report:?}");
+}
+
+#[test]
+// Spec: docs/specs/disk.md#scratch-and-cache-custody
+fn a_released_attempt_this_release_cannot_judge_keeps_its_scratch_and_says_so() -> TestResult {
+    use provenant_core::Clock;
+    let (_temp, context, store, input, attempt) = seeded()?;
+    let (clock, cancel) = (clock(), CancelToken::new());
+    let call = call(&clock, &cancel);
+    released(&store, &input, &attempt, &call)?;
+    let now = provenant_os::clock::SystemClock.wall_now()?;
+    let tmp = plain_scratch(&attempt)?;
+    // A request another release wrote.
+    let request = attempt.join("request.json");
+    fs::rename(&request, attempt.join("request.aside"))?;
+    let retired = br#"{"task":{"retired":true}}"#;
+    crate::artifacts::seal(
+        &Directory::open_anchor(&attempt)?,
+        "request.json",
+        retired,
+        crate::RECORD_LIMIT,
+    )?;
+    let operation = store.attempt_operation(input.attempt_id, &call)?;
+    let record_operation = |request_digest| -> TestResult {
+        let operation = provenant_records::run::OperationRecord {
+            request_digest,
+            ..operation.clone()
+        };
+        store.db.execute(
+            "UPDATE attempts SET operation_record=?1 WHERE id=?2",
+            rusqlite::params![crate::db::bytes(&operation)?, input.attempt_id.to_string()],
+        )?;
+        Ok(())
+    };
+    record_operation(provenant_records::stored_record_digest(
+        "run-request",
+        1,
+        retired,
+    )?)?;
+    let kept = collect_scratch(&store, &context, 0, now, &call)?;
+    assert_kept_and_reported(&kept, &tmp);
+    // A lost attempt directory.
+    fs::remove_file(&request)?;
+    fs::rename(attempt.join("request.aside"), &request)?;
+    record_operation(operation.request_digest)?;
+    let aside = attempt.with_extension("aside");
+    fs::rename(&attempt, &aside)?;
+    let kept = collect_scratch(&store, &context, 0, now, &call)?;
+    assert_kept_and_reported(&kept, &tmp);
+    assert!(tmp.join("target/debug/artifact").is_file());
+    // The same attempt goes once its records can be read.
+    fs::rename(&aside, &attempt)?;
+    let freed = collect_scratch(&store, &context, 0, now, &call)?;
+    assert_eq!(freed.attempt_tmp.len(), 1, "{freed:?}");
+    assert!(!tmp.exists());
+    Ok(())
+}
+
+#[test]
+// Spec: docs/specs/disk.md#scratch-and-cache-custody
+fn a_settled_view_whose_object_store_was_moved_keeps_all_of_tmp() -> TestResult {
+    use provenant_core::Clock;
+    let (_temp, context, store, input, attempt) = seeded_writer()?;
+    let (clock, cancel) = (clock(), CancelToken::new());
+    let call = call(&clock, &cancel);
+    let scope = released(&store, &input, &attempt, &call)?;
+    let now = provenant_os::clock::SystemClock.wall_now()?;
+    writer_scratch(&attempt, 1, now)?;
+    set_disposition(&attempt, scope, crate::writer::WRITER_SETTLED)?;
+    // Recovery work moved the store, with an object only it holds.
+    let tmp = scratch_root_of(&attempt).join("tmp");
+    private_object(&attempt)?;
+    let moved = tmp.join("candidate-0/recovery/git-objects");
+    fs::create_dir(tmp.join("candidate-0/recovery"))?;
+    fs::rename(tmp.join("candidate-0/git-objects"), &moved)?;
+    let before = fs::read_dir(&moved)?.count();
+    let kept = collect_scratch(&store, &context, 0, now, &call)?;
+    assert_kept_and_reported(&kept, &tmp);
+    assert_eq!(fs::read_dir(&moved)?.count(), before);
+    assert!(tmp.join("payload-0").is_file());
+    Ok(())
+}
+
 #[test]
 // Spec: docs/specs/disk.md#bounded-sweeps
 fn scratch_kept_for_a_cargo_lock_keeps_its_marker() -> TestResult {

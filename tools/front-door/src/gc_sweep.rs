@@ -334,6 +334,38 @@ impl Lease {
         Ok(())
     }
 
+    fn reclaim_key(&self) -> Option<String> {
+        self.scope()
+            .map(|scope| scope_key(&format!("{scope}:reclaim")))
+    }
+
+    /// Where the reclaim phase stopped. It is kept apart from the rolling
+    /// cursor, so a pass that stops in one never loses its place in the other.
+    pub fn reclaim_position(&self) -> Result<Option<Cursor>, io::Error> {
+        match self.reclaim_key() {
+            Some(key) => read_scope_cursor(&self.directory, &key),
+            None => Ok(None),
+        }
+    }
+
+    /// Record where the reclaim phase stopped, or that it finished.
+    pub fn save_reclaim(&self, cursor: Option<&Cursor>) -> Result<(), io::Error> {
+        let _lock = metadata_lock_for_release(&self.directory).map_err(io::Error::other)?;
+        if !progress_has_epoch(&self.directory, self.progress.epoch) {
+            if let Some(cancel) = &self.fenced_cancel {
+                cancel.cancel();
+            }
+            return Ok(());
+        }
+        let Some(key) = self.reclaim_key() else {
+            return Ok(());
+        };
+        match cursor {
+            Some(cursor) => write_scope_cursor(&self.directory, &key, cursor),
+            None => clear_scope_cursor(&self.directory, &key),
+        }
+    }
+
     /// Record the next safe restart point under the short metadata mutex.
     pub fn checkpoint(&mut self, cursor: Cursor) -> Result<(), io::Error> {
         let _lock = metadata_lock_for_release(&self.directory).map_err(io::Error::other)?;
@@ -1098,6 +1130,49 @@ mod tests {
         // Returning to the saved scope resumes from its cursor.
         resumed.set_identity("scheduled").unwrap();
         assert_eq!(resumed.cursor(), Some(&cursor));
+    }
+
+    // Spec: docs/specs/disk.md#bounded-sweeps
+    #[test]
+    fn the_reclaim_phase_and_the_rolling_classes_keep_separate_places() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let clock = test_clock();
+        let held = || match acquire(&root, Duration::from_secs(30), &clock).unwrap() {
+            Acquire::Held(lease) => lease,
+            Acquire::Busy(_) => panic!("the sweep should be free"),
+        };
+        let at = |class: &str, candidate: &str| Cursor {
+            class: class.into(),
+            candidate: Some(candidate.into()),
+            ..Cursor::default()
+        };
+        let rolling = at("GitWorktrees", "/repo/.worktrees/lane");
+        let scratch = at("AttemptScratch", "/attempt-scratch/07");
+
+        let mut lease = held();
+        assert_eq!(lease.reclaim_position().unwrap(), None);
+        lease.set_identity("scheduled").unwrap();
+        lease.checkpoint(rolling.clone()).unwrap();
+        lease.save_reclaim(Some(&scratch)).unwrap();
+        drop(lease);
+
+        // A stop in either leaves the other where it was.
+        let mut lease = held();
+        lease.set_identity("scheduled").unwrap();
+        assert_eq!(lease.cursor(), Some(&rolling));
+        assert_eq!(lease.reclaim_position().unwrap(), Some(scratch.clone()));
+        // Finishing the rolling classes does not finish the scratch.
+        lease.complete().unwrap();
+
+        let mut lease = held();
+        lease.set_identity("other").unwrap();
+        assert_eq!(lease.reclaim_position().unwrap(), None);
+        lease.set_identity("scheduled").unwrap();
+        assert_eq!(lease.cursor(), None);
+        assert_eq!(lease.reclaim_position().unwrap(), Some(scratch));
+        lease.save_reclaim(None).unwrap();
+        assert_eq!(lease.reclaim_position().unwrap(), None);
     }
 
     #[test]

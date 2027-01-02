@@ -1476,6 +1476,144 @@ fn first_foreign_pass_previews_then_subsumed_detached_tree_can_go() -> Result<()
     Ok(())
 }
 
+/// A detached checkout that Provenant did not create, one commit past main.
+fn foreign_detached(
+    fixture: &Fixture,
+    context: &WorktreeContext<'_>,
+    name: &str,
+) -> Result<(PathBuf, GitOid), Box<dyn Error>> {
+    let path = fixture._temp.path().join(name);
+    let text = path.to_str().ok_or("path")?;
+    fixture.run(&["worktree", "add", "--detach", text, "HEAD"])?;
+    fs::write(path.join("foreign.txt"), name)?;
+    fixture.run(&["-C", text, "add", "foreign.txt"])?;
+    fixture.run(&["-C", text, "commit", "-m", "foreign work"])?;
+    let path = canonicalize(&path)?;
+    let lane = list(context, &cancel())?
+        .into_iter()
+        .find(|lane| lane.path == path)
+        .ok_or("foreign checkout is not registered")?;
+    Ok((path, lane.head))
+}
+
+fn foreign_policy(retirement: &CollectorRetirementFixture) -> WorktreeGcPolicy<'_> {
+    WorktreeGcPolicy {
+        upstream: None,
+        upstream_reference: None,
+        terminal: &|_| true,
+        no_live_lanes: &|_| true,
+        regenerable: &[],
+        keep: &[],
+        written_before_ns: i128::MAX,
+        dry_run: false,
+        include_foreign: true,
+        retirement_port: Some(retirement),
+        retirement_feeds: Some(retirement),
+        mode: CollectionMode::Worktrees,
+        proof: None,
+        integration_patterns: &[],
+        excluded_paths: &[],
+    }
+}
+
+// Spec: docs/specs/supervisor.md#pruning-and-gc-need-proof
+#[test]
+fn a_git_lock_nobody_holds_is_reported_and_never_removed() -> Result<(), Box<dyn Error>> {
+    let live = format!("agent pid {}", std::process::id());
+    for (reason, lane_lives, stale) in [
+        ("finished agent", false, true),
+        ("finished agent", true, false),
+        (live.as_str(), false, false),
+    ] {
+        let fixture = Fixture::new()?;
+        let test = TestContext::new(&fixture)?;
+        let context = test.context();
+        let (path, head) = foreign_detached(&fixture, &context, "it's locked")?;
+        fixture.run(&["update-ref", "refs/remotes/origin/topic", &head.to_string()])?;
+        let text = path.to_str().ok_or("path")?;
+        fixture.run(&["worktree", "lock", "--reason", reason, text])?;
+        let retirement = CollectorRetirementFixture::new(true, ForgeObservation::Absent);
+        let no_live_lanes = |_: &Path| !lane_lives;
+        let policy = WorktreeGcPolicy {
+            no_live_lanes: &no_live_lanes,
+            ..foreign_policy(&retirement)
+        };
+        let lanes = list_for_gc(&context, &cancel())?;
+        let report = collect(&context, &lanes, &policy, &cancel())?;
+        let row = report
+            .candidates
+            .iter()
+            .find(|row| row.path == path)
+            .ok_or("locked checkout is not reported")?;
+        let detail = row.detail.as_deref().unwrap_or_default();
+        assert!(path.exists() && row.action == "kept", "{reason}: {row:?}");
+        assert_eq!(
+            detail.contains(&format!(
+                "git worktree unlock {}",
+                provenant_os::shell::quote(text)
+            )) && detail.contains(reason),
+            stale,
+            "{reason}: {detail}"
+        );
+    }
+    Ok(())
+}
+
+// Spec: docs/specs/supervisor.md#pruning-and-gc-need-proof
+#[test]
+fn containment_names_the_one_ref_that_holds_a_commit() -> Result<(), Box<dyn Error>> {
+    let fixture = Fixture::new()?;
+    let test = TestContext::new(&fixture)?;
+    let context = test.context();
+    let base = fixture.head()?;
+    let (path, pushed) = foreign_detached(&fixture, &context, "pushed")?;
+    let text = path.to_str().ok_or("path")?;
+    fixture.run(&["-C", text, "commit", "--allow-empty", "-m", "later"])?;
+    for index in 0..9 {
+        let name = format!("refs/remotes/origin/other-{index}");
+        fixture.run(&["update-ref", &name, &base.to_string()])?;
+    }
+    let refs = || retained_refs(&context, None, None, &[], &cancel());
+    assert_eq!(
+        removal_evidence(&context, pushed, &refs()?, &cancel())?,
+        LandingAssessment::NotSubsumed
+    );
+    // A search cut short has proved nothing either way.
+    assert_eq!(
+        super::super::evidence::removal_evidence_within(
+            &context,
+            context.repo,
+            pushed,
+            &refs()?,
+            std::time::Duration::ZERO,
+            &cancel(),
+        )?,
+        LandingAssessment::Unknown(
+            provenant_records::custody::RemovalUncertainty::ObservationFailed
+        )
+    );
+    let later = list(&context, &cancel())?
+        .into_iter()
+        .find(|lane| lane.path == path)
+        .ok_or("checkout")?
+        .head;
+    let holder = "refs/remotes/origin/other-5";
+    fixture.run(&["update-ref", holder, &later.to_string()])?;
+    let LandingAssessment::Proven(evidence) =
+        removal_evidence(&context, pushed, &refs()?, &cancel())?
+    else {
+        return Err("a contained commit was not proven".into());
+    };
+    assert_eq!(
+        evidence.source,
+        provenant_records::custody::LandingSource::RetainedRef {
+            reference: holder.into(),
+            commit: later,
+        }
+    );
+    Ok(())
+}
+
 #[test]
 fn retirement_preserves_work_and_unknown_feeds_keep_the_candidate() -> Result<(), Box<dyn Error>> {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1488,6 +1626,7 @@ fn retirement_preserves_work_and_unknown_feeds_keep_the_candidate() -> Result<()
         Clear,
         CustodyUnknown,
         ForgeUnknown,
+        ForgeOpen,
         RunUnknown,
         CensusUnknown,
         MovedAfterClose,
@@ -1497,6 +1636,7 @@ fn retirement_preserves_work_and_unknown_feeds_keep_the_candidate() -> Result<()
             Feed::Clear,
             Feed::CustodyUnknown,
             Feed::ForgeUnknown,
+            Feed::ForgeOpen,
             Feed::RunUnknown,
             Feed::CensusUnknown,
             Feed::MovedAfterClose,
@@ -1533,6 +1673,10 @@ fn retirement_preserves_work_and_unknown_feeds_keep_the_candidate() -> Result<()
                 feed != Feed::CustodyUnknown,
                 if feed == Feed::ForgeUnknown {
                     ForgeObservation::Unknown("offline fixture".into())
+                } else if feed == Feed::ForgeOpen {
+                    ForgeObservation::Open {
+                        base: "main".into(),
+                    }
                 } else if feed == Feed::MovedAfterClose {
                     ForgeObservation::Closed {
                         head: fixture.head()?,
@@ -1584,6 +1728,151 @@ fn retirement_preserves_work_and_unknown_feeds_keep_the_candidate() -> Result<()
             }
         }
     }
+    Ok(())
+}
+
+/// A checkout that Provenant made for nobody in particular, such as a person's
+/// own, goes only once nothing suggests that it is still in use.
+#[test]
+fn a_checkout_provenant_made_waits_for_quiet_and_for_its_pull_request() -> Result<(), Box<dyn Error>>
+{
+    // It has no commit of its own, so the default branch holds its head.
+    made_checkout_goes_when(false, ForgeObservation::Absent, false, true)?;
+    made_checkout_goes_when(false, ForgeObservation::Absent, true, false)?;
+    made_checkout_goes_when(false, open_pull_request(), false, false)
+}
+
+#[test]
+fn a_checkout_provenant_made_keeps_its_branch_when_only_the_remote_holds_its_work()
+-> Result<(), Box<dyn Error>> {
+    made_checkout_goes_when(true, ForgeObservation::Absent, false, true)?;
+    made_checkout_goes_when(true, ForgeObservation::Absent, true, false)?;
+    made_checkout_goes_when(true, open_pull_request(), false, false)?;
+    let offline = ForgeObservation::Unknown("offline fixture".into());
+    made_checkout_goes_when(true, offline, false, false)
+}
+
+/// Landing is what lets a branch go. The fetched default branch is a
+/// remote-tracking ref, and proves it even when the forge does not answer.
+#[test]
+fn work_in_the_fetched_default_branch_has_landed_without_the_forge() -> Result<(), Box<dyn Error>> {
+    let fixture = Fixture::new()?;
+    fixture.run(&["branch", "-M", "main"])?;
+    declare_forge_default(&fixture)?;
+    let host = TestContext::new(&fixture)?;
+    let context = host.context();
+    let made = create(
+        &context,
+        WorktreeCreate {
+            branch: "merged".into(),
+            base: None,
+        },
+        &cancel(),
+    )?
+    .path;
+    fs::write(made.join("work"), "merged work")?;
+    run_in_worktree(&fixture, &made, &["add", "work"])?;
+    run_in_worktree(&fixture, &made, &["commit", "-m", "merged work"])?;
+    fixture.run(&["update-ref", "refs/remotes/origin/main", "merged"])?;
+    let lanes = list(&context, &cancel())?;
+    let lane = lanes.iter().find(|lane| lane.path == made);
+    let owner =
+        CollectorRetirementFixture::new(true, ForgeObservation::Unknown("offline fixture".into()));
+    let mut policy = foreign_policy(&owner);
+    policy.include_foreign = false;
+    policy.upstream = lane.map(|lane| lane.head);
+    policy.upstream_reference = Some("refs/remotes/origin/main");
+    let report = collect(&context, &lanes, &policy, &cancel())?;
+    assert!(!made.exists(), "{:?}", report.candidates);
+    Ok(())
+}
+
+fn open_pull_request() -> ForgeObservation {
+    ForgeObservation::Open {
+        base: "main".into(),
+    }
+}
+
+/// `pushed` gives it a commit that only its branch and the remote copy hold.
+/// `touched` gives it one recent file, deep in the tree.
+fn made_checkout_goes_when(
+    pushed: bool,
+    forge: ForgeObservation,
+    touched: bool,
+    goes: bool,
+) -> Result<(), Box<dyn Error>> {
+    let case = format!("pushed: {pushed}, {forge:?}, touched: {touched}");
+    let fixture = Fixture::new()?;
+    fixture.run(&["branch", "-M", "main"])?;
+    declare_forge_default(&fixture)?;
+    fs::create_dir(fixture.root.join("nested"))?;
+    fs::write(fixture.root.join("nested/tracked"), "committed")?;
+    fixture.run(&["add", "nested"])?;
+    fixture.run(&["commit", "-m", "track a file"])?;
+    let host = TestContext::new(&fixture)?;
+    let context = host.context();
+    let made = create(
+        &context,
+        WorktreeCreate {
+            branch: "mine".into(),
+            base: None,
+        },
+        &cancel(),
+    )?
+    .path;
+    if pushed {
+        fs::write(made.join("nested/tracked"), "pushed work")?;
+        run_in_worktree(&fixture, &made, &["commit", "-am", "pushed work"])?;
+        fixture.run(&["update-ref", "refs/remotes/origin/mine", "mine"])?;
+    }
+    // Only a file deep in the tree is newer than the cutoff, so the branch,
+    // HEAD and the index all look quiet.
+    let now = std::time::SystemTime::now();
+    let cutoff = now + std::time::Duration::from_secs(60);
+    if touched {
+        fs::File::open(made.join("nested/tracked"))?
+            .set_modified(now + std::time::Duration::from_secs(120))?;
+    }
+    let owner = CollectorRetirementFixture::new(true, forge);
+    let mut policy = foreign_policy(&owner);
+    policy.include_foreign = false;
+    policy.written_before_ns =
+        i128::try_from(cutoff.duration_since(std::time::UNIX_EPOCH)?.as_nanos())?;
+    let report = collect(&context, &list(&context, &cancel())?, &policy, &cancel())?;
+    assert_eq!(!made.exists(), goes, "{case}: {:?}", report.candidates);
+    if pushed {
+        assert!(branch_exists(&fixture, "mine"), "{case}");
+    }
+    Ok(())
+}
+
+/// Where a checkout sits and what it is called say nothing about who made it.
+#[test]
+fn a_checkout_among_provenants_own_but_without_its_record_is_only_listed()
+-> Result<(), Box<dyn Error>> {
+    let fixture = Fixture::new()?;
+    fixture.run(&["branch", "-M", "main"])?;
+    declare_forge_default(&fixture)?;
+    let host = TestContext::new(&fixture)?;
+    let context = host.context();
+    let made = create(
+        &context,
+        WorktreeCreate {
+            branch: "made".into(),
+            base: None,
+        },
+        &cancel(),
+    )?
+    .path;
+    let beside = made.with_file_name("beside");
+    let path = beside.to_str().ok_or("path")?;
+    fixture.run(&["worktree", "add", "-b", "beside", path])?;
+    let owner = CollectorRetirementFixture::new(true, ForgeObservation::Absent);
+    let mut policy = foreign_policy(&owner);
+    policy.include_foreign = false;
+    let report = collect(&context, &list(&context, &cancel())?, &policy, &cancel())?;
+    assert!(!made.exists(), "{:?}", report.candidates);
+    assert!(beside.exists(), "{:?}", report.candidates);
     Ok(())
 }
 
@@ -1652,7 +1941,7 @@ fn cleanup_respects_nested_roots_aliases_and_harness_locks() -> Result<(), Box<d
 }
 
 #[test]
-fn submodule_cleanup_requires_clean_retained_heads_and_surviving_git_stores()
+fn gc_keeps_submodules_and_removal_requires_clean_retained_heads_and_stores()
 -> Result<(), Box<dyn Error>> {
     for case in [
         "retained",
@@ -1760,11 +2049,27 @@ fn submodule_cleanup_requires_clean_retained_heads_and_surviving_git_stores()
             &policy,
             &cancel(),
         )?;
+        assert!(lane.path.exists(), "{case}: {outcome:#?}");
+        let entries = context.facts.fresh_inventory(&context, &cancel())?;
+        let entry = entries
+            .iter()
+            .find(|entry| canonicalize(&entry.path).ok().as_ref() == Some(&lane.path))
+            .ok_or("worktree vanished before removal")?;
+        let removed = super::super::lifecycle::remove_tree_when_before_delete(
+            &context,
+            entry,
+            entry.head.ok_or("head")?,
+            &cancel(),
+            &|_| Ok(()),
+            Some(&Default::default()),
+            false,
+            |_, _, _| Ok(()),
+        );
         assert_eq!(
-            lane.path.exists(),
-            case != "retained",
-            "{case}: {:#?}",
-            outcome
+            (removed.is_ok(), lane.path.exists()),
+            (case == "retained", case != "retained"),
+            "{case}: {:?}",
+            removed.err()
         );
         assert!(store.is_dir());
     }

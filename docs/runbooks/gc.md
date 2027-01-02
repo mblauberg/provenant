@@ -24,8 +24,8 @@ provenant --project /absolute/path/to/repo gc --apply --json
 - `gc --idle DURATION` overrides `gc.idle` for one run; `--idle 0` makes
   ownerless idle artefacts eligible at once. `--full` lists each affected PID
   where the text output aggregates them.
-- Attempt scratch is collected before the broader provider-state and payload-cap
-  scans, so those scans do not consume its first pass budget. A settled attempt
+- Attempt scratch is collected before the other classes, in at most half of an
+  applied pass while they wait, and each side resumes where it stopped. A settled attempt
   whose scratch exceeds `gc.attempt_scratch_max` (default `2G`, `0` disables it)
   is collected without waiting out `gc.idle`; the effective value and source
   appear as `attempt scratch cap` in text and `attempt_scratch_max_bytes`/
@@ -43,10 +43,13 @@ provenant --project /absolute/path/to/repo gc --apply --json
   `gc.sweep_budget`, capped by `--timeout`, bounds the whole pass. A budget
   stop exits 0 with `partial` set and a `GC_BUDGET_STOP` warning that names
   the bound, its value and source, and whether to raise it or use `--apply`.
-  A preview saves no cursor, so a rerun starts from the beginning. Attempt
+  A preview saves no cursor, so a rerun starts from the beginning. The line
+  `git worktrees: N of M not reached` (`worktrees_not_reached` in JSON) means the
+  pass ran out of time; a repository with hundreds of worktrees can need a longer
+  `gc.sweep_budget`. Attempt
   scratch is collected largest first within each resume page, and the report
   lists reclaimed bytes per retention class.
-- The advisory stale-graph scan and dweller census run after collection under
+- The advisory stale-graph scan, dweller census and stranded-work survey run after collection under
   the same deadline, and the census caches one observation per pass, so a large
   settled store cannot outlive `--timeout` or spend `gc.sweep_budget` before
   anything is collected. The report names how many settled candidates were
@@ -68,7 +71,9 @@ Git operation or a leftover `index.lock`, or a split index. Only that Git is kep
 rest of `tmp`, which is almost all of it, is freed, and what remains is a few megabytes
 per attempt. All of `tmp` is kept when settlement refused or never finished the import,
 or recorded staged paths or an unfinished merge (the files named below). A view that
-could not be read is also kept whole, and tried again. Once reconcile decides a view is kept for a person it drops
+could not be read is also kept whole, and tried again. Scratch whose attempt directory
+is gone, or whose request this release cannot read, is kept whole and reported; remove
+it by hand once you know that nothing in it is needed. Once reconcile decides a view is kept for a person it drops
 the attempt's retained marker, so the attempt leaves later `provenant gc` reports.
 Find it by the private Git still on disk: a finished writer that is still listed
 well after `gc.idle` was kept.
@@ -211,13 +216,32 @@ trigger; `provenant tick` takes the same path.
 
 ### Worktrees and branches
 
-- Foreign worktrees and local branches are collected by default. The first pass
-  previews and records that preview for the repository. Opt out with
-  `gc.projects.{project}.foreign_worktrees` set to `keep`; `keep_paths` and
-  `integration_branches` take path and ref patterns.
+- The scheduled sweep removes only worktrees and branches that Provenant made,
+  judged by the record Provenant wrote when it made them, never by path or name.
+  It lists the others with their size and leaves them.
+- Two kinds of worktree can go before their work is delivered: one made with
+  `provenant worktree create` that no lane used, and a lane's own that has gone
+  idle. The branch then stays; only landing removes a branch. Work already in the
+  fetched default branch counts as landed.
+- A worktree that Provenant made is kept while anything in it is newer than
+  `gc.idle`, its branch has an open pull request, or GC cannot tell.
+  `--idle 0` skips only the first of these.
+- `provenant gc --apply`, run by hand, also collects foreign worktrees and local
+  branches. Its first pass previews and records that preview for the repository.
+  Opt out with `gc.projects.{project}.foreign_worktrees` set to `keep`.
+- `keep_paths` and `integration_branches` take path and ref patterns. A kept path
+  also keeps every directory above it, so a pattern that matches a file in a
+  checkout, tracked or not, keeps the whole checkout.
 - Removal needs clean working data and a head retained in a Git store that
   survives deletion. Unknown custody, run, forge or census evidence keeps the
-  item, and initialised submodules are checked recursively.
+  item. GC keeps a checkout with initialised submodules; remove it with
+  `provenant worktree remove`, which checks them recursively.
+- `<state>/gc/removed.jsonl` lists everything an applied pass removed, with the
+  reason and, for a worktree or ref, the commit to recover it from.
+- `Git lock has no live holder` names a locked worktree whose owner seems to have
+  gone. GC leaves it. Check that nobody needs it, then run the
+  `git worktree unlock` command in the message; the next pass treats it like any
+  other worktree.
 - Undeclared ignored files, such as local databases, keep a worktree. Declare
   regenerable and keep paths before collecting output, and record a ref's
   reported head before recreating it.
@@ -236,7 +260,7 @@ trigger; `provenant tick` takes the same path.
 ### Scheduling
 
 On macOS the tick agent schedules collection; other installs schedule
-`provenant tick`. If another tick is running, the invocation reports `tick=busy`
+`provenant tick`. The daily sweep runs whatever the free space. If another tick is running, the invocation reports `tick=busy`
 and exits immediately. A failed or interrupted sweep retries after 15 minutes, then
 1, 4 and 16 hours (capped at the daily cadence); tick shows `gc=retry_pending`
 with the failure's age and next retry. A sweep that stopped at its budget ends

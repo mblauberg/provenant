@@ -929,6 +929,8 @@ pub(crate) struct GitWorktree {
     pub(crate) head: Option<GitOid>,
     pub(crate) branch: Option<GitRefName>,
     pub(super) locked: bool,
+    /// What `git worktree lock --reason` recorded, on one bounded line.
+    pub(super) lock_reason: Option<String>,
     pub(super) prunable: bool,
     pub(crate) bare: bool,
 }
@@ -1051,6 +1053,7 @@ pub(super) fn parse_worktree_record(fields: &[Vec<u8>]) -> Result<GitWorktree, W
     let mut branch = None;
     let mut detached = false;
     let mut locked = false;
+    let mut lock_reason = None;
     let mut prunable = false;
     let mut bare = false;
     for field in fields {
@@ -1085,6 +1088,9 @@ pub(super) fn parse_worktree_record(fields: &[Vec<u8>]) -> Result<GitWorktree, W
                 return Err(WorktreeError::InvalidOutput);
             }
             locked = true;
+            lock_reason = field
+                .strip_prefix(b"locked ")
+                .map(|reason| provenant_core::bounded_line(&String::from_utf8_lossy(reason), 160));
         } else if field.as_slice() == b"prunable" || field.starts_with(b"prunable ") {
             if prunable {
                 return Err(WorktreeError::InvalidOutput);
@@ -1109,6 +1115,7 @@ pub(super) fn parse_worktree_record(fields: &[Vec<u8>]) -> Result<GitWorktree, W
         head,
         branch,
         locked,
+        lock_reason,
         prunable,
         bare,
     })

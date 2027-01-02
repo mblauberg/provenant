@@ -441,6 +441,13 @@ pub enum GitRead {
         base: GitOid,
         head: GitOid,
     },
+    /// Print `head` when no commit in `tips` contains it, and nothing when one
+    /// does, in one process however many tips there are. A tip this repository
+    /// lacks contains nothing.
+    Uncontained {
+        head: GitOid,
+        tips: Vec<GitOid>,
+    },
     /// Count commits reachable from `head` but not `base` without emitting the
     /// commit list. Used for bounded, advisory checkout freshness warnings.
     AncestorCount {
@@ -454,6 +461,9 @@ pub enum GitRead {
     IndexEntries {
         paths: Vec<RepoPath>,
     },
+    /// Every index entry with the tag that shows its assume-unchanged and
+    /// skip-worktree flags.
+    IndexFlags,
     IndexBlob {
         path: RepoPath,
     },
@@ -1971,6 +1981,12 @@ fn git_stdin(operation: &GitRead) -> Option<Vec<u8>> {
                 .flat_map(|oid| format!("{oid}\n").into_bytes())
                 .collect(),
         ),
+        GitRead::Uncontained { head, tips } => Some(
+            std::iter::once(format!("{head}\n"))
+                .chain(tips.iter().map(|tip| format!("^{tip}\n")))
+                .collect::<String>()
+                .into_bytes(),
+        ),
         _ => None,
     }
 }
@@ -2543,6 +2559,12 @@ fn git_read_tail(operation: GitRead) -> Result<Vec<OsString>, UtilityError> {
             format!("{base}..{head}").into(),
             "--".into(),
         ],
+        GitRead::Uncontained { .. } => vec![
+            "rev-list".into(),
+            "--max-count=1".into(),
+            "--ignore-missing".into(),
+            "--stdin".into(),
+        ],
         GitRead::AncestorCount { base, head } => vec![
             "rev-list".into(),
             "--count".into(),
@@ -2571,6 +2593,7 @@ fn git_read_tail(operation: GitRead) -> Result<Vec<OsString>, UtilityError> {
             append_paths(&mut args, &paths);
             args
         }
+        GitRead::IndexFlags => vec!["ls-files".into(), "-v".into(), "-z".into(), "--".into()],
         GitRead::IndexBlob { path } => {
             let mut object = OsString::from(":");
             path.append_to(&mut object);

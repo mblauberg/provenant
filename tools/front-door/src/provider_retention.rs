@@ -150,6 +150,7 @@ fn collect_store(
                 || path.join("attempts"),
                 |id| path.join(format!("attempts/{id}")),
             ));
+            report.continuation = scan.detail.map(str::to_owned);
             return Ok(());
         }
         let directory = match Directory::open_anchor(path) {
@@ -280,6 +281,9 @@ fn collect_store(
     })();
     if let Err(error) = result {
         if cancel.is_cancelled() {
+            if report.interrupted_at.is_none() {
+                report.continuation = scan.detail.map(str::to_owned);
+            }
             report.interrupted_at.get_or_insert_with(|| {
                 scan.start_at.map_or_else(
                     || path.join("attempts"),
