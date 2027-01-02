@@ -32,7 +32,7 @@ enum Source {
     UnreadableGraph(provenant_cli::Target, String),
     Pr {
         number: u64,
-        repository: Repository,
+        repository: Result<String, String>,
         /// The head and policy fixed once at admission. `None` until the forge
         /// reports a head; the first successful sample pins it then.
         subject: Option<Box<PinnedSubject>>,
@@ -51,7 +51,9 @@ enum Source {
     /// pinned and no check is read.
     Merge {
         number: u64,
-        repository: Repository,
+        repository: String,
+        /// GitHub's id for the pull request, from the first reading.
+        pull: Option<u64>,
     },
 }
 impl Source {
@@ -151,17 +153,69 @@ fn next_command(sources: &[Source], latest: &[Option<Reading>], superseding: &[S
                 .as_ref()
                 .is_some_and(|reading| reading.settle == Settle::Pending)
         })
-        .map(|(source, _)| source.label())
+        .map(|(source, _)| source)
         .collect();
     if !pending.is_empty() {
-        return format!("provenant wait {}", pending.join(" "));
+        return resume_command(&pending);
     }
-    let targets: Vec<_> = sources.iter().map(Source::label).collect();
-    if targets.is_empty() {
-        "provenant status".to_owned()
-    } else {
-        format!("provenant status {}", targets.join(" "))
+    let (pulls, graphs): (Vec<_>, Vec<_>) = sources
+        .iter()
+        .partition(|source| matches!(source, Source::Pr { .. } | Source::Merge { .. }));
+    if graphs.is_empty() && !pulls.is_empty() {
+        let numbers: Vec<_> = pulls
+            .iter()
+            .map(|source| source.label().trim_start_matches('#').to_owned())
+            .collect();
+        return format!("provenant pr status {}", numbers.join(" "));
     }
+    let mut command = "provenant status".to_owned();
+    for graph in graphs {
+        command = format!("{command} {}", graph.label());
+    }
+    command
+}
+
+/// The wait that resumes these targets, with the flags that set each pull
+/// request's goal and head.
+fn resume_command(pending: &[&Source]) -> String {
+    let mut targets = String::new();
+    let mut pulls = String::new();
+    let mut flags = String::new();
+    for source in pending {
+        match source {
+            Source::Graph(_) | Source::UnreadableGraph(..) => {
+                targets = format!("{targets} {}", source.label());
+            }
+            Source::Merge { number, .. } => {
+                pulls = format!("{pulls} --pr {number}");
+                flags = " --until merged".to_owned();
+            }
+            Source::Pr {
+                number,
+                complete,
+                subject,
+                policy,
+                policy_source,
+                ..
+            } => {
+                pulls = format!("{pulls} --pr {number}");
+                flags = String::new();
+                if *complete {
+                    flags.push_str(" --until complete");
+                }
+                if let Some(subject) = subject
+                    && matches!(subject.origin, SubjectOrigin::Explicit)
+                {
+                    flags = format!("{flags} --head {}", subject.head);
+                } else if policy_source.origin.as_deref() == Some("--pr-head-policy")
+                    && let Ok(Value::String(policy)) = serde_json::to_value(policy)
+                {
+                    flags = format!("{flags} --pr-head-policy {policy}");
+                }
+            }
+        }
+    }
+    format!("provenant wait{targets}{pulls}{flags}")
 }
 
 /// Every target's settle state, in target order. Shared by the full human
@@ -717,30 +771,21 @@ fn pr_reading(
     }
 }
 
-/// The repository a PR wait reads. A failed lookup is not the wait's answer:
-/// `Err` holds the rate-limit reset before which the forge is not asked again.
-type Repository = Result<String, Option<jiff::Timestamp>>;
-
-fn look_up_repository(
-    edge: &provenant_cli::run::Edge<'_>,
-    request: &provenant_config::ports::Request,
-) -> Repository {
-    crate::pr::status::wait_repository(edge.roots.state.as_path(), edge.cwd, request).map_err(
-        |error| match error.downcast_ref() {
-            Some(crate::pr::observer::ObserveError::RateLimited { reset }) => Some(*reset),
-            _ => None,
-        },
-    )
-}
-
-/// One pull request read, settled only by its merge or close.
+/// One pull request read, settled by its merge or close, or by a refusal that
+/// polling again cannot change. Anything else stays pending.
 fn read_merge(
     edge: &provenant_cli::run::Edge<'_>,
     repository: &str,
     number: u64,
+    pull_id: &mut Option<u64>,
     request: &provenant_config::ports::Request,
 ) -> Reading {
     let label = format!("#{number}");
+    let failed = |cause: &str| Reading {
+        settle: Settle::Unsuccessful,
+        line: format!("{label} failed: {cause}"),
+        data: json!({"number": number, "cause": cause}),
+    };
     let pull = match crate::pr::status::wait_merge(
         edge.roots.state.as_path(),
         edge.cwd,
@@ -749,8 +794,27 @@ fn read_merge(
         request,
     ) {
         Ok(pull) => pull,
-        Err(error) => return Reading::unavailable(&label, &error.to_string()),
+        Err(error) => {
+            let cause = error.to_string();
+            // The observer reports every rate limit separately, so these
+            // statuses are refusals.
+            let refused = matches!(
+                error.downcast_ref(),
+                Some(crate::pr::observer::ObserveError::Unavailable(message))
+                    if ["HTTP 401", "HTTP 403", "HTTP 404"]
+                        .iter()
+                        .any(|status| message.ends_with(status))
+            );
+            return if refused {
+                failed(&cause)
+            } else {
+                Reading::unavailable(&label, &cause)
+            };
+        }
     };
+    if *pull_id.get_or_insert(pull.id) != pull.id {
+        return failed("a different pull request now answers at this number");
+    }
     let (settle, merged) = match pull.state {
         "merged" => (
             Settle::Succeeded,
@@ -785,27 +849,19 @@ fn read_pr(
     cancel: &CancelToken,
 ) -> Reading {
     let label = source.label();
-    let request = forge_request(deadline, cancel, pr_read_timeout);
-    let repository = match source {
-        Source::Pr { repository, .. } | Source::Merge { repository, .. } => {
-            if let Err(not_before) = repository
-                && not_before.is_none_or(|reset| reset <= jiff::Timestamp::now())
-            {
-                *repository = look_up_repository(edge, &request);
-            }
-            repository.clone()
-        }
-        _ => return Reading::unavailable(&label, "not a pull request source"),
-    };
-    let Ok(repository) = repository else {
-        return Reading::unavailable(&label, "forge context unavailable");
-    };
-    let (number, complete, policy, policy_source, pinned_head) = match &*source {
-        Source::Merge { number, .. } => {
-            return read_merge(edge, &repository, *number, &request);
-        }
+    if let Source::Merge {
+        number,
+        repository,
+        pull,
+    } = source
+    {
+        let request = forge_request(deadline, cancel, pr_read_timeout);
+        return read_merge(edge, repository, *number, pull, &request);
+    }
+    let (number, repository, complete, policy, policy_source, pinned_head) = match &*source {
         Source::Pr {
             number,
+            repository,
             complete,
             policy,
             policy_source,
@@ -813,12 +869,16 @@ fn read_pr(
             ..
         } => (
             *number,
+            repository.clone(),
             *complete,
             *policy,
             policy_source.clone(),
             subject.as_deref().map(|subject| subject.head),
         ),
         _ => return Reading::unavailable(&label, "not a pull request source"),
+    };
+    let Ok(repository) = repository else {
+        return Reading::unavailable(&label, "forge context unavailable");
     };
     let mut line = match crate::pr::status::wait_line_observed(
         edge.cwd,
@@ -2181,16 +2241,52 @@ pub(crate) fn run(
             globals,
         );
     }
+    if merged && !prs.is_empty() {
+        // One lookup, before any polling: without a repository there is nothing
+        // to wait on.
+        let request = forge_request(deadline, &stop.cancel, pr_read_timeout);
+        match crate::pr::status::wait_repository(edge.roots.state.as_path(), edge.cwd, &request) {
+            Ok(repository) => {
+                sources.extend(
+                    std::mem::take(&mut prs)
+                        .into_iter()
+                        .map(|number| Source::Merge {
+                            number,
+                            repository: repository.clone(),
+                            pull: None,
+                        }),
+                );
+            }
+            Err(error) => {
+                if let Some(crate::pr::observer::ObserveError::RateLimited { reset }) =
+                    error.downcast_ref()
+                {
+                    return crate::fail_with_command_error(
+                        "wait",
+                        Outcome::Error,
+                        crate::pr::observer::forge_quota_error(*reset, prs.first().copied(), None),
+                        globals,
+                    );
+                }
+                return crate::fail(
+                    "wait",
+                    Outcome::Error,
+                    "FORGE_CONTEXT_UNRESOLVED",
+                    &error.to_string(),
+                    provenant_records::command_result::NextStep::condition(
+                        "restore access to the repository, then rerun `provenant wait`",
+                    ),
+                    globals,
+                );
+            }
+        }
+    }
     if !prs.is_empty() {
         let request = forge_request(deadline, &stop.cancel, pr_read_timeout);
-        let repository = look_up_repository(&edge, &request);
+        let repository =
+            crate::pr::status::wait_repository(edge.roots.state.as_path(), edge.cwd, &request)
+                .map_err(|error| error.to_string());
         sources.extend(prs.into_iter().map(|number| {
-            if merged {
-                return Source::Merge {
-                    number,
-                    repository: repository.clone(),
-                };
-            }
             let forge = if command.head.is_some() {
                 None
             } else {
@@ -2234,9 +2330,7 @@ pub(crate) fn run(
             let unpinned = command.head.is_none() && forge.is_none();
             let subject = pr_subject(
                 number,
-                &repository
-                    .clone()
-                    .map_err(|_| "forge context unavailable".to_owned()),
+                &repository,
                 pr_head_policy,
                 head.source,
                 &pr_policy_source,

@@ -46,6 +46,8 @@ struct RestWaitPull {
     draft: bool,
     #[serde(default)]
     merge_commit_sha: Option<String>,
+    #[serde(default)]
+    id: u64,
 }
 #[derive(Deserialize)]
 struct RestWaitHead {
@@ -996,6 +998,7 @@ pub(crate) fn wait_head(
 #[derive(serde::Serialize)]
 pub(crate) struct WaitMerge {
     number: u64,
+    pub(crate) id: u64,
     /// `open`, `closed` (unmerged) or `merged`.
     pub(crate) state: &'static str,
     pub(crate) head: String,
@@ -1026,6 +1029,7 @@ pub(crate) fn wait_merge(
     };
     Ok(WaitMerge {
         number,
+        id: pull.id,
         state,
         head: pull.head.sha,
         merge_commit: pull.merge_commit_sha.filter(|_| state == "merged"),

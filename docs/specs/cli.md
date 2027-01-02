@@ -712,14 +712,19 @@ The last line of output names every target's settle state (`settled ok`, `failed
 observation method shows only under `--full` and in JSON.
 
 `--until merged` asks about the pull request, not a head: each poll is one fresh
-read of it, with no checks and no pinned subject. Merged settles successfully,
-closed unmerged unsuccessfully, and open or unreadable stays pending. The result
-names `state`, `head` and, once merged, `merge_commit`, so the caller can check
-what landed. It takes no `--head` or `--pr-head-policy`. A repository lookup that
-fails, rate limit included, leaves any `wait --pr` pending and is retried within
-the wait's deadline, after any reset.
+read of it, with no checks and no pinned subject. Merged settles successfully and
+closed unmerged unsuccessfully. HTTP 401 or 404, a 403 that is not a rate limit,
+or a different GitHub pull request id at the number also settles unsuccessfully,
+naming the cause. Transport errors, server errors and rate limits stay pending,
+and a timeout shows the last cause. The result names `state`, `head` and, once
+merged, `merge_commit`, so the caller can check what landed. It takes no `--head`
+or `--pr-head-policy`. The repository is looked up once; if that fails the
+command ends before polling, with the cause and any rate-limit reset.
 
 - Why: a push just before a merge must not decide whether the merge happened.
+
+A timed-out wait suggests the command that resumes it, with `--pr`, `--until`,
+`--head` and `--pr-head-policy`; a settled pull request wait suggests `pr status`.
 
 A head does not settle on whichever checks happen to exist. `wait --pr` reads
 the base branch's required-check policy through the same CI observer as the
