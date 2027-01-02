@@ -17,24 +17,14 @@ migration sites for `deliver`.
 
 ## Where agents slip
 
-- **Incomplete keys:** the key holds every value the `queryFn` reads.
-- **Duplicated query contracts:** one `queryOptions` factory per resource,
-  reused by hook, loader, prefetch and cache reads.
-- **Failed requests that resolve:** `fetch` resolves on 4xx and 5xx. The
-  `queryFn` throws for them and forwards `signal`.
-- **Status:** `isPending` means no data and no error yet (a failed first fetch is
-  not pending); `isFetching` is a running request. List
-  key changes use `placeholderData: keepPreviousData`.
-- **Freshness:** choose `staleTime` from the data; never disable focus
-  refetching to hide a bad value. In Query versions supporting `static`,
-  static observers do not refetch on invalidation; verify with a trace.
+- **Money is never optimistic.** Elsewhere show `variables` before editing the
+  cache. See [mutations](references/mutations.md).
+- **Status:** `isPending` means no data and no error yet, so a failed first fetch is
+  not pending.
+- **Freshness:** choose `staleTime` from the data; never disable focus refetching to
+  hide a bad value. `static` observers do not refetch on invalidation.
 - **Tracked results:** destructure only fields read; no rest-spread.
-- **Optimistic updates:** show `variables` before editing the cache; money is
-  never optimistic. See [references/mutations.md](references/mutations.md).
-- **Query data is not component state:** derive or use `select`, never copy to
-  `useState`.
 - **`skipToken`:** `refetch()` cannot run that query.
-- **`useSuspenseQuery`:** no `enabled` or `placeholderData`.
 
 ## Routing by library
 
@@ -56,8 +46,6 @@ migration sites for `deliver`.
 
 ## Verification
 
-Support cache freshness and invalidation claims with a request trace or a focused component test. Record the evidence path.
-
-Test public hooks/components with a fresh `QueryClient` and `retry: false`.
-Suggest missing Query ESLint rules; never add them unasked. See
+Support cache freshness and invalidation claims with a request trace or a focused
+component test. Table tests and the Query ESLint rules are in
 [verification](references/verification.md).

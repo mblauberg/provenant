@@ -23,8 +23,7 @@ provenant run review-panel --pr 123 --brief-file brief.md
 
 A dotted leaf such as `review.correctness` selects one lens. The security-privacy
 lens is selected by credential, secret or publication paths, or when the owner
-asks. Review a changed subject against prior findings and the invariant under
-repair.
+asks.
 
 ## Independence
 
@@ -40,24 +39,23 @@ repair.
 blocking; [review-lenses.md](references/review-lenses.md) supplies the shared
 inspection questions. The lens briefs sit under `references/lenses/`.
 
-## Fix rounds and split verdicts
+## Fix rounds
 
-Every finding names the invariant it breaks in its top-level `class`. On a fix
-round, name the invariant under repair: round two reviews only the repair delta
-against those named invariants, not a fresh full panel. A lens may raise a new
-invariant, which follows the same naming contract. Two findings that share an
-invariant are one shared flaw and route to principal design, not another repair
-round. A single head with conflicting lens verdicts goes to one adjudication
-node that returns one verdict; the split itself never starts another round,
-though an upheld changes-request still needs repair.
+Every finding names the invariant it breaks in its top-level `class`. Round two
+reviews only the repair delta against the invariants under repair, not a fresh
+full panel; a lens may raise a new one. `deliver` covers judging findings, shared
+flaws and split verdicts.
 
-Spec: docs/specs/fabric.md#fix-round-invariants-and-split-verdict-adjudication
+## Verdict format
+
+A review posted to a pull request uses the repository's own verdict format where
+it has one. A lane Provenant launched still ends with the contract in reviewer
+context, because the host parses it.
 
 ## What a clean verdict proves
 
 Say what was inspected: the dependency cone read (callers, owners, tests,
 config, persisted state), the checks that ran with their results, and what was not
-reachable. Never infer coverage from a green summary. Check that criteria map
-to evidence and that no test was loosened or deleted to mask a real defect
-(pruning rigid, redundant or implementation-pinned tests with stated reasons is
-welcome). For rendered UI, use `ui-ux-design` to choose representative states.
+reachable. Pruning rigid, redundant or implementation-pinned tests with stated
+reasons is welcome; loosening one to hide a defect is a finding. For rendered UI,
+use `ui-ux-design` to choose representative states.

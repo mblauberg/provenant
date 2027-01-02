@@ -230,7 +230,7 @@ the setting and its source.
   replaces the former `domains.run.push_conflict_markers` boolean.
 - `lanes.history.default_branch_rewrite` (`refuse` default, `allow`): the owner
   gate for a non-fast-forward rewrite of the default branch by a push. It is
-  host-only, so a `--knob` or graph node cannot grant it. Deleting the default
+  host-only, so a launch or graph node cannot grant it. Deleting the default
   branch and pushing it from a linked worktree stay refused under every value.
 
 Set a value with `provenant config set lanes.history.rebase refuse` (or under

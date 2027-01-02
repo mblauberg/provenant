@@ -1,6 +1,6 @@
 ---
 name: deliver
-description: "Use to build and land approved work: briefs, CI, review, repair, refactors and the outcome report."
+description: "Use to build and land approved work: briefs, root causes, tests, CI, review, repair, refactors and the outcome report."
 ---
 
 # Deliver
@@ -17,14 +17,12 @@ tests.
 
 ## The brief
 
-Give the writer the outcome, criteria, known owners and checks. Name the method:
-`test-design` for behaviour, `diagnose` for an unknown cause, or the refactor
-rules below for restructuring.
+Give the writer the outcome, criteria, known owners and checks. When the cause is
+unknown, run independent hypotheses in parallel through `explore` and reconcile
+them into one reproducer before a repair starts.
 
 ## Writer rules
 
-- Never weaken an assertion to pass. Triage a failing test as `test-design`
-  describes and report material test changes with their reason.
 - Update the owned docs in the same pull request; a settled decision moves to
   its durable home (`engineering-docs`).
 - Move every caller and delete the old shape without compatibility code.
@@ -32,14 +30,21 @@ rules below for restructuring.
 - When the spec is wrong, cite the evidence in the declaration `decisions` and take
   the best-evidenced option within write scope, recording why it beat the
   alternative. If no option serves the outcome, return the evidence to `scope`.
+- Restructure against an oracle picked first: the compiler for type-driven moves,
+  a reviewed codemod for uniform changes, a differential run or characterisation
+  tests otherwise. Report the ownership and dependency delta.
 
-## Refactors
+## Tests
 
-Pick the oracle before changing structure: the compiler for type-driven moves,
-a reviewed codemod for uniform changes across many sites, a differential run or
-characterisation tests. Record the baseline so another agent can repeat it, use
-the same oracle across the change, investigate unexplained behaviour changes
-and report the ownership and dependency delta.
+Classify a failing test before changing it: a defect (fix the code), a stale or
+rigid test (redesign or delete it) or rigid code (redesign that). When a test and
+the design disagree, find out which is wrong. Report each touched failing test as
+kept, redesigned, merged or deleted, with a one-line reason.
+
+Pin invariants at public boundaries and merge near-duplicates into table-driven
+cases. Exact messages, counts, order and snapshots belong only where they are the
+invariant. Delete duplicates, type-impossible cases, prose assertions and tests of
+removed mechanisms. The [test standard](references/tests.md) has the safeguards.
 
 ## Repairing a red pull request
 
@@ -95,4 +100,5 @@ needed, then:
 4. Assumptions made on the owner's behalf.
 5. Follow-ups, each as a tracker issue or a named owner.
 
-Promotion needs its own authority (`release`).
+After a deploy, publish or send, prove the outcome at the target: a command that
+succeeded is not the outcome.

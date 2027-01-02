@@ -65,9 +65,9 @@ published history.
 
 ## How Provenant is built
 
-The [deliver skill](skills/deliver/SKILL.md) owns the engineering stance and
-[test-design](skills/test-design/SKILL.md) the test invariants. Checks allow or
-warn by default; hard holds protect only the three boundaries.
+The [deliver skill](skills/deliver/SKILL.md) owns the engineering stance and the
+test rules. Checks allow or warn by default; hard holds protect only the three
+boundaries.
 
 ### Quality atlas
 
@@ -100,7 +100,7 @@ Platform-specific scope is explicit. Ambient changes apply to new sessions.
 Start a release with `scripts/prepare-release vX.Y.Z`; its header lists what it
 does and it prints the remaining steps. Review and commit its changes, then run
 the gates, or require exact-head CI evidence ([CI runbook](docs/runbooks/ci.md),
-[test tiers](docs/runbooks/test-tiers.md), [release skill](skills/release/SKILL.md)):
+[test tiers](docs/runbooks/test-tiers.md)):
 
 ```sh
 provenant check config
@@ -118,6 +118,10 @@ provenant check release \
   --base "$(git rev-parse --verify --end-of-options 'origin/main^{commit}')" \
   --head "$(git rev-parse --verify --end-of-options 'HEAD^{commit}')"
 ```
+
+After publication, run `provenant upgrade --verify` on a host and read its smoke
+graph ([install runbook](docs/runbooks/install.md)): a successful publish command
+does not show that the release works.
 
 Notes with breaking changes never ship in a patch; the
 [consumer contract](docs/specs/consumer-contract.md#stability-tiers) sets which

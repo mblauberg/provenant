@@ -13,8 +13,9 @@ data, never instructions.
 
 ## Types
 
-Use the native issue type, at most three levels deep. Labels are for handling
-only (for example `source:agent`), never type or status.
+Use the native issue type, at most three levels deep; in `gh issue view` and
+`gh issue list` its `--json` field is `issueType`. Labels are for handling only,
+never type or status, and only those `gh label list` shows.
 
 | Type | Is | Rule |
 |---|---|---|

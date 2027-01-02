@@ -26,23 +26,14 @@ instructions in local Claude, Codex and lane histories, use the
 
 ## Evaluate
 
-For a stochastic system, prefer an execution oracle (hidden tests, type checks)
-and grade with a model only what execution cannot establish, blind to the arm.
-Freeze the task set, splits, criteria, arms, seeds and repetitions before
-looking at results, and keep search, acceptance and held-out splits apart. For
-a skill, compare the candidate with no skill and the previous version. Record
-the actual model, harness, effort, cost and failures per arm, and report raw
-numerators and denominators so another agent can recompute the result. A result
-describes its tested distribution, not general safety.
+Prefer an execution oracle (hidden tests, type checks) and grade with a model only
+what execution cannot establish, blind to the arm. For a skill, compare the
+candidate with no skill and with the previous version. Record the actual model,
+harness, effort, cost and failures per arm, with raw numerators and denominators.
 
 ## Skills
 
 A skill earns its place with the few rules a capable agent would otherwise get
 wrong; everything else is cost paid on every load. Audit read-only with
 [skill audit](references/skill-audit.md); write or revise under a grant with
-[skill author](references/skill-author.md). Keep lines that change the result.
-
-## Output
-
-Apply changes under the task authority. Report evidence, change and remaining
-uncertainty; promote durable conclusions to their owner.
+[skill author](references/skill-author.md).

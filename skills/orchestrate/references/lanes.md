@@ -9,16 +9,43 @@ checks on the shared build cache without starting a cold build, and report
 environment failures without repairing unrelated code. Confirm a stopped
 process has exited before adopting its worktree.
 
+## Brief preamble
+
 Standing lane rules belong in a layered `lanes.brief_preamble` file, not in the
 brief: host and project `[knobs]` name files, and `provenant run --preamble-file
 PATH` adds the launch layer. The layers concatenate in that order, each labelled
-with its source, and a first-line `<!-- provenant-roles: ... -->` header scopes a
-layer to writer, review or read-only. A missing file warns and the launch
-proceeds. A project's `verify.static_checks` port entries are named in the
-writer preamble as no-build checks to run before pushing; the same list is
-recorded on the launch receipt with a source on each entry, and with no
-declaration neither appears. A
-failure is reported in the declaration and never refuses the push.
+with its source. A first line such as `<!-- provenant-roles: writer, review -->`
+scopes a file to those roles (`read-only` is the third). A missing file warns and
+the launch proceeds. Cargo target, CI scope and verification lines have their own knobs.
+
+A project's `verify.static_checks` port entries appear in the writer preamble as
+no-build checks to run before pushing. A failure is reported in the declaration
+and never refuses the push.
+
+## Worktree custody
+
+The launching attempt holds a lease on its worktree and branch. The lease is live
+while the attempt is nonterminal and lapses when it settles, so a crash leaves no
+stale reservation. An unreachable holder lapses after
+`domains.fabric.lanes.lease_unreachable_seconds`.
+
+- **Settled holder:** `--worktree`, `--branch`, `--adopt` and `provenant retry`
+  take the lease with no extra flag and warn `WRITER_HANDOVER` with the prior
+  lane and its last head.
+- **Live holder:** `lanes.worktree.sharing` decides: `warn` (default) proceeds with
+  `WORKTREE_SHARED`, `allow` is silent and `refuse` stops. Set it for one launch
+  with `--worktree-sharing refuse`; inside the owning lane,
+  `provenant lane share refuse` wins over every other layer for that worktree.
+  `--destination new` avoids sharing.
+- **Uncommitted edits, no live holder:** `lanes.writer_dirty` decides:
+  `wip_commit` (default) commits them and names the commit, `continue_in_place`
+  keeps them and warns, `refuse` stops before a node spends tokens. It is host
+  configuration with no per-run flag: `provenant config explain lanes.writer_dirty`
+  shows the value in force and `provenant config set lanes.writer_dirty refuse`
+  changes it.
+- **Destruction:** a reset, clean, force-push, branch deletion or worktree removal
+  that would destroy another live lane's work fails `DESTROYS_LIVE_WORK` and names
+  the holder. Wait for it or stop it.
 
 ## Confinement
 

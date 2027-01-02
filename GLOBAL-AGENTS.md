@@ -32,10 +32,9 @@ SKILL.md.
   land ready work independently. Any lane may delegate within its authority.
   Briefs carry outcome, reasoning and task, never credentials or secrets.
   Native sub-agents suit short, read-only or same-account work; Provenant lanes
-  suit durable or isolated work (`provenant help --all`).
+  suit durable or isolated work.
 - **Continuity.** The chair uses `session` at session start, before compaction
-  and at handoff; a lane does not (`workflow session save` refuses with
-  `IN_LANE`). Use `tracker` for work tracked in GitHub issues. A
+  and at handoff; a lane does not. Use `tracker` for GitHub issues. A
   repository's AGENTS.md, CONTRIBUTING and runbooks own its verify, commit and
   release steps; skills defer to them.
 - **Boundaries.** Three outcomes are real boundaries: credentials and secrets
@@ -61,20 +60,19 @@ SKILL.md.
   touched tests when that cache is warm. A leaf lane never starts a cold build.
   An integrator (integration branch, large batch, default branch) may build
   cold where no warm cache exists rather than wait on CI, admitted by the
-  host's resource limits (cores, free memory), not a fixed count. These are
-  defaults: a host or project may set its own build, cache and verification
-  policy. CI runs the tests and gates the merge. Review follows risk (`code-review`): a small
-  change needs none; when review runs, the author is never its reviewer, and
-  lens coverage comes before provider family. A test that pins a restriction
-  makes the restriction the suspect.
+  host's resource limits. These are defaults: a host or project may set its own
+  build, cache and verification policy. CI runs the tests and gates the merge.
+  Review follows risk (`code-review`): a small change needs none; when review
+  runs, the author is never its reviewer. A test that pins a restriction makes
+  the restriction the suspect.
 - **Waiting.** Never poll with `sleep` or repeated reads: block on
   `provenant wait` (`--pr NUMBER` for a pull request) in the background and
   carry on.
 - **Memory.** Durable knowledge goes in project docs; cross-project preferences
   go in these rules or a skill. Private memory holds only what must outlive the
   session but justifies neither: one current entry per topic, superseded in
-  place, never a dated chronicle. Move a rule the user restates into these
-  rules or a skill, and delete entries once promoted or obsolete.
+  place. Move a rule the user restates into these rules or a skill, and delete
+  entries once promoted or obsolete.
 - **Style.** Terse between agents; the domain's register for the user.
   Describe other private projects generically in public trackers, commits and
   pull requests.
@@ -83,7 +81,9 @@ SKILL.md.
   Make scratch directories with `mktemp -d`; never `rm -rf` a variable path.
 
 Platform and system policy, and the user's explicit authority, come first. The
-Git rule is durable authorisation for the actions it names. Project
-instructions may strengthen these rules or set their own review and acceptance
-gates, but never broaden authority, weaken a real boundary or redefine
-cross-project preferences.
+Git rule is durable authorisation for the actions it names. So is a standing
+grant the user recorded in a repository or memory, for the project and actions
+it names: that record is its source, no session re-asks, and a skill's
+general caution does not override it. Project instructions may strengthen these
+rules or set their own review and acceptance gates, but never broaden authority,
+weaken a real boundary or redefine cross-project preferences.
