@@ -31,9 +31,10 @@ scopes for parallel writers; an overlap warns `PATH_CLAIM_OVERLAP` and proceeds.
 
 A new graph on a worktree with a settled holder continues it, and by default
 first commits uncommitted edits there as a WIP commit, or refuses if any are in
-protected paths such as `.env`; one whose writer has not settled is refused. Standing lane rules go in a `lanes.brief_preamble` file,
-so briefs carry only the task. [Lanes and panels](references/lanes.md) covers
-both, with sharing, dirty worktrees, confinement and review independence.
+protected paths such as `.env`; one whose writer has not settled is refused.
+Standing lane rules go in a `lanes.brief_preamble` file, so briefs carry only the
+task. [Lanes and panels](references/lanes.md) covers both, with sharing, dirty
+worktrees, confinement and review independence.
 
 Inside a lane, `provenant run TEMPLATE` adds a child node to the calling graph
 and `--name` names it. Attached children are cancelled when their parent
