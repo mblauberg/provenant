@@ -725,7 +725,7 @@ command ends before polling, with the cause and any rate-limit reset.
 
 A timed-out wait suggests the command that resumes it, with `--pr`, `--until`,
 `--head` and `--pr-head-policy`; a settled pull request wait suggests `pr status`.
-Either carries the `--project` and `--state-dir` the wait was given.
+Every command a wait suggests carries the `--project` and `--state-dir` it was given.
 
 A head does not settle on whichever checks happen to exist. `wait --pr` reads
 the base branch's required-check policy through the same CI observer as the
