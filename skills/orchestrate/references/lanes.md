@@ -35,11 +35,12 @@ stale reservation. An unreachable holder lapses after
 - **Unsettled holder, new graph:** a launch that reuses the worktree is refused
   before it starts, whatever the sharing setting. The refusal names the holder and
   the command that settles it.
-- **Writer child:** given its parent's worktree with `--worktree`, it shares that
-  worktree without a `WORKTREE_SHARED` warning; given none, it gets its own. No
-  sharing or destination setting changes this, and `--worktree-sharing` and
-  `--destination` are only recorded. To keep a child out of the parent's
-  worktree, leave `--worktree` off.
+- **Writer child:** given its parent's worktree with `--worktree`, or its parent's
+  branch with `--branch` or `--pr`, it shares that worktree without a
+  `WORKTREE_SHARED` warning; given none of these, it gets its own. No sharing or
+  destination setting changes this, and `--worktree-sharing` and `--destination`
+  are only recorded. To keep a child out of the parent's worktree, name neither
+  that worktree nor its branch.
 - **`lanes.worktree.sharing`:** applies when Provenant creates or reclaims a
   managed worktree, or updates its owner record at launch or retry, while another
   attempt holds a live lease. `warn` (default) proceeds with `WORKTREE_SHARED`,
