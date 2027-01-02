@@ -1880,7 +1880,7 @@ impl CauseKind {
                 "the writer declared itself blocked and could not proceed; its handoff's blocked_on says whether an owner decision, a missing capability, an environment problem or a dependency blocked it, and its note says what"
             }
             Self::LaneTokenRefused => {
-                "the lane's access token was refused at start before doing any work; the lane re-reads the account's current token and retries once on the same route, then settles for the chair if refused again"
+                "the lane's access token was refused at start before doing any work; the lane re-reads the account's current token and starts once more with the same configuration, then settles for the chair if refused again"
             }
             Self::LaneTokenLost => {
                 "the lane's access token was revoked or expired mid-run while the account login stayed usable; a writer continues from its handoff on a new token"

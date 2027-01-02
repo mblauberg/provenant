@@ -376,15 +376,19 @@ hard budget stop or a plain failure, so the node fails and the chair reads its r
 
 A lane refused for authentication before doing any work (no non-synthetic assistant turn, tool
 activity, non-zero token usage, or writer work) settles as `lane_token_refused` rather than
-`lane_token_lost`. It re-reads the account's current token and retries once in a fresh session on
-the same applied model and account (whether the lane is a reader or a writer, pinned or not),
-without re-rolling an alias or excluding the model from the next draw. A writer reruns its
-original brief without a synthetic handoff. Any sign of writer work (uncommitted edits, moved head,
-handoff, or declaration) upgrades the stop to `lane_token_lost` with its mid-run reason so the
-original brief is never rerun over existing work. One retry is the ceiling whatever `on_stop` says;
-a second refusal settles once for the chair with a reason saying the token was refused at start,
-never retrying in a loop. A token lost after work began keeps `lane_token_lost` and its handoff
-path. Refresh tokens never enter the sandbox.
+`lane_token_lost`. It re-reads the account's current token and starts once more with the same
+configuration in a fresh session (whether the lane is a reader or a writer, pinned or not),
+reusing the node's declared routes, alias, agent name and account selector without excluding the
+refused model (an alias draw may pick another pool member). A writer reruns its original brief
+without a synthetic handoff only when settlement has positive evidence of no work (no stream work,
+no declaration, a completed uncommitted-files check that found nothing, and Git evidence that the
+head is unchanged). If any of those facts is missing, unreadable or unknown, or shows writer work
+(uncommitted edits, moved head, handoff, or declaration), the stop upgrades to `lane_token_lost`
+with its mid-run reason so the existing handoff path applies and the original brief is never rerun
+over existing work. One retry is the ceiling whatever `on_stop` says; a second refusal settles once
+for the chair with a reason saying the token was refused at start, never retrying in a loop. A
+token lost after work began keeps `lane_token_lost` and its handoff path. Refresh tokens never
+enter the sandbox.
 
 A provider error that carries no kind and no status is split by what it says before it settles as
 `unclassified`. Wording of a dropped connection (a reset, a closed socket, a failed lookup; the

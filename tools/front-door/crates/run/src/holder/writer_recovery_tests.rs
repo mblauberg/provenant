@@ -2905,18 +2905,93 @@ fn writer_that_lost_its_lane_token_settles_on_its_handoff()
     Ok(())
 }
 
-/// A writer with uncommitted edits, no stream work, no handoff and no moved
-/// head that receives an auth refusal upgrades to `lane_token_lost` with its
-/// mid-run reason so the original brief is never rerun over the dirty work.
+/// A writer with an auth refusal keeps `lane_token_refused` only with positive
+/// evidence of no work; uncommitted edits (including deferred import and
+/// outcome-only recovery), missing checks, unknown head progress or a
+/// declaration fail closed to `lane_token_lost` with its mid-run reason so the
+/// original brief is never rerun over existing work.
 #[test]
 fn writer_with_uncommitted_edits_and_auth_refusal_upgrades_to_lane_token_lost()
 -> std::result::Result<(), Box<dyn std::error::Error>> {
-    for termination in [Termination::Exit(0), Termination::Exit(1)] {
+    use provenant_records::{
+        declaration::{DeclarationEvidence, SealedDeclaration},
+        handoff::{Handoff, HandoffError, HandoffStatus},
+        settlement::HeadProgress,
+    };
+    let clean_check = super::WriterUncommittedCheck::Clean;
+    let missing = DeclarationEvidence::Missing;
+    let accepted = DeclarationEvidence::Accepted(Box::new(SealedDeclaration {
+        schema_version: 1,
+        request_id: "req".into(),
+        digest: provenant_records::CanonicalV1::file_digest(b"req"),
+        handoff: Handoff {
+            schema_version: 2,
+            status: HandoffStatus::StoppedEarly,
+            note: "progress".into(),
+            remaining: Vec::new(),
+            decisions: Vec::new(),
+            verify: Vec::new(),
+            blocked_on: None,
+            write_scope: None,
+            spec_concerns: Vec::new(),
+            extra: Default::default(),
+        },
+        sequence: 1,
+        defaulted: Vec::new(),
+    }));
+    let rejected = DeclarationEvidence::Rejected {
+        error: HandoffError::new("note", "bad"),
+    };
+    assert!(super::writer_refused_without_work(
+        &missing,
+        clean_check,
+        HeadProgress::Unchanged,
+    ));
+    for check in [
+        super::WriterUncommittedCheck::NotRun,
+        super::WriterUncommittedCheck::Dirty,
+        super::WriterUncommittedCheck::Unreadable,
+    ] {
+        assert!(!super::writer_refused_without_work(
+            &missing,
+            check,
+            HeadProgress::Unchanged,
+        ));
+    }
+    for progress in [HeadProgress::Moved, HeadProgress::Unknown] {
+        assert!(!super::writer_refused_without_work(
+            &missing,
+            clean_check,
+            progress,
+        ));
+    }
+    for declared in [&accepted, &rejected] {
+        assert!(!super::writer_refused_without_work(
+            declared,
+            clean_check,
+            HeadProgress::Unchanged,
+        ));
+    }
+
+    #[derive(Clone, Copy)]
+    enum Mode {
+        Dirty(Termination),
+        DeferredImportDirty,
+        OutcomeOnlyDirty,
+        CleanNoWork,
+    }
+    for mode in [
+        Mode::Dirty(Termination::Exit(0)),
+        Mode::Dirty(Termination::Exit(1)),
+        Mode::DeferredImportDirty,
+        Mode::OutcomeOnlyDirty,
+        Mode::CleanNoWork,
+    ] {
         use crate::delivery_tests::{PrepareFixture, registered_landed_writer_fixture};
         let fixture = PrepareFixture::new()?;
         let execution = registered_landed_writer_fixture(&fixture)?;
-        let (clock, cancel) = (clock(), CancelToken::new());
-        let call = call(&clock, &cancel);
+        let (mut clock, cancel) = (clock(), CancelToken::new());
+        let mut call = call(&clock, &cancel);
         let store = RunStore::open(&execution, &call)?;
         let mut run = input();
         run.request.task.writer = Some(fixture.writer.clone());
@@ -2966,16 +3041,32 @@ fn writer_with_uncommitted_edits_and_auth_refusal_upgrades_to_lane_token_lost()
             &cancel,
             &clock,
         )?;
-        drop(provenant_supervisor::fixture::bind_writer_attempt(
-            lease, &attempt,
-        )?);
-        std::fs::write(
-            launch.worktree.repo().root_path().join("dirty-auth.txt"),
-            "uncommitted edit before auth failure\n",
-        )?;
+        let held = if matches!(mode, Mode::DeferredImportDirty) {
+            let mut recovery = provenant_supervisor::fixture::bind_writer_attempt(lease, &attempt)?
+                .into_recovery()?;
+            recovery.prepare_settlement()?;
+            Some(recovery)
+        } else {
+            drop(provenant_supervisor::fixture::bind_writer_attempt(
+                lease, &attempt,
+            )?);
+            None
+        };
+        let dirty = !matches!(mode, Mode::CleanNoWork);
+        if dirty {
+            std::fs::write(
+                launch.worktree.repo().root_path().join("dirty-auth.txt"),
+                "uncommitted edit before auth failure\n",
+            )?;
+        }
         let mut observed = crate::tests::exit();
         observed.scope = scope;
-        observed.termination = Some(termination);
+        observed.termination = Some(match mode {
+            Mode::Dirty(termination) => termination,
+            Mode::DeferredImportDirty | Mode::OutcomeOnlyDirty | Mode::CleanNoWork => {
+                Termination::Exit(1)
+            }
+        });
         crate::dispatch_tests::seal_exit(&store, &observed)?;
         crate::artifacts::seal(
             &attempt,
@@ -2992,42 +3083,161 @@ fn writer_with_uncommitted_edits_and_auth_refusal_upgrades_to_lane_token_lost()
             "pro [claude]: this lane's access token was refused at start before doing any work; run claude /login"
                 .into(),
         );
-        let finished = store.finish(id, &attempt, &observed, &fake, &call)?;
-        let AttemptState::Terminal {
-            cause,
-            stop,
-            reason,
-            ..
-        } = &finished.state
-        else {
-            panic!("attempt must be terminal");
-        };
-        assert_eq!(*cause, Some(CauseKind::LaneTokenLost));
-        let stop = stop.as_ref().ok_or("stop")?;
-        assert_eq!(stop.cause(), provenant_records::StopCause::LaneTokenLost);
-        assert!(
-            stop.handoff().is_some(),
-            "expected host-synthesized handoff"
-        );
-        let reason = reason.as_deref().unwrap_or("");
-        assert!(!reason.contains("refused at start"), "{reason}");
-        assert!(!reason.contains("/login"), "{reason}");
-        assert!(reason.contains("revoked or expired mid-run"), "{reason}");
-        let (evidence, _) =
-            crate::evidence::read_evidence(&attempt)?.ok_or("settlement evidence")?;
-        assert!(
-            evidence
-                .git
-                .as_ref()
-                .and_then(|git| git.uncommitted.as_deref())
-                .is_some(),
-            "expected uncommitted evidence in settlement record: {:?}",
-            evidence.git
-        );
-        assert_eq!(
-            std::fs::read_to_string(fixture.writer.worktree.join("dirty-auth.txt"))?,
-            "uncommitted edit before auth failure\n"
-        );
+        let assert_lost =
+            |record: &AttemptRecord| -> std::result::Result<(), Box<dyn std::error::Error>> {
+                let AttemptState::Terminal {
+                    cause,
+                    stop,
+                    reason,
+                    ..
+                } = &record.state
+                else {
+                    panic!("attempt must be terminal");
+                };
+                assert_eq!(*cause, Some(CauseKind::LaneTokenLost));
+                let stop = stop.as_ref().ok_or("stop")?;
+                assert_eq!(stop.cause(), provenant_records::StopCause::LaneTokenLost);
+                assert!(
+                    stop.handoff().is_some(),
+                    "expected host-synthesised handoff"
+                );
+                let reason = reason.as_deref().unwrap_or("");
+                assert!(!reason.contains("refused at start"), "{reason}");
+                assert!(!reason.contains("/login"), "{reason}");
+                assert!(reason.contains("revoked or expired mid-run"), "{reason}");
+                Ok(())
+            };
+        match mode {
+            Mode::Dirty(_) => {
+                let finished = store.finish(id, &attempt, &observed, &fake, &call)?;
+                assert_lost(&finished)?;
+                let (evidence, _) =
+                    crate::evidence::read_evidence(&attempt)?.ok_or("settlement evidence")?;
+                assert!(
+                    evidence
+                        .git
+                        .as_ref()
+                        .and_then(|git| git.uncommitted.as_deref())
+                        .is_some(),
+                    "expected uncommitted evidence in settlement record: {:?}",
+                    evidence.git
+                );
+            }
+            Mode::DeferredImportDirty => {
+                let recovery = held.as_ref().ok_or("recovery")?;
+                crate::writer::FAIL_IMPORT.with(|fault| fault.set(true));
+                let first = store.drive_settlement(
+                    id,
+                    &attempt,
+                    &observed,
+                    Completion::Recovered(Some(recovery)),
+                    &fake,
+                    &call,
+                );
+                crate::writer::FAIL_IMPORT.with(|fault| fault.set(false));
+                let first = first?;
+                assert_lost(&first.record)?;
+                assert!(!first.release_permitted);
+                assert!(matches!(
+                    first
+                        .record
+                        .settlement_receipts
+                        .as_ref()
+                        .ok_or("settlement receipts")?
+                        .git_import,
+                    EffectDisposition::Failed {
+                        retryable: true,
+                        ..
+                    }
+                ));
+                if let Some(crate::settlement::Refusal::RetryDeadline(deadline)) =
+                    crate::settlement::refusal(&attempt, scope, &clock)?
+                {
+                    let now = u64::try_from(clock.wall_now()?.unix_millis())?;
+                    clock.advance(provenant_core::DurationMicros::from_micros(
+                        deadline.saturating_sub(now) * 1000,
+                    ))?;
+                    call = crate::tests::call(&clock, &cancel);
+                }
+                let second = store.drive_settlement(
+                    id,
+                    &attempt,
+                    &observed,
+                    Completion::Recovered(Some(recovery)),
+                    &fake,
+                    &call,
+                )?;
+                assert_lost(&second.record)?;
+                assert!(second.release_permitted);
+                assert_eq!(
+                    second
+                        .record
+                        .settlement_receipts
+                        .as_ref()
+                        .ok_or("settlement receipts")?
+                        .git_import,
+                    EffectDisposition::Done
+                );
+            }
+            Mode::OutcomeOnlyDirty => {
+                let holder_context = HolderContext {
+                    schema_version: 1,
+                    roots: RootSeed {
+                        home: fixture.writer.project.join("home"),
+                        checkout: fixture.writer.project.clone(),
+                        state_root: execution.state_root.as_path().to_path_buf(),
+                    },
+                    project_id: execution.project_id,
+                    actor_id: execution.actor_id,
+                    attempt_id: id,
+                    host_delivery: None,
+                    launch: None,
+                    sealed: None,
+                };
+                let early = store.drive_settlement(
+                    id,
+                    &attempt,
+                    &observed,
+                    Completion::Outcome {
+                        holder_context: &holder_context,
+                    },
+                    &fake,
+                    &call,
+                )?;
+                assert_lost(&early.record)?;
+                assert!(!store.import_release_permitted(&early.record, &call)?);
+                assert!(read_sealed(&attempt, "writer-terminal.json", RECORD_LIMIT)?.is_none());
+                let finished = store.finish(id, &attempt, &observed, &fake, &call)?;
+                assert_lost(&finished)?;
+            }
+            Mode::CleanNoWork => {
+                let finished = store.finish(id, &attempt, &observed, &fake, &call)?;
+                let AttemptState::Terminal {
+                    cause,
+                    stop,
+                    reason,
+                    ..
+                } = &finished.state
+                else {
+                    panic!("attempt must be terminal");
+                };
+                assert_eq!(*cause, Some(CauseKind::LaneTokenRefused));
+                let stop = stop.as_ref().ok_or("stop")?;
+                assert_eq!(stop.cause(), provenant_records::StopCause::LaneTokenRefused);
+                assert!(
+                    stop.handoff().is_none(),
+                    "expected no handoff on clean refusal"
+                );
+                let reason = reason.as_deref().unwrap_or("");
+                assert!(reason.contains("refused at start"), "{reason}");
+            }
+        }
+        if dirty {
+            assert_eq!(
+                std::fs::read_to_string(fixture.writer.worktree.join("dirty-auth.txt"))?,
+                "uncommitted edit before auth failure\n"
+            );
+        }
     }
     Ok(())
 }

@@ -2497,12 +2497,9 @@ fn claude_unpinned_alias_single_member_pool_refused_at_start_retries_same_route(
     let second = attempt_lane_for_ref(&rig, attempts[0]["attempt_ref"].as_str().ok_or("ref 1")?)?;
     assert_eq!(first["cause"], "lane_token_refused", "{first}");
     assert_eq!(second["state"], "succeeded", "{second}");
-    assert!(attempts[0]["route"]["alias"].is_null(), "{node}");
-    assert_eq!(
-        attempts[0]["route"]["model"], first["applied_route"]["model"],
-        "{node}"
-    );
-    assert_eq!(attempts[0]["route"]["account"], "pro", "{node}");
+    assert_eq!(attempts[0]["route"]["alias"], "single-claude", "{node}");
+    assert!(attempts[0]["route"]["model"].is_null(), "{node}");
+    assert!(attempts[0]["route"]["account"].is_null(), "{node}");
     assert_eq!(
         first["applied_route"]["model"], second["applied_route"]["model"],
         "{node}"

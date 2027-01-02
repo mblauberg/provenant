@@ -77,9 +77,9 @@ pub enum StopCause {
     PermissionDenied,
     IdentityMismatch,
     /// The lane's launch-time access token was refused at start before doing
-    /// any work. It re-reads the account's current token and retries once on
-    /// the same route (reader or writer, pinned or not), then goes to the
-    /// chair if refused again.
+    /// any work. It re-reads the account's current token and starts once more
+    /// with the same configuration (reader or writer, pinned or not), then goes
+    /// to the chair if refused again.
     LaneTokenRefused,
     /// The lane's launch-time access token was revoked or expired mid-run
     /// while the account login stayed usable. A writer continues from its

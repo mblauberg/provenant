@@ -553,14 +553,7 @@ fn decide(
                 }),
             );
         }
-        NextStep::SameRoute { .. } => {
-            let first = if cause == StopCause::LaneTokenRefused {
-                applied_same_route(attempt)
-            } else {
-                attempt.route.clone()
-            };
-            same_route_first(node, attempt, first)
-        }
+        NextStep::SameRoute { .. } => same_route_first(node, attempt),
         NextStep::NewRoute
             if cause == StopCause::StoppedEarly
                 && attempt
@@ -617,7 +610,7 @@ fn decide(
                 step = NextStep::SameRoute {
                     continuation: Continuation::Fresh,
                 };
-                same_route_first(node, attempt, attempt.route.clone())
+                same_route_first(node, attempt)
             }
         }
     };
@@ -671,50 +664,14 @@ fn decide(
     })
 }
 
-/// The concrete model and account that actually served `attempt`, when known.
-fn applied_same_route(attempt: &GraphAttempt) -> GraphRoute {
-    let Some(applied) = attempt
-        .input_manifest
-        .as_ref()
-        .and_then(|manifest| manifest.applied_route.as_ref())
-    else {
-        return attempt.route.clone();
-    };
-    let mut route = attempt.route.clone();
-    if let (Some(adapter), Some(model)) = (applied.adapter.as_ref(), applied.model.as_ref()) {
-        route.adapter = Some(adapter.clone());
-        route.model = Some(if model.contains('/') {
-            model.clone()
-        } else {
-            format!("{adapter}/{model}")
-        });
-        route.alias = None;
-        route.name = None;
-    }
-    if let Some(effort) = applied.effort.as_ref() {
-        route.effort = Some(effort.clone());
-    }
-    if let Some(account) = applied.account.as_ref().or(applied.account_key.as_ref()) {
-        route.account = Some(account.clone());
-    }
-    route.account_key = None;
-    route.source = None;
-    route.pool_selection = None;
-    route
-}
-
 /// The stopped attempt's route first; the node's other routes stay behind it
 /// for a later new route.
-fn same_route_first(
-    node: &PlannedNode,
-    attempt: &GraphAttempt,
-    first: GraphRoute,
-) -> Vec<GraphRoute> {
-    std::iter::once(first.clone())
+fn same_route_first(node: &PlannedNode, attempt: &GraphAttempt) -> Vec<GraphRoute> {
+    std::iter::once(attempt.route.clone())
         .chain(
             node.routes
                 .iter()
-                .filter(|route| **route != first && **route != attempt.route)
+                .filter(|route| **route != attempt.route)
                 .cloned(),
         )
         .collect()

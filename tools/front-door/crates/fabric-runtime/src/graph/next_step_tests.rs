@@ -59,6 +59,13 @@ impl AttemptOwner for Owner {
         Ok(self.applied_routes.get(attempt).cloned())
     }
 
+    fn attempt_models(&mut self, attempts: &[String]) -> Result<Vec<String>, Self::Error> {
+        Ok(attempts
+            .iter()
+            .filter_map(|reference| self.applied_routes.get(reference)?.model.clone())
+            .collect())
+    }
+
     fn observe_or_start(
         &mut self,
         _key: &AttemptKey,
@@ -1475,10 +1482,10 @@ fn a_lowered_host_stop_that_cannot_continue_pauses_for_the_chair() {
     }
 }
 
-/// A lane refused for authentication at start retries once fresh on the same
-/// route (reader or writer, pinned or multi-route), keeps the writer's
-/// original brief without a synthetic handoff, and settles once for the chair
-/// on a second refusal without looping.
+/// A lane refused for authentication at start starts once more with the same
+/// configuration in a fresh session (reader or writer, pinned or multi-route),
+/// keeps the writer's original brief without a synthetic handoff, and settles
+/// once for the chair on a second refusal without looping.
 #[test]
 fn lane_token_refused_at_start_retries_once_on_same_route_then_settles_once() {
     let fresh = NextStep::SameRoute {
@@ -1602,8 +1609,26 @@ fn lane_token_refused_on_stop_same_route_is_capped_at_one_retry() {
 }
 
 #[test]
-fn lane_token_refused_alias_retry_keeps_applied_route_without_excluding_model() {
-    let doc: GraphDocument = serde_json::from_value(json!({
+fn lane_token_refused_retry_reuses_declared_configuration_without_excluding_model() {
+    let refused = |reference: &str| {
+        terminal(
+            reference,
+            GraphAttemptOutcome::AuthRequired,
+            Some(StopCause::LaneTokenRefused),
+            None,
+        )
+    };
+    let applied_a = GraphRoute {
+        adapter: Some("claude".into()),
+        model: Some("claude/claude-sonnet-5-5".into()),
+        effort: Some("medium".into()),
+        account: Some("pro".into()),
+        ..Default::default()
+    };
+
+    // Alias route keeps the declared alias (even when applied identity is
+    // observed or missing) and does not exclude the refused model.
+    let alias_doc: GraphDocument = serde_json::from_value(json!({
         "schema_version": 1,
         "graph_id": "g-alias-refused",
         "nodes": [{
@@ -1614,36 +1639,131 @@ fn lane_token_refused_alias_retry_keeps_applied_route_without_excluding_model() 
         }]
     }))
     .unwrap();
-    let refused = terminal(
-        "a/1",
+    for applied_routes in [
+        [("a/1".to_owned(), applied_a.clone())].into(),
+        std::collections::BTreeMap::new(),
+    ] {
+        let mut owner = Owner {
+            observations: [refused("a/1"), done("a/2")].into(),
+            applied_routes,
+            ..Default::default()
+        };
+        let run = advance(&alias_doc, &mut owner, &mut journal(&alias_doc)).unwrap();
+        assert!(run.checkpoint.successful());
+        assert_eq!(owner.routes.len(), 2);
+        assert_eq!(owner.routes[1], owner.routes[0]);
+        assert_eq!(owner.routes[1].alias.as_deref(), Some("claude-only"));
+        assert_eq!(owner.routes[1].adapter, None);
+        assert_eq!(owner.routes[1].model, None);
+        assert_eq!(owner.routes[1].account, None);
+        assert!(
+            owner.prior_attempts[1].is_empty(),
+            "{:?}",
+            owner.prior_attempts
+        );
+    }
+
+    // Account-key pin whose display label differs passes graph validation and
+    // keeps the declared route unchanged (F2).
+    let key_pin_doc: GraphDocument = serde_json::from_value(json!({
+        "schema_version": 1,
+        "graph_id": "g-account-key-refused",
+        "nodes": [{
+            "id": "work",
+            "access": "read_only",
+            "prompt": "reply OK",
+            "attempt": {"account": "acct-key"},
+            "routes": [{"adapter": "claude", "model": "claude/claude-sonnet-5-5", "account": "acct-key"}]
+        }]
+    }))
+    .unwrap();
+    let mut owner = Owner {
+        observations: [refused("a/1"), done("a/2")].into(),
+        applied_routes: [(
+            "a/1".to_owned(),
+            GraphRoute {
+                account: Some("Display Label".into()),
+                account_key: Some("acct-key".into()),
+                ..applied_a.clone()
+            },
+        )]
+        .into(),
+        ..Default::default()
+    };
+    let run = advance(&key_pin_doc, &mut owner, &mut journal(&key_pin_doc)).unwrap();
+    assert!(run.checkpoint.successful());
+    assert_eq!(owner.routes[1], owner.routes[0]);
+    assert_eq!(owner.routes[1].account.as_deref(), Some("acct-key"));
+
+    // Host-native delegated agent keeps its adapter and agent name unchanged (F3).
+    let agent_doc: GraphDocument = serde_json::from_value(json!({
+        "schema_version": 1,
+        "graph_id": "g-agent-refused",
+        "nodes": [{
+            "id": "work",
+            "access": "read_only",
+            "prompt": "repair CI",
+            "routes": [
+                {"adapter": "host-native", "name": "ci-fixer"},
+                {"adapter": "claude", "model": "claude/claude-sonnet-5-5"}
+            ]
+        }]
+    }))
+    .unwrap();
+    let mut owner = Owner {
+        observations: [refused("a/1"), done("a/2")].into(),
+        applied_routes: [("a/1".to_owned(), applied_a.clone())].into(),
+        ..Default::default()
+    };
+    let run = advance(&agent_doc, &mut owner, &mut journal(&agent_doc)).unwrap();
+    assert!(run.checkpoint.successful());
+    assert_eq!(owner.routes[1], owner.routes[0]);
+    assert_eq!(owner.routes[1].adapter.as_deref(), Some("host-native"));
+    assert_eq!(owner.routes[1].name.as_deref(), Some("ci-fixer"));
+    assert_eq!(owner.routes[1].model, None);
+
+    // Refusal followed by mid-run token loss keeps the alias intact so the
+    // later new_route handoff redraws and excludes the lost model (F5).
+    let pool_doc: GraphDocument = serde_json::from_value(json!({
+        "schema_version": 1,
+        "graph_id": "g-alias-refused-then-lost",
+        "nodes": [{
+            "id": "work",
+            "access": "read_only",
+            "prompt": "reply OK",
+            "on_stop": {"lane_token_lost": "new_route"},
+            "routes": [{"alias": "two-member"}]
+        }]
+    }))
+    .unwrap();
+    let lost = terminal(
+        "a/2",
         GraphAttemptOutcome::AuthRequired,
-        Some(StopCause::LaneTokenRefused),
+        Some(StopCause::LaneTokenLost),
         None,
     );
-    let applied = GraphRoute {
-        adapter: Some("claude".into()),
-        model: Some("claude/claude-sonnet-5-5".into()),
-        effort: Some("medium".into()),
-        account: Some("pro".into()),
-        ..Default::default()
-    };
     let mut owner = Owner {
-        observations: [refused, done("a/2")].into(),
-        applied_routes: [("a/1".to_owned(), applied)].into(),
+        observations: [refused("a/1"), lost, done("a/3")].into(),
+        applied_routes: [
+            ("a/1".to_owned(), applied_a.clone()),
+            ("a/2".to_owned(), applied_a),
+        ]
+        .into(),
         ..Default::default()
     };
-    let run = advance(&doc, &mut owner, &mut journal(&doc)).unwrap();
+    let run = advance(&pool_doc, &mut owner, &mut journal(&pool_doc)).unwrap();
     assert!(run.checkpoint.successful());
-    assert_eq!(owner.routes.len(), 2);
-    assert_eq!(owner.routes[1].adapter.as_deref(), Some("claude"));
-    assert_eq!(
-        owner.routes[1].model.as_deref(),
-        Some("claude/claude-sonnet-5-5")
-    );
-    assert_eq!(owner.routes[1].account.as_deref(), Some("pro"));
-    assert_eq!(owner.routes[1].alias, None);
+    assert_eq!(owner.routes.len(), 3);
+    assert_eq!(owner.routes[1].alias.as_deref(), Some("two-member"));
+    assert_eq!(owner.routes[2].alias.as_deref(), Some("two-member"));
     assert!(
         owner.prior_attempts[1].is_empty(),
+        "{:?}",
+        owner.prior_attempts
+    );
+    assert_eq!(
+        owner.prior_attempts[2],
+        ["claude/claude-sonnet-5-5"],
         "{:?}",
         owner.prior_attempts
     );

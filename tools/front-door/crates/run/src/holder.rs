@@ -2886,6 +2886,7 @@ impl RunStore {
         // Host-proven Git facts. The classifier decides what they mean; the
         // holder only records what the terminal checks observed.
         let mut uncommitted: Option<String> = None;
+        let mut uncommitted_check = WriterUncommittedCheck::NotRun;
         let mut uncommitted_paths: Vec<String> = Vec::new();
         let mut primary = provenant_records::settlement::PrimaryCheckout::NotChecked;
         let mut private_view: Option<String> = None;
@@ -3569,7 +3570,10 @@ impl RunStore {
                         && !import_failed
                         && !import_stopped
                         && !exit.never_spawned
-                        && recovery.is_some() =>
+                        && recovery.is_some()
+                        && (decoded.outcome == Outcome::Succeeded
+                            || (decoded.outcome == Outcome::AuthRequired
+                                && decoded.cause == Some(CauseKind::LaneTokenRefused))) =>
                 {
                     // Dirty work is host evidence, not a host verdict. The
                     // classifier decides what it means and writes the outcome.
@@ -3584,18 +3588,17 @@ impl RunStore {
                         recovery,
                     );
                     match left {
-                        Ok(None) => {}
+                        Ok(None) => {
+                            uncommitted_check = WriterUncommittedCheck::Clean;
+                        }
                         Ok(Some(work)) => {
+                            uncommitted_check = WriterUncommittedCheck::Dirty;
                             uncommitted_paths = bounded_uncommitted_paths(&work.paths);
                             uncommitted = Some(work.render());
                         }
                         Err(error) => {
-                            if decoded.outcome == Outcome::Succeeded
-                                || decoded.cause == Some(CauseKind::LaneTokenRefused)
-                            {
-                                if decoded.cause == Some(CauseKind::LaneTokenRefused) {
-                                    decoded.cause = Some(CauseKind::SettlementFailure);
-                                }
+                            uncommitted_check = WriterUncommittedCheck::Unreadable;
+                            if decoded.outcome == Outcome::Succeeded {
                                 // An unreadable terminal check stays a host failure.
                                 decoded.outcome = Outcome::Failed;
                                 decoded.reason = Some(format!(
@@ -3827,19 +3830,31 @@ impl RunStore {
             decoded.reason = Some(CauseKind::ContextHandoff.detail().into());
             host_handoff = Some(stopped);
         }
-        // A writer whose stream showed no work may still have committed,
-        // edited or declared a handoff before losing its token; keep today's
-        // mid-run handoff path whenever writer work exists.
+        // A writer may rerun its original brief only with positive evidence of
+        // no work; any missing, unreadable or unknown fact fails closed to
+        // `LaneTokenLost` so the existing handoff path applies.
         if decoded.outcome == Outcome::AuthRequired
             && decoded.cause == Some(CauseKind::LaneTokenRefused)
             && task.writer.is_some()
             && !cancelled
         {
-            let head_moved = matches!(
-                (crate::evidence::launch_pin(attempt)?, crate::evidence::terminal_head(attempt)?),
-                (Some(pin), Some(head)) if pin != head
-            );
-            if handoff.is_some() || handoff_error.is_some() || uncommitted.is_some() || head_moved {
+            let head_progress = match (
+                crate::evidence::launch_pin(attempt),
+                crate::evidence::terminal_head(attempt),
+            ) {
+                (Ok(input_head), Ok(writer_head)) => provenant_records::settlement::GitEvidence {
+                    input_head,
+                    writer_head,
+                    uncommitted: None,
+                    uncommitted_paths: Vec::new(),
+                    pushed_head: None,
+                    primary: provenant_records::settlement::PrimaryCheckout::NotChecked,
+                    private_view: None,
+                }
+                .head_progress(),
+                _ => provenant_records::settlement::HeadProgress::Unknown,
+            };
+            if !writer_refused_without_work(&declared, uncommitted_check, head_progress) {
                 decoded.cause = Some(CauseKind::LaneTokenLost);
                 decoded.reason = Some(CauseKind::LaneTokenLost.detail().into());
             }
@@ -4221,6 +4236,29 @@ fn sealed_exit(exit: &ExitObservation) -> provenant_records::settlement::SealedE
 /// Placeholder result for a writer whose provider sent no final message.
 /// The result of a writer stopped on its token budget that sent no final
 /// message: what the host committed, and that the remainder is unknown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WriterUncommittedCheck {
+    NotRun,
+    Clean,
+    Dirty,
+    Unreadable,
+}
+
+/// Whether a writer stopped for authentication has positive evidence of no
+/// work and may rerun its original brief. Missing, unreadable or unknown facts
+/// fail closed to `LaneTokenLost` so the existing handoff path applies.
+fn writer_refused_without_work(
+    declared: &provenant_records::declaration::DeclarationEvidence,
+    uncommitted_check: WriterUncommittedCheck,
+    head_progress: provenant_records::settlement::HeadProgress,
+) -> bool {
+    matches!(
+        declared,
+        provenant_records::declaration::DeclarationEvidence::Missing
+    ) && uncommitted_check == WriterUncommittedCheck::Clean
+        && head_progress == provenant_records::settlement::HeadProgress::Unchanged
+}
+
 /// The handoff a context handoff stop continues from: the lane's latest
 /// unfinished progress handoff, or a stopped-early one naming the gap. A
 /// progress handoff that claims `done` keeps its content but not that status,
