@@ -826,3 +826,42 @@ fn handoff_write_scope_report_round_trips_full_and_compact_shapes() {
         );
     }
 }
+
+#[test]
+fn lane_token_refused_stops_after_one_retry_even_under_on_stop_same_route() {
+    let fresh = NextStep::SameRoute {
+        continuation: Continuation::Fresh,
+    };
+    let same_route = override_of(StopCause::LaneTokenRefused, fresh);
+    assert_eq!(
+        StopCause::LaneTokenRefused.next_step(
+            &same_route,
+            StopFacts {
+                retries: 0,
+                custody_released: true,
+            },
+        ),
+        fresh
+    );
+    assert_eq!(
+        StopCause::LaneTokenRefused.next_step(
+            &same_route,
+            StopFacts {
+                retries: 1,
+                custody_released: true,
+            },
+        ),
+        NextStep::Chair
+    );
+    let chair = override_of(StopCause::LaneTokenRefused, NextStep::Chair);
+    assert_eq!(
+        StopCause::LaneTokenRefused.next_step(
+            &chair,
+            StopFacts {
+                retries: 0,
+                custody_released: true,
+            },
+        ),
+        NextStep::Chair
+    );
+}

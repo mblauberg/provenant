@@ -2905,6 +2905,133 @@ fn writer_that_lost_its_lane_token_settles_on_its_handoff()
     Ok(())
 }
 
+/// A writer with uncommitted edits, no stream work, no handoff and no moved
+/// head that receives an auth refusal upgrades to `lane_token_lost` with its
+/// mid-run reason so the original brief is never rerun over the dirty work.
+#[test]
+fn writer_with_uncommitted_edits_and_auth_refusal_upgrades_to_lane_token_lost()
+-> std::result::Result<(), Box<dyn std::error::Error>> {
+    for termination in [Termination::Exit(0), Termination::Exit(1)] {
+        use crate::delivery_tests::{PrepareFixture, registered_landed_writer_fixture};
+        let fixture = PrepareFixture::new()?;
+        let execution = registered_landed_writer_fixture(&fixture)?;
+        let (clock, cancel) = (clock(), CancelToken::new());
+        let call = call(&clock, &cancel);
+        let store = RunStore::open(&execution, &call)?;
+        let mut run = input();
+        run.request.task.writer = Some(fixture.writer.clone());
+        store.create(&run, &call)?;
+        let id = run.attempt_id;
+        store.mark_starting(
+            &store.record(id, &call)?,
+            &route(),
+            &[],
+            &Default::default(),
+            None,
+            &call,
+        )?;
+        let record = store.claim(id, &clock, &call)?.ok_or("not admitted")?;
+        let scope = RunStore::scope(&record);
+        let attempt = store.attempt_dir(id, false)?;
+        let mut launch = crate::prepare_writer(
+            &fixture.writer,
+            execution.state_root.as_path(),
+            execution.project_id,
+        )?;
+        launch.snapshot(
+            execution.state_root.as_path(),
+            &attempt,
+            scope,
+            &provenant_records::policy::Policy::default(),
+        )?;
+        let candidate = store.temporary_path(id, &call)?.join("candidate-0");
+        std::fs::create_dir_all(&candidate)?;
+        let git = provenant_os::git::git_executable().ok_or("Git unavailable")?;
+        crate::objects::prepare_bound(
+            &git,
+            launch.worktree.repo(),
+            &attempt,
+            &candidate,
+            launch.branch.as_str(),
+            launch.base,
+        )?;
+        let pin = crate::objects::import_pin(scope.attempt, launch.base);
+        fixture.git(&["update-ref", &pin, &launch.base.to_string()])?;
+        let (directory, binding) = launch.custody.take().ok_or("writer custody")?;
+        let lease = provenant_supervisor::fixture::acquire_writer_with_binding(
+            directory.try_clone()?,
+            scope,
+            binding,
+            call.lock_budget(),
+            &cancel,
+            &clock,
+        )?;
+        drop(provenant_supervisor::fixture::bind_writer_attempt(
+            lease, &attempt,
+        )?);
+        std::fs::write(
+            launch.worktree.repo().root_path().join("dirty-auth.txt"),
+            "uncommitted edit before auth failure\n",
+        )?;
+        let mut observed = crate::tests::exit();
+        observed.scope = scope;
+        observed.termination = Some(termination);
+        crate::dispatch_tests::seal_exit(&store, &observed)?;
+        crate::artifacts::seal(
+            &attempt,
+            "launch.json",
+            &crate::db::bytes(
+                &serde_json::json!({"schema_version":1,"scope":scope,"requester":execution.actor_id}),
+            )?,
+            RECORD_LIMIT,
+        )?;
+        let mut fake =
+            crate::dispatch_tests::Fake::with_observed(Some(route()), Some(Outcome::AuthRequired));
+        fake.cause = Some(CauseKind::LaneTokenRefused);
+        fake.reason = Some(
+            "pro [claude]: this lane's access token was refused at start before doing any work; run claude /login"
+                .into(),
+        );
+        let finished = store.finish(id, &attempt, &observed, &fake, &call)?;
+        let AttemptState::Terminal {
+            cause,
+            stop,
+            reason,
+            ..
+        } = &finished.state
+        else {
+            panic!("attempt must be terminal");
+        };
+        assert_eq!(*cause, Some(CauseKind::LaneTokenLost));
+        let stop = stop.as_ref().ok_or("stop")?;
+        assert_eq!(stop.cause(), provenant_records::StopCause::LaneTokenLost);
+        assert!(
+            stop.handoff().is_some(),
+            "expected host-synthesized handoff"
+        );
+        let reason = reason.as_deref().unwrap_or("");
+        assert!(!reason.contains("refused at start"), "{reason}");
+        assert!(!reason.contains("/login"), "{reason}");
+        assert!(reason.contains("revoked or expired mid-run"), "{reason}");
+        let (evidence, _) =
+            crate::evidence::read_evidence(&attempt)?.ok_or("settlement evidence")?;
+        assert!(
+            evidence
+                .git
+                .as_ref()
+                .and_then(|git| git.uncommitted.as_deref())
+                .is_some(),
+            "expected uncommitted evidence in settlement record: {:?}",
+            evidence.git
+        );
+        assert_eq!(
+            std::fs::read_to_string(fixture.writer.worktree.join("dirty-auth.txt"))?,
+            "uncommitted edit before auth failure\n"
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn a_context_handoff_keeps_an_unfinished_handoff_and_never_reports_done() {
     use provenant_records::handoff::{Handoff, HandoffStatus};

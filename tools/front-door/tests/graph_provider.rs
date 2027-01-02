@@ -371,9 +371,12 @@ fn fixture() -> Result {
             let trigger = dir.join(".fixture-rotate-after-attempt");
             if trigger.is_file() {
                 let spec: Value = serde_json::from_slice(&fs::read(&trigger)?)?;
-                let attempts_dir = PathBuf::from(spec["attempts_dir"].as_str().ok_or("attempts_dir")?);
+                let attempts_dir =
+                    PathBuf::from(spec["attempts_dir"].as_str().ok_or("attempts_dir")?);
                 let has_exited = fs::read_dir(&attempts_dir).is_ok_and(|entries| {
-                    entries.flatten().any(|entry| entry.path().join("process-exit.json").is_file())
+                    entries
+                        .flatten()
+                        .any(|entry| entry.path().join("process-exit.json").is_file())
                 });
                 if has_exited {
                     let expiry = u64::try_from(
@@ -509,12 +512,15 @@ fn fixture() -> Result {
             let fd: i32 = fd.to_str().ok_or("token descriptor")?.parse()?;
             let token = provenant_os::sys::fixture_read_secret_pipe(fd)?;
             assert!(
-                !token.windows(b"fixture-refresh-sentinel-4286".len()).any(|w| w == b"fixture-refresh-sentinel-4286"),
+                !token
+                    .windows(b"fixture-refresh-sentinel-4286".len())
+                    .any(|w| w == b"fixture-refresh-sentinel-4286"),
                 "refresh token must never enter the sandbox"
             );
             for (k, v) in std::env::vars_os() {
                 assert!(
-                    !v.to_string_lossy().contains("fixture-refresh-sentinel-4286"),
+                    !v.to_string_lossy()
+                        .contains("fixture-refresh-sentinel-4286"),
                     "refresh token leaked into env {k:?}"
                 );
             }
@@ -554,7 +560,7 @@ fn fixture() -> Result {
                     return Err("fixture midrun token lost".into());
                 }
                 b"credential-sentinel-2719-violet-fox" | b"fixture-fresh-token-4286" => {}
-                other => panic!("unexpected fixture token: {:?}", String::from_utf8_lossy(other)),
+                other => panic!("unexpected fixture token ({} bytes)", other.len()),
             }
         } else {
             assert!(
@@ -2070,36 +2076,95 @@ fn claude_fixture() -> Result<TestRig> {
     Ok(rig)
 }
 
-fn assert_no_secret_in_attempts(rig: &TestRig, secrets: &[&str]) -> Result {
+fn assert_no_secret_in_attempts(
+    rig: &TestRig,
+    expected_attempts: usize,
+    secrets: &[&str],
+) -> Result {
+    assert!(expected_attempts > 0, "expected_attempts must be positive");
     let attempts_dir = rig.state.join("attempts");
-    if !attempts_dir.is_dir() {
-        return Ok(());
-    }
+    assert!(
+        attempts_dir.is_dir(),
+        "attempts dir missing: {}",
+        attempts_dir.display()
+    );
+    let mut attempt_dirs = Vec::new();
     for entry in fs::read_dir(&attempts_dir)? {
         let dir = entry?.path();
-        if !dir.is_dir() {
-            continue;
+        if dir.is_dir() {
+            attempt_dirs.push(dir);
         }
-        for name in [
-            "launch.json",
-            "attempt.json",
-            "process.json",
-            "stdout.log",
-            "stderr.log",
-            "result.md",
-            "terminal-commit.json",
-            "credential-authority.json",
-        ] {
-            if let Ok(bytes) = fs::read(dir.join(name)) {
-                let text = String::from_utf8_lossy(&bytes);
-                for secret in secrets {
-                    assert!(
-                        !text.contains(secret),
-                        "secret leaked in {}/{name}",
-                        dir.display()
-                    );
-                }
+    }
+    assert!(
+        attempt_dirs.len() >= expected_attempts,
+        "expected at least {expected_attempts} attempt dirs, found {}",
+        attempt_dirs.len()
+    );
+    let scan_bytes = |bytes: &[u8], label: &str| {
+        for secret in secrets {
+            assert!(
+                !bytes
+                    .windows(secret.len())
+                    .any(|window| window == secret.as_bytes()),
+                "secret leaked in {label}"
+            );
+        }
+    };
+    let required = [
+        "launch.json",
+        "process.json",
+        "prompt.txt",
+        "stdout.log",
+        "stderr.log",
+        "result.md",
+        "settlement-evidence.json",
+        "terminal-pending.json",
+        "terminal-commit.json",
+    ];
+    for dir in attempt_dirs {
+        for name in required {
+            let path = dir.join(name);
+            assert!(
+                path.is_file(),
+                "expected attempt record missing: {}",
+                path.display()
+            );
+            let bytes = fs::read(&path)?;
+            scan_bytes(&bytes, &path.display().to_string());
+        }
+        for entry in fs::read_dir(&dir)? {
+            let path = entry?.path();
+            if path.is_file() {
+                let bytes = fs::read(&path)?;
+                scan_bytes(&bytes, &path.display().to_string());
             }
+        }
+    }
+    let db_path = rig.state.join("run.sqlite3");
+    assert!(
+        db_path.is_file(),
+        "run database missing: {}",
+        db_path.display()
+    );
+    let db = rusqlite::Connection::open(&db_path)?;
+    let count: i64 = db.query_row("SELECT COUNT(*) FROM attempts", [], |row| row.get(0))?;
+    assert!(
+        count >= i64::try_from(expected_attempts)?,
+        "expected at least {expected_attempts} attempt rows, found {count}"
+    );
+    for (table, column) in [
+        ("attempts", "operation_record"),
+        ("attempts", "record"),
+        ("admission", "record"),
+        ("settlement_receipts", "record"),
+        ("events", "record"),
+    ] {
+        let sql = format!("SELECT {column} FROM {table} WHERE {column} IS NOT NULL");
+        let mut stmt = db.prepare(&sql)?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let bytes: Vec<u8> = row.get(0)?;
+            scan_bytes(&bytes, &format!("{table}.{column}"));
         }
     }
     Ok(())
@@ -2118,7 +2183,10 @@ fn claude_token_store_setup(rig: &TestRig, initial_token: &str, rotate_to: Optio
             "expiresAt": expiry
         }
     });
-    fs::write(account.join(".credentials.json"), serde_json::to_vec(&creds)?)?;
+    fs::write(
+        account.join(".credentials.json"),
+        serde_json::to_vec(&creds)?,
+    )?;
     if let Some(next_token) = rotate_to {
         fs::write(
             account.join(".fixture-rotate-after-attempt"),
@@ -2198,11 +2266,12 @@ fn claude_pinned_reader_refused_at_start_succeeds_after_rereading_newer_token() 
     assert_eq!(settled.exit(), 0, "{}", settled.checkpoint);
     let node = &settled.checkpoint["nodes"][0];
     assert_eq!(node["state"], "succeeded", "{node}");
-    let previous = node["previous_attempts"].as_array().ok_or("previous_attempts")?;
+    let previous = node["previous_attempts"]
+        .as_array()
+        .ok_or("previous_attempts")?;
     let attempts = node["attempts"].as_array().ok_or("attempts")?;
     assert_eq!(previous.len(), 1, "{node}");
     assert_eq!(attempts.len(), 1, "{node}");
-    assert_eq!(previous[0]["route"], attempts[0]["route"], "{node}");
     assert_eq!(previous[0]["stop"], "lane_token_refused", "{node}");
     let first = attempt_lane_for_ref(&rig, previous[0]["attempt_ref"].as_str().ok_or("ref 0")?)?;
     assert_eq!(first["cause"], "lane_token_refused", "{first}");
@@ -2211,8 +2280,17 @@ fn claude_pinned_reader_refused_at_start_succeeds_after_rereading_newer_token() 
     assert!(!first_reason.contains("mid-run"), "{first_reason}");
     let second = attempt_lane_for_ref(&rig, attempts[0]["attempt_ref"].as_str().ok_or("ref 1")?)?;
     assert_eq!(second["state"], "succeeded", "{second}");
+    assert_eq!(
+        first["applied_route"]["model"], second["applied_route"]["model"],
+        "{node}"
+    );
+    assert_eq!(
+        first["applied_route"]["account_label"], second["applied_route"]["account_label"],
+        "{node}"
+    );
     assert_no_secret_in_attempts(
         &rig,
+        2,
         &[
             "fixture-revoked-token-4286",
             "fixture-fresh-token-4286",
@@ -2253,13 +2331,23 @@ fn claude_pinned_reader_refused_at_start_without_newer_token_settles_once() -> R
     let advance_note = node["advance_note"].as_str().unwrap_or("");
     assert!(advance_note.contains("refused at start"), "{advance_note}");
     assert!(!advance_note.contains("mid-run"), "{advance_note}");
-    let previous = node["previous_attempts"].as_array().ok_or("previous_attempts")?;
+    let previous = node["previous_attempts"]
+        .as_array()
+        .ok_or("previous_attempts")?;
     let attempts = node["attempts"].as_array().ok_or("attempts")?;
     assert_eq!(previous.len(), 1, "{node}");
     assert_eq!(attempts.len(), 1, "{node}");
-    assert_eq!(previous[0]["route"], attempts[0]["route"], "{node}");
-    for attempt in previous.iter().chain(attempts.iter()) {
-        let lane = attempt_lane_for_ref(&rig, attempt["attempt_ref"].as_str().ok_or("ref")?)?;
+    let first = attempt_lane_for_ref(&rig, previous[0]["attempt_ref"].as_str().ok_or("ref 0")?)?;
+    let second = attempt_lane_for_ref(&rig, attempts[0]["attempt_ref"].as_str().ok_or("ref 1")?)?;
+    assert_eq!(
+        first["applied_route"]["model"], second["applied_route"]["model"],
+        "{node}"
+    );
+    assert_eq!(
+        first["applied_route"]["account_label"], second["applied_route"]["account_label"],
+        "{node}"
+    );
+    for lane in [first, second] {
         assert_eq!(lane["cause"], "lane_token_refused", "{lane}");
         let reason = lane["reason"].as_str().unwrap_or("");
         assert!(reason.contains("refused at start"), "{reason}");
@@ -2267,6 +2355,7 @@ fn claude_pinned_reader_refused_at_start_without_newer_token_settles_once() -> R
     }
     assert_no_secret_in_attempts(
         &rig,
+        2,
         &[
             "fixture-revoked-token-4286",
             "fixture-refresh-sentinel-4286",
@@ -2287,7 +2376,13 @@ fn claude_writer_token_lost_after_work_keeps_handoff_path() -> Result {
     assert_eq!(code(&committed), 0, "{committed:?}");
     let added = rig.execute(
         &git,
-        &["worktree", "add", "-b", "lane/midrun-4286", ".worktrees/midrun-4286"],
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "lane/midrun-4286",
+            ".worktrees/midrun-4286",
+        ],
         None,
     )?;
     assert_eq!(code(&added), 0, "{added:?}");
@@ -2316,7 +2411,9 @@ fn claude_writer_token_lost_after_work_keeps_handoff_path() -> Result {
     assert_eq!(settled.exit(), 0, "{}", settled.checkpoint);
     let node = &settled.checkpoint["nodes"][0];
     assert_eq!(node["state"], "succeeded", "{node}");
-    let previous = node["previous_attempts"].as_array().ok_or("previous_attempts")?;
+    let previous = node["previous_attempts"]
+        .as_array()
+        .ok_or("previous_attempts")?;
     let attempts = node["attempts"].as_array().ok_or("attempts")?;
     assert_eq!(previous.len(), 1, "{node}");
     assert_eq!(attempts.len(), 1, "{node}");
@@ -2343,8 +2440,82 @@ fn claude_writer_token_lost_after_work_keeps_handoff_path() -> Result {
     );
     assert_no_secret_in_attempts(
         &rig,
+        2,
         &[
             "fixture-midrun-token-4286",
+            "fixture-fresh-token-4286",
+            "fixture-refresh-sentinel-4286",
+        ],
+    )?;
+    cleanup.disarm();
+    Ok(())
+}
+
+fn claude_unpinned_alias_single_member_pool_refused_at_start_retries_same_route() -> Result {
+    if !graph_fixture_available()? {
+        return Ok(());
+    }
+    let rig = claude_fixture()?;
+    let cleanup = rig.process_cleanup();
+    claude_token_store_setup(
+        &rig,
+        "fixture-revoked-token-4286",
+        Some("fixture-fresh-token-4286"),
+    )?;
+    writeln!(
+        OpenOptions::new()
+            .append(true)
+            .open(rig.state.join("config.toml"))?,
+        "\n[domains.routing.pools]\nsingle-claude = [{{ model = 'claude/claude-sonnet-5-5', effort = 'medium' }}]"
+    )?;
+    let document = rig.root.join("refused-start-alias.json");
+    fs::write(
+        &document,
+        serde_json::to_vec(&json!({
+            "schema_version": support::GRAPH_DOCUMENT_SCHEMA_VERSION,
+            "graph_id": "refused-start-alias",
+            "nodes": [{
+                "id": "reader",
+                "prompt": "reply OK",
+                "access": "read_only",
+                "route": {"alias": "single-claude"}
+            }]
+        }))?,
+    )?;
+    let settled = rig.run_and_wait(&["--file", document.to_str().ok_or("document")?], "20s")?;
+    assert_eq!(settled.exit(), 0, "{}", settled.checkpoint);
+    let node = &settled.checkpoint["nodes"][0];
+    assert_eq!(node["state"], "succeeded", "{node}");
+    let previous = node["previous_attempts"]
+        .as_array()
+        .ok_or("previous_attempts")?;
+    let attempts = node["attempts"].as_array().ok_or("attempts")?;
+    assert_eq!(previous.len(), 1, "{node}");
+    assert_eq!(attempts.len(), 1, "{node}");
+    assert_eq!(previous[0]["stop"], "lane_token_refused", "{node}");
+    let first = attempt_lane_for_ref(&rig, previous[0]["attempt_ref"].as_str().ok_or("ref 0")?)?;
+    let second = attempt_lane_for_ref(&rig, attempts[0]["attempt_ref"].as_str().ok_or("ref 1")?)?;
+    assert_eq!(first["cause"], "lane_token_refused", "{first}");
+    assert_eq!(second["state"], "succeeded", "{second}");
+    assert!(attempts[0]["route"]["alias"].is_null(), "{node}");
+    assert_eq!(
+        attempts[0]["route"]["model"], first["applied_route"]["model"],
+        "{node}"
+    );
+    assert_eq!(attempts[0]["route"]["account"], "pro", "{node}");
+    assert_eq!(
+        first["applied_route"]["model"], second["applied_route"]["model"],
+        "{node}"
+    );
+    assert_eq!(
+        first["applied_route"]["account_label"], second["applied_route"]["account_label"],
+        "{node}"
+    );
+    assert_no_secret_in_attempts(
+        &rig,
+        2,
+        &[
+            "fixture-revoked-token-4286",
             "fixture-fresh-token-4286",
             "fixture-refresh-sentinel-4286",
         ],
@@ -7606,6 +7777,10 @@ fn main() -> ExitCode {
             (
                 "claude_writer_token_lost_after_work_keeps_handoff_path",
                 claude_writer_token_lost_after_work_keeps_handoff_path,
+            ),
+            (
+                "claude_unpinned_alias_single_member_pool_refused_at_start_retries_same_route",
+                claude_unpinned_alias_single_member_pool_refused_at_start_retries_same_route,
             ),
         ];
         let names: Vec<_> = tests.iter().map(|(name, _)| *name).collect();

@@ -3564,7 +3564,13 @@ impl RunStore {
                         ),
                     );
                 }
-                Ok(_) if decoded.outcome == Outcome::Succeeded => {
+                Ok(_)
+                    if !cancelled
+                        && !import_failed
+                        && !import_stopped
+                        && !exit.never_spawned
+                        && recovery.is_some() =>
+                {
                     // Dirty work is host evidence, not a host verdict. The
                     // classifier decides what it means and writes the outcome.
                     let left = self.writer_uncommitted(
@@ -3584,12 +3590,19 @@ impl RunStore {
                             uncommitted = Some(work.render());
                         }
                         Err(error) => {
-                            // An unreadable terminal check stays a host failure.
-                            decoded.outcome = Outcome::Failed;
-                            decoded.reason = Some(format!(
-                                "writer terminal check failed for {}: {error}",
-                                writer.worktree.display()
-                            ));
+                            if decoded.outcome == Outcome::Succeeded
+                                || decoded.cause == Some(CauseKind::LaneTokenRefused)
+                            {
+                                if decoded.cause == Some(CauseKind::LaneTokenRefused) {
+                                    decoded.cause = Some(CauseKind::SettlementFailure);
+                                }
+                                // An unreadable terminal check stays a host failure.
+                                decoded.outcome = Outcome::Failed;
+                                decoded.reason = Some(format!(
+                                    "writer terminal check failed for {}: {error}",
+                                    writer.worktree.display()
+                                ));
+                            }
                         }
                     }
                     // Commits that reached the host's bound branch without
@@ -3828,6 +3841,7 @@ impl RunStore {
             );
             if handoff.is_some() || handoff_error.is_some() || uncommitted.is_some() || head_moved {
                 decoded.cause = Some(CauseKind::LaneTokenLost);
+                decoded.reason = Some(CauseKind::LaneTokenLost.detail().into());
             }
         }
         // A writer whose launch-time token copy was lost settles the same way:

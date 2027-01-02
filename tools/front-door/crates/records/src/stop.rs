@@ -532,14 +532,19 @@ impl StopCause {
     }
 
     /// What follows a stop with this cause: the chair while custody is not
-    /// proved released (an unresolved attempt retains its custody), else the
-    /// node's `on_stop` override unless the cause is pinned, else a fresh
-    /// same-route attempt while the cause's retries last, else the default.
+    /// proved released (an unresolved attempt retains its custody), the chair
+    /// once `lane_token_refused` has spent its single retry even under an
+    /// `on_stop` override, else the node's `on_stop` override unless the cause
+    /// is pinned, else a fresh same-route attempt while the cause's retries
+    /// last, else the default.
     pub fn next_step(self, on_stop: &OnStop, facts: StopFacts) -> NextStep {
         if !facts.custody_released {
             return CHAIR;
         }
         let rule = self.rule();
+        if self == Self::LaneTokenRefused && facts.retries >= rule.retries {
+            return CHAIR;
+        }
         match on_stop.get(self) {
             Some(step) if !rule.pinned => step,
             _ if facts.retries < rule.retries => NextStep::SameRoute {

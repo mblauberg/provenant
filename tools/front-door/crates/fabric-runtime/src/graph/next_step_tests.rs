@@ -13,6 +13,8 @@ struct Owner {
     prompts: Vec<String>,
     worktrees: Vec<Option<String>>,
     continuations: Vec<Option<provenant_records::Continuation>>,
+    prior_attempts: Vec<Vec<String>>,
+    applied_routes: std::collections::BTreeMap<String, GraphRoute>,
     facts: Option<DepletionFacts>,
     spawn_custody_released: Option<bool>,
     on_stop_defaults: provenant_records::OnStop,
@@ -53,6 +55,10 @@ impl AttemptOwner for Owner {
         Ok(self.facts.clone())
     }
 
+    fn applied_route(&mut self, attempt: &str) -> Result<Option<GraphRoute>, Self::Error> {
+        Ok(self.applied_routes.get(attempt).cloned())
+    }
+
     fn observe_or_start(
         &mut self,
         _key: &AttemptKey,
@@ -66,6 +72,7 @@ impl AttemptOwner for Owner {
         self.prompts.push(node.prompt.to_owned());
         self.worktrees.push(worktree.map(str::to_owned));
         self.continuations.push(replay.continuation);
+        self.prior_attempts.push(node.prior_attempts.to_vec());
         Ok(self
             .observations
             .pop_front()
@@ -1502,8 +1509,15 @@ fn lane_token_refused_at_start_retries_once_on_same_route_then_settles_once() {
             };
             let run = advance(&doc, &mut owner, &mut journal(&doc)).unwrap();
             assert!(run.checkpoint.successful(), "{access} multi={multi_route}");
-            assert_eq!(adapters(&owner), ["first", "first"], "{access} multi={multi_route}");
-            assert_eq!(owner.routes[0], owner.routes[1], "{access} multi={multi_route}");
+            assert_eq!(
+                adapters(&owner),
+                ["first", "first"],
+                "{access} multi={multi_route}"
+            );
+            assert_eq!(
+                owner.routes[0], owner.routes[1],
+                "{access} multi={multi_route}"
+            );
             assert_eq!(
                 restarts(&run.checkpoint),
                 [(StopCause::LaneTokenRefused, fresh)],
@@ -1523,24 +1537,116 @@ fn lane_token_refused_at_start_retries_once_on_same_route_then_settles_once() {
             };
             let run = advance(&doc, &mut owner, &mut journal(&doc)).unwrap();
             assert!(!run.checkpoint.successful(), "{access} multi={multi_route}");
-            assert_eq!(adapters(&owner), ["first", "first"], "{access} multi={multi_route}");
+            assert_eq!(
+                adapters(&owner),
+                ["first", "first"],
+                "{access} multi={multi_route}"
+            );
             assert_eq!(
                 restarts(&run.checkpoint),
                 [(StopCause::LaneTokenRefused, fresh)],
                 "{access} multi={multi_route}"
             );
             let node = &run.checkpoint.nodes[0];
-            assert_eq!(node.state, NodeState::Failed, "{access} multi={multi_route}");
+            assert_eq!(
+                node.state,
+                NodeState::Failed,
+                "{access} multi={multi_route}"
+            );
             assert_eq!(
                 node.advance_code.as_deref(),
                 Some("lane_token_refused"),
                 "{access} multi={multi_route}"
             );
             let note = node.advance_note.as_deref().unwrap_or("");
-            assert!(note.contains("refused at start"), "{access} multi={multi_route}: {note}");
-            assert!(!note.contains("mid-run"), "{access} multi={multi_route}: {note}");
+            assert!(
+                note.contains("refused at start"),
+                "{access} multi={multi_route}: {note}"
+            );
+            assert!(
+                !note.contains("mid-run"),
+                "{access} multi={multi_route}: {note}"
+            );
         }
     }
+}
+
+#[test]
+fn lane_token_refused_on_stop_same_route_is_capped_at_one_retry() {
+    let fresh = NextStep::SameRoute {
+        continuation: provenant_records::Continuation::Fresh,
+    };
+    let refused = |reference: &str| {
+        terminal(
+            reference,
+            GraphAttemptOutcome::AuthRequired,
+            Some(StopCause::LaneTokenRefused),
+            None,
+        )
+    };
+    let doc = single_route_document(json!({"lane_token_refused": "same_route"}));
+    let mut owner = Owner {
+        observations: [refused("a/1"), refused("a/2"), refused("a/3")].into(),
+        ..Default::default()
+    };
+    let run = advance(&doc, &mut owner, &mut journal(&doc)).unwrap();
+    assert!(!run.checkpoint.successful());
+    assert_eq!(adapters(&owner), ["first", "first"]);
+    assert_eq!(
+        restarts(&run.checkpoint),
+        [(StopCause::LaneTokenRefused, fresh)]
+    );
+    let node = &run.checkpoint.nodes[0];
+    assert_eq!(node.state, NodeState::Failed);
+    assert_eq!(node.advance_code.as_deref(), Some("lane_token_refused"));
+}
+
+#[test]
+fn lane_token_refused_alias_retry_keeps_applied_route_without_excluding_model() {
+    let doc: GraphDocument = serde_json::from_value(json!({
+        "schema_version": 1,
+        "graph_id": "g-alias-refused",
+        "nodes": [{
+            "id": "work",
+            "access": "read_only",
+            "prompt": "reply OK",
+            "routes": [{"alias": "claude-only"}]
+        }]
+    }))
+    .unwrap();
+    let refused = terminal(
+        "a/1",
+        GraphAttemptOutcome::AuthRequired,
+        Some(StopCause::LaneTokenRefused),
+        None,
+    );
+    let applied = GraphRoute {
+        adapter: Some("claude".into()),
+        model: Some("claude/claude-sonnet-5-5".into()),
+        effort: Some("medium".into()),
+        account: Some("pro".into()),
+        ..Default::default()
+    };
+    let mut owner = Owner {
+        observations: [refused, done("a/2")].into(),
+        applied_routes: [("a/1".to_owned(), applied)].into(),
+        ..Default::default()
+    };
+    let run = advance(&doc, &mut owner, &mut journal(&doc)).unwrap();
+    assert!(run.checkpoint.successful());
+    assert_eq!(owner.routes.len(), 2);
+    assert_eq!(owner.routes[1].adapter.as_deref(), Some("claude"));
+    assert_eq!(
+        owner.routes[1].model.as_deref(),
+        Some("claude/claude-sonnet-5-5")
+    );
+    assert_eq!(owner.routes[1].account.as_deref(), Some("pro"));
+    assert_eq!(owner.routes[1].alias, None);
+    assert!(
+        owner.prior_attempts[1].is_empty(),
+        "{:?}",
+        owner.prior_attempts
+    );
 }
 
 /// Invariant: explicit graph policy beats the default.

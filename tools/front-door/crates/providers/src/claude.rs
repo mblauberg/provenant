@@ -1436,6 +1436,25 @@ fn decode(bytes: &[u8]) -> Result<Vec<E>, ProviderError> {
             parent_tool_use_id: None,
             ..
         } => vec![E::ToolActivity],
+        Event::Assistant {
+            message,
+            error,
+            is_api_error_message,
+            parent_tool_use_id: Some(_),
+            ..
+        } if message.role == "assistant"
+            && ((error.is_none() && !is_api_error_message && message.model != "<synthetic>")
+                || message
+                    .content
+                    .iter()
+                    .any(|content| matches!(content, Content::ToolUse))) =>
+        {
+            vec![E::WorkObserved]
+        }
+        Event::User {
+            parent_tool_use_id: Some(_),
+            message,
+        } if !message.as_ref().is_some_and(text_only) => vec![E::WorkObserved],
         Event::Result {
             session_id,
             subtype,
@@ -1910,6 +1929,15 @@ mod overload_tests {
         assert!(!observe(zero_usage));
         let nonzero_usage = br#"{"type":"result","session_id":"s","subtype":"success","is_error":true,"result":"Not logged in","usage":{"input_tokens":5,"output_tokens":0}}"#;
         assert!(observe(nonzero_usage));
+        for nested in [
+            br#"{"type":"assistant","session_id":"s","parent_tool_use_id":"toolu_1","message":{"model":"m","role":"assistant","content":[{"type":"text","text":"sub"}]}}"#.as_slice(),
+            br#"{"type":"assistant","session_id":"s","parent_tool_use_id":"toolu_1","message":{"model":"m","role":"assistant","content":[{"type":"tool_use","id":"t","name":"Read","input":{}}]}}"#.as_slice(),
+            br#"{"type":"user","session_id":"s","parent_tool_use_id":"toolu_1","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t","content":"ok"}]}}"#.as_slice(),
+        ] {
+            assert!(observe(nested), "nested: {}", String::from_utf8_lossy(nested));
+        }
+        let nested_error = br#"{"type":"assistant","session_id":"s","parent_tool_use_id":"toolu_1","error":"authentication_failed","is_api_error_message":true,"message":{"model":"<synthetic>","role":"assistant","content":[{"type":"text","text":"Not logged in"}]}}"#;
+        assert!(!observe(nested_error));
     }
 }
 
