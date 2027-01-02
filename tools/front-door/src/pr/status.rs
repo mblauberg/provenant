@@ -44,6 +44,8 @@ struct RestWaitPull {
     mergeable_state: Option<String>,
     #[serde(default)]
     draft: bool,
+    #[serde(default)]
+    merge_commit_sha: Option<String>,
 }
 #[derive(Deserialize)]
 struct RestWaitHead {
@@ -987,6 +989,46 @@ pub(crate) fn wait_head(
     Ok(WaitHead {
         sha: pull.head.sha,
         branch: pull.head.branch,
+    })
+}
+
+/// Where a pull request stands, and what landed once it has merged.
+#[derive(serde::Serialize)]
+pub(crate) struct WaitMerge {
+    number: u64,
+    /// `open`, `closed` (unmerged) or `merged`.
+    pub(crate) state: &'static str,
+    pub(crate) head: String,
+    /// GitHub also names a trial commit on an open pull request, so this is set
+    /// only once merged.
+    pub(crate) merge_commit: Option<String>,
+}
+
+/// One fresh read of the pull request itself.
+pub(crate) fn wait_merge(
+    state: &Path,
+    project: &Path,
+    repository: &str,
+    number: u64,
+    request: &provenant_config::ports::Request,
+) -> Result<WaitMerge> {
+    let mut observer = super::observer::Observer::open(state, project, repository, request)?;
+    let value = observer.resource(
+        &format!("pulls/{number}"),
+        std::time::Duration::ZERO,
+        request,
+    )?;
+    let pull: RestWaitPull = serde_json::from_value(value)?;
+    let state = match (&pull.merged_at, pull.state.as_str()) {
+        (Some(_), _) => "merged",
+        (None, "closed") => "closed",
+        _ => "open",
+    };
+    Ok(WaitMerge {
+        number,
+        state,
+        head: pull.head.sha,
+        merge_commit: pull.merge_commit_sha.filter(|_| state == "merged"),
     })
 }
 

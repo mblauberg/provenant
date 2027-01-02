@@ -32,7 +32,7 @@ enum Source {
     UnreadableGraph(provenant_cli::Target, String),
     Pr {
         number: u64,
-        repository: Result<String, String>,
+        repository: Repository,
         /// The head and policy fixed once at admission. `None` until the forge
         /// reports a head; the first successful sample pins it then.
         subject: Option<Box<PinnedSubject>>,
@@ -47,12 +47,18 @@ enum Source {
         policy_source: provenant_records::Source,
         complete: bool,
     },
+    /// `--until merged`: a question about the pull request, so no head is
+    /// pinned and no check is read.
+    Merge {
+        number: u64,
+        repository: Repository,
+    },
 }
 impl Source {
     fn label(&self) -> String {
         match self {
             Self::Graph(target) | Self::UnreadableGraph(target, _) => target.to_string(),
-            Self::Pr { number, .. } => format!("#{number}"),
+            Self::Pr { number, .. } | Self::Merge { number, .. } => format!("#{number}"),
         }
     }
 }
@@ -711,6 +717,62 @@ fn pr_reading(
     }
 }
 
+/// The repository a PR wait reads. A failed lookup is not the wait's answer:
+/// `Err` holds the rate-limit reset before which the forge is not asked again.
+type Repository = Result<String, Option<jiff::Timestamp>>;
+
+fn look_up_repository(
+    edge: &provenant_cli::run::Edge<'_>,
+    request: &provenant_config::ports::Request,
+) -> Repository {
+    crate::pr::status::wait_repository(edge.roots.state.as_path(), edge.cwd, request).map_err(
+        |error| match error.downcast_ref() {
+            Some(crate::pr::observer::ObserveError::RateLimited { reset }) => Some(*reset),
+            _ => None,
+        },
+    )
+}
+
+/// One pull request read, settled only by its merge or close.
+fn read_merge(
+    edge: &provenant_cli::run::Edge<'_>,
+    repository: &str,
+    number: u64,
+    request: &provenant_config::ports::Request,
+) -> Reading {
+    let label = format!("#{number}");
+    let pull = match crate::pr::status::wait_merge(
+        edge.roots.state.as_path(),
+        edge.cwd,
+        repository,
+        number,
+        request,
+    ) {
+        Ok(pull) => pull,
+        Err(error) => return Reading::unavailable(&label, &error.to_string()),
+    };
+    let (settle, merged) = match pull.state {
+        "merged" => (
+            Settle::Succeeded,
+            pull.merge_commit
+                .as_ref()
+                .map(|commit| format!(" merge_commit={commit}")),
+        ),
+        "closed" => (Settle::Unsuccessful, None),
+        _ => (Settle::Pending, None),
+    };
+    Reading {
+        settle,
+        line: format!(
+            "{label} {} head={}{}",
+            pull.state,
+            pull.head,
+            merged.unwrap_or_default()
+        ),
+        data: json!(pull),
+    }
+}
+
 /// Read one PR source, applying the wait's subject policy to the observation.
 /// `source` is owned by the polling worker so `subject` and `pinned_head_seen` persist
 /// across samples: a verdict is only ever about the pinned head.
@@ -723,10 +785,27 @@ fn read_pr(
     cancel: &CancelToken,
 ) -> Reading {
     let label = source.label();
-    let (number, repository, complete, policy, policy_source, pinned_head) = match &*source {
+    let request = forge_request(deadline, cancel, pr_read_timeout);
+    let repository = match source {
+        Source::Pr { repository, .. } | Source::Merge { repository, .. } => {
+            if let Err(not_before) = repository
+                && not_before.is_none_or(|reset| reset <= jiff::Timestamp::now())
+            {
+                *repository = look_up_repository(edge, &request);
+            }
+            repository.clone()
+        }
+        _ => return Reading::unavailable(&label, "not a pull request source"),
+    };
+    let Ok(repository) = repository else {
+        return Reading::unavailable(&label, "forge context unavailable");
+    };
+    let (number, complete, policy, policy_source, pinned_head) = match &*source {
+        Source::Merge { number, .. } => {
+            return read_merge(edge, &repository, *number, &request);
+        }
         Source::Pr {
             number,
-            repository,
             complete,
             policy,
             policy_source,
@@ -734,16 +813,12 @@ fn read_pr(
             ..
         } => (
             *number,
-            repository.clone(),
             *complete,
             *policy,
             policy_source.clone(),
             subject.as_deref().map(|subject| subject.head),
         ),
         _ => return Reading::unavailable(&label, "not a pull request source"),
-    };
-    let Ok(repository) = repository else {
-        return Reading::unavailable(&label, "forge context unavailable");
     };
     let mut line = match crate::pr::status::wait_line_observed(
         edge.cwd,
@@ -818,7 +893,7 @@ fn read(
     }
 
     match source {
-        Source::Pr { number, .. } => {
+        Source::Pr { number, .. } | Source::Merge { number, .. } => {
             // A PR reader wakes the queue item bound to that PR. This is a
             // read-class advance: the host owns custody and grants no resume,
             // retry or landing authority. Without a bound item the read stays
@@ -1742,6 +1817,19 @@ pub(crate) fn run(
 ) -> u8 {
     use crate::roots::{Product, Workspace};
     let mode = WaitMode::from_command(&command);
+    let merged = matches!(command.until, Some(provenant_cli::PrWaitUntil::Merged));
+    if merged && (command.head.is_some() || command.pr_head_policy.is_some()) {
+        return crate::fail(
+            "wait",
+            Outcome::Invalid,
+            "USAGE",
+            "`--until merged` waits for the pull request, not a head; it takes no `--head` or `--pr-head-policy`",
+            provenant_records::command_result::NextStep::condition(
+                "rerun without `--head` or `--pr-head-policy`; the result names the merged head",
+            ),
+            globals,
+        );
+    }
     let resolved = match crate::roots::resolve(globals, Workspace::Project, Product::Required) {
         Ok(resolved) => resolved,
         Err(error) => {
@@ -1778,11 +1866,11 @@ pub(crate) fn run(
         assets: &resolved.assets,
         cwd: &resolved.project,
     };
-    // A `--pr --until complete` wait must outlast a normal CI run, so it uses
+    // A `--pr --until complete` or `merged` wait must outlast a normal CI run, so it uses
     // its own configured default budget. An explicit --timeout still wins and
     // every budget shares the same maximum.
     let complete = matches!(command.until, Some(provenant_cli::PrWaitUntil::Complete));
-    let budget = if complete {
+    let budget = if complete || merged {
         settings.complete_timeout(
             command.common.timeout.map(|timeout| timeout.seconds()),
             &origin,
@@ -2095,10 +2183,14 @@ pub(crate) fn run(
     }
     if !prs.is_empty() {
         let request = forge_request(deadline, &stop.cancel, pr_read_timeout);
-        let repository =
-            crate::pr::status::wait_repository(edge.roots.state.as_path(), edge.cwd, &request)
-                .map_err(|error| error.to_string());
+        let repository = look_up_repository(&edge, &request);
         sources.extend(prs.into_iter().map(|number| {
+            if merged {
+                return Source::Merge {
+                    number,
+                    repository: repository.clone(),
+                };
+            }
             let forge = if command.head.is_some() {
                 None
             } else {
@@ -2142,7 +2234,9 @@ pub(crate) fn run(
             let unpinned = command.head.is_none() && forge.is_none();
             let subject = pr_subject(
                 number,
-                &repository,
+                &repository
+                    .clone()
+                    .map_err(|_| "forge context unavailable".to_owned()),
                 pr_head_policy,
                 head.source,
                 &pr_policy_source,
@@ -2234,7 +2328,7 @@ pub(crate) fn run(
         .enumerate()
         .filter_map(|(index, source)| match source {
             Source::Graph(_) | Source::UnreadableGraph(..) => Some(index),
-            Source::Pr { .. } => None,
+            Source::Pr { .. } | Source::Merge { .. } => None,
         })
         .collect::<Vec<_>>();
     let done = std::thread::scope(|scope| {
@@ -2511,7 +2605,7 @@ pub(crate) fn run(
                 .map_err(graph_wait_spawn_error)?;
         }
         for (index, source) in sources.iter().enumerate() {
-            if !matches!(source, Source::Pr { .. })
+            if !matches!(source, Source::Pr { .. } | Source::Merge { .. })
                 || latest[index].as_ref().is_some_and(Reading::done)
             {
                 continue;
@@ -2528,6 +2622,7 @@ pub(crate) fn run(
                 let mut source = (*source).clone();
                 let complete = match &source {
                     Source::Pr { complete, .. } => *complete,
+                    Source::Merge { .. } => false,
                     _ => return,
                 };
                 let label = source.label();

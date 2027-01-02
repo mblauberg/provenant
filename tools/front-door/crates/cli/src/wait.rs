@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 pub const SECTION_KEY: &str = "domains.wait";
 /// The key that bounds every wait budget.
 pub const MAX_TIMEOUT_KEY: &str = "domains.wait.max_timeout_seconds";
-/// The default budget for `--pr --until complete`, long enough for a normal CI run.
+/// The default budget for `--pr --until complete` or `merged`, long enough for a normal CI run.
 pub const COMPLETE_TIMEOUT_KEY: &str = "domains.wait.pr_complete_timeout_seconds";
 /// The key whose effective source a pinned wait publishes on its subject.
 pub const PR_HEAD_POLICY_KEY: &str = "domains.wait.pr_head_policy";
@@ -118,7 +118,7 @@ fn row_has(row: &ProjectWaitConfig, field: &str) -> bool {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
-    /// Default budget for a `--pr --until complete` wait, which must outlast CI.
+    /// Default budget for a `--pr --until complete` or `merged` wait, which must outlast CI.
     pub pr_complete_timeout_seconds: u64,
     pub timeout_seconds: u64,
     pub max_timeout_seconds: Option<u64>,
@@ -389,7 +389,7 @@ impl Settings {
         self.bounded(requested, origin)
     }
 
-    /// The budget for `--pr --until complete`: the request, else the longer
+    /// The budget for `--pr --until complete` or `merged`: the request, else the longer
     /// configured completion default, under the same maximum as every wait.
     pub fn complete_timeout(&self, override_seconds: Option<u64>, origin: &Origin) -> u64 {
         let requested = override_seconds

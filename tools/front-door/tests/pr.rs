@@ -11,6 +11,7 @@ use support::{Result, TestRig, code};
 
 const HEAD: &str = "1111111111111111111111111111111111111111";
 const OTHER: &str = "2222222222222222222222222222222222222222";
+const MERGE: &str = "3333333333333333333333333333333333333333";
 
 fn rig() -> Result<TestRig> {
     let mut rig = TestRig::new()?;
@@ -322,6 +323,80 @@ fn wait_pr_holds_a_green_head_until_actions_runs_exist_or_the_grace_ends() -> Re
 /// A wait pinned to `--head` cannot verdict the previous head's failed checks.
 /// The fake forge reports the stale head first (with failing checks) and the
 /// new head on the next process, where the passing verdict arrives.
+/// Run `wait --pr 1668` and return its exit code and the one target.
+fn wait_target(rig: &TestRig, extra: &[&str]) -> Result<(i64, serde_json::Value)> {
+    let mut args = vec!["wait", "--pr", "1668", "--json"];
+    args.extend_from_slice(extra);
+    let output = rig.command(&args)?;
+    let text = String::from_utf8(output.stdout.bytes.clone())?;
+    let record: serde_json::Value = text
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .next_back()
+        .ok_or("wait emitted no JSON record")?;
+    Ok((code(&output), record["data"]["targets"][0].clone()))
+}
+
+fn wait_pr_until_merged_succeeds_on_a_merge_and_names_what_landed() -> Result {
+    let rig = self::rig()?;
+    // A failing check does not answer whether the pull request merged.
+    fs::write(
+        rig.project.join("checks.json"),
+        r#"[{"name":"ci-status","bucket":"fail"}]"#,
+    )?;
+    let (open, target) = wait_target(&rig, &["--until", "merged", "--timeout", "2s"])?;
+    assert_eq!(
+        (open, &target["settle"]),
+        (124, &"pending".into()),
+        "{target}"
+    );
+
+    fs::write(rig.project.join("merged"), "")?;
+    let (exit, target) = wait_target(&rig, &["--until", "merged"])?;
+    assert_eq!(exit, 0, "{target}");
+    assert_eq!(target["data"]["state"], "merged", "{target}");
+    assert_eq!(target["data"]["head"], HEAD, "{target}");
+    assert_eq!(target["data"]["merge_commit"], MERGE, "{target}");
+
+    let (refused, _) = wait_target(&rig, &["--until", "merged", "--head", HEAD])?;
+    assert_eq!(refused, 2);
+    Ok(())
+}
+
+fn wait_pr_until_merged_fails_on_a_close_without_a_merge() -> Result {
+    let rig = self::rig()?;
+    fs::write(rig.project.join("closed"), "")?;
+    let (exit, target) = wait_target(&rig, &["--until", "merged"])?;
+    assert_eq!(exit, 1, "{target}");
+    assert_eq!(target["data"]["state"], "closed", "{target}");
+    assert!(target["data"]["merge_commit"].is_null(), "{target}");
+    Ok(())
+}
+
+fn wait_pr_until_merged_reports_a_head_pushed_just_before_the_merge() -> Result {
+    let rig = self::rig()?;
+    fs::write(rig.project.join("head-seq"), format!("{HEAD}\n{OTHER}"))?;
+    fs::write(rig.project.join("merge-after-read"), "")?;
+    let (exit, target) = wait_target(&rig, &["--until", "merged"])?;
+    assert_eq!(exit, 0, "{target}");
+    assert_eq!(target["data"]["head"], OTHER, "{target}");
+    Ok(())
+}
+
+fn wait_pr_recovers_from_a_rate_limited_repository_lookup() -> Result {
+    let rig = self::rig()?;
+    // The reset lies beyond one read's budget, so the first lookup gives up.
+    fs::write(
+        rig.state.join("config.toml"),
+        "schema_version = 1\n[domains.wait]\npr_read_timeout_seconds = 5\npr_interval_ms = 100\n",
+    )?;
+    fs::write(rig.project.join("rate-repository-once"), "")?;
+    let (exit, target) = wait_target(&rig, &["--timeout", "20s"])?;
+    assert_eq!(exit, 0, "{target}");
+    assert!(!rig.project.join("rate-repository-once").exists());
+    Ok(())
+}
+
 fn wait_pr_head_ignores_the_stale_head_then_settles_on_the_new_one() -> Result {
     let rig = self::rig()?;
     require_check(&rig, "ci-status")?;
@@ -1277,6 +1352,12 @@ fn fake_gh(args: &[String]) -> Result<u8> {
             io::stdout().write_all(&bytes)?;
         }
         "api repos/{owner}/{repo}" => {
+            if Path::new("rate-repository-once").exists() {
+                fs::remove_file("rate-repository-once")?;
+                writeln!(io::stdout(), "HTTP/2 429\r\nretry-after: 7\r\n\r\n{{}}")?;
+                writeln!(io::stderr(), "HTTP 429")?;
+                return Ok(1);
+            }
             io::stdout().write_all(br#"{"default_branch":"main","html_url":"https://github.com/owner/repo","full_name":"owner/repo","owner":{"login":"owner"}}"#)?;
         }
         "api --paginate --slurp repos/{owner}/{repo}/pulls/1668/reviews?per_page=100" => {
@@ -1307,7 +1388,9 @@ fn fake_gh(args: &[String]) -> Result<u8> {
                 head_value["headRefOid"].as_str().unwrap_or(HEAD).to_owned()
             };
             fs::write("head-read", "")?;
-            let merged = Path::new("merged").exists();
+            let merged = Path::new("merged").exists()
+                || (Path::new("merge-after-read").exists() && next == OTHER);
+            let closed = merged || Path::new("closed").exists();
             let mergeable = match head_value["mergeable"].as_str() {
                 Some("CONFLICTING") => Some(false),
                 Some("UNKNOWN") => None,
@@ -1320,7 +1403,7 @@ fn fake_gh(args: &[String]) -> Result<u8> {
             };
             let draft =
                 Path::new("draft").exists() || head_value["isDraft"].as_bool().unwrap_or(false);
-            let body = serde_json::json!({"state":if merged {"closed"} else {"open"}, "head":{"sha":next,"ref":"feature","repo":{"full_name":"owner/repo"}}, "base":{"sha":base,"ref":"main","repo":{"full_name":"owner/repo"}}, "mergeable":mergeable,"mergeable_state":"clean","merged_at":if merged {Some("2020-01-01T00:00:00Z")} else {None},"merge_commit_sha":null,"title":"fixture","user":{"login":"fixture-author"},"draft":draft,"html_url":"https://github.com/owner/repo/pull/1668"});
+            let body = serde_json::json!({"state":if closed {"closed"} else {"open"}, "head":{"sha":next,"ref":"feature","repo":{"full_name":"owner/repo"}}, "base":{"sha":base,"ref":"main","repo":{"full_name":"owner/repo"}}, "mergeable":mergeable,"mergeable_state":"clean","merged_at":if merged {Some("2020-01-01T00:00:00Z")} else {None},"merge_commit_sha":if merged {Some(MERGE)} else {None},"title":"fixture","user":{"login":"fixture-author"},"draft":draft,"html_url":"https://github.com/owner/repo/pull/1668"});
             io::stdout().write_all(&serde_json::to_vec(&body)?)?;
         }
         // A second pull request, for batch status: it sits on the other head.
@@ -1688,6 +1771,22 @@ fn main() -> ExitCode {
             (
                 "wait_pr_holds_a_green_head_until_actions_runs_exist_or_the_grace_ends",
                 wait_pr_holds_a_green_head_until_actions_runs_exist_or_the_grace_ends,
+            ),
+            (
+                "wait_pr_until_merged_succeeds_on_a_merge_and_names_what_landed",
+                wait_pr_until_merged_succeeds_on_a_merge_and_names_what_landed,
+            ),
+            (
+                "wait_pr_until_merged_fails_on_a_close_without_a_merge",
+                wait_pr_until_merged_fails_on_a_close_without_a_merge,
+            ),
+            (
+                "wait_pr_until_merged_reports_a_head_pushed_just_before_the_merge",
+                wait_pr_until_merged_reports_a_head_pushed_just_before_the_merge,
+            ),
+            (
+                "wait_pr_recovers_from_a_rate_limited_repository_lookup",
+                wait_pr_recovers_from_a_rate_limited_repository_lookup,
             ),
             (
                 "wait_pr_head_ignores_the_stale_head_then_settles_on_the_new_one",

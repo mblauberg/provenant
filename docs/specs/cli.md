@@ -309,7 +309,7 @@ Wait settings resolve in one place for every waiter. Configuration a waiter
 cannot use warns and leaves the compiled defaults in force, and reports name
 each setting with its source. Budgets clamp to `domains.wait.max_timeout_seconds`
 with one warning, and a larger request stays a blocking wait. `wait --pr --until
-complete` has its own budget (`domains.wait.pr_complete_timeout_seconds`) apart
+complete` and `--until merged` share their own budget (`domains.wait.pr_complete_timeout_seconds`) apart
 from `domains.wait.timeout_seconds`; the landing gate and graph waits use
 `domains.pr.land.gate.timeout_seconds` and
 `domains.fabric.graph.launch_wait_seconds`. With `--json`, wait emits JSONL events
@@ -710,6 +710,16 @@ admission the wait warns `PR_HEAD_UNPINNED` and pins its first successful sample
 The last line of output names every target's settle state (`settled ok`, `failed`,
 `needs input` or `still running at timeout`) and the one next command; the
 observation method shows only under `--full` and in JSON.
+
+`--until merged` asks about the pull request, not a head: each poll is one fresh
+read of it, with no checks and no pinned subject. Merged settles successfully,
+closed unmerged unsuccessfully, and open or unreadable stays pending. The result
+names `state`, `head` and, once merged, `merge_commit`, so the caller can check
+what landed. It takes no `--head` or `--pr-head-policy`. A repository lookup that
+fails, rate limit included, leaves any `wait --pr` pending and is retried within
+the wait's deadline, after any reset.
+
+- Why: a push just before a merge must not decide whether the merge happened.
 
 A head does not settle on whichever checks happen to exist. `wait --pr` reads
 the base branch's required-check policy through the same CI observer as the

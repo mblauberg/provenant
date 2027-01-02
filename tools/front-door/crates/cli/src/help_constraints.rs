@@ -53,7 +53,7 @@ pub(crate) fn constraints(path: &str) -> Vec<String> {
         ],
         "provenant wait" => &[
             "every target resolves before the wait starts; no target waits for this project's running graphs",
-            "`--pr --until complete` defaults to domains.wait.pr_complete_timeout_seconds (60 minutes); an explicit --timeout still wins",
+            "`--pr` with `--until complete` or `--until merged` defaults to domains.wait.pr_complete_timeout_seconds (60 minutes); an explicit --timeout still wins",
             "exit 0 success, 1 settled without success, 2 invalid or not found, 5 needs input, 124 timeout, 130 cancelled",
             WAIT_JSON_CONTRACT,
         ],
