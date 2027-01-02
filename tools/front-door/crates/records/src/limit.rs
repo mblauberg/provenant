@@ -303,8 +303,10 @@ impl Limit {
 pub const DEFAULT_STALL_AFTER_SECONDS: u64 = 30 * 60;
 
 /// The `lanes.done_exit_grace_seconds` registry default: how long a provider
-/// may stay alive and quiet after its lane declared done.
-pub const DEFAULT_DONE_EXIT_GRACE_SECONDS: u64 = 45;
+/// may stay alive and quiet after its lane declared done. Codex prints nothing
+/// while it writes its final message, so a short grace loses finished reviews,
+/// as 45 seconds did (#4266).
+pub const DEFAULT_DONE_EXIT_GRACE_SECONDS: u64 = 600;
 /// The grace after an adapter's turn-finished hint, when shorter than the
 /// configured one: the provider has said it only waits on background work.
 pub const DONE_EXIT_HINTED_GRACE_SECONDS: u64 = 5;
