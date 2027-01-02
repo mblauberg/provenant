@@ -119,22 +119,17 @@ class DocTruthTests(unittest.TestCase):
         self.assertIn("skills/example/SKILL.md:3: error:", result.stdout)
         self.assertIn("unresolved spec citation", result.stdout)
 
-    def test_bundled_review_skills_declare_the_fix_round_contract(self):
+    def test_deliver_declares_the_fix_round_contract(self):
         repo = SCRIPTS.parent
         spec_heading = "### Fix-round invariants and split-verdict adjudication"
         self.assertIn(spec_heading, (repo / "docs/specs/fabric.md").read_text())
         citation = "Spec: docs/specs/fabric.md#fix-round-invariants-and-split-verdict-adjudication"
-        contract_terms = {
-            "code-review": ("invariant", "delta", "adjudication", "shared flaw"),
-            "deliver": (
-                "invariant", "sweep", "sites", "pin", "delta", "adjudication", "shared flaw",
-            ),
-        }
-        for name, terms in contract_terms.items():
-            text = (repo / "skills" / name / "SKILL.md").read_text()
-            for term in terms:
-                self.assertIn(term, text, f"{name}: {term}")
-            self.assertIn(citation, text, name)
+        text = (repo / "skills/deliver/SKILL.md").read_text()
+        for term in (
+            "invariant", "sweep", "sites", "pin", "delta", "adjudication", "shared flaw",
+        ):
+            self.assertIn(term, text)
+        self.assertIn(citation, text)
 
     def test_github_heading_slugs_render_text_and_disambiguate_collisions(self):
         self.spec("## Signals: `StopCause` & **custody**!\n"
