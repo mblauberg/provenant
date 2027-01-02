@@ -1208,10 +1208,10 @@
       "trade_off": "Lower stops paying for very large contexts sooner but restarts more often, and a restart may lose working state that the handoff does not record; off until a trial shows restart does not lower completion."
     },
     "lanes.done_exit_grace_seconds": {
-      "type": "int", "min": 0, "default": 45, "status": "wired",
+      "type": "int", "min": 0, "default": 600, "status": "wired",
       "reader": "tools/front-door/crates/run/src/limits.rs, tools/front-door/crates/run/src/done_exit.rs",
       "effect": "Seconds a lane's provider may stay alive and quiet after the lane's accepted declaration is done, for example while the provider CLI waits on a background job. After it, Run stops the provider tree through custody with the typed declared_done reason, warns LANE_EXIT_AFTER_DONE_FORCED naming the grace and its source, and settles the attempt from the declaration as a normal completion. Quiet counts from the later of the declaration and the last output, so a provider still writing is never cut off. An adapter that reports its turn finished (OpenCode's background_wait frame) shortens it to 5 seconds. 0 is off.",
-      "trade_off": "Shorter settles a hung provider sooner but can end a provider that is still finishing silent work after declaring done; longer holds the lane, its worktree and graph progress for that time."
+      "trade_off": "Shorter settles a hung provider sooner but is more likely to lose the final message of a provider that writes it in silence after declaring done, as Codex does; 45 seconds lost finished reviews. Longer holds the lane, its worktree and graph progress for that time, and a lane that hangs after done with less than this left before its wall deadline settles as a timeout."
     },
     "lanes.token_budget": {
       "type": "int", "min": 0, "default": 1000000, "status": "wired",

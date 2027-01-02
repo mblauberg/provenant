@@ -270,6 +270,44 @@ mod tests {
         assert!(due(&grace(45), declared, activity(Some(100), false), at(145)).is_some());
     }
 
+    /// The shape of a real Codex review (#4266): progress messages, the declare
+    /// command, minutes of silence, then the review itself. Under the default
+    /// grace it arrives; one that never comes still ends at the grace.
+    #[test]
+    fn a_codex_review_written_in_silence_after_done_survives_the_default_grace() {
+        let grace = crate::limits::done_exit_grace(&Default::default()).unwrap();
+        let declared = 61;
+        let until_stopped = |frames: &[(i64, &'static str)]| {
+            let (mut kept, mut last) = (Vec::new(), None);
+            for now in 0..3_600 {
+                for (_, frame) in frames.iter().filter(|(at, _)| *at == now) {
+                    kept.push(*frame);
+                    last = Some(now);
+                }
+                if now >= declared
+                    && due(&grace, at(declared), activity(last, false), at(now)).is_some()
+                {
+                    return (kept, now);
+                }
+            }
+            panic!("a silent provider was never stopped");
+        };
+        let mut frames = vec![
+            (0, "thread.started"),
+            (1, "turn.started"),
+            (20, "agent_message: progress"),
+            (40, "agent_message: progress"),
+            (60, "command_execution started: provenant declare --stdin"),
+            (declared, "command_execution completed"),
+        ];
+        assert_eq!(until_stopped(&frames).1, declared + 600);
+        frames.extend([
+            (declared + 420, "agent_message: findings and VERDICT"),
+            (declared + 421, "turn.completed"),
+        ]);
+        assert_eq!(until_stopped(&frames).0.len(), frames.len());
+    }
+
     /// The adapter's turn-finished hint shortens the grace, never lengthens it,
     /// and zero turns the policy off.
     #[test]
